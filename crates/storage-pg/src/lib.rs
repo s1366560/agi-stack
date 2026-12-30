@@ -59,12 +59,13 @@ pub use tunnel_broker::{
     MAX_PG_NOTIFY_PAYLOAD_BYTES, MAX_TUNNEL_HINT_PAYLOAD_BYTES,
 };
 pub use workspace_store::{
-    generate_cube_volume_id, validate_cube_volume_id, PgAgentWorkspaceRow, PgCommitSandboxAttach,
-    PgCompleteReconcileInput, PgCreateWorkspaceInput, PgMarkReconcilingInput,
-    PgPersistenceStatusUpdate, PgReconcilingWorkspaceRow, PgRecordVmSnapshot,
-    PgRecordVolumeVersion, PgUpdateActiveSandboxState, PgVmSnapshotRow, PgVolumeGcRow,
-    PgVolumeVersionRow, PgWorkspaceActor, PgWorkspaceLeaseAcquireOutcome, PgWorkspaceLeaseRow,
-    PgWorkspaceSessionBindingRow, PgWorkspaceStore,
+    generate_cube_volume_id, validate_cube_volume_id, volume_gc_backoff_ms, volume_gc_next_due_ms,
+    PgAgentWorkspaceRow, PgCommitSandboxAttach, PgCompleteReconcileInput, PgCreateWorkspaceInput,
+    PgMarkReconcilingInput, PgPersistenceStatusUpdate, PgReconcilingWorkspaceRow,
+    PgRecordVmSnapshot, PgRecordVolumeVersion, PgUpdateActiveSandboxState, PgVmSnapshotRow,
+    PgVolumeGcRow, PgVolumeVersionRow, PgWorkspaceActor, PgWorkspaceLeaseAcquireOutcome,
+    PgWorkspaceLeaseRow, PgWorkspaceSessionBindingRow, PgWorkspaceStore, VOLUME_GC_BACKOFF_BASE_MS,
+    VOLUME_GC_BACKOFF_MAX_MS,
 };
 
 /// Default bounded connect / pool acquisition timeout for [`PgStore::connect`].

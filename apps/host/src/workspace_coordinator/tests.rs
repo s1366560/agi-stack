@@ -399,16 +399,29 @@ impl WorkspaceCoordinationPort for InMemoryCoordinator {
     }
     async fn list_pending_volume_gc(
         &self,
-        _limit: i64,
+        limit: i64,
     ) -> SandboxProviderResult<Vec<WorkspaceVolumeGcRecord>> {
-        Ok(self
+        let mut rows: Vec<_> = self
             .state
             .lock()
             .unwrap()
             .gc_queue
             .values()
             .cloned()
-            .collect())
+            .collect();
+        rows.sort_by_key(|r| {
+            (
+                agistack_storage_pg::volume_gc_next_due_ms(r.last_attempt_ms, r.attempt_count),
+                r.attempt_count,
+                r.enqueued_at_ms,
+                r.tenant_id.clone(),
+                r.project_id.clone(),
+                r.workspace_id.clone(),
+                r.cube_volume_id.clone(),
+            )
+        });
+        rows.truncate(usize::try_from(limit.clamp(1, 500)).unwrap_or(64));
+        Ok(rows)
     }
     async fn record_volume_gc_attempt(
         &self,
@@ -426,6 +439,12 @@ impl WorkspaceCoordinationPort for InMemoryCoordinator {
             cube_volume_id.into(),
         )) {
             entry.attempt_count += 1;
+            entry.last_attempt_ms = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0),
+            );
             entry.last_error = last_error.map(str::to_string);
             return Ok(true);
         }
@@ -459,6 +478,8 @@ impl WorkspaceCoordinationPort for InMemoryCoordinator {
 struct ReconcileMockProvider {
     sandboxes: Mutex<HashMap<String, SandboxInstance>>,
     volumes: Mutex<HashMap<String, VolumeInfo>>,
+    failing_volumes: Mutex<std::collections::HashSet<String>>,
+    delete_volume_calls: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -528,6 +549,15 @@ impl CloudSandboxProvider for ReconcileMockProvider {
         Ok(self.volumes.lock().unwrap().get(volume_id).cloned())
     }
     async fn delete_volume(&self, volume_id: &str) -> SandboxProviderResult<()> {
+        self.delete_volume_calls
+            .lock()
+            .unwrap()
+            .push(volume_id.to_string());
+        if self.failing_volumes.lock().unwrap().contains(volume_id) {
+            return Err(SandboxProviderError::Execution(format!(
+                "simulated persistent failure deleting volume '{volume_id}'"
+            )));
+        }
         let in_use = self
             .sandboxes
             .lock()
@@ -764,4 +794,124 @@ async fn reconciler_holds_fail_closed_on_empty_list_unlocks_on_condition_a_and_d
             .unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn volume_gc_failed_entries_do_not_starve_newer_deletions_and_respect_backoff() {
+    let secrets = Arc::new(InMemorySecretPort::default());
+    let coord = InMemoryCoordinator::new(secrets);
+    let provider = ReconcileMockProvider::default();
+
+    // Enqueue 64 older failing volumes (filling the reconciler's fixed batch limit of 64)
+    // followed by 2 newer healthy volumes that must NOT be starved.
+    {
+        let mut s = coord.state.lock().unwrap();
+        let mut failing = provider.failing_volumes.lock().unwrap();
+        for i in 0..64 {
+            let ws_id = format!("ws-fail-{i:02}");
+            let vol_id = format!("vol-fail-{i:02}");
+            s.workspaces.insert(
+                ("t1".into(), "proj-1".into(), ws_id.clone()),
+                sample_ws(&ws_id, &vol_id, "deleting", None),
+            );
+            s.gc_queue.insert(
+                ("t1".into(), "proj-1".into(), ws_id.clone(), vol_id.clone()),
+                WorkspaceVolumeGcRecord {
+                    tenant_id: "t1".into(),
+                    project_id: "proj-1".into(),
+                    workspace_id: ws_id,
+                    cube_volume_id: vol_id.clone(),
+                    reason: "user_delete".into(),
+                    enqueued_at_ms: 1_000 + i64::from(i),
+                    last_attempt_ms: None,
+                    attempt_count: 0,
+                    last_error: None,
+                },
+            );
+            failing.insert(vol_id);
+        }
+        for i in 0..2 {
+            let ws_id = format!("ws-ok-{i:02}");
+            let vol_id = format!("vol-ok-{i:02}");
+            s.workspaces.insert(
+                ("t1".into(), "proj-1".into(), ws_id.clone()),
+                sample_ws(&ws_id, &vol_id, "deleting", None),
+            );
+            s.gc_queue.insert(
+                ("t1".into(), "proj-1".into(), ws_id.clone(), vol_id.clone()),
+                WorkspaceVolumeGcRecord {
+                    tenant_id: "t1".into(),
+                    project_id: "proj-1".into(),
+                    workspace_id: ws_id,
+                    cube_volume_id: vol_id,
+                    reason: "user_delete".into(),
+                    enqueued_at_ms: 2_000 + i64::from(i),
+                    last_attempt_ms: None,
+                    attempt_count: 0,
+                    last_error: None,
+                },
+            );
+        }
+    }
+
+    // Pass 1: attempts the 64 oldest rows; all 64 fail and enter backoff.
+    let r1 = run_workspace_reconcile_pass(&coord, &provider).await;
+    assert_eq!(r1.volumes_gc_deleted, 0);
+    assert_eq!(r1.volumes_gc_retried, 64);
+
+    // Pass 2 (immediately afterward): MUST prioritize the 2 newer unattempted volumes, delete
+    // both, and skip hammering the 64 backed-off volumes until their retry window elapses.
+    provider.delete_volume_calls.lock().unwrap().clear();
+    let r2 = run_workspace_reconcile_pass(&coord, &provider).await;
+    assert_eq!(r2.volumes_gc_deleted, 2);
+    assert_eq!(r2.volumes_gc_retried, 0);
+    let mut pass2_calls = provider.delete_volume_calls.lock().unwrap().clone();
+    pass2_calls.sort();
+    assert_eq!(pass2_calls, vec!["vol-ok-00", "vol-ok-01"]);
+
+    for ws_id in ["ws-ok-00", "ws-ok-01"] {
+        assert_eq!(
+            coord
+                .get_workspace("t1", "proj-1", ws_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_state,
+            "deleted"
+        );
+    }
+
+    // Once backoff expires, previously failing volumes become eligible again and recover.
+    {
+        let mut s = coord.state.lock().unwrap();
+        let past_due_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            - agistack_storage_pg::VOLUME_GC_BACKOFF_BASE_MS
+            - 1_000;
+        for entry in s.gc_queue.values_mut() {
+            entry.last_attempt_ms = Some(past_due_ms);
+        }
+        let mut failing = provider.failing_volumes.lock().unwrap();
+        failing.remove("vol-fail-00");
+        failing.remove("vol-fail-63");
+    }
+    let r3 = run_workspace_reconcile_pass(&coord, &provider).await;
+    assert_eq!(r3.volumes_gc_deleted, 2);
+    assert_eq!(r3.volumes_gc_retried, 62);
+
+    // Severe forward clock skew on `last_attempt_ms` still fails open to due so GC never stalls.
+    let future_skewed = WorkspaceVolumeGcRecord {
+        tenant_id: "t1".into(),
+        project_id: "proj-1".into(),
+        workspace_id: "ws-skew".into(),
+        cube_volume_id: "vol-skew".into(),
+        reason: "user_delete".into(),
+        enqueued_at_ms: 1_000,
+        last_attempt_ms: Some(10_000_000),
+        attempt_count: 1,
+        last_error: Some("err".into()),
+    };
+    assert!(super::reconciler::is_volume_gc_due(&future_skewed, 1_000));
 }

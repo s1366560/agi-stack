@@ -267,7 +267,7 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
         tunnel_relay: None,
         sandbox_quota: None,
         workspace_coordinator: None,
-        mcp_kv_storage: None,
+        mcp_config_store: None,
         default_provider: "local".to_owned(),
         default_model: "echo".to_owned(),
         default_base_url: String::new(),

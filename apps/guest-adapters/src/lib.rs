@@ -21,10 +21,6 @@ use agistack_memory_graph_contracts::storage::{TenantGraphResolver, TenantMemory
 
 #[cfg(feature = "dev-workspace")]
 mod dev_workspace;
-#[cfg(feature = "mcp")]
-mod mcp_kv;
-#[cfg(feature = "mcp")]
-use mcp_kv::ScopedStorageMcpConfigStore;
 #[cfg(any(
     feature = "dev-workspace",
     feature = "agent-runtime",
@@ -90,7 +86,7 @@ pub struct Resources {
     pub sandbox_quota: Option<Arc<dyn agistack_sandbox_provider::SandboxQuotaPort>>,
     pub workspace_coordinator:
         Option<Arc<dyn agistack_sandbox_provider::WorkspaceCoordinationPort>>,
-    pub mcp_kv_storage: Option<Arc<dyn agistack_runtime::ScopedStoragePort>>,
+    pub mcp_config_store: Option<Arc<dyn agistack_mcp::McpConfigStore>>,
     pub default_provider: String,
     pub default_model: String,
     pub default_base_url: String,
@@ -370,7 +366,7 @@ impl Resources {
         )?;
         #[cfg(feature = "mcp")]
         {
-            let mcp_kv_storage = self.mcp_kv_storage;
+            let mcp_config_store = self.mcp_config_store;
             kernel.register_guest_adapter_with_contracts(
                 agistack_mcp_plugin::manifest(),
                 service_versions(
@@ -385,9 +381,8 @@ impl Resources {
                         self.data_dir.join("mcp_servers.json"),
                     )
                     .with_device(load_device());
-                    if let Some(storage) = mcp_kv_storage {
-                        factory = factory
-                            .with_config_store(Arc::new(ScopedStorageMcpConfigStore { storage }));
+                    if let Some(store) = mcp_config_store {
+                        factory = factory.with_config_store(store);
                     }
                     Arc::new(factory)
                 },

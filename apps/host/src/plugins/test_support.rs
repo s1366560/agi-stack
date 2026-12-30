@@ -180,7 +180,7 @@ async fn boot_packaged_profile_inner(
         tunnel_relay: None,
         sandbox_quota: None,
         workspace_coordinator: None,
-        mcp_kv_storage: None,
+        mcp_config_store: None,
         default_provider: "local".to_string(),
         default_model: "echo".to_string(),
         default_base_url: String::new(),

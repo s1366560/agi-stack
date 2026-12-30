@@ -3,6 +3,7 @@
 //! decoupled SIGTERM pre-drain (Decision 2A), and isolated `--metrics-bind` server.
 
 mod adapters;
+mod mcp_config_store;
 mod network_policy_sync;
 mod plugin_cluster;
 mod readiness;
@@ -23,6 +24,7 @@ use crate::cli::HostProfile;
 use crate::desktop_watchdog::{self, ParentDeathWatchdog};
 
 pub use adapters::{PgAssetTicketAdapter, PgDeviceTunnelRelayAdapter, PgUiLeaseAdapter};
+pub use mcp_config_store::PgMcpConfigStore;
 pub use network_policy_sync::{
     init_cloud_network_policy, pg_listen_reconnect_backoff, spawn_network_policy_refresh_worker,
 };

@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config_store::McpConfigStore;
+use crate::config_store::{McpConfigCasOutcome, McpConfigStore};
 use crate::http_ws::{StreamableHttpMcpClient, WebSocketMcpClient};
 use crate::protocol::{
     parse_mcp_call_result, parse_namespaced_tool, McpError, McpServerConfig, McpToolInfo,
@@ -276,60 +276,80 @@ impl McpManager {
         } else {
             None
         };
-        let disk_entries: Vec<DiskMcpServerConfig> = if let Some(ref kv) = cfg_store {
-            match kv.load_entries().await? {
-                Some(entries) => entries,
-                None => return Ok(Vec::new()),
-            }
-        } else if let Some(ref path) = disk_path {
-            let raw = match std::fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(err) => return Err(McpError::Io(err)),
-            };
-            serde_json::from_str(&raw)?
-        } else {
-            return Ok(Vec::new());
-        };
         let store = self.current_secret_store();
-
-        // Pass 1: Migrate legacy plaintext fields into vault and validate all secret keys.
-        let mut scrubbed_entries = Vec::with_capacity(disk_entries.len());
-        let mut migrated_any = false;
-        let mut migration_failed = false;
-        let mut failed_servers = BTreeSet::new();
-
-        for disk_entry in disk_entries {
-            let entry_name = disk_entry.name.clone();
-            match migrate_disk_entry(disk_entry, store.as_deref()).await {
-                Ok((persisted, migrated)) => {
-                    if migrated {
-                        migrated_any = true;
-                    }
-                    scrubbed_entries.push(persisted);
+        let mut cas_attempts = 0usize;
+        let (scrubbed_entries, failed_servers) = loop {
+            let (expected_revision, disk_entries) = if let Some(ref kv) = cfg_store {
+                match kv.load_snapshot().await? {
+                    Some(snapshot) => (Some(snapshot.revision), snapshot.entries),
+                    None => return Ok(Vec::new()),
                 }
-                Err(err) => {
-                    migration_failed = true;
-                    failed_servers.insert(entry_name.clone());
-                    tracing::error!(
-                        server = %entry_name,
-                        error = %err,
-                        "failed to migrate legacy MCP server secrets; preserving persisted config without overwriting"
-                    );
-                }
-            }
-        }
-
-        self.has_unmigrated_legacy
-            .store(migration_failed, Ordering::SeqCst);
-        if migrated_any && !migration_failed {
-            if let Some(ref kv) = cfg_store {
-                kv.save_entries(&scrubbed_entries).await?;
             } else if let Some(ref path) = disk_path {
-                let bytes = serde_json::to_vec_pretty(&scrubbed_entries)?;
-                write_private_atomic(path, &bytes)?;
+                let raw = match std::fs::read_to_string(path) {
+                    Ok(s) => s,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(err) => return Err(McpError::Io(err)),
+                };
+                (None, serde_json::from_str(&raw)?)
+            } else {
+                return Ok(Vec::new());
+            };
+
+            // Pass 1: Migrate legacy plaintext fields into vault and validate all secret keys.
+            let mut scrubbed_entries = Vec::with_capacity(disk_entries.len());
+            let mut migrated_any = false;
+            let mut migration_failed = false;
+            let mut failed_servers = BTreeSet::new();
+
+            for disk_entry in disk_entries {
+                let entry_name = disk_entry.name.clone();
+                match migrate_disk_entry(disk_entry, store.as_deref()).await {
+                    Ok((persisted, migrated)) => {
+                        if migrated {
+                            migrated_any = true;
+                        }
+                        scrubbed_entries.push(persisted);
+                    }
+                    Err(err) => {
+                        migration_failed = true;
+                        failed_servers.insert(entry_name.clone());
+                        tracing::error!(
+                            server = %entry_name,
+                            error = %err,
+                            "failed to migrate legacy MCP server secrets; preserving persisted config without overwriting"
+                        );
+                    }
+                }
             }
-        }
+
+            self.has_unmigrated_legacy
+                .store(migration_failed, Ordering::SeqCst);
+            if migrated_any && !migration_failed {
+                if let Some(ref kv) = cfg_store {
+                    let expected = expected_revision.unwrap_or(0);
+                    let next = expected.checked_add(1).unwrap_or(1);
+                    match kv
+                        .compare_and_swap_entries(expected, next, &scrubbed_entries)
+                        .await?
+                    {
+                        McpConfigCasOutcome::Committed => {}
+                        McpConfigCasOutcome::Conflict { current_revision } => {
+                            cas_attempts += 1;
+                            if cas_attempts < settings::MAX_CONFIG_STORE_CAS_ATTEMPTS {
+                                continue;
+                            }
+                            return Err(McpError::SecretStore(format!(
+                                "concurrent MCP legacy config migration conflict after {cas_attempts} attempts (current revision {current_revision})"
+                            )));
+                        }
+                    }
+                } else if let Some(ref path) = disk_path {
+                    let bytes = serde_json::to_vec_pretty(&scrubbed_entries)?;
+                    write_private_atomic(path, &bytes)?;
+                }
+            }
+            break (scrubbed_entries, failed_servers);
+        };
 
         // Pass 2: Record persisted entries as inactive until connected, and hydrate healthy configs.
         {

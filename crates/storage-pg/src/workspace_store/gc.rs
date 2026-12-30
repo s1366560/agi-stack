@@ -11,6 +11,34 @@ use crate::workspace_store::{
     WORKSPACE_SELECT_COLS, WORKSPACE_SELECT_COLS_W,
 };
 
+/// Initial retry backoff applied after a failed volume deletion attempt (5 seconds).
+pub const VOLUME_GC_BACKOFF_BASE_MS: i64 = 5_000;
+
+/// Maximum per-volume GC retry backoff cap (5 minutes).
+pub const VOLUME_GC_BACKOFF_MAX_MS: i64 = 300_000;
+
+/// Compute the capped exponential backoff delay (ms) for a failed volume GC `attempt_count`.
+///
+/// Mirrors the SQL due-time expression used by [`PgWorkspaceStore::list_pending_volume_gc`]:
+/// `5s -> 10s -> 20s -> 40s -> 80s -> 160s -> 300s (capped)`.
+pub fn volume_gc_backoff_ms(attempt_count: i32) -> i64 {
+    let shift = u32::try_from((attempt_count.max(1) - 1).min(6)).unwrap_or(0);
+    VOLUME_GC_BACKOFF_BASE_MS
+        .saturating_mul(1_i64 << shift)
+        .min(VOLUME_GC_BACKOFF_MAX_MS)
+}
+
+/// Compute the virtual next-due epoch timestamp (ms) used to prioritize volume GC rows.
+///
+/// Never-attempted rows (`last_attempt_ms == None`) return `0` so fresh deletions always sort
+/// strictly ahead of previously failed rows regardless of `enqueued_at_ms`.
+pub fn volume_gc_next_due_ms(last_attempt_ms: Option<i64>, attempt_count: i32) -> i64 {
+    match last_attempt_ms {
+        None => 0,
+        Some(ts) => ts.saturating_add(volume_gc_backoff_ms(attempt_count)),
+    }
+}
+
 /// Reconciling workspace paired with its live `workspace_leases.lease_epoch` (C1 / I5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgReconcilingWorkspaceRow {
@@ -122,16 +150,34 @@ impl PgWorkspaceStore {
         Ok(true)
     }
 
+    /// List pending volume deletions ordered by virtual next-due time so fresh deletions
+    /// (`last_attempt_ms IS NULL`) always sort ahead of retries and persistently failing
+    /// rows rotate behind capped exponential backoff instead of starving newer entries.
     pub async fn list_pending_volume_gc(&self, limit: i64) -> CoreResult<Vec<PgVolumeGcRow>> {
         let capped = limit.clamp(1, 500);
         let rows = sqlx::query(
             "SELECT tenant_id, project_id, workspace_id, cube_volume_id, reason,
                     enqueued_at_ms, last_attempt_ms, attempt_count, last_error
              FROM workspace_volume_gc_queue
-             ORDER BY enqueued_at_ms ASC
+             ORDER BY
+                 CASE
+                     WHEN last_attempt_ms IS NULL THEN 0::bigint
+                     ELSE last_attempt_ms + LEAST(
+                         $2::bigint,
+                         $3::bigint * (1::bigint << LEAST(GREATEST(attempt_count, 1) - 1, 6))
+                     )
+                 END ASC,
+                 attempt_count ASC,
+                 enqueued_at_ms ASC,
+                 tenant_id ASC,
+                 project_id ASC,
+                 workspace_id ASC,
+                 cube_volume_id ASC
              LIMIT $1",
         )
         .bind(capped)
+        .bind(VOLUME_GC_BACKOFF_MAX_MS)
+        .bind(VOLUME_GC_BACKOFF_BASE_MS)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg list pending volume gc: {e}")))?;
@@ -419,5 +465,32 @@ impl PgWorkspaceStore {
             CoreError::Storage(format!("pg delete no-volume workspace commit: {e}"))
         })?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_gc_backoff_curve_is_exponential_and_capped() {
+        assert_eq!(volume_gc_backoff_ms(0), 5_000);
+        assert_eq!(volume_gc_backoff_ms(1), 5_000);
+        assert_eq!(volume_gc_backoff_ms(2), 10_000);
+        assert_eq!(volume_gc_backoff_ms(3), 20_000);
+        assert_eq!(volume_gc_backoff_ms(4), 40_000);
+        assert_eq!(volume_gc_backoff_ms(5), 80_000);
+        assert_eq!(volume_gc_backoff_ms(6), 160_000);
+        assert_eq!(volume_gc_backoff_ms(7), VOLUME_GC_BACKOFF_MAX_MS);
+        assert_eq!(volume_gc_backoff_ms(50), VOLUME_GC_BACKOFF_MAX_MS);
+        assert_eq!(volume_gc_backoff_ms(i32::MAX), VOLUME_GC_BACKOFF_MAX_MS);
+    }
+
+    #[test]
+    fn volume_gc_next_due_prioritizes_unattempted_over_failed_rows() {
+        assert_eq!(volume_gc_next_due_ms(None, 0), 0);
+        assert_eq!(volume_gc_next_due_ms(Some(1_000), 1), 6_000);
+        assert_eq!(volume_gc_next_due_ms(Some(1_000), 2), 11_000);
+        assert!(volume_gc_next_due_ms(None, 0) < volume_gc_next_due_ms(Some(1_000), 1));
     }
 }

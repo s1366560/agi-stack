@@ -34,6 +34,27 @@ pub struct WorkspaceReconcileReport {
 /// or mutating any remote sandbox (NEW-C2).
 const RECONCILER_LEASE_TTL_MS: i64 = 30_000;
 
+/// Returns `true` when a queued volume GC entry is eligible for immediate deletion/retry:
+/// - Never-attempted rows (`last_attempt_ms == None`) are always immediately due;
+/// - Failed rows wait for their capped exponential backoff (`5s -> 300s`);
+/// - If `last_attempt_ms` is further in the future than `VOLUME_GC_BACKOFF_MAX_MS` (severe
+///   clock skew), treat as due so GC can never stall permanently.
+pub(crate) fn is_volume_gc_due(
+    entry: &agistack_sandbox_provider::workspace_store_port::WorkspaceVolumeGcRecord,
+    now_ms: i64,
+) -> bool {
+    let Some(last_attempt_ms) = entry.last_attempt_ms else {
+        return true;
+    };
+    if last_attempt_ms > now_ms.saturating_add(agistack_storage_pg::VOLUME_GC_BACKOFF_MAX_MS) {
+        return true;
+    }
+    now_ms
+        >= last_attempt_ms.saturating_add(agistack_storage_pg::volume_gc_backoff_ms(
+            entry.attempt_count,
+        ))
+}
+
 async fn reconcile_leased_workspace(
     coord: &dyn WorkspaceCoordinationPort,
     provider: &dyn CloudSandboxProvider,
@@ -284,10 +305,19 @@ pub async fn run_workspace_reconcile_pass(
         }
     }
 
-    // 3. Drain 3-phase `workspace_volume_gc_queue`.
+    // 3. Drain 3-phase `workspace_volume_gc_queue` (prioritized by next-due time; skip rows
+    // whose exponential backoff window has not elapsed yet so persistent failures cannot
+    // starve fresh deletions or hammer the provider on every reconcile tick).
+    let gc_now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
     match coord.list_pending_volume_gc(64).await {
         Ok(entries) => {
             for entry in entries {
+                if !is_volume_gc_due(&entry, gc_now_ms) {
+                    continue;
+                }
                 let del_res = provider.delete_volume(&entry.cube_volume_id).await;
                 match del_res {
                     Ok(()) | Err(SandboxProviderError::VolumeNotFound(_)) => {
