@@ -198,6 +198,15 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     agistack_sandbox_local::register_default_denied_read_path(
         cli.data_dir.join("credential-vault"),
     );
+    let wasm_cache_dir = cli.data_dir.join("cache").join("wasm-host-v1");
+    agistack_sandbox_local::register_default_denied_read_path(&wasm_cache_dir);
+    if let Err(err) = agistack_ptc_wasm::init_host_wasm_cache(&wasm_cache_dir) {
+        tracing::warn!(
+            path = %wasm_cache_dir.display(),
+            error = %err,
+            "Host Wasmtime disk cache disabled"
+        );
+    }
     let _profile_lock = profile_lock::acquire(cli.profile, &cli.data_dir)?;
     let desktop_watchdog =
         (cli.profile == HostProfile::Desktop).then(desktop_watchdog::arm_desktop_watchdog);

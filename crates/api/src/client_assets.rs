@@ -121,23 +121,62 @@ async fn module(
         .plugin_manager
         .client_asset(&id, &rev, &path)
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(module_response(mime, data))
+    Ok(module_response(&headers, mime, data))
 }
 
-pub(crate) fn module_response(mime: String, data: Vec<u8>) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, mime.as_str()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "sandbox; default-src 'none'",
-            ),
-            (header::CACHE_CONTROL, "private, no-store"),
-        ],
-        data,
-    )
-        .into_response()
+fn if_none_match_hit(headers: &HeaderMap, etag: &str) -> bool {
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
+        value.to_str().ok().is_some_and(|raw| {
+            raw.split(',').any(|part| {
+                let token = part.trim();
+                token == "*" || token == etag || token.strip_prefix("W/") == Some(etag)
+            })
+        })
+    })
+}
+
+pub(crate) fn module_response(headers: &HeaderMap, mime: String, data: Vec<u8>) -> Response {
+    let etag = format!("\"sha256:{}\"", agistack_vault_auth::sha256_hex(&data));
+    let mut response = if if_none_match_hit(headers, &etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (
+            [
+                (header::CONTENT_TYPE, mime.as_str()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox; default-src 'none'",
+                ),
+            ],
+            data,
+        )
+            .into_response()
+    };
+    let is_not_modified = response.status() == StatusCode::NOT_MODIFIED;
+    let out = response.headers_mut();
+    out.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    out.insert(
+        header::VARY,
+        HeaderValue::from_static("Cookie, Authorization"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        out.insert(header::ETAG, value);
+    }
+    if is_not_modified {
+        out.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        out.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'"),
+        );
+    }
+    response
 }
 
 #[derive(Deserialize)]

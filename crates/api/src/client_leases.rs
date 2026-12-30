@@ -286,6 +286,12 @@ async fn close(
             response.headers_mut().append(header::SET_COOKIE, cookie);
         }
     }
+    if key.is_none() {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("clear-site-data"),
+            HeaderValue::from_static("\"cache\""),
+        );
+    }
     result.map_err(status)?;
     Ok(response)
 }
@@ -364,7 +370,7 @@ async fn module(
         .ui_lease_asset(&owner, &key, &id, &rev, &path)
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(module_response(mime, data))
+    Ok(module_response(&headers, mime, data))
 }
 
 async fn combo(

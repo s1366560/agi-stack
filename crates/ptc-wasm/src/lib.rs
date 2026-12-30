@@ -5,5 +5,6 @@ pub mod process;
 pub mod ptc;
 pub mod wasm_module;
 
+pub use ptc::host_cache::init_host_wasm_cache;
 pub use ptc::WasmtimePtcRuntime;
 pub use wasm_module::{WasmModuleHost, WasmModuleLimits};

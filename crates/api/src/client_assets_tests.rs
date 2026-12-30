@@ -514,6 +514,135 @@ async fn ui_commands_are_authorized_per_instance_and_settings_use_the_same_revis
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+async fn fetch_with_etag(app: &Router, path: &str, credentials: &str, if_none_match: &str) -> Response {
+    let mut request = Request::builder()
+        .uri(path)
+        .header(header::IF_NONE_MATCH, if_none_match);
+    if credentials.starts_with("Bearer ") {
+        request = request.header(header::AUTHORIZATION, credentials);
+    } else if !credentials.is_empty() {
+        request = request.header(header::COOKIE, credentials);
+    }
+    app.clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn module_assets_support_etag_304_revalidation_and_recheck_auth_grants_and_integrity() {
+    let (state, dir) = make_api_state("cloud", true);
+    let jwt = session(&state);
+    install(&state, &dir, "ext.etag", &[]).await;
+    let principal = state
+        .resolve_principal(Some(&jwt), None, None, "/api/v1/ui/boot-graph")
+        .unwrap();
+    let app = build_router(state.clone(), None);
+    let response = fetch(&app, "/api/v1/ui/boot-graph", &jwt).await;
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let ticket = cookie.split(';').next().unwrap();
+    let row = &parse(response).await["plugins"][0];
+    let entry = row["entries"][0].as_str().unwrap();
+    let chunk = entry.replace("main.mjs", "part.mjs");
+
+    // First fetch returns 200 with strong SHA-256 ETag, private no-cache, and Vary.
+    let first = fetch(&app, &chunk, ticket).await;
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.headers()[header::CACHE_CONTROL], "private, no-cache");
+    assert_eq!(first.headers()[header::VARY], "Cookie, Authorization");
+    let etag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
+    assert!(etag.starts_with("\"sha256:") && etag.ends_with('"'));
+    let body = axum::body::to_bytes(first.into_body(), 4096).await.unwrap();
+    assert!(!body.is_empty());
+
+    // Matching If-None-Match returns 304 Not Modified with empty body.
+    let cached = fetch_with_etag(&app, &chunk, ticket, &etag).await;
+    assert_eq!(cached.status(), 304);
+    assert_eq!(cached.headers()[header::ETAG], etag.as_str());
+    assert_eq!(cached.headers()[header::CACHE_CONTROL], "private, no-cache");
+    assert_eq!(cached.headers()[header::VARY], "Cookie, Authorization");
+    assert!(axum::body::to_bytes(cached.into_body(), 4096)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Mismatched ETag returns 200 with full body.
+    let miss = fetch_with_etag(&app, &chunk, ticket, "\"sha256:0000\"").await;
+    assert_eq!(miss.status(), 200);
+
+    // Tampered disk file MUST return 404 even with matching If-None-Match.
+    let chunk_path = dir.join("profiles/cloud/installed/ext.etag/ui/part.mjs");
+    let original_bytes = std::fs::read(&chunk_path).unwrap();
+    std::fs::write(&chunk_path, "export const tampered = true;").unwrap();
+    assert_eq!(
+        fetch_with_etag(&app, &chunk, ticket, &etag).await.status(),
+        404
+    );
+    std::fs::write(&chunk_path, original_bytes).unwrap();
+    assert_eq!(
+        fetch_with_etag(&app, &chunk, ticket, &etag).await.status(),
+        304
+    );
+
+    // Revoked grant MUST return 404 even with matching If-None-Match.
+    let saved_grants = state.kernel.permissions().plugin_grants("ext.etag");
+    state.kernel.permissions().revoke_plugin_grants("ext.etag");
+    assert_eq!(
+        fetch_with_etag(&app, &chunk, ticket, &etag).await.status(),
+        404
+    );
+    state
+        .kernel
+        .permissions()
+        .set_plugin_grants("ext.etag", saved_grants);
+    assert_eq!(
+        fetch_with_etag(&app, &chunk, ticket, &etag).await.status(),
+        304
+    );
+
+    // Demoted user MUST return 401 even with matching If-None-Match.
+    state
+        .identity
+        .assign_membership("demo", &principal.user_id, TenantRole::Viewer)
+        .unwrap();
+    assert_eq!(
+        fetch_with_etag(&app, &chunk, ticket, &etag).await.status(),
+        401
+    );
+
+    state.kernel.dispose().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn lease_logout_emits_clear_site_data_cache_header() {
+    let (state, dir) = make_api_state("cloud", true);
+    let jwt = session(&state);
+    let app = build_router(state.clone(), None);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/ui/leases/logout")
+                .header(header::AUTHORIZATION, &jwt)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_eq!(
+        resp.headers()
+            .get("clear-site-data")
+            .and_then(|v| v.to_str().ok()),
+        Some("\"cache\"")
+    );
+    state.kernel.dispose().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[path = "client_lease_tests.rs"]
 mod leases;
 
