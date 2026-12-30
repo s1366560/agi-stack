@@ -8,6 +8,8 @@
 
 mod fencing;
 mod gc;
+#[cfg(test)]
+mod gc_tests;
 mod leases;
 #[cfg(test)]
 mod review_r2_pg16_tests;

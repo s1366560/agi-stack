@@ -745,6 +745,8 @@ pub use reconciler::run_workspace_reconcile_pass;
 pub use reconciler::{spawn_workspace_reconciler, DEFAULT_WORKSPACE_RECONCILE_INTERVAL};
 
 #[cfg(test)]
+mod gc_starvation_tests;
+#[cfg(test)]
 mod pg16_tests;
 #[cfg(test)]
 mod review_regression_tests;

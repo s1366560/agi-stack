@@ -94,18 +94,17 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires TEST_DATABASE_URL or DATABASE_URL"]
+    #[ignore = "requires TEST_DATABASE_URL"]
     async fn pg_mcp_config_store_cas_upgrades_legacy_array_and_detects_conflicts() {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
-        else {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
             return;
         };
-        let pg = PgStore::connect(&url, 4).await.expect("connect PG");
+        let schema = format!("agistack_mcp_cas_{}", uuid::Uuid::new_v4().simple());
+        let pg = PgStore::connect_isolated_schema(&url, &schema, 4)
+            .await
+            .expect("connect isolated PG schema");
         pg.migrate().await.expect("run migrations");
         let scoped = pg.scoped_storage();
-        let _ = scoped
-            .delete_value(MCP_KV_TENANT_ID, MCP_KV_PLUGIN_ID, MCP_KV_KEY)
-            .await;
 
         // Seed a legacy bare JSON array payload without a revision envelope.
         let legacy = encode_config_store_value(&[sample_entry("legacy-server")]).unwrap();
@@ -170,8 +169,6 @@ mod tests {
         let names: Vec<_> = final_snap.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["legacy-server", "srv-a", "srv-b"]);
 
-        let _ = scoped
-            .delete_value(MCP_KV_TENANT_ID, MCP_KV_PLUGIN_ID, MCP_KV_KEY)
-            .await;
+        let _ = pg.drop_schema(&schema).await;
     }
 }
