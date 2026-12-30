@@ -37,6 +37,39 @@ function setup(projection = assembly, principal = user) {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('host pending notification source', () => {
+  it('skips only the retired Agent tool outcome inbox from older signed packages', async () => {
+    const agent = 'agistack.agent-runtime';
+    const retired = { ...policy, pending_source:'/operations/pending-notices', reasons:['tool_outcome_unknown'] };
+    const principal = { ...user, permissions:[...user.permissions, agent+':read'] };
+    const projection = {
+      ...assembly, active_plugins:['demo', agent], plugin_generations:{demo:'g1', [agent]:'g2'},
+      notification_policies:{demo:retired, [agent]:retired},
+    };
+    const { store, fetch, mount } = setup(projection, principal);
+    fetch.mockResolvedValue({items:[]});
+    const view = mount();
+    await waitFor(() => expect(fetch).toHaveBeenCalled());
+    expect(fetch.mock.calls.map(([id]) => id)).toEqual(['demo']);
+    expect(store.read().checks).toEqual([]);
+
+    for (const next of [
+      { ...retired, pending_source:'/current' },
+      { ...retired, reasons:['approval'] },
+      { ...retired, reasons:[...retired.reasons, 'approval'] },
+    ]) {
+      fetch.mockClear();
+      fetch.mockRejectedValueOnce({status:400});
+      view.rerender({ a:{ ...projection, notification_policies:{demo:retired, [agent]:next} }, p:principal });
+      await waitFor(() => expect(store.read().checks[0]?.state).toBe('failed'));
+      expect(fetch.mock.calls.map(([id,path]) => [id,path])).toEqual([[agent,next.pending_source]]);
+    }
+    fetch.mockClear();
+    view.rerender({ a:projection, p:principal });
+    await act(async () => {});
+    expect(fetch).not.toHaveBeenCalled();
+    expect(store.read().checks).toEqual([]);
+  });
+
   it('keeps pending records and an in-flight scan when only ordinary notifications change', async () => {
     const { store, fetch, mount } = setup();
     fetch.mockResolvedValueOnce({items:rows})
