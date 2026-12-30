@@ -1,5 +1,9 @@
 // Deterministic, content-addressed Release Planner and Markdown summary formatter.
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import { VERDICT } from './change-detector.mjs';
 import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
@@ -15,7 +19,7 @@ import {
   trySatisfiesRange,
 } from './semver.mjs';
 
-const OUT_OF_SCOPE = 'DEFERRED_OUT_OF_SCOPE';
+export const OUT_OF_SCOPE = 'DEFERRED_OUT_OF_SCOPE';
 const BLOCKING_VERDICTS = new Set([
   VERDICT.BLOCK_REBUILD_NOISE,
   VERDICT.BLOCK_IMMUTABILITY_VIOLATION,
@@ -64,6 +68,7 @@ export function computePlanSha256({
         from_version: item.from_version,
         to_version: item.to_version,
         bump_source: item.bump_source,
+        ...(item.verdict === OUT_OF_SCOPE ? { retained_dependencies: item.retained_dependencies } : {}),
         prerelease: item.prerelease,
         content_digest: item.content_digest,
         missing_variants: item.missing_variants ?? [],
@@ -152,6 +157,23 @@ function validateSelection(only, inventory, changesets) {
   return selected;
 }
 
+function retainedDependencies(plugin, version, digest, publishedDir) {
+  if (!publishedDir) throw new Error(`Deferring ${plugin.id} requires --published-dir with the published archives`);
+  const file = `${plugin.id}-${version}.agipkg`;
+  if (/[\\/]/.test(file)) throw new Error('Invalid archive name');
+  const bytes = readFileSync(path.join(publishedDir, file));
+  if (sha256(bytes) !== digest) throw new Error(`Published archive digest mismatch for ${file}`);
+  const manifest = JSON.parse(execFileSync('tar', ['-xzOf', '-', 'agistack-plugin.json'], {
+    input: bytes, encoding: 'utf8', maxBuffer: 1024 * 1024,
+  }));
+  if (manifest.id !== plugin.id || manifest.version !== version) throw new Error(`Archive identity mismatch for ${file}`);
+  const dependencies = manifest.dependencies ?? [];
+  if (!isDeepStrictEqual(dependencies, plugin.dependencies)) {
+    throw new Error(`Cannot defer ${plugin.id}: dependency metadata differs from the published archive`);
+  }
+  return dependencies;
+}
+
 export function buildReleasePlan({
   inventory,
   graph,
@@ -166,6 +188,7 @@ export function buildReleasePlan({
   clientReleases = null,
   trustedClientKeys = null,
   only = null,
+  publishedDir = null,
 }) {
   const selected = only === null ? null : validateSelection(only, inventory, changesets);
   const blockers = [];
@@ -280,6 +303,7 @@ export function buildReleasePlan({
       }
       det = {
         ...det, verdict: OUT_OF_SCOPE, checksumsSha256: basePkg.checksums_sha256,
+        retainedDependencies: retainedDependencies(plugin, reusableVersion, digest, publishedDir),
         reasons: [`Retain published ${plugin.id}@${reusableVersion} outside this release`],
       };
     }
@@ -323,6 +347,7 @@ export function buildReleasePlan({
         origin: plugin.origin,
         action: 'reuse',
         verdict: det.verdict,
+        ...(det.verdict === OUT_OF_SCOPE ? { retained_dependencies: det.retainedDependencies } : {}),
         from_version: reusableVersion,
         to_version: reusableVersion,
         bump_source: 'none',
