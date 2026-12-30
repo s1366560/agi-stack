@@ -114,6 +114,25 @@ impl AgentRuntimePlugin {
                             );
                         }
                         if wire_dtos {
+                            use agistack_core::{SessionEventPayload as Event, TurnEndReason};
+                            if events.iter().any(|e| {
+                                matches!(
+                                    e.payload,
+                                    Event::TurnEnd {
+                                        reason: TurnEndReason::AwaitingHuman,
+                                        ..
+                                    }
+                                )
+                            }) {
+                                let (snap, closed) = super::super::auth::session_view(&rt, sid)
+                                    .await
+                                    .map_err(|e| RuntimeError::Other(e.to_string()))?;
+                                super::super::auth::project_closed_hold(
+                                    &mut events,
+                                    snap.current_turn,
+                                    closed,
+                                );
+                            }
                             let dtos: Vec<SessionEventDto> =
                                 events.iter().map(SessionEventDto::from).collect();
                             Ok(json!({ "session_id": sid, "events": dtos }))

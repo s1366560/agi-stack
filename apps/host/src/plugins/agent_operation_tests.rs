@@ -389,75 +389,8 @@ async fn legacy_tool_errors_follow_the_turn_end_and_review_routes_are_retired() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[tokio::test]
-async fn old_progress_holds_close_without_replaying_and_cannot_be_guided() {
-    use agistack_core::agent::session::{
-        MessageSource, SessionEventPayload as Event, SessionLog, SurfaceOp, TurnEndReason,
-    };
-    for (kind, decision) in [
-        ("attempt", None),
-        ("review", Some("paused")),
-        ("review", Some("unavailable")),
-    ] {
-        let p = make_principal("tenant-a", "member");
-        let dir = tempfile::tempdir().unwrap();
-        let (kernel, _pm, rt, sqlite) =
-            boot_cloud_agent_stack(dir.path(), &dir.path().join("agent.db")).await;
-        kernel.attach_identity_port(Arc::new(Members));
-        kernel.attach_journal_port(Arc::new(LostAck {
-            inner: sqlite.journal(),
-            before_dispatch: true,
-        }));
-        assert_eq!(submit(&kernel, &p, "hello").await.0, 503);
-        kernel.attach_journal_port(Arc::new(sqlite.journal()));
-        let mut log = SessionLog::new("demo");
-        let mut events = vec![
-            Event::TurnStart { turn: 1 },
-            Event::UserMessage {
-                message_id: "op-op123".into(),
-                content: vec![],
-                source: MessageSource::User,
-            },
-            Event::PluginCustom {
-                plugin_id: AGENT_RUNTIME_PLUGIN_ID.into(),
-                event_type: format!("supervisor.{kind}.v1"),
-                payload: json!({"turn":1,"step":8,"decision":decision,"trigger":"progress_check"}),
-            },
-        ];
-        if decision.is_some() {
-            events.push(Event::TurnEnd {
-                turn: 1,
-                reason: TurnEndReason::AwaitingHuman,
-            });
-        }
-        for payload in events {
-            let surface = payload.is_surface_event().then_some(SurfaceOp::Append);
-            log.append(payload, 1, surface, vec![], "legacy", false)
-                .unwrap();
-        }
-        sqlite
-            .sessions()
-            .append_events("demo", log.events())
-            .await
-            .unwrap();
-        let (status, receipt) = lookup(&kernel, &p).await;
-        assert_eq!(status, 200);
-        assert_eq!(receipt["status"], "failed", "{receipt}");
-        assert_eq!(receipt["failure"]["actions"], json!(["copy_diagnostic"]));
-        for action in ["supervision", "supervision_retry"] {
-            let reply=call_route(&kernel,AGENT_RUNTIME_PLUGIN_ID,"POST","/operations/op123/review",
-                BTreeMap::from([("action".into(),action.into())]),p.clone(),
-                Some(json!({"session_id":"demo","request_id":"original","expected_revision":receipt["revision"],"action":"end_task"}))).await;
-            assert_eq!(reply.0, 400);
-        }
-        assert_eq!(submit(&kernel, &p, "hello").await.1, receipt);
-        assert_eq!(
-            rt.load_events_range("demo", 0, None).await.unwrap().len(),
-            log.events().len()
-        );
-        kernel.dispose().await;
-    }
-}
+#[path = "legacy_hold_tests.rs"]
+mod legacy_hold_tests;
 
 #[tokio::test]
 async fn restart_before_second_step_competing_resume() {

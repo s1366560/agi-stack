@@ -64,7 +64,7 @@ async fn lagged_projection(rt: &HarnessRuntime, sid: String) -> Option<(String, 
         return None;
     }
     let tenant = normalize_tenant_id(&before.tenant_id);
-    let snapshot = rt.snapshot(&sid).await.ok()?;
+    let (snapshot, _) = auth::session_view(rt, &sid).await.ok()?;
     let after = rt.read_session_header(&sid).await.ok()??;
     if !after.visibility.is_public()
         || normalize_tenant_id(&after.tenant_id) != tenant

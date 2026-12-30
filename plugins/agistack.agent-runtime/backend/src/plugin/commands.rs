@@ -70,8 +70,7 @@ impl AgentRuntimePlugin {
                         )
                         .await
                         .map_err(|e| e.into_runtime_error())?;
-                        let snap = rt
-                            .snapshot(sid)
+                        let (snap, _) = super::auth::session_view(&rt, sid)
                             .await
                             .map_err(|e| RuntimeError::Other(e.to_string()))?;
                         let frame = ServerWireFrame::Projection {

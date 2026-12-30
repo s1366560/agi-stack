@@ -254,13 +254,17 @@ async fn restarted_worker_drops_obsolete_wakeups_without_model_calls_or_user_pro
         let mut acct: Value = serde_json::from_str(&raw).unwrap();
         if pending || in_flight {
             acct["jobs"] = json!({});
-        } else {
-            assert!(acct["jobs"]
-                .as_object()
-                .unwrap()
-                .values()
-                .any(|job| job["room_goal_check"] == true));
         }
+        // Starting the goal can already have cancelled the draft's check.
+        let queued = acct["jobs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, job)| job["room_goal_check"] == true && job["task"]["state"] == "accepted")
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(queued.is_empty(), pending || in_flight);
+        let original_jobs = acct["jobs"].as_object().unwrap().len();
         acct["rooms"][&room.id]["idle_paused"] = json!(true);
         acct["rooms"][&room.id]["idle_pause_reason"] = json!("old pause");
         acct["rooms"][&room.id]["goal"]["waiting_user"] = json!(true);
@@ -321,17 +325,12 @@ async fn restarted_worker_drops_obsolete_wakeups_without_model_calls_or_user_pro
         let saved: Value = serde_json::from_str(&saved).unwrap();
         assert!(saved.get(retired).is_none());
         // Keep the history of the queued check, but never run or requeue it.
-        let checks = saved["jobs"]
-            .as_object()
-            .into_iter()
-            .flat_map(|jobs| jobs.values())
-            .filter(|j| j["room_goal_check"] == true)
-            .map(|j| &j["task"]["state"])
-            .collect::<Vec<_>>();
-        if pending || in_flight {
-            assert!(checks.is_empty());
-        } else {
-            assert_eq!(checks, ["cancelled"]);
+        assert_eq!(
+            saved["jobs"].as_object().map_or(0, |jobs| jobs.len()),
+            original_jobs
+        );
+        for id in queued {
+            assert_eq!(saved["jobs"][id]["task"]["state"], "cancelled");
         }
         assert!(saved["rooms"][&room.id].get("idle_paused").is_none());
         assert!(saved["rooms"][&room.id]["goal"]

@@ -133,7 +133,23 @@ impl Operations {
                     r.failure = match r.status {
                         Status::Failed => cause,
                         Status::AwaitingUser if retired_hold => {
-                            return Ok(closed_hold(r, record.attempt))
+                            // A real pending permission on this turn takes precedence
+                            // over a legacy marker, just as it does in the UI.
+                            let snapshot = self
+                                .rt
+                                .snapshot(
+                                    r.session_id
+                                        .as_deref()
+                                        .ok_or_else(|| error("OPERATION_STORAGE"))?,
+                                )
+                                .await
+                                .map_err(|_| error("OPERATION_STORAGE"))?;
+                            if snapshot.current_turn != turn
+                                || snapshot.pending_hitl_calls.is_empty()
+                            {
+                                return Ok(closed_hold(r, record.attempt));
+                            }
+                            None
                         }
                         _ => None,
                     };
