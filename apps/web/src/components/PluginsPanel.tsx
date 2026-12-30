@@ -4,7 +4,7 @@ import { StatusBanner } from '@agistack/ui-primitives';
 import { FirstBootSetup, SetupDetails } from '@/components/FirstBootSetupOverlay';
 import { PluginInstallReview } from '@/components/PluginInstallReview';
 import { PluginInstalledTab, type PluginEditorOptions, type InstalledLocation } from '@/components/PluginInstalledTab';
-import { matchesBatchSelection, needsApproval, PluginBatchUpdateReview } from './PluginUpdateReview';
+import { matchesBatchSelection, needsApproval, PluginBatchUpdateReview, validReview } from './PluginUpdateReview';
 import { PluginPanelHeader, type PluginSubTab } from './PluginPanelHeader';
 import { TaskReceipt, taskRenderer, usePluginListNavigation } from './PluginListNavigation';
 import { PluginMarketTab } from '@/components/PluginMarketTab';
@@ -726,9 +726,11 @@ export function PluginsPanel({
               const target = task.spec.slice('rollback:'.length);
               const cached = overview?.plugins.find((p) => p.id === task.plugin_id)?.release;
               const rel = cached ?? (await hostApiClient.getPluginRelease(task.plugin_id).catch(() => null));
-              if (rel?.revision && (!/^[0-9a-f]{64}$/i.test(target) || rel.previous_artifact === target)) {
-                await handleUpdate(task.plugin_id, undefined, [rel.revision]);
-              }
+              if (!rel?.revision || (/^[0-9a-f]{64}$/i.test(target) && rel.previous_artifact !== target)) return;
+              const preview = await hostApiClient.previewPluginRollback(task.plugin_id, rel.revision).catch(() => null);
+              if (preview && preview.plugin_id === task.plugin_id && validReview(preview) && !needsApproval(preview)) {
+                await handleUpdate(task.plugin_id, undefined, [rel.revision, preview]);
+              } else { panel.report('rollback:' + task.plugin_id, 'plugin.rollback.review'); }
               return;
             }
             if (task.kind === 'update') {

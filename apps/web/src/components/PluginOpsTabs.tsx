@@ -312,8 +312,8 @@ export function PluginTasksTab({
           const matchedPlugin = safeTaskPlugin(task.plugin_id) ? pluginsById.get(task.plugin_id) : undefined;
           const canQuickRollback =
             task.kind === 'update'
-            && task.status === 'done'
-            && !task.spec.startsWith('rollback:')
+            && ((task.status === 'done' && !task.spec.startsWith('rollback:'))
+              || (task.status === 'failed' && task.spec.startsWith('rollback:')))
             && !!canManage
             && !!canInspect
             && !!onRollback

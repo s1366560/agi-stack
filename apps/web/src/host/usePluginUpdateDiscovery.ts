@@ -4,7 +4,7 @@ import type { PluginUpdateCandidateDto } from '@/generated/PluginUpdateCandidate
 import { broadcastHostSignal, subscribeHostSignals } from './crossTab';
 import { clearLocalAuthSession } from './rightbar/panelLeases';
 import { hostApiClient } from '@/services/hostApiClient';
-import { getHostAuthToken, onHostAuthTokenChange } from '@/services/httpBase';
+import { onHostAuthTokenChange } from '@/services/httpBase';
 
 export const UPDATE_DISCOVERY_STARTUP_MS = 15_000;
 export const UPDATE_DISCOVERY_INTERVAL_MS = 3_600_000;
@@ -125,9 +125,7 @@ export function usePluginUpdateDiscovery({
     return subscribeHostSignals((signal) => {
       if (signal.type === 'auth:logout') {
         clearStore();
-        if (getHostAuthToken()) {
-          clearLocalAuthSession();
-        }
+        clearLocalAuthSession();
         return;
       }
       if (!enabled) return;

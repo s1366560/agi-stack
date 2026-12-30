@@ -428,25 +428,19 @@ ipcMain.handle('desktop:menu-commands',(event,commands:unknown)=>{
   assertTrustedSender(event);
   return menu.update(commands);
 });
+let restartingHost = false;
 ipcMain.handle('desktop:restart-host', async (event) => {
   assertTrustedSender(event);
-  const win = mainWindow;
-  const host = activeHandshake;
-  if (!win || !host || !hostManager.child || !isProcessAlive(hostManager.child) || hostManager.stopping || appQuitting) {
-    return false;
-  }
-  const accepted = await restartReview.inspect(
-    win,
-    async (opts) => (await dialog.showMessageBox(win, opts)).response,
-    menu.chinese(),
-    'host-restart',
-  );
-  if (!accepted || mainWindow !== win || activeHandshake !== host || hostManager.stopping || appQuitting) {
-    return false;
-  }
-  await stopHost();
-  await startAndConnectHost({ disableExternalPlugins: activeSafeMode });
-  return true;
+  const win = mainWindow; const host = activeHandshake;
+  if (restartingHost || !win || !host || !hostManager.child || !isProcessAlive(hostManager.child) || hostManager.stopping || appQuitting) return false;
+  restartingHost = true;
+  try {
+    const accepted = await restartReview.inspect(win, async (opts) => (await dialog.showMessageBox(win, opts)).response, menu.chinese(), 'host-restart');
+    if (!accepted || mainWindow !== win || activeHandshake !== host || hostManager.stopping || appQuitting) return false;
+    await stopHost();
+    await startAndConnectHost({ disableExternalPlugins: activeSafeMode });
+    return true;
+  } finally { restartingHost = false; }
 });
 
 function navigateMainWindow(hash: string): void {
@@ -697,9 +691,9 @@ function initUpdater(): void {
     reviewRestart: async () => {
       const win=mainWindow;
       const host=activeHandshake;
-      if (!win || !host || !hostManager.child || !isProcessAlive(hostManager.child) || hostManager.stopping || appQuitting) return false;
-      const accepted=await restartReview.inspect(win, async opts=>(await dialog.showMessageBox(win,opts)).response,menu.chinese());
-      return accepted && mainWindow===win && activeHandshake===host && !hostManager.stopping && !appQuitting;
+      if (restartingHost || !win || !host || !hostManager.child || !isProcessAlive(hostManager.child) || hostManager.stopping || appQuitting) return false;
+      const accepted=await restartReview.inspect(win, async opts=>(await dialog.showMessageBox(win,opts)).response,menu.chinese(),'desktop-update');
+      return accepted && !restartingHost && mainWindow===win && activeHandshake===host && !hostManager.stopping && !appQuitting;
     },
     stopHost, restartHost: () => startAndConnectHost({ disableExternalPlugins: activeSafeMode }),
     beginUpdateQuit: () => { appQuitting = true; }, endUpdateQuit: () => { appQuitting = false; },
