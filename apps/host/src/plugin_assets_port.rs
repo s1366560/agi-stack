@@ -2,7 +2,6 @@
 //! unifying activation-scoped `[assets]` mounts, verified compat mounts,
 //! activation-bound ephemeral registries (e.g. runtime skills), and Host-brokered
 //! dynamic provider queries with 3s timeout isolation.
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -20,47 +19,12 @@ use crate::workspace_fs_ops::{list_dir_entries, list_tree_entries, read_text_fil
 
 #[path = "plugin_assets_types.rs"]
 mod types;
-use types::PluginAssetsRequest;
+use types::{
+    event_principal, map_assets_err, valid_non_host_topic, AssetsState, EphemeralEntry, MountEntry,
+    PluginAssetsRequest, ProviderEntry, CAP_PLUGIN_ASSETS,
+};
 
-const CAP_PLUGIN_ASSETS: &str = "event:request:host.plugin_assets";
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(3);
-
-#[derive(Clone)]
-struct MountEntry {
-    mount_id: String,
-    owner_plugin: String,
-    activation_id: u64,
-    kind: PluginAssetKind,
-    canonical_dir: PathBuf,
-    compat: bool,
-}
-
-#[derive(Clone)]
-struct EphemeralEntry {
-    owner_plugin: String,
-    activation_id: u64,
-    key: String,
-    value: Value,
-}
-
-#[derive(Clone)]
-struct ProviderEntry {
-    owner_plugin: String,
-    activation_id: u64,
-    provider_id: String,
-    rank: i32,
-    order: u64,
-    list_topic: String,
-    load_topic: String,
-}
-
-#[derive(Default)]
-struct AssetsState {
-    mounts: BTreeMap<String, MountEntry>,
-    ephemeral: BTreeMap<(String, String), EphemeralEntry>,
-    providers: BTreeMap<(String, String), ProviderEntry>,
-    registered_activations: BTreeSet<(String, u64)>,
-}
 
 pub(crate) struct PluginAssetsRegistry {
     kernel: HostKernel,
@@ -110,6 +74,11 @@ impl PluginAssetMountPort for PluginAssetsRegistry {
         kind: PluginAssetKind,
         dir_path: String,
     ) -> RuntimeResult<String> {
+        if activation_id == 0 {
+            return Err(RuntimeError::Other(
+                "plugin asset mount requires a live activation".into(),
+            ));
+        }
         let canon = PathBuf::from(&dir_path)
             .canonicalize()
             .map_err(|_| RuntimeError::Other("plugin asset directory unavailable".into()))?;
@@ -133,6 +102,7 @@ impl PluginAssetMountPort for PluginAssetsRegistry {
                 kind,
                 canonical_dir: canon,
                 compat: false,
+                registry_plugin: None,
             },
         );
         Ok(mount_id)
@@ -143,24 +113,6 @@ impl PluginAssetMountPort for PluginAssetsRegistry {
             guard.mounts.remove(mount_id);
         }
     }
-}
-
-fn valid_non_host_topic(topic: &str) -> bool {
-    !topic.is_empty()
-        && topic.len() <= 256
-        && topic != "host"
-        && !topic.starts_with("host.")
-        && topic
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
-
-fn event_principal(env: &EventEnvelope) -> PrincipalContext {
-    let mut principal = env.to_principal();
-    if !env.caller_superadmin && env.caller_auth_method == "session_tool" {
-        principal.auth_method = "session_tool".into();
-    }
-    principal
 }
 
 impl PluginAssetsRegistry {
@@ -208,11 +160,53 @@ impl PluginAssetsRegistry {
         Ok(())
     }
 
-    fn is_live_in_binding(&self, owner: &str, activation_id: u64) -> bool {
-        if activation_id == 0 {
-            return true;
+    fn authorize_owner(
+        &self,
+        caller_plugin: &str,
+        owner_plugin: &str,
+        allowed_topics: &[&str],
+        require_live_activation: bool,
+    ) -> RuntimeResult<u64> {
+        let owner = owner_plugin.trim();
+        if owner.is_empty() {
+            return Err(RuntimeError::PermissionDenied {
+                plugin: caller_plugin.to_owned(),
+                capability: CAP_PLUGIN_ASSETS.into(),
+                reason: "owner_plugin is required".into(),
+            });
         }
-        self.kernel.execution_activation(owner) == Some(activation_id)
+        let attested = owner == caller_plugin
+            || self
+                .kernel
+                .events()
+                .active_caller_for(caller_plugin)
+                .is_some_and(|(sender, topic)| {
+                    sender == owner && allowed_topics.contains(&topic.as_str())
+                });
+        if !attested {
+            return Err(RuntimeError::PermissionDenied {
+                plugin: caller_plugin.to_owned(),
+                capability: CAP_PLUGIN_ASSETS.into(),
+                reason: format!("caller '{caller_plugin}' cannot act on behalf of '{owner}'"),
+            });
+        }
+        match self
+            .kernel
+            .execution_activation(owner)
+            .filter(|&id| id != 0)
+        {
+            Some(id) => Ok(id),
+            None if !require_live_activation => Ok(0),
+            None => Err(RuntimeError::PermissionDenied {
+                plugin: caller_plugin.to_owned(),
+                capability: CAP_PLUGIN_ASSETS.into(),
+                reason: format!("owner plugin '{owner}' has no active execution"),
+            }),
+        }
+    }
+
+    fn is_live_in_binding(&self, owner: &str, activation_id: u64) -> bool {
+        activation_id != 0 && self.kernel.execution_activation(owner) == Some(activation_id)
     }
 
     fn ensure_owner_cleanup(&self, owner: &str, activation_id: u64) {
@@ -252,7 +246,7 @@ impl PluginAssetsRegistry {
             });
     }
 
-    fn resolve_live_mount(&self, mount_id: &str) -> RuntimeResult<PathBuf> {
+    fn resolve_live_mount(&self, caller_plugin: &str, mount_id: &str) -> RuntimeResult<PathBuf> {
         let entry = {
             let guard = self
                 .state
@@ -261,6 +255,17 @@ impl PluginAssetsRegistry {
             guard.mounts.get(mount_id).cloned()
         }
         .ok_or_else(|| RuntimeError::Other(format!("unknown asset mount '{mount_id}'")))?;
+        if entry
+            .registry_plugin
+            .as_deref()
+            .is_some_and(|reg| reg != caller_plugin)
+        {
+            return Err(RuntimeError::PermissionDenied {
+                plugin: caller_plugin.to_owned(),
+                capability: CAP_PLUGIN_ASSETS.into(),
+                reason: "asset mount is scoped to another plugin registry".into(),
+            });
+        }
         if !self.is_live_in_binding(&entry.owner_plugin, entry.activation_id) {
             return Err(RuntimeError::PermissionDenied {
                 plugin: entry.owner_plugin,
@@ -304,6 +309,10 @@ impl PluginAssetsRegistry {
                 });
                 let items: Vec<Value> = mounts
                     .into_iter()
+                    .filter(|m| {
+                        m.registry_plugin.is_none()
+                            || m.registry_plugin.as_deref() == Some(caller_plugin.as_str())
+                    })
                     .filter(|m| filter.is_none_or(|k| m.kind == k))
                     .filter(|m| self.is_live_in_binding(&m.owner_plugin, m.activation_id))
                     .map(|m| {
@@ -318,7 +327,7 @@ impl PluginAssetsRegistry {
                 Ok(json!({ "mounts": items }))
             }
             PluginAssetsRequest::ListDir { mount_id, rel_path } => {
-                let root = self.resolve_live_mount(&mount_id)?;
+                let root = self.resolve_live_mount(&caller_plugin, &mount_id)?;
                 tokio::task::spawn_blocking(move || {
                     list_dir_entries(&root, &rel_path, SymlinkPolicy::Reject)
                 })
@@ -332,7 +341,7 @@ impl PluginAssetsRegistry {
                 max_depth,
                 max_entries,
             } => {
-                let root = self.resolve_live_mount(&mount_id)?;
+                let root = self.resolve_live_mount(&caller_plugin, &mount_id)?;
                 tokio::task::spawn_blocking(move || {
                     list_tree_entries(
                         &root,
@@ -352,7 +361,7 @@ impl PluginAssetsRegistry {
                 max_bytes,
                 truncate,
             } => {
-                let root = self.resolve_live_mount(&mount_id)?;
+                let root = self.resolve_live_mount(&caller_plugin, &mount_id)?;
                 tokio::task::spawn_blocking(move || {
                     read_text_file(
                         &root,
@@ -372,6 +381,12 @@ impl PluginAssetsRegistry {
                 kind,
                 dir,
             } => {
+                let activation_id = self.authorize_owner(
+                    &caller_plugin,
+                    &owner_plugin,
+                    types::COMPAT_MOUNT_TOPICS,
+                    true,
+                )?;
                 let asset_kind = PluginAssetKind::parse(&kind)
                     .ok_or_else(|| RuntimeError::Other(format!("invalid asset kind '{kind}'")))?;
                 let candidate = PathBuf::from(&dir).canonicalize().map_err(|_| {
@@ -388,11 +403,6 @@ impl PluginAssetsRegistry {
                         reason: "compat mount path is not a directory".into(),
                     });
                 }
-                let activation_id = self.kernel.execution_activation(&owner_plugin).unwrap_or(0);
-                // If the Host's trusted PluginAssetMountPort already registered this exact
-                // canonical directory from the plugin's verified [assets] block (including during
-                // parallel staging before PluginManager commits the new package), acknowledge it
-                // without duplicating the mount or requiring committed package_dir lookup.
                 let existing_id = {
                     let guard = self
                         .state
@@ -405,7 +415,9 @@ impl PluginAssetsRegistry {
                             m.owner_plugin == owner_plugin
                                 && m.kind == asset_kind
                                 && m.canonical_dir == candidate
-                                && (!m.compat || m.activation_id == activation_id)
+                                && m.activation_id == activation_id
+                                && (!m.compat
+                                    || m.registry_plugin.as_deref() == Some(caller_plugin.as_str()))
                         })
                         .map(|m| m.mount_id.clone())
                 };
@@ -450,12 +462,19 @@ impl PluginAssetsRegistry {
                             kind: asset_kind,
                             canonical_dir: candidate,
                             compat: true,
+                            registry_plugin: Some(caller_plugin),
                         },
                     );
                 }
                 Ok(json!({ "mounted": true, "mount_id": mount_id }))
             }
             PluginAssetsRequest::UnregisterCompatMount { owner_plugin, kind } => {
+                let _ = self.authorize_owner(
+                    &caller_plugin,
+                    &owner_plugin,
+                    types::COMPAT_UNMOUNT_TOPICS,
+                    false,
+                )?;
                 let asset_kind = PluginAssetKind::parse(&kind)
                     .ok_or_else(|| RuntimeError::Other(format!("invalid asset kind '{kind}'")))?;
                 let removed = {
@@ -465,7 +484,10 @@ impl PluginAssetsRegistry {
                         .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
                     let before = guard.mounts.len();
                     guard.mounts.retain(|_, m| {
-                        !(m.compat && m.owner_plugin == owner_plugin && m.kind == asset_kind)
+                        !(m.compat
+                            && m.registry_plugin.as_deref() == Some(caller_plugin.as_str())
+                            && m.owner_plugin == owner_plugin
+                            && m.kind == asset_kind)
                     });
                     before - guard.mounts.len()
                 };
@@ -485,14 +507,19 @@ impl PluginAssetsRegistry {
                         "namespace, owner_plugin, and key are required".into(),
                     ));
                 }
-                let activation_id = self.kernel.execution_activation(&owner_plugin).unwrap_or(0);
+                let activation_id = self.authorize_owner(
+                    &caller_plugin,
+                    &owner_plugin,
+                    types::EPHEMERAL_PUT_TOPICS,
+                    true,
+                )?;
                 self.ensure_owner_cleanup(&owner_plugin, activation_id);
                 {
                     let mut guard = self
                         .state
                         .lock()
                         .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
-                    let map_key = (namespace.clone(), key.clone());
+                    let map_key = (caller_plugin, namespace, key.clone());
                     if let Some(existing) = guard.ephemeral.get(&map_key) {
                         if self.is_live_in_binding(&existing.owner_plugin, existing.activation_id)
                             && (existing.owner_plugin != owner_plugin
@@ -521,12 +548,18 @@ impl PluginAssetsRegistry {
                 owner_plugin,
                 key,
             } => {
+                let _ = self.authorize_owner(
+                    &caller_plugin,
+                    &owner_plugin,
+                    types::EPHEMERAL_DELETE_TOPICS,
+                    false,
+                )?;
                 let removed = {
                     let mut guard = self
                         .state
                         .lock()
                         .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
-                    let map_key = (namespace, key.clone());
+                    let map_key = (caller_plugin, namespace, key.clone());
                     if guard
                         .ephemeral
                         .get(&map_key)
@@ -549,7 +582,7 @@ impl PluginAssetsRegistry {
                     guard
                         .ephemeral
                         .iter()
-                        .filter(|((ns, _), _)| ns == &namespace)
+                        .filter(|((reg, ns, _), _)| reg == &caller_plugin && ns == &namespace)
                         .map(|(_, entry)| entry.clone())
                         .collect()
                 };
@@ -584,6 +617,12 @@ impl PluginAssetsRegistry {
                         "invalid dynamic provider registration".into(),
                     ));
                 }
+                let activation_id = self.authorize_owner(
+                    &caller_plugin,
+                    &owner_plugin,
+                    types::PROVIDER_REGISTER_TOPICS,
+                    true,
+                )?;
                 let owner_handles = self.kernel.active_manifest(&owner_plugin).is_some_and(|m| {
                     m.events.handles.iter().any(|h| h.topic == list_topic)
                         && m.events.handles.iter().any(|h| h.topic == load_topic)
@@ -595,7 +634,6 @@ impl PluginAssetsRegistry {
                         reason: "provider owner does not declare list_topic and load_topic".into(),
                     });
                 }
-                let activation_id = self.kernel.execution_activation(&owner_plugin).unwrap_or(0);
                 self.ensure_owner_cleanup(&owner_plugin, activation_id);
                 let provider_key = format!("{owner_plugin}:{}", provider_id.trim());
                 let order = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -605,7 +643,7 @@ impl PluginAssetsRegistry {
                         .lock()
                         .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
                     guard.providers.insert(
-                        (namespace, provider_key.clone()),
+                        (caller_plugin, namespace, provider_key.clone()),
                         ProviderEntry {
                             owner_plugin,
                             activation_id,
@@ -624,13 +662,19 @@ impl PluginAssetsRegistry {
                 owner_plugin,
                 provider_id,
             } => {
+                let _ = self.authorize_owner(
+                    &caller_plugin,
+                    &owner_plugin,
+                    types::PROVIDER_UNREGISTER_TOPICS,
+                    false,
+                )?;
                 let provider_key = format!("{owner_plugin}:{}", provider_id.trim());
                 let removed = {
                     let mut guard = self
                         .state
                         .lock()
                         .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
-                    let key = (namespace, provider_key.clone());
+                    let key = (caller_plugin, namespace, provider_key.clone());
                     if guard
                         .providers
                         .get(&key)
@@ -653,8 +697,8 @@ impl PluginAssetsRegistry {
                     guard
                         .providers
                         .iter()
-                        .filter(|((ns, _), _)| ns == &namespace)
-                        .map(|((_, key), entry)| (key.clone(), entry.clone()))
+                        .filter(|((reg, ns, _), _)| reg == &caller_plugin && ns == &namespace)
+                        .map(|((_, _, key), entry)| (key.clone(), entry.clone()))
                         .collect()
                 };
                 let items: Vec<Value> = providers
@@ -685,7 +729,7 @@ impl PluginAssetsRegistry {
                         .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
                     guard
                         .providers
-                        .get(&(namespace, provider_key.clone()))
+                        .get(&(caller_plugin.clone(), namespace, provider_key.clone()))
                         .cloned()
                 }
                 .ok_or_else(|| {
@@ -702,7 +746,7 @@ impl PluginAssetsRegistry {
                     _ => return Err(RuntimeError::Other("invalid provider_query mode".into())),
                 };
                 let binding = self.kernel.events().bind_execution(&scope, &principal)?;
-                let query_env = EventEnvelope::new(topic, "host", &principal, payload);
+                let query_env = EventEnvelope::new(topic, &caller_plugin, &principal, payload);
                 tokio::time::timeout(
                     PROVIDER_TIMEOUT,
                     binding.run(self.kernel.events().request_to_in(
@@ -715,18 +759,6 @@ impl PluginAssetsRegistry {
                 .map_err(|_| RuntimeError::Other(format!("provider '{provider_key}' timed out")))?
             }
         }
-    }
-}
-
-fn map_assets_err(plugin: &str, code: u16, msg: String) -> RuntimeError {
-    if code == 403 {
-        RuntimeError::PermissionDenied {
-            plugin: plugin.to_owned(),
-            capability: CAP_PLUGIN_ASSETS.into(),
-            reason: msg,
-        }
-    } else {
-        RuntimeError::Other(msg)
     }
 }
 

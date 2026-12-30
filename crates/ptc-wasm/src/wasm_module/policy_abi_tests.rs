@@ -55,6 +55,7 @@ impl ScopedJournalPort for PolicyMemJournal {
         Ok(entries
             .iter()
             .filter(|e| query.category.is_empty() || e.category == query.category)
+            .filter(|e| query.channel.is_empty() || e.channel == query.channel)
             .take(query.limit.max(0) as usize)
             .cloned()
             .collect())
@@ -420,8 +421,10 @@ async fn forged_checkpoint_artifact_is_rejected_and_valid_admit_policy_succeeds(
     let env = EventEnvelope::new("demo.policy", "host", &owner, json!({}));
     let res = kernel.events().request(env).await.unwrap();
     assert_eq!(res["committed"], true);
-    let admitted = journal.admitted.lock().unwrap();
-    assert_eq!(admitted.as_slice(), &[(None, current_art)]);
+    {
+        let admitted = journal.admitted.lock().unwrap();
+        assert_eq!(admitted.as_slice(), &[(None, current_art)]);
+    }
     f2.dispose().await;
 }
 
@@ -504,5 +507,109 @@ async fn dual_slot_policy_route_dispatches_without_session_id_and_eval_pinned_po
         .unwrap();
     let ev2 = EventEnvelope::new("demo.policy", "host", &owner, json!({}));
     assert!(kernel.events().request(ev2).await.is_err());
+    f2.dispose().await;
+}
+
+#[tokio::test]
+async fn policy_retention_requires_project_match_and_admit_policy_for_new_channels() {
+    let journal = Arc::new(PolicyMemJournal::default());
+    let kernel = HostKernel::new("desktop");
+    kernel.attach_journal_port(journal.clone());
+    kernel.set_journal_project_id("proj-alpha");
+    let owner = PrincipalContext::local_desktop();
+    kernel.attach_identity_port(Arc::new(MultiIdentity(vec![owner.clone()])));
+    let m = policy_manifest("demo.policy.strict");
+    let current_art = "c".repeat(64);
+
+    // 1. Omitting "project" when project_id is configured fails closed.
+    let missing_project = json!({
+        "permission": "demo.policy:write",
+        "batch": {
+            "expected_revision": 0,
+            "body": "{}",
+            "admit_policy": true,
+            "append": [{
+                "category": "workflow.run.v1",
+                "seq": 1,
+                "channel": "run-no-proj",
+                "item": "session-1",
+                "body": json!({
+                    "run_id": "run-no-proj",
+                    "status": "running",
+                    "checkpoint": { "artifact": current_art }
+                }).to_string()
+            }]
+        }
+    });
+    let f1 = kernel
+        .mount_plugin(
+            Arc::new(
+                WasmModuleHost::session_pair(
+                    SessionModule {
+                        artifact: current_art.clone(),
+                        manifest: m.clone(),
+                        bytes: wat_calling_host(&m, "journal_compare_and_append", missing_project),
+                    },
+                    None,
+                )
+                .unwrap(),
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let err = kernel
+        .events()
+        .request(EventEnvelope::new("demo.policy", "host", &owner, json!({})))
+        .await;
+    assert!(matches!(err, Err(RuntimeError::PermissionDenied { .. })));
+    f1.dispose().await;
+
+    // 2. Brand-new active channel with admit_policy=false fails closed.
+    let missing_admit = json!({
+        "permission": "demo.policy:write",
+        "batch": {
+            "expected_revision": 0,
+            "body": "{}",
+            "admit_policy": false,
+            "append": [{
+                "category": "workflow.run.v1",
+                "seq": 1,
+                "channel": "run-unadmitted",
+                "item": "session-1",
+                "body": json!({
+                    "run_id": "run-unadmitted",
+                    "project": "proj-alpha",
+                    "status": "running",
+                    "checkpoint": { "artifact": current_art }
+                }).to_string()
+            }]
+        }
+    });
+    let f2 = kernel
+        .mount_plugin(
+            Arc::new(
+                WasmModuleHost::session_pair(
+                    SessionModule {
+                        artifact: current_art,
+                        manifest: m.clone(),
+                        bytes: wat_calling_host(&m, "journal_compare_and_append", missing_admit),
+                    },
+                    None,
+                )
+                .unwrap(),
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let err2 = kernel
+        .events()
+        .request(EventEnvelope::new("demo.policy", "host", &owner, json!({})))
+        .await;
+    assert!(matches!(err2, Err(RuntimeError::PermissionDenied { .. })));
+    assert!(journal.admitted.lock().unwrap().is_empty());
     f2.dispose().await;
 }

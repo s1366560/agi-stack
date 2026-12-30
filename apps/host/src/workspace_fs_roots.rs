@@ -284,27 +284,37 @@ impl WorkspaceFsAuthority {
         }
     }
 
-    pub(super) fn validate_check_roots(
+    pub(super) fn check_roots_match_active(
         &self,
+        principal: &PrincipalContext,
         raw: &[String],
-    ) -> Result<Vec<PathBuf>, (u16, String)> {
-        let mut out = Vec::with_capacity(raw.len());
+        active_roots: &[PathBuf],
+    ) -> Result<bool, (u16, String)> {
+        if self.is_cloud() && !principal.is_platform_superadmin() {
+            return Err((
+                403,
+                "cloud workspace root verification requires platform superadmin".into(),
+            ));
+        }
+        if raw.len() != active_roots.len() {
+            return Ok(false);
+        }
+        let mut parsed = Vec::with_capacity(raw.len());
         for entry in raw {
             let trimmed = entry.trim();
             if trimmed.is_empty() {
                 return Err((400, "workspace path cannot be empty".into()));
             }
-            let canon = PathBuf::from(trimmed)
-                .canonicalize()
-                .map_err(|_| (400, format!("workspace folder does not exist: {trimmed}")))?;
-            if !canon.is_dir() {
-                return Err((400, format!("workspace path is not a directory: {trimmed}")));
+            let Ok(canon) = PathBuf::from(trimmed).canonicalize() else {
+                return Ok(false);
+            };
+            if !canon.is_dir() || validate_mounted_root(&canon).is_err() {
+                return Ok(false);
             }
-            validate_mounted_root(&canon).map_err(|e| (403, e.to_string()))?;
-            if !out.contains(&canon) {
-                out.push(canon);
+            if !parsed.contains(&canon) {
+                parsed.push(canon);
             }
         }
-        Ok(out)
+        Ok(parsed == active_roots)
     }
 }

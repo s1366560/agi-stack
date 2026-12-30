@@ -3,7 +3,7 @@
     feature = "bot",
     feature = "cloud-sandbox",
     feature = "llm-router",
-    all(feature = "workflows", feature = "cloud-edge")
+    all(feature = "dev-workspace", feature = "cloud-edge")
 ))]
 use super::*;
 

@@ -107,19 +107,29 @@ fn verify_policy_entries(
     project: Option<&str>,
     current: Option<&str>,
     previous: Option<&str>,
-) -> RuntimeResult<()> {
+) -> RuntimeResult<Vec<String>> {
+    let mut active_channels = Vec::new();
     for entry in entries {
         if entry.category != spec.journal_category {
             continue;
         }
         let body: serde_json::Value = serde_json::from_str(&entry.body)
             .map_err(|_| RuntimeError::Other("invalid policy retention journal entry".into()))?;
-        if let Some(entry_proj) = body.get("project").and_then(serde_json::Value::as_str) {
-            if project != Some(entry_proj) {
-                return Err(RuntimeError::Other(
-                    "journal checkpoint project mismatch".into(),
-                ));
+        let entry_proj = body.get("project").and_then(serde_json::Value::as_str);
+        if let Some(expected_proj) = project {
+            if entry_proj != Some(expected_proj) {
+                return Err(RuntimeError::PermissionDenied {
+                    plugin: "journal".into(),
+                    capability: JOURNAL_CAPABILITY.into(),
+                    reason: "journal checkpoint project mismatch".into(),
+                });
             }
+        } else if entry_proj.is_some() {
+            return Err(RuntimeError::PermissionDenied {
+                plugin: "journal".into(),
+                capability: JOURNAL_CAPABILITY.into(),
+                reason: "journal checkpoint project mismatch".into(),
+            });
         }
         if let Some(cp) = body.get("checkpoint").filter(|v| !v.is_null()) {
             let digest = cp
@@ -139,13 +149,21 @@ fn verify_policy_entries(
                     reason: "forged checkpoint artifact digest rejected".into(),
                 });
             }
+            if !admit_policy
+                && body
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|st| spec.active_states.iter().any(|a| a == st))
+            {
+                active_channels.push(entry.channel.clone());
+            }
         } else if admit_policy {
             return Err(RuntimeError::Other(
                 "admit_policy requires signed checkpoint artifact".into(),
             ));
         }
     }
-    Ok(())
+    Ok(active_channels)
 }
 
 impl ScopedJournal {
@@ -205,7 +223,7 @@ impl ScopedJournal {
         let policy_admission = if let Some(ctx) = policy_ctx {
             if let Some(spec) = &ctx.host.manifest().runtime.policy_retention {
                 let project = ctx.host.journal_project_id();
-                verify_policy_entries(
+                let unverified_active_channels = verify_policy_entries(
                     spec,
                     &batch.append,
                     batch.admit_policy,
@@ -225,6 +243,32 @@ impl ScopedJournal {
                     _admission_guard = Some(ctx.host.admit_policy_run()?);
                     Some((project, artifact.to_owned()))
                 } else {
+                    for channel in unverified_active_channels {
+                        let prior = self
+                            .page(
+                                tenant,
+                                user,
+                                JournalQuery {
+                                    category: spec.journal_category.clone(),
+                                    second_category: None,
+                                    channel,
+                                    item: String::new(),
+                                    after: 0,
+                                    through: i64::MAX,
+                                    reverse: true,
+                                    limit: 1,
+                                },
+                            )
+                            .await?;
+                        if prior.is_empty() {
+                            return Err(RuntimeError::PermissionDenied {
+                                plugin: ctx.host.plugin_id().to_owned(),
+                                capability: JOURNAL_CAPABILITY.into(),
+                                reason: "new active policy retention run requires admit_policy"
+                                    .into(),
+                            });
+                        }
+                    }
                     None
                 }
             } else if batch.admit_policy {

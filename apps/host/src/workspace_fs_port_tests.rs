@@ -254,7 +254,8 @@ async fn write_atomic_cas_and_fingerprint_diff_detect_changes() {
                 "rel_path": ".agents/skills/demo/SKILL.md",
                 "content": "v1",
                 "expected_workspace_token": "wrong-token",
-                "create_dirs": true
+                "create_dirs": true,
+                "required_permission": "demo.fs:write"
             }),
         )
         .await
@@ -289,7 +290,8 @@ async fn write_atomic_cas_and_fingerprint_diff_detect_changes() {
                 "rel_path": ".agents/skills/demo/SKILL.md",
                 "content": "v1",
                 "expected_workspace_token": token,
-                "create_dirs": true
+                "create_dirs": true,
+                "required_permission": "demo.fs:write"
             }),
         )
         .await
@@ -307,7 +309,8 @@ async fn write_atomic_cas_and_fingerprint_diff_detect_changes() {
                 "scope": "active_workspace",
                 "rel_path": ".agents/skills/demo/SKILL.md",
                 "content": "v2",
-                "create_dirs": true
+                "create_dirs": true,
+                "required_permission": "demo.fs:write"
             }),
         )
         .await
@@ -325,7 +328,8 @@ async fn write_atomic_cas_and_fingerprint_diff_detect_changes() {
                 "rel_path": ".agents/skills/demo/SKILL.md",
                 "content": "v2",
                 "expected_file_version": "0000",
-                "create_dirs": true
+                "create_dirs": true,
+                "required_permission": "demo.fs:write"
             }),
         )
         .await
@@ -343,7 +347,8 @@ async fn write_atomic_cas_and_fingerprint_diff_detect_changes() {
                 "rel_path": ".agents/skills/demo/SKILL.md",
                 "content": "v2-updated",
                 "expected_file_version": v1,
-                "create_dirs": true
+                "create_dirs": true,
+                "required_permission": "demo.fs:write"
             }),
         )
         .await
@@ -381,6 +386,165 @@ async fn write_atomic_cas_and_fingerprint_diff_detect_changes() {
         .await
         .unwrap();
     assert_eq!(fp3["changed"], false);
+}
+
+#[tokio::test]
+async fn write_atomic_requires_permission_and_managed_dir_and_caps_watchers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let kernel = HostKernel::new("desktop");
+    register(&kernel, ws.clone(), None).unwrap();
+    let api = mount_fs_plugin(&kernel).await;
+    let owner = PrincipalContext::local_desktop();
+
+    // Omitting required_permission is denied fail-closed.
+    let no_perm = api
+        .events_request(
+            &owner,
+            HOST_WORKSPACE_FS,
+            json!({
+                "op": "write_atomic",
+                "scope": "active_workspace",
+                "rel_path": ".agents/skills/demo/SKILL.md",
+                "content": "v1",
+                "create_dirs": true
+            }),
+        )
+        .await;
+    assert!(matches!(
+        no_perm,
+        Err(RuntimeError::PermissionDenied { .. })
+    ));
+
+    // Writing outside managed plugin subdirectories (e.g. .git/hooks) returns 403.
+    let git_hook = api
+        .events_request(
+            &owner,
+            HOST_WORKSPACE_FS,
+            json!({
+                "op": "write_atomic",
+                "scope": "active_workspace",
+                "rel_path": ".git/hooks/pre-commit",
+                "content": "#!/bin/sh\necho pwn\n",
+                "create_dirs": true,
+                "required_permission": "demo.fs:write"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(git_hook["status"], 403);
+    assert!(!ws.join(".git/hooks/pre-commit").exists());
+
+    // Watcher table caps distinct watcher_ids at 16 per plugin activation.
+    for i in 0..16 {
+        api.events_request(
+            &owner,
+            HOST_WORKSPACE_FS,
+            json!({
+                "op": "fingerprint_diff",
+                "watcher_id": format!("w-{i}"),
+                "scopes": ["active_workspace"],
+                "dirs": [".agents/skills"]
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let overflow = api
+        .events_request(
+            &owner,
+            HOST_WORKSPACE_FS,
+            json!({
+                "op": "fingerprint_diff",
+                "watcher_id": "w-overflow",
+                "scopes": ["active_workspace"],
+                "dirs": [".agents/skills"]
+            }),
+        )
+        .await;
+    assert!(overflow.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cloud_check_roots_rejects_non_superadmin_and_fingerprint_ignores_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(ws.join(".agents/skills")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.md"), "do-not-fingerprint").unwrap();
+    symlink(&outside, ws.join(".agents/skills/linked")).unwrap();
+
+    let kernel = HostKernel::new("cloud");
+    register(&kernel, ws.clone(), None).unwrap();
+    let api = mount_fs_plugin(&kernel).await;
+
+    let member = PrincipalContext {
+        tenant_id: "tenant-a".into(),
+        user_id: "user-1".into(),
+        email: "u1@example.com".into(),
+        role: "member".into(),
+        permissions: BTreeSet::new(),
+        auth_method: "bearer".into(),
+    };
+    let superadmin = PrincipalContext {
+        tenant_id: "tenant-a".into(),
+        user_id: "root-1".into(),
+        email: "root@example.com".into(),
+        role: "superadmin".into(),
+        permissions: BTreeSet::from(["*".to_owned()]),
+        auth_method: "bearer".into(),
+    };
+
+    // Non-superadmin check_roots is rejected on Cloud without touching the filesystem.
+    let denied = api
+        .events_request(
+            &member,
+            HOST_WORKSPACE_FS,
+            json!({
+                "op": "roots",
+                "scope": "active_workspace",
+                "check_roots": [outside.to_string_lossy()]
+            }),
+        )
+        .await;
+    assert!(matches!(denied, Err(RuntimeError::PermissionDenied { .. })));
+
+    // Superadmin receives uniform false for non-matching or non-existent paths (no path oracle).
+    let miss = api
+        .events_request(
+            &superadmin,
+            HOST_WORKSPACE_FS,
+            json!({
+                "op": "roots",
+                "scope": "active_workspace",
+                "check_roots": [tmp.path().join("does-not-exist").to_string_lossy()]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(miss["check_roots_match_active"], false);
+
+    // Fingerprint walk never traverses symlinked directories outside workspace root.
+    let fp = api
+        .events_request(
+            &superadmin,
+            HOST_WORKSPACE_FS,
+            json!({
+                "op": "fingerprint_diff",
+                "watcher_id": "symlink-check",
+                "scopes": ["active_workspace"],
+                "dirs": [".agents/skills"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fp["file_count"], 0);
 }
 
 #[tokio::test]

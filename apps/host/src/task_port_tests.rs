@@ -274,3 +274,132 @@ async fn declarative_interval_runs_while_active_and_stops_on_unmount() {
         "declarative interval must stop immediately after unmount"
     );
 }
+
+#[tokio::test]
+async fn task_ids_are_tenant_isolated_and_cancel_respawn_prevents_aba_cleanup() {
+    let kernel = HostKernel::new("desktop");
+    register(&kernel, None).unwrap();
+
+    let api_slot = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(Mutex::new(Vec::new()));
+    let plugin = Arc::new(TestTaskPlugin {
+        manifest: task_plugin_manifest(false),
+        api_slot: Arc::clone(&api_slot),
+        cancelled_events: Arc::clone(&cancelled),
+        branch_active: Arc::new(AtomicUsize::new(0)),
+        branch_peak: Arc::new(AtomicUsize::new(0)),
+        interval_hits: Arc::new(AtomicUsize::new(0)),
+    });
+    kernel.mount_plugin(plugin, None, None).await.unwrap();
+    let api = api_slot.lock().unwrap().clone().unwrap();
+
+    let tenant_a = PrincipalContext {
+        tenant_id: "tenant-a".into(),
+        user_id: "u-a".into(),
+        email: "a@example.com".into(),
+        role: "member".into(),
+        permissions: std::collections::BTreeSet::new(),
+        auth_method: "bearer".into(),
+    };
+    let tenant_b = PrincipalContext {
+        tenant_id: "tenant-b".into(),
+        user_id: "u-b".into(),
+        email: "b@example.com".into(),
+        role: "member".into(),
+        permissions: std::collections::BTreeSet::new(),
+        auth_method: "bearer".into(),
+    };
+
+    // Tenant A spawns "shared-id"; Tenant B can spawn its own "shared-id" and cannot cancel A's.
+    let spawn_a = api
+        .events_request(
+            &tenant_a,
+            HOST_TASK,
+            json!({
+                "op": "spawn",
+                "task_id": "shared-id",
+                "topic": "demo.work.step",
+                "on_cancel_topic": "demo.work.cancel",
+                "delay_ms": 5000,
+                "payload": { "value": "a" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spawn_a["spawned"], true);
+
+    let cancel_b_miss = api
+        .events_request(
+            &tenant_b,
+            HOST_TASK,
+            json!({ "op": "cancel", "task_id": "shared-id" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_b_miss["cancelled"], false);
+
+    let spawn_b = api
+        .events_request(
+            &tenant_b,
+            HOST_TASK,
+            json!({
+                "op": "spawn",
+                "task_id": "shared-id",
+                "topic": "demo.work.step",
+                "delay_ms": 5000,
+                "payload": { "value": "b" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spawn_b["spawned"], true);
+
+    // Rapid cancel + immediate respawn of the same task_id must keep the respawned entry cancellable.
+    let cancel_a = api
+        .events_request(
+            &tenant_a,
+            HOST_TASK,
+            json!({ "op": "cancel", "task_id": "shared-id" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_a["cancelled"], true);
+
+    let respawn_a = api
+        .events_request(
+            &tenant_a,
+            HOST_TASK,
+            json!({
+                "op": "spawn",
+                "task_id": "shared-id",
+                "topic": "demo.work.step",
+                "delay_ms": 5000,
+                "payload": { "value": "a2" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(respawn_a["spawned"], true);
+
+    // Let the first task finish its cancellation handler; ABA guard must preserve the second task.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let cancel_a2 = api
+        .events_request(
+            &tenant_a,
+            HOST_TASK,
+            json!({ "op": "cancel", "task_id": "shared-id" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_a2["cancelled"], true);
+
+    let cancel_b = api
+        .events_request(
+            &tenant_b,
+            HOST_TASK,
+            json!({ "op": "cancel", "task_id": "shared-id" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_b["cancelled"], true);
+}

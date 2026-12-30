@@ -2,6 +2,7 @@
 //! activation-scoped async background tasks (`spawn`, `cancel`) and bounded
 //! concurrent `fan_out` for standalone Wasm/Process guests.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
 
 const CAP_TASK: &str = "event:request:host.task";
+const MAX_ACTIVE_TASKS_PER_TENANT: usize = 16;
 const MAX_ACTIVE_TASKS_PER_PLUGIN: usize = 32;
 const MAX_FAN_OUT_CONCURRENCY: usize = 4;
 const MAX_FAN_OUT_ITEMS: usize = 64;
@@ -55,14 +57,17 @@ fn default_fan_out_timeout_ms() -> u64 {
     60_000
 }
 
+type TaskKey = (String, String, String);
+
 struct ActiveTask {
     activation: Option<u64>,
+    spawn_seq: u64,
     cancel_tx: watch::Sender<Option<&'static str>>,
 }
 
 #[derive(Default)]
 struct TaskTable {
-    tasks: BTreeMap<(String, String), ActiveTask>,
+    tasks: BTreeMap<TaskKey, ActiveTask>,
     registered_activations: BTreeSet<(String, u64)>,
 }
 
@@ -71,6 +76,7 @@ struct TaskAuthority {
     permissions: PermissionGrantTable,
     identity: Option<Arc<dyn ScopedIdentityPort>>,
     table: Arc<Mutex<TaskTable>>,
+    next_seq: AtomicU64,
 }
 
 pub(crate) fn register(
@@ -82,6 +88,7 @@ pub(crate) fn register(
         permissions: kernel.permissions().clone(),
         identity,
         table: Arc::new(Mutex::new(TaskTable::default())),
+        next_seq: AtomicU64::new(1),
     });
     let cleanup = Arc::clone(&authority.table);
     let effects = kernel.context().effects();
@@ -231,10 +238,10 @@ impl TaskAuthority {
                 guard
                     .registered_activations
                     .remove(&(plugin_owned.clone(), act_id));
-                let doomed: Vec<(String, String)> = guard
+                let doomed: Vec<TaskKey> = guard
                     .tasks
                     .iter()
-                    .filter(|((p, _), t)| p == &plugin_owned && t.activation == Some(act_id))
+                    .filter(|((p, _, _), t)| p == &plugin_owned && t.activation == Some(act_id))
                     .map(|(k, _)| k.clone())
                     .collect();
                 for k in doomed {
@@ -281,29 +288,42 @@ impl TaskAuthority {
                 }
                 self.ensure_activation_cleanup(&plugin, activation);
 
+                let tenant_id = principal.tenant_id.clone();
+                let spawn_seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
                 let (cancel_tx, mut cancel_rx) = watch::channel(None::<&'static str>);
+                let key: TaskKey = (plugin.clone(), tenant_id.clone(), task_id.clone());
                 {
                     let mut guard = self
                         .table
                         .lock()
                         .map_err(|_| RuntimeError::Other("task registry lock poisoned".into()))?;
-                    let key = (plugin.clone(), task_id.clone());
                     if guard.tasks.contains_key(&key) {
                         return Err(RuntimeError::Other(format!(
                             "conflict: task '{task_id}' is already active"
                         )));
                     }
+                    let active_for_tenant = guard
+                        .tasks
+                        .keys()
+                        .filter(|(p, t, _)| p == &plugin && t == &tenant_id)
+                        .count();
+                    if active_for_tenant >= MAX_ACTIVE_TASKS_PER_TENANT {
+                        return Err(RuntimeError::Other(format!(
+                            "too many active tenant host tasks (max {MAX_ACTIVE_TASKS_PER_TENANT})"
+                        )));
+                    }
                     let active_for_plugin =
-                        guard.tasks.keys().filter(|(p, _)| p == &plugin).count();
+                        guard.tasks.keys().filter(|(p, _, _)| p == &plugin).count();
                     if active_for_plugin >= MAX_ACTIVE_TASKS_PER_PLUGIN {
                         return Err(RuntimeError::Other(format!(
                             "too many active host tasks (max {MAX_ACTIVE_TASKS_PER_PLUGIN})"
                         )));
                     }
                     guard.tasks.insert(
-                        key,
+                        key.clone(),
                         ActiveTask {
                             activation,
+                            spawn_seq,
                             cancel_tx,
                         },
                     );
@@ -344,9 +364,13 @@ impl TaskAuthority {
                     };
 
                     if let Ok(mut guard) = table.lock() {
-                        guard
+                        if guard
                             .tasks
-                            .remove(&(plugin_for_task.clone(), task_id_for_task.clone()));
+                            .get(&key)
+                            .is_some_and(|active| active.spawn_seq == spawn_seq)
+                        {
+                            guard.tasks.remove(&key);
+                        }
                     }
 
                     if let (Some(reason), Some(cancel_topic)) = (final_cancel, on_cancel_topic) {
@@ -383,7 +407,9 @@ impl TaskAuthority {
                         .table
                         .lock()
                         .map_err(|_| RuntimeError::Other("task registry lock poisoned".into()))?;
-                    guard.tasks.remove(&(plugin, task_id.clone()))
+                    guard
+                        .tasks
+                        .remove(&(plugin, principal.tenant_id.clone(), task_id.clone()))
                 };
                 if let Some(task) = removed {
                     let _ = task.cancel_tx.send(Some("cancelled"));

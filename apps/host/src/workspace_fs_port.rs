@@ -329,10 +329,10 @@ impl WorkspaceFsAuthority {
                 let check_match = if check_roots.is_empty() {
                     None
                 } else {
-                    let parsed = self
-                        .validate_check_roots(&check_roots)
-                        .map_err(|(code, msg)| map_fs_err(&plugin, code, msg))?;
-                    Some(parsed == active_roots)
+                    Some(
+                        self.check_roots_match_active(&principal, &check_roots, &active_roots)
+                            .map_err(|(code, msg)| map_fs_err(&plugin, code, msg))?,
+                    )
                 };
                 let items: Vec<Value> = roots
                     .iter()
@@ -503,26 +503,35 @@ impl WorkspaceFsAuthority {
                         reason: "cloud workspace writes require platform superadmin".into(),
                     });
                 }
-                if let Some(perm) = required_permission.as_deref() {
-                    let declared = self
-                        .kernel
-                        .active_manifest(&plugin)
-                        .is_some_and(|m| m.permissions.declares.iter().any(|d| d.id == perm));
-                    if !declared {
-                        return Err(RuntimeError::PermissionDenied {
-                            plugin,
-                            capability: perm.to_owned(),
-                            reason: "undeclared write permission".into(),
-                        });
-                    }
-                    self.permissions
-                        .check_principal_permission(&principal, perm)
-                        .map_err(|reason| RuntimeError::PermissionDenied {
-                            plugin: plugin.clone(),
-                            capability: perm.to_owned(),
-                            reason,
-                        })?;
+                let Some(perm) = required_permission
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(RuntimeError::PermissionDenied {
+                        plugin,
+                        capability: CAP_WORKSPACE_FS.into(),
+                        reason: "write_atomic requires a declared required_permission".into(),
+                    });
+                };
+                let declared = self
+                    .kernel
+                    .active_manifest(&plugin)
+                    .is_some_and(|m| m.permissions.declares.iter().any(|d| d.id == perm));
+                if !declared {
+                    return Err(RuntimeError::PermissionDenied {
+                        plugin,
+                        capability: perm.to_owned(),
+                        reason: "undeclared write permission".into(),
+                    });
                 }
+                self.permissions
+                    .check_principal_permission(&principal, perm)
+                    .map_err(|reason| RuntimeError::PermissionDenied {
+                        plugin: plugin.clone(),
+                        capability: perm.to_owned(),
+                        reason,
+                    })?;
                 let (roots, _) = self.resolve_active_workspace_roots().await;
                 let Some(root) = roots.first().cloned() else {
                     return Ok(json!({ "status": 409, "error": "workspace root unavailable" }));
@@ -605,7 +614,19 @@ impl WorkspaceFsAuthority {
                         .watchers
                         .lock()
                         .map_err(|_| RuntimeError::Other("watcher lock poisoned".into()))?;
-                    let key = (plugin, activation, watcher_id);
+                    let key = (plugin.clone(), activation, watcher_id);
+                    if !guard.hashes.contains_key(&key) {
+                        let active_count = guard
+                            .hashes
+                            .keys()
+                            .filter(|(p, act, _)| p == &plugin && *act == activation)
+                            .count();
+                        if active_count >= 16 {
+                            return Err(RuntimeError::Other(
+                                "too many workspace_fs watchers".into(),
+                            ));
+                        }
+                    }
                     match guard.hashes.insert(key, hash.clone()) {
                         None => (false, true),
                         Some(prev) => (prev != hash, false),

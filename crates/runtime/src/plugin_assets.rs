@@ -72,7 +72,12 @@ impl ScopedHostApi {
         let Some(port) = self.kernel.plugin_assets_port() else {
             return Ok(());
         };
-        let activation_id = self.execution_activation(&self.plugin_id).unwrap_or(0);
+        let activation_id = self
+            .execution_activation(&self.plugin_id)
+            .filter(|&id| id != 0)
+            .ok_or_else(|| {
+                RuntimeError::Other("plugin activation unavailable for asset mount".into())
+            })?;
         let mount_id = port.mount_dir(&self.plugin_id, activation_id, kind, dir_path)?;
         let cleanup_port = Arc::clone(&port);
         let cleanup_mount_id = mount_id.clone();

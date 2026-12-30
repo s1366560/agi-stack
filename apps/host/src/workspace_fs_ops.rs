@@ -404,6 +404,12 @@ pub(crate) fn write_atomic_file(
     let Some((file_name, parent_segments)) = segments.split_last() else {
         return Err((400, "rel_path must name a file".into()));
     };
+    if !is_managed_write_path(parent_segments) {
+        return Err((
+            403,
+            "write_atomic is restricted to managed plugin subdirectories".into(),
+        ));
+    }
     let dir = checked_parent_dir(
         canonical_root,
         parent_segments,
@@ -427,8 +433,9 @@ pub(crate) fn write_atomic_file(
             return Err((409, "target changed during write".into()));
         }
         let mut raw = Vec::new();
-        File::open(&target)
-            .and_then(|f| f.take((MAX_READ_BYTES + 1) as u64).read_to_end(&mut raw))
+        (&original)
+            .take((MAX_READ_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
             .map_err(|_| (409, "cannot reread target file".into()))?;
         if raw.len() > MAX_READ_BYTES {
             return Err((409, "target exceeds maximum editable size".into()));
@@ -470,6 +477,13 @@ pub(crate) fn write_atomic_file(
     }))
 }
 
+fn is_managed_write_path(parent_segments: &[String]) -> bool {
+    matches!(
+        parent_segments.first().map(String::as_str),
+        Some(".agents" | ".agistack" | ".claude" | ".codex" | ".cursor")
+    )
+}
+
 pub(crate) fn compute_dirs_fingerprint(
     roots: &[PathBuf],
     rel_dirs: &[String],
@@ -478,41 +492,66 @@ pub(crate) fn compute_dirs_fingerprint(
     let mut records: Vec<(String, u64, u64, bool)> = Vec::new();
     let mut file_count = 0usize;
     for root in roots {
+        let Ok(canon_root) = root.canonicalize() else {
+            continue;
+        };
         for rel in rel_dirs {
             let Ok(segs) = parse_safe_rel_segments(rel) else {
                 continue;
             };
-            let mut dir = root.clone();
+            let mut dir = canon_root.clone();
+            let mut escaped_symlink = false;
+            let mut missing = false;
             for s in &segs {
-                dir.push(s);
-            }
-            let Ok(rd) = fs::read_dir(&dir) else {
-                // Missing root: track nearest existing ancestor so creating the directory triggers change!
-                let mut cur = dir.parent();
-                let mut depth = 0usize;
-                while let Some(p) = cur {
-                    if depth >= 3 {
+                let next = dir.join(s);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        escaped_symlink = true;
                         break;
                     }
-                    let exists = p.is_dir();
-                    let mtime = file_mtime_nanos(p);
+                    Ok(meta) if meta.is_dir() => dir = next,
+                    Ok(_) => {
+                        missing = true;
+                        break;
+                    }
+                    Err(_) => {
+                        missing = true;
+                        break;
+                    }
+                }
+            }
+            if escaped_symlink {
+                continue;
+            }
+            let resolved_dir = if !missing {
+                resolve_under_root(&canon_root, rel, SymlinkPolicy::Reject)
+                    .ok()
+                    .flatten()
+                    .map(|(canon, _)| canon)
+                    .filter(|p| p.is_dir())
+            } else {
+                None
+            };
+            let Some(valid_dir) = resolved_dir else {
+                // Track nearest existing non-symlink ancestor strictly inside `canon_root`.
+                if dir.starts_with(&canon_root) {
+                    let exists = dir.is_dir();
+                    let mtime = file_mtime_nanos(&dir);
                     records.push((
-                        format!("missing:{}:{rel}:{}", root.display(), p.display()),
+                        format!("missing:{}:{rel}:{}", canon_root.display(), dir.display()),
                         mtime,
                         0,
                         exists,
                     ));
-                    if exists {
-                        break;
-                    }
-                    cur = p.parent();
-                    depth += 1;
                 }
+                continue;
+            };
+            let Ok(rd) = fs::read_dir(&valid_dir) else {
                 continue;
             };
             for entry in rd.flatten() {
                 let path = entry.path();
-                if path.is_symlink() {
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -521,10 +560,12 @@ pub(crate) fn compute_dirs_fingerprint(
                 }
                 if path.is_dir() {
                     let skill_md = path.join("SKILL.md");
-                    if skill_md.is_file() && !skill_md.is_symlink() {
+                    if fs::symlink_metadata(&skill_md)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    {
                         let (mtime, len) = file_stat(&skill_md);
                         records.push((
-                            format!("{}:{rel}/{name}/SKILL.md", root.display()),
+                            format!("{}:{rel}/{name}/SKILL.md", canon_root.display()),
                             mtime,
                             len,
                             true,
@@ -534,7 +575,7 @@ pub(crate) fn compute_dirs_fingerprint(
                 } else if path.is_file() {
                     let (mtime, len) = file_stat(&path);
                     records.push((
-                        format!("{}:{rel}/{name}", root.display()),
+                        format!("{}:{rel}/{name}", canon_root.display()),
                         mtime,
                         len,
                         false,
