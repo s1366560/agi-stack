@@ -196,12 +196,19 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
     versions: [{
       version: '0.1.0', signer_key_id: 'a'.repeat(32), sha256: 'b'.repeat(64),
       download_url: 'https://example.org/agistack.automations-0.1.0.agipkg',
-      contracts: { schema_version: '2.1', required_capabilities: ['package:automations-v1'] },
+      contracts: {
+        schema_version: '2.1',
+        required_capabilities: ['package:automations-v1'],
+        min_client_version: '0.4.5',
+      },
     }],
   };
   const extended = { ...v2, packages: [...v2.packages, automation] };
   const withAutomation = { ...policy, legacy_v1_excluded: [...(policy.legacy_v1_excluded ?? []), automation.id] };
   assert.doesNotThrow(() => checkDualIndexPublication({ v1, v2: extended, policy: withAutomation, releases: [...releases, automation] }));
+  const staleClient = structuredClone(extended);
+  staleClient.packages.at(-1).versions[0].contracts.min_client_version = '0.4.4';
+  assert.throws(() => checkDualIndexPublication({ v1, v2: staleClient, policy: withAutomation }), /min_client_version/);
   const leaked = { ...v1, packages: [...v1.packages, automation] };
   assert.throws(() => checkDualIndexPublication({ v1: leaked, v2: extended, policy: withAutomation }), /Legacy v1/);
   automation.versions[0].contracts.required_capabilities = [];
