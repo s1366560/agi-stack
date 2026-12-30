@@ -10,6 +10,29 @@ use crate::workspace_store::leases::{
 };
 use crate::workspace_store::{pg_clock_ms, validate_ident, PgWorkspaceStore};
 
+/// Parameters for intent-fenced reconciliation completion (Condition A / Condition B).
+#[derive(Debug, Clone)]
+pub struct PgCompleteReconcileInput {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub workspace_id: String,
+    pub expected_intent_id: Option<String>,
+    pub caller_lease_owner: Option<String>,
+    pub preserve_interrupted: bool,
+}
+
+/// Parameters for fenced `active_sandbox_state` transitions (e.g. `'paused'` / `'running'`).
+#[derive(Debug, Clone)]
+pub struct PgUpdateActiveSandboxState {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub workspace_id: String,
+    pub lease_owner: String,
+    pub lease_epoch: i64,
+    pub expected_sandbox_id: String,
+    pub sandbox_state: String,
+}
+
 impl PgWorkspaceStore {
     /// `TX-Intent`: atomically persist `pending_create_intent_id` under `FOR UPDATE` before
     /// calling `POST /sandboxes`. Rejects `reconciling`, `deleting`/`deleted`, or any pre-existing intent.
@@ -245,24 +268,27 @@ impl PgWorkspaceStore {
     }
 
     /// Complete reconciliation strictly after Condition A (Provider confirmed `DELETE` of matching
-    /// sandbox) or Condition B (Provider-side epoch fencing). Preserves `persistence_status = 'interrupted'`
-    /// whenever `dirty_exec_in_flight` or `preserve_interrupted` is true.
+    /// sandbox) or Condition B (Provider-side epoch fencing).
+    ///
+    /// Rejects (`Ok(false)` without mutating) unless the locked row is in `'reconciling'` OR has
+    /// an unresolved `pending_create_intent_id` (or caller-owned dirty crash takeover) with the
+    /// lease absent/expired or owned by `caller_lease_owner`, AND matches `expected_intent_id`
+    /// when provided. Preserves `persistence_status = 'interrupted'` whenever
+    /// `dirty_exec_in_flight` or `preserve_interrupted` is true.
     pub async fn tx_complete_reconcile_condition_a(
         &self,
-        tenant_id: &str,
-        project_id: &str,
-        workspace_id: &str,
-        preserve_interrupted: bool,
+        input: PgCompleteReconcileInput,
     ) -> CoreResult<bool> {
-        let tenant_id = normalize_tenant(tenant_id);
-        let project_id = normalize_project(project_id);
+        let tenant_id = normalize_tenant(&input.tenant_id);
+        let project_id = normalize_project(&input.project_id);
+        let workspace_id = input.workspace_id.trim();
         let mut tx = self
             .lease_pool
             .begin()
             .await
             .map_err(|e| CoreError::Storage(format!("pg complete reconcile begin: {e}")))?;
         let Some(locked) =
-            lock_workspace_and_lease(&mut tx, &tenant_id, &project_id, workspace_id.trim()).await?
+            lock_workspace_and_lease(&mut tx, &tenant_id, &project_id, workspace_id).await?
         else {
             return Ok(false);
         };
@@ -270,7 +296,31 @@ impl PgWorkspaceStore {
             return Ok(false);
         }
         let now_ms = pg_clock_ms(&mut tx).await?;
-        let keep_interrupted = preserve_interrupted || locked.dirty_exec_in_flight;
+        let lease_absent_or_expired = locked.lease_owner.is_none()
+            || locked.lease_expires_at_ms.is_none_or(|exp| exp < now_ms);
+        let lease_owned_by_caller = input
+            .caller_lease_owner
+            .as_deref()
+            .is_some_and(|owner| locked.lease_owner.as_deref() == Some(owner));
+        let eligible_pending = locked.pending_create_intent_id.is_some()
+            && (lease_absent_or_expired || lease_owned_by_caller);
+        let eligible_dirty_takeover = locked.dirty_exec_in_flight && lease_owned_by_caller;
+        if locked.lifecycle_state != "reconciling" && !eligible_pending && !eligible_dirty_takeover
+        {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg complete reconcile noop commit: {e}"))
+            })?;
+            return Ok(false);
+        }
+        if let Some(exp) = input.expected_intent_id.as_deref() {
+            if locked.pending_create_intent_id.as_deref() != Some(exp) {
+                tx.commit().await.map_err(|e| {
+                    CoreError::Storage(format!("pg complete reconcile mismatch commit: {e}"))
+                })?;
+                return Ok(false);
+            }
+        }
+        let keep_interrupted = input.preserve_interrupted || locked.dirty_exec_in_flight;
 
         if keep_interrupted {
             sqlx::query(
@@ -290,7 +340,7 @@ impl PgWorkspaceStore {
             )
             .bind(&tenant_id)
             .bind(&project_id)
-            .bind(workspace_id.trim())
+            .bind(workspace_id)
             .bind(now_ms)
             .execute(&mut *tx)
             .await
@@ -312,7 +362,7 @@ impl PgWorkspaceStore {
             )
             .bind(&tenant_id)
             .bind(&project_id)
-            .bind(workspace_id.trim())
+            .bind(workspace_id)
             .bind(now_ms)
             .execute(&mut *tx)
             .await
@@ -326,7 +376,7 @@ impl PgWorkspaceStore {
         )
         .bind(&tenant_id)
         .bind(&project_id)
-        .bind(workspace_id.trim())
+        .bind(workspace_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg complete reconcile lease reset: {e}")))?;
@@ -334,6 +384,53 @@ impl PgWorkspaceStore {
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(format!("pg complete reconcile commit: {e}")))?;
+        Ok(true)
+    }
+
+    /// Update `active_sandbox_state` (e.g. `'paused'` / `'running'`) for the currently attached
+    /// sandbox strictly under a live `(lease_owner, lease_epoch)` fence.
+    pub async fn tx_update_active_sandbox_state(
+        &self,
+        input: PgUpdateActiveSandboxState,
+    ) -> CoreResult<bool> {
+        let tenant_id = normalize_tenant(&input.tenant_id);
+        let project_id = normalize_project(&input.project_id);
+        let workspace_id = input.workspace_id.trim();
+        let mut tx = self
+            .lease_pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg update sandbox state begin: {e}")))?;
+        let Some(locked) =
+            lock_workspace_and_lease(&mut tx, &tenant_id, &project_id, workspace_id).await?
+        else {
+            return Ok(false);
+        };
+        let now_ms = pg_clock_ms(&mut tx).await?;
+        verify_live_lease_fence(&locked, &input.lease_owner, input.lease_epoch, now_ms)?;
+        if locked.active_sandbox_id.as_deref() != Some(input.expected_sandbox_id.as_str()) {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg update sandbox state noop commit: {e}"))
+            })?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE agent_workspaces
+             SET active_sandbox_state = $4,
+                 updated_at_ms = $5
+             WHERE tenant_id = $1 AND project_id = $2 AND workspace_id = $3",
+        )
+        .bind(&tenant_id)
+        .bind(&project_id)
+        .bind(workspace_id)
+        .bind(&input.sandbox_state)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg update sandbox state: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg update sandbox state commit: {e}")))?;
         Ok(true)
     }
 

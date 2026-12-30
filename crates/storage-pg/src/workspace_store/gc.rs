@@ -5,10 +5,18 @@ use agistack_core::ports::{CoreError, CoreResult};
 use sqlx::Row;
 
 use crate::sql_util::{normalize_project, normalize_tenant};
+use crate::workspace_store::leases::lock_workspace_and_lease;
 use crate::workspace_store::{
     map_workspace_row, pg_clock_ms, validate_ident, PgAgentWorkspaceRow, PgWorkspaceStore,
-    WORKSPACE_SELECT_COLS,
+    WORKSPACE_SELECT_COLS, WORKSPACE_SELECT_COLS_W,
 };
+
+/// Reconciling workspace paired with its live `workspace_leases.lease_epoch` (C1 / I5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgReconcilingWorkspaceRow {
+    pub workspace: PgAgentWorkspaceRow,
+    pub lease_epoch: i64,
+}
 
 /// Pending external Volume deletion row from `workspace_volume_gc_queue`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +49,8 @@ fn map_gc_row(r: &sqlx::postgres::PgRow) -> PgVolumeGcRow {
 impl PgWorkspaceStore {
     /// Atomically transition `agent_workspaces.lifecycle_state` to `'deleting'` (blocking new
     /// leases and sandboxes) and enqueue `cube_volume_id` in `workspace_volume_gc_queue`.
+    /// Runs on `lease_pool` locking `(agent_workspaces, workspace_leases)` to serialize strictly
+    /// with `TX-Intent` and `TX-Commit`.
     pub async fn mark_deleting_and_enqueue_volume_gc(
         &self,
         tenant_id: &str,
@@ -55,13 +65,27 @@ impl PgWorkspaceStore {
         let cube_volume_id = validate_ident(cube_volume_id, "cube_volume_id")?;
 
         let mut tx = self
-            .pool
+            .lease_pool
             .begin()
             .await
             .map_err(|e| CoreError::Storage(format!("pg mark deleting begin: {e}")))?;
+        let Some(locked) =
+            lock_workspace_and_lease(&mut tx, &tenant_id, &project_id, workspace_id).await?
+        else {
+            tx.commit()
+                .await
+                .map_err(|e| CoreError::Storage(format!("pg mark deleting noop commit: {e}")))?;
+            return Ok(false);
+        };
+        if locked.lifecycle_state == "deleted" {
+            tx.commit()
+                .await
+                .map_err(|e| CoreError::Storage(format!("pg mark deleting noop commit: {e}")))?;
+            return Ok(false);
+        }
         let now_ms = pg_clock_ms(&mut tx).await?;
 
-        let updated = sqlx::query(
+        sqlx::query(
             "UPDATE agent_workspaces
              SET lifecycle_state = 'deleting',
                  updated_at_ms = $4
@@ -75,13 +99,6 @@ impl PgWorkspaceStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg mark workspace deleting: {e}")))?;
-
-        if updated.rows_affected() == 0 {
-            tx.commit()
-                .await
-                .map_err(|e| CoreError::Storage(format!("pg mark deleting noop commit: {e}")))?;
-            return Ok(false);
-        }
 
         sqlx::query(
             "INSERT INTO workspace_volume_gc_queue (
@@ -121,24 +138,47 @@ impl PgWorkspaceStore {
         Ok(rows.iter().map(map_gc_row).collect())
     }
 
+    /// Return workspaces requiring reconciliation alongside their live `workspace_leases.lease_epoch`.
+    ///
+    /// Healthy in-flight creations (`pending_create_intent_id IS NOT NULL` under a live non-expired
+    /// lease) are strictly excluded so the background reconciler never destroys an active creation.
     pub async fn list_reconciling_workspaces(
         &self,
         limit: i64,
-    ) -> CoreResult<Vec<PgAgentWorkspaceRow>> {
+    ) -> CoreResult<Vec<PgReconcilingWorkspaceRow>> {
         let capped = limit.clamp(1, 500);
         let sql = format!(
-            "SELECT {WORKSPACE_SELECT_COLS} FROM agent_workspaces
-             WHERE lifecycle_state = 'reconciling'
-                OR (pending_create_intent_id IS NOT NULL AND lifecycle_state NOT IN ('deleting', 'deleted'))
-             ORDER BY updated_at_ms ASC
+            "SELECT {WORKSPACE_SELECT_COLS_W}, COALESCE(l.lease_epoch, 0) AS current_lease_epoch
+             FROM agent_workspaces w
+             LEFT JOIN workspace_leases l
+               ON l.tenant_id = w.tenant_id
+              AND l.project_id = w.project_id
+              AND l.workspace_id = w.workspace_id
+             WHERE w.lifecycle_state = 'reconciling'
+                OR (
+                    w.pending_create_intent_id IS NOT NULL
+                    AND w.lifecycle_state NOT IN ('deleting', 'deleted')
+                    AND (
+                        l.lease_owner IS NULL
+                        OR l.lease_expires_at_ms IS NULL
+                        OR l.lease_expires_at_ms < floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
+                    )
+                )
+             ORDER BY w.updated_at_ms ASC
              LIMIT $1"
         );
         let rows = sqlx::query(&sql)
             .bind(capped)
-            .fetch_all(&self.pool)
+            .fetch_all(&self.lease_pool)
             .await
             .map_err(|e| CoreError::Storage(format!("pg list reconciling workspaces: {e}")))?;
-        Ok(rows.iter().map(map_workspace_row).collect())
+        Ok(rows
+            .iter()
+            .map(|r| PgReconcilingWorkspaceRow {
+                workspace: map_workspace_row(r),
+                lease_epoch: r.get("current_lease_epoch"),
+            })
+            .collect())
     }
 
     pub async fn list_stale_provisioning_workspaces(
@@ -195,6 +235,7 @@ impl PgWorkspaceStore {
 
     /// Strictly called ONLY after CubeSandbox confirms `DELETE /volumes/{id}` (`200`/`204`/`404`):
     /// removes the GC queue row and marks `agent_workspaces.lifecycle_state = 'deleted'`.
+    /// Returns `Ok(false)` without mutating `agent_workspaces` if the queue row does not exist.
     pub async fn confirm_volume_deleted(
         &self,
         tenant_id: &str,
@@ -206,11 +247,10 @@ impl PgWorkspaceStore {
         let project_id = normalize_project(project_id);
 
         let mut tx = self
-            .pool
+            .lease_pool
             .begin()
             .await
             .map_err(|e| CoreError::Storage(format!("pg confirm volume deleted begin: {e}")))?;
-        let now_ms = pg_clock_ms(&mut tx).await?;
 
         let deleted = sqlx::query(
             "DELETE FROM workspace_volume_gc_queue
@@ -225,6 +265,14 @@ impl PgWorkspaceStore {
         .await
         .map_err(|e| CoreError::Storage(format!("pg delete volume gc row: {e}")))?;
 
+        if deleted.rows_affected() == 0 {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg confirm volume deleted noop commit: {e}"))
+            })?;
+            return Ok(false);
+        }
+
+        let now_ms = pg_clock_ms(&mut tx).await?;
         sqlx::query(
             "UPDATE agent_workspaces
              SET lifecycle_state = 'deleted',
@@ -235,7 +283,8 @@ impl PgWorkspaceStore {
                  pending_create_lease_epoch = NULL,
                  pending_create_started_at_ms = NULL,
                  updated_at_ms = $4
-             WHERE tenant_id = $1 AND project_id = $2 AND workspace_id = $3",
+             WHERE tenant_id = $1 AND project_id = $2 AND workspace_id = $3
+               AND lifecycle_state = 'deleting'",
         )
         .bind(&tenant_id)
         .bind(&project_id)
@@ -248,6 +297,6 @@ impl PgWorkspaceStore {
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(format!("pg confirm volume deleted commit: {e}")))?;
-        Ok(deleted.rows_affected() > 0)
+        Ok(true)
     }
 }

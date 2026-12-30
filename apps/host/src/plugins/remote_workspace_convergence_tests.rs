@@ -149,11 +149,17 @@ impl ZeroPrivilegePlugin for AgentRuntimeCapabilityStub {
             PluginRuntimeKind::NativeModule,
         );
         m.provides = vec!["capability:agent-runtime".into()];
+        m.permissions
+            .required
+            .push("event:handle:agent.command.authorize".into());
         m
     }
 
-    async fn activate(&self, _host: &ScopedHostApi) -> RuntimeResult<()> {
-        Ok(())
+    async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+        host.events_handle(
+            "agent.command.authorize",
+            Arc::new(|env| Box::pin(async move { Ok(env.payload) })),
+        )
     }
 }
 
@@ -259,10 +265,15 @@ async fn tools_workspace_patch_and_worktree_converge_on_remote_sandbox_without_t
     assert_eq!(execs[0].command, "git");
     assert_eq!(execs[0].cwd.as_deref(), Some("/workspace"));
     assert_eq!(execs[0].session_id.as_deref(), Some("sess-remote-1"));
-    assert!(execs[0]
+    let sep_pos = execs[0]
         .args
         .iter()
-        .any(|a| a == "/workspace/.worktrees/feat-1"));
+        .position(|a| a == "--")
+        .expect("git worktree add must include '--' option terminator before target path");
+    assert_eq!(
+        execs[0].args.get(sep_pos + 1).map(String::as_str),
+        Some("/workspace/.worktrees/feat-1")
+    );
 }
 
 #[tokio::test]
@@ -325,6 +336,106 @@ async fn deliverables_present_deliverable_reads_remote_workspace_via_sandbox_fs(
                     "title": "Escape",
                     "kind": "file_ref",
                     "content": "",
+                    "path": "../../etc/passwd"
+                }
+            }),
+        ))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn deliverables_production_wasm_guest_reads_remote_workspace_and_exposes_optional_schema() {
+    let sandbox = Arc::new(RecordingRemoteSandbox::new(true));
+    sandbox.files.lock().unwrap().insert(
+        "reports/prod-wasm.md".into(),
+        b"# Production Wasm Guest Report\nLoaded strictly from remote /workspace.\n".to_vec(),
+    );
+
+    let kernel = HostKernel::new("cloud");
+    kernel.attach_storage_port(Arc::new(agistack_runtime::InMemoryScopedStorage::new()));
+    kernel.attach_sandbox_port(sandbox);
+    kernel
+        .mount_plugin(Arc::new(AgentRuntimeCapabilityStub), None, None)
+        .await
+        .unwrap();
+    // Mount the production DeliverablesGuest factory (`DeliverablesWasmFactory`), NOT the native test stub!
+    let wasm_factory = agistack_deliverables::DeliverablesWasmFactory;
+    kernel
+        .mount_plugin(wasm_factory.build(), None, None)
+        .await
+        .unwrap();
+    let principal = PrincipalContext::system();
+
+    // 1. Verify production tool_schema advertises optional path-backed reads cleanly.
+    let catalog = kernel
+        .events()
+        .run_intercept_resilient_in(
+            &ScopePath::Global,
+            EventEnvelope::new(
+                agistack_agent_runtime_contracts::TOPIC_TOOLS_CATALOG,
+                "host",
+                &principal,
+                json!({ "tools": [] }),
+            ),
+            Arc::new(|env: EventEnvelope| Box::pin(async move { Ok(env.payload) })),
+        )
+        .await
+        .unwrap();
+    let tool = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == PRESENT_DELIVERABLE_TOOL)
+        .expect("present_deliverable must be advertised in tools.catalog");
+    let required: Vec<&str> = tool["input_schema"]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(required, vec!["title", "kind"]);
+    assert!(tool["input_schema"]["properties"]["read_from_workspace"].is_object());
+
+    // 2. Invoke present_deliverable with omitted `content` and remote `path` -> reads remote /workspace!
+    let resp = kernel
+        .events()
+        .request(EventEnvelope::new(
+            tool_invoke_topic(PRESENT_DELIVERABLE_TOOL),
+            "host",
+            &principal,
+            json!({
+                "session_id": "sess-prod-wasm-1",
+                "call_id": "call-remote-1",
+                "arguments": {
+                    "title": "Prod Cloud Report",
+                    "kind": "file_ref",
+                    "path": "/workspace/reports/prod-wasm.md"
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let item: Value = serde_json::from_str(resp["output"].as_str().unwrap()).unwrap();
+    assert_eq!(item["title"], "Prod Cloud Report");
+    assert_eq!(
+        item["content"],
+        "# Production Wasm Guest Report\nLoaded strictly from remote /workspace.\n"
+    );
+
+    // 3. Traversal fails closed in production DeliverablesGuest.
+    assert!(kernel
+        .events()
+        .request(EventEnvelope::new(
+            tool_invoke_topic(PRESENT_DELIVERABLE_TOOL),
+            "host",
+            &principal,
+            json!({
+                "session_id": "sess-prod-wasm-1",
+                "call_id": "call-remote-escape",
+                "arguments": {
+                    "title": "Escape",
+                    "kind": "file_ref",
                     "path": "../../etc/passwd"
                 }
             }),

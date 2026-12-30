@@ -262,6 +262,12 @@ impl SessionSandboxManager {
         if !keep_writable_volumes.is_empty() || !self.has_pending_durable_create(&key.0, &key.1) {
             self.release_unused_writable_volumes_for_session(key, keep_writable_volumes);
         }
+        self.clear_coordinated_sandbox_after_termination(
+            key,
+            &old.sandbox_id,
+            keep_writable_volumes.is_empty(),
+        )
+        .await;
         self.notify_quota_sandbox_state(&old.provider_id, &old.sandbox_id, "stopped")
             .await;
         Ok(())

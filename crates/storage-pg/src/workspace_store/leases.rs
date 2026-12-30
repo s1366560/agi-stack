@@ -231,10 +231,7 @@ impl PgWorkspaceStore {
             }
         }
 
-        let took_over_expired = locked
-            .lease_owner
-            .as_deref()
-            .is_some_and(|prev| prev != lease_owner)
+        let took_over_expired = locked.lease_owner.is_some()
             && locked.lease_expires_at_ms.is_some_and(|exp| exp < now_ms);
         let next_expires_at_ms = now_ms.saturating_add(ttl);
         let dirty_exec_in_flight = locked.dirty_exec_in_flight;

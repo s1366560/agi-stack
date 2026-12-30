@@ -36,19 +36,32 @@ fn parse_bool_flag(raw: Option<&str>) -> bool {
     })
 }
 
+/// Input parameters for [`resolve_sandbox_config`].
+pub struct SandboxWiringInput<'a> {
+    pub profile: HostProfile,
+    pub section: &'a SandboxProfileSection,
+    pub legacy: &'a BTreeMap<String, Value>,
+    pub env_sandbox_mode: Option<&'a str>,
+    pub env_require_docker_on_boot: Option<&'a str>,
+    pub is_cloud_pg_s3: bool,
+    pub env_active_provider: Option<&'a str>,
+}
+
 /// Resolve effective sandbox configuration from declarative `profiles/*.yaml`, Cloud storage
 /// topology (`is_cloud_pg_s3`), optional `AGISTACK_SANDBOX_ACTIVE_PROVIDER` override, and
 /// legacy SQLite overrides, strictly enforcing Decision D-5 with zero local downgrade in Cloud.
-#[allow(clippy::too_many_arguments)]
 pub fn resolve_sandbox_config(
-    profile: HostProfile,
-    section: &SandboxProfileSection,
-    legacy: &BTreeMap<String, Value>,
-    env_sandbox_mode: Option<&str>,
-    env_require_docker_on_boot: Option<&str>,
-    is_cloud_pg_s3: bool,
-    env_active_provider: Option<&str>,
+    input: SandboxWiringInput<'_>,
 ) -> Result<ResolvedSandboxConfig, String> {
+    let SandboxWiringInput {
+        profile,
+        section,
+        legacy,
+        env_sandbox_mode,
+        env_require_docker_on_boot,
+        is_cloud_pg_s3,
+        env_active_provider,
+    } = input;
     let profile_backend = SandboxBackendMode::parse(&section.mode).ok_or_else(|| {
         format!(
             "unsupported sandbox.mode '{}' in runtime profile '{}'",
@@ -225,15 +238,15 @@ mod tests {
             }),
         );
 
-        let resolved = resolve_sandbox_config(
-            HostProfile::Cloud,
-            &cloud_cfg.sandbox,
-            &legacy,
-            None,
-            None,
-            true,
-            None,
-        )
+        let resolved = resolve_sandbox_config(SandboxWiringInput {
+            profile: HostProfile::Cloud,
+            section: &cloud_cfg.sandbox,
+            legacy: &legacy,
+            env_sandbox_mode: None,
+            env_require_docker_on_boot: None,
+            is_cloud_pg_s3: true,
+            env_active_provider: None,
+        })
         .unwrap();
         assert_eq!(resolved.backend, SandboxBackendMode::CubeSandbox);
         assert_eq!(resolved.configured_backend, SandboxBackendMode::CubeSandbox);
@@ -254,15 +267,15 @@ mod tests {
         let legacy = BTreeMap::from([("sandbox".into(), json!({ "backend": "local" }))]);
 
         // Explicit loopback SQLite dev mode (`!is_cloud_pg_s3`): Docker, ephemeral, no local!
-        let loopback = resolve_sandbox_config(
-            HostProfile::Cloud,
-            &cloud_cfg.sandbox,
-            &legacy,
-            None,
-            None,
-            false,
-            None,
-        )
+        let loopback = resolve_sandbox_config(SandboxWiringInput {
+            profile: HostProfile::Cloud,
+            section: &cloud_cfg.sandbox,
+            legacy: &legacy,
+            env_sandbox_mode: None,
+            env_require_docker_on_boot: None,
+            is_cloud_pg_s3: false,
+            env_active_provider: None,
+        })
         .unwrap();
         assert_eq!(loopback.backend, SandboxBackendMode::Docker);
         assert_eq!(loopback.configured_backend, SandboxBackendMode::Docker);
@@ -271,15 +284,15 @@ mod tests {
         assert_eq!(loopback.docker_image, "agistack/execd:latest");
 
         // Explicit `AGISTACK_SANDBOX_ACTIVE_PROVIDER=docker` even with PG+S3 (e.g. Operator DinD).
-        let dind = resolve_sandbox_config(
-            HostProfile::Cloud,
-            &cloud_cfg.sandbox,
-            &legacy,
-            None,
-            None,
-            true,
-            Some("docker"),
-        )
+        let dind = resolve_sandbox_config(SandboxWiringInput {
+            profile: HostProfile::Cloud,
+            section: &cloud_cfg.sandbox,
+            legacy: &legacy,
+            env_sandbox_mode: None,
+            env_require_docker_on_boot: None,
+            is_cloud_pg_s3: true,
+            env_active_provider: Some("docker"),
+        })
         .unwrap();
         assert_eq!(dind.backend, SandboxBackendMode::Docker);
         assert_eq!(dind.configured_backend, SandboxBackendMode::Docker);
@@ -287,15 +300,15 @@ mod tests {
         assert!(!dind.durable_cubesandbox);
 
         // Attempting local active provider in Cloud fails closed.
-        assert!(resolve_sandbox_config(
-            HostProfile::Cloud,
-            &cloud_cfg.sandbox,
-            &legacy,
-            None,
-            None,
-            true,
-            Some("local"),
-        )
+        assert!(resolve_sandbox_config(SandboxWiringInput {
+            profile: HostProfile::Cloud,
+            section: &cloud_cfg.sandbox,
+            legacy: &legacy,
+            env_sandbox_mode: None,
+            env_require_docker_on_boot: None,
+            is_cloud_pg_s3: true,
+            env_active_provider: Some("local"),
+        })
         .is_err());
     }
 
@@ -303,15 +316,15 @@ mod tests {
     fn desktop_sessions_ignore_legacy_docker_without_changing_client_settings() {
         let desktop_cfg = load_runtime_profile(HostProfile::Desktop).unwrap();
         let empty = BTreeMap::new();
-        let resolved = resolve_sandbox_config(
-            HostProfile::Desktop,
-            &desktop_cfg.sandbox,
-            &empty,
-            None,
-            None,
-            false,
-            None,
-        )
+        let resolved = resolve_sandbox_config(SandboxWiringInput {
+            profile: HostProfile::Desktop,
+            section: &desktop_cfg.sandbox,
+            legacy: &empty,
+            env_sandbox_mode: None,
+            env_require_docker_on_boot: None,
+            is_cloud_pg_s3: false,
+            env_active_provider: None,
+        })
         .unwrap();
         assert_eq!(resolved.backend, SandboxBackendMode::Local);
         assert!(!resolved.forbid_local_backend);
@@ -319,15 +332,15 @@ mod tests {
 
         let mut legacy = BTreeMap::new();
         legacy.insert("sandbox".into(), json!({ "backend": "docker" }));
-        let overridden = resolve_sandbox_config(
-            HostProfile::Desktop,
-            &desktop_cfg.sandbox,
-            &legacy,
-            Some("read_only"),
-            Some("1"),
-            false,
-            None,
-        )
+        let overridden = resolve_sandbox_config(SandboxWiringInput {
+            profile: HostProfile::Desktop,
+            section: &desktop_cfg.sandbox,
+            legacy: &legacy,
+            env_sandbox_mode: Some("read_only"),
+            env_require_docker_on_boot: Some("1"),
+            is_cloud_pg_s3: false,
+            env_active_provider: None,
+        })
         .unwrap();
         assert_eq!(overridden.backend, SandboxBackendMode::Local);
         assert_eq!(overridden.configured_backend, SandboxBackendMode::Docker);
@@ -340,9 +353,16 @@ mod tests {
         let legacy = BTreeMap::from([("sandbox".into(), json!({ "backend": "docker" }))]);
         for profile in [HostProfile::Headless, HostProfile::Acp] {
             let cfg = load_runtime_profile(profile).unwrap();
-            let resolved =
-                resolve_sandbox_config(profile, &cfg.sandbox, &legacy, None, None, false, None)
-                    .unwrap();
+            let resolved = resolve_sandbox_config(SandboxWiringInput {
+                profile,
+                section: &cfg.sandbox,
+                legacy: &legacy,
+                env_sandbox_mode: None,
+                env_require_docker_on_boot: None,
+                is_cloud_pg_s3: false,
+                env_active_provider: None,
+            })
+            .unwrap();
             assert_eq!(resolved.backend, SandboxBackendMode::Docker);
             assert_eq!(resolved.configured_backend, resolved.backend);
             assert!(!resolved.durable_cubesandbox);

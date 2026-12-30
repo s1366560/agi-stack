@@ -168,6 +168,34 @@ impl GuestHostApi {
             .as_i64()
             .ok_or_else(|| PluginError::new("clock_now_ms", "invalid timestamp from host"))
     }
+
+    /// Return true when the active sandbox provider routes workspace file reads to a remote
+    /// sandbox `/workspace` volume instead of the Host Pod's local `--workspace` directory.
+    pub async fn sandbox_uses_remote_fs(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<bool, PluginError> {
+        self.require_active()?;
+        let reply = host_call(
+            "sandbox_uses_remote_fs",
+            serde_json::json!({ "session_id": session_id }),
+        )?;
+        Ok(reply.as_bool().unwrap_or(false))
+    }
+
+    /// Read a file from the session's remote `/workspace` via the host's permission-scoped
+    /// read-only `sandbox_fs` bridge (requires `"sandbox:exec"` or `"event:request:workspace.snapshot"`).
+    pub async fn sandbox_fs_read_file(
+        &self,
+        session_id: Option<&str>,
+        path: &str,
+    ) -> Result<Value, PluginError> {
+        self.require_active()?;
+        host_call(
+            "sandbox_fs_read_file",
+            serde_json::json!({ "session_id": session_id, "path": path }),
+        )
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

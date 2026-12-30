@@ -21,7 +21,8 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::sql_util::{normalize_project, normalize_tenant};
 
-pub use gc::PgVolumeGcRow;
+pub use fencing::{PgCompleteReconcileInput, PgUpdateActiveSandboxState};
+pub use gc::{PgReconcilingWorkspaceRow, PgVolumeGcRow};
 pub use leases::{
     PgCommitSandboxAttach, PgPersistenceStatusUpdate, PgWorkspaceLeaseAcquireOutcome,
     PgWorkspaceLeaseRow,
@@ -39,6 +40,31 @@ pub fn generate_cube_volume_id(tenant_id: &str) -> String {
     let tenant_hash = sha256_hex(clean_tenant.as_bytes());
     let uuid32 = random_uuid_v4_simple_hex();
     format!("ws-{}-{uuid32}", &tenant_hash[..12])
+}
+
+/// Validate a CubeSandbox volume ID against canonical format `^[a-zA-Z0-9_-]{1,128}$` and
+/// tenant-scoped prefix `ws-<sha256(tenant_id)[..12]>-` (I3).
+pub fn validate_cube_volume_id(tenant_id: &str, raw_volume_id: &str) -> CoreResult<String> {
+    let trimmed = raw_volume_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(CoreError::Storage(format!(
+            "DURABILITY_VIOLATION: invalid cube_volume_id '{raw_volume_id}' (expected ^[a-zA-Z0-9_-]{{1,128}}$)"
+        )));
+    }
+    let clean_tenant = normalize_tenant(tenant_id);
+    let tenant_hash = sha256_hex(clean_tenant.as_bytes());
+    let expected_prefix = format!("ws-{}-", &tenant_hash[..12]);
+    if !trimmed.starts_with(&expected_prefix) || trimmed.len() <= expected_prefix.len() {
+        return Err(CoreError::Storage(format!(
+            "DURABILITY_VIOLATION: cube_volume_id '{trimmed}' does not match canonical tenant prefix '{expected_prefix}'"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Generate a 32-character lowercase hex RFC 4122 v4 UUID using OS CSPRNG (`/dev/urandom` on Unix)
@@ -196,6 +222,14 @@ pub(crate) const WORKSPACE_SELECT_COLS: &str = "\
     pending_create_intent_id, pending_create_lease_epoch, pending_create_started_at_ms, \
     lifecycle_state, persistence_status, quota_max_bytes, created_at_ms, updated_at_ms";
 
+pub(crate) const WORKSPACE_SELECT_COLS_W: &str = "\
+    w.tenant_id, w.project_id, w.workspace_id, w.owner_user_id, w.name, w.visibility, \
+    w.provider_id, w.persistence_mode, w.cube_volume_id, w.volume_driver, w.mount_path, w.writeback_mode, \
+    w.active_sandbox_id, w.active_sandbox_state, w.active_sandbox_backend, \
+    w.active_pause_snapshot_id, w.active_pause_remote_status, \
+    w.pending_create_intent_id, w.pending_create_lease_epoch, w.pending_create_started_at_ms, \
+    w.lifecycle_state, w.persistence_status, w.quota_max_bytes, w.created_at_ms, w.updated_at_ms";
+
 pub(crate) fn map_workspace_row(r: &sqlx::postgres::PgRow) -> PgAgentWorkspaceRow {
     PgAgentWorkspaceRow {
         tenant_id: r.get("tenant_id"),
@@ -271,10 +305,20 @@ impl PgWorkspaceStore {
         } else {
             input.writeback_mode.trim().to_string()
         };
-        let cube_volume_id = input.cube_volume_id.or_else(|| {
-            (input.persistence_mode == "durable_volume")
-                .then(|| generate_cube_volume_id(&tenant_id))
-        });
+        let cube_volume_id = if input.persistence_mode == "durable_volume" {
+            match input.cube_volume_id {
+                Some(raw) => Some(validate_cube_volume_id(&tenant_id, &raw)?),
+                None => Some(generate_cube_volume_id(&tenant_id)),
+            }
+        } else {
+            if input.cube_volume_id.is_some() {
+                return Err(CoreError::Storage(format!(
+                    "DURABILITY_VIOLATION: cube_volume_id is forbidden for persistence_mode '{}'",
+                    input.persistence_mode
+                )));
+            }
+            None
+        };
         let volume_driver = input
             .volume_driver
             .or_else(|| (input.persistence_mode == "durable_volume").then(|| "juicefs".into()));
@@ -387,6 +431,7 @@ impl PgWorkspaceStore {
         let sql = format!(
             "SELECT {WORKSPACE_SELECT_COLS} FROM agent_workspaces
              WHERE tenant_id = $1 AND project_id = $2 AND lifecycle_state <> 'deleted'
+               AND ($4::bool OR owner_user_id = $5 OR (visibility = 'project_shared' AND $6::bool))
              ORDER BY updated_at_ms DESC
              LIMIT $3"
         );
@@ -394,14 +439,13 @@ impl PgWorkspaceStore {
             .bind(&tenant_id)
             .bind(&project_id)
             .bind(capped)
+            .bind(actor.is_superadmin)
+            .bind(actor.user_id.trim())
+            .bind(actor.is_project_member)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| CoreError::Storage(format!("pg list workspaces: {e}")))?;
-        Ok(rows
-            .iter()
-            .map(map_workspace_row)
-            .filter(|ws| actor.can_access(ws))
-            .collect())
+        Ok(rows.iter().map(map_workspace_row).collect())
     }
 
     pub async fn mark_workspace_ready(
@@ -490,6 +534,56 @@ impl PgWorkspaceStore {
         .await
         .map_err(|e| CoreError::Storage(format!("pg upsert workspace session binding: {e}")))?;
         Ok(map_session_binding_row(&row))
+    }
+
+    /// Atomically claim the first session-to-workspace binding via `ON CONFLICT DO NOTHING` (M1).
+    /// Returns `(binding, true)` when this caller inserted the initial binding, or `(winner, false)`
+    /// when a concurrent request already bound the session.
+    pub async fn claim_initial_session_binding(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        session_id: &str,
+        workspace_id: &str,
+        access_mode: &str,
+        task_state: &str,
+    ) -> CoreResult<(PgWorkspaceSessionBindingRow, bool)> {
+        let tenant_id = normalize_tenant(tenant_id);
+        let project_id = normalize_project(project_id);
+        let session_id = validate_ident(session_id, "session_id")?;
+        let workspace_id = validate_ident(workspace_id, "workspace_id")?;
+        let inserted = sqlx::query(
+            "INSERT INTO workspace_session_bindings (
+                tenant_id, project_id, session_id, workspace_id, access_mode, task_state, updated_at_ms
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6,
+                floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
+             )
+             ON CONFLICT (tenant_id, project_id, session_id) DO NOTHING
+             RETURNING tenant_id, project_id, session_id, workspace_id, access_mode, task_state, updated_at_ms",
+        )
+        .bind(&tenant_id)
+        .bind(&project_id)
+        .bind(session_id)
+        .bind(workspace_id)
+        .bind(access_mode)
+        .bind(task_state)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg claim initial session binding: {e}")))?;
+
+        if let Some(row) = inserted {
+            return Ok((map_session_binding_row(&row), true));
+        }
+        let winner = self
+            .get_session_binding(&tenant_id, &project_id, session_id)
+            .await?
+            .ok_or_else(|| {
+                CoreError::Storage(format!(
+                    "pg claim initial session binding raced with deletion for session '{session_id}'"
+                ))
+            })?;
+        Ok((winner, false))
     }
 
     pub async fn get_session_binding(

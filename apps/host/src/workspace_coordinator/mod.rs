@@ -5,15 +5,16 @@
 use agistack_core::ports::CoreError;
 use agistack_runtime::ScopedSecretPort;
 use agistack_sandbox_provider::workspace_store_port::{
-    CommitSandboxAttachSpec, CreateWorkspaceSpec, PersistenceStatusUpdate, SandboxTokenSecretPort,
+    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, PersistenceStatusUpdate,
+    ReconcilingWorkspaceRecord, SandboxTokenSecretPort, UpdateActiveSandboxStateSpec,
     WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord,
-    WorkspaceSessionBinding, WorkspaceVolumeGcRecord,
+    WorkspaceSessionBinding, WorkspaceVolumeGcRecord, DEFAULT_WORKSPACE_LEASE_TTL_MS,
 };
 use agistack_sandbox_provider::{SandboxProviderError, SandboxProviderResult};
 use agistack_storage_pg::{
-    generate_cube_volume_id, PgAgentWorkspaceRow, PgCommitSandboxAttach, PgCreateWorkspaceInput,
-    PgPersistenceStatusUpdate, PgStore, PgVolumeGcRow, PgWorkspaceLeaseAcquireOutcome,
-    PgWorkspaceSessionBindingRow, PgWorkspaceStore,
+    PgAgentWorkspaceRow, PgCommitSandboxAttach, PgCompleteReconcileInput, PgCreateWorkspaceInput,
+    PgPersistenceStatusUpdate, PgReconcilingWorkspaceRow, PgStore, PgUpdateActiveSandboxState,
+    PgVolumeGcRow, PgWorkspaceLeaseAcquireOutcome, PgWorkspaceSessionBindingRow, PgWorkspaceStore,
 };
 use agistack_vault_auth::{ApplicationCredentialVault, SecretCipher};
 use async_trait::async_trait;
@@ -144,6 +145,7 @@ fn map_core_err(err: CoreError) -> SandboxProviderError {
     if msg.contains("WORKSPACE_RECONCILING")
         || msg.contains("WORKSPACE_LEASE_HELD")
         || msg.contains("WORKSPACE_LEASE_FENCE_REJECTED")
+        || msg.contains("WORKSPACE_LEASE_EXPIRED")
         || msg.contains("WORKSPACE_INTENT_MISMATCH")
         || msg.contains("WORKSPACE_DELETING")
     {
@@ -188,6 +190,13 @@ fn map_ws_row(r: PgAgentWorkspaceRow) -> WorkspaceRecord {
     }
 }
 
+fn map_reconciling_row(r: PgReconcilingWorkspaceRow) -> ReconcilingWorkspaceRecord {
+    ReconcilingWorkspaceRecord {
+        workspace: map_ws_row(r.workspace),
+        lease_epoch: r.lease_epoch,
+    }
+}
+
 fn map_binding_row(r: PgWorkspaceSessionBindingRow) -> WorkspaceSessionBinding {
     WorkspaceSessionBinding {
         tenant_id: r.tenant_id,
@@ -222,6 +231,7 @@ pub struct PgWorkspaceCoordinator {
     replica_id: String,
     default_project_id: String,
     default_volume_driver: String,
+    lease_ttl_ms: i64,
     provider_enforced_fencing: bool,
 }
 
@@ -249,6 +259,7 @@ impl PgWorkspaceCoordinator {
             replica_id: replica_id.into(),
             default_project_id: default_project_id.into(),
             default_volume_driver,
+            lease_ttl_ms: DEFAULT_WORKSPACE_LEASE_TTL_MS,
             provider_enforced_fencing,
         }
     }
@@ -266,6 +277,10 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
 
     fn default_volume_driver(&self) -> &str {
         &self.default_volume_driver
+    }
+
+    fn lease_ttl_ms(&self) -> i64 {
+        self.lease_ttl_ms
     }
 
     fn provider_enforced_fencing(&self) -> bool {
@@ -306,9 +321,6 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
         &self,
         spec: CreateWorkspaceSpec,
     ) -> SandboxProviderResult<WorkspaceRecord> {
-        let cube_volume_id = spec
-            .cube_volume_id
-            .or_else(|| Some(generate_cube_volume_id(&spec.tenant_id)));
         self.store
             .create_workspace(PgCreateWorkspaceInput {
                 tenant_id: spec.tenant_id,
@@ -319,7 +331,7 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
                 visibility: spec.visibility,
                 provider_id: spec.provider_id,
                 persistence_mode: spec.persistence_mode,
-                cube_volume_id,
+                cube_volume_id: spec.cube_volume_id,
                 volume_driver: spec.volume_driver,
                 mount_path: spec.mount_path,
                 writeback_mode: spec.writeback_mode,
@@ -371,6 +383,24 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
             )
             .await
             .map(|_| ())
+            .map_err(map_core_err)
+    }
+
+    async fn claim_initial_session_binding(
+        &self,
+        binding: WorkspaceSessionBinding,
+    ) -> SandboxProviderResult<(WorkspaceSessionBinding, bool)> {
+        self.store
+            .claim_initial_session_binding(
+                &binding.tenant_id,
+                &binding.project_id,
+                &binding.session_id,
+                &binding.workspace_id,
+                &binding.access_mode,
+                &binding.task_state,
+            )
+            .await
+            .map(|(row, claimed)| (map_binding_row(row), claimed))
             .map_err(map_core_err)
     }
 
@@ -553,18 +583,17 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
 
     async fn tx_complete_reconcile_condition_a(
         &self,
-        tenant_id: &str,
-        project_id: &str,
-        workspace_id: &str,
-        preserve_interrupted: bool,
+        spec: CompleteReconcileSpec,
     ) -> SandboxProviderResult<bool> {
         self.store
-            .tx_complete_reconcile_condition_a(
-                tenant_id,
-                project_id,
-                workspace_id,
-                preserve_interrupted,
-            )
+            .tx_complete_reconcile_condition_a(PgCompleteReconcileInput {
+                tenant_id: spec.tenant_id,
+                project_id: spec.project_id,
+                workspace_id: spec.workspace_id,
+                expected_intent_id: spec.expected_intent_id,
+                caller_lease_owner: spec.caller_lease_owner,
+                preserve_interrupted: spec.preserve_interrupted,
+            })
             .await
             .map_err(map_core_err)
     }
@@ -603,6 +632,24 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
             .map_err(map_core_err)
     }
 
+    async fn tx_update_active_sandbox_state(
+        &self,
+        spec: UpdateActiveSandboxStateSpec,
+    ) -> SandboxProviderResult<bool> {
+        self.store
+            .tx_update_active_sandbox_state(PgUpdateActiveSandboxState {
+                tenant_id: spec.tenant_id,
+                project_id: spec.project_id,
+                workspace_id: spec.workspace_id,
+                lease_owner: spec.lease_owner,
+                lease_epoch: spec.lease_epoch,
+                expected_sandbox_id: spec.expected_sandbox_id,
+                sandbox_state: spec.sandbox_state,
+            })
+            .await
+            .map_err(map_core_err)
+    }
+
     async fn update_persistence_status(
         &self,
         update: PersistenceStatusUpdate,
@@ -626,11 +673,11 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
     async fn list_reconciling_workspaces(
         &self,
         limit: i64,
-    ) -> SandboxProviderResult<Vec<WorkspaceRecord>> {
+    ) -> SandboxProviderResult<Vec<ReconcilingWorkspaceRecord>> {
         self.store
             .list_reconciling_workspaces(limit)
             .await
-            .map(|rows| rows.into_iter().map(map_ws_row).collect())
+            .map(|rows| rows.into_iter().map(map_reconciling_row).collect())
             .map_err(map_core_err)
     }
 
@@ -718,5 +765,7 @@ pub use reconciler::{spawn_workspace_reconciler, DEFAULT_WORKSPACE_RECONCILE_INT
 
 #[cfg(test)]
 mod pg16_tests;
+#[cfg(test)]
+mod review_regression_tests;
 #[cfg(test)]
 mod tests;

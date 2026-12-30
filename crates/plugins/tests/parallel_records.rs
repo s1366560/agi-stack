@@ -96,3 +96,81 @@ async fn draining_and_current_modules_share_one_idempotent_history() {
     drop((old, current));
     kernel.dispose().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires AGISTACK_TEST_RECORDS pointing to compiled agistack_deliverables.wasm"]
+async fn compiled_wasm_deliverables_reads_remote_workspace_via_sandbox_fs() {
+    struct StubRemoteSandbox;
+    #[async_trait]
+    impl ScopedSandboxPort for StubRemoteSandbox {
+        async fn exec(
+            &self,
+            _: &PrincipalContext,
+            _: &str,
+            _: SandboxExecRequest,
+        ) -> RuntimeResult<SandboxExecResult> {
+            Err(RuntimeError::Other("unused".into()))
+        }
+        async fn fs_op(
+            &self,
+            _: &PrincipalContext,
+            _: &str,
+            req: SandboxFsRequest,
+        ) -> RuntimeResult<SandboxFsResult> {
+            assert_eq!(req.op, SandboxFsOp::ReadFile);
+            assert_eq!(req.path, "reports/wasm-live.md");
+            Ok(SandboxFsResult {
+                ok: true,
+                exists: true,
+                content_base64: Some("IyBMaXZlIFdhc20gRGVsaXZlcmFibGUK".into()),
+                ..Default::default()
+            })
+        }
+        fn uses_remote_fs(&self, _session_id: Option<&str>) -> bool {
+            true
+        }
+    }
+
+    let bytes = std::fs::read(std::env::var_os("AGISTACK_TEST_RECORDS").unwrap()).unwrap();
+    let manifest = toml::from_str::<PluginManifestV2>(include_str!(
+        "../../../plugins/agistack.deliverables/agistack-plugin.toml"
+    ))
+    .unwrap()
+    .into_wasm_module();
+    let module = Arc::new(WasmModuleHost::compile(&bytes, manifest).unwrap());
+
+    let kernel = HostKernel::new("cloud");
+    kernel.attach_storage_port(Arc::new(InMemoryScopedStorage::new()));
+    kernel.attach_sandbox_port(Arc::new(StubRemoteSandbox));
+    kernel
+        .mount_plugin(Arc::new(Agent), None, None)
+        .await
+        .unwrap();
+    kernel.mount_plugin(module, None, None).await.unwrap();
+
+    let caller = PrincipalContext::system();
+    let resp = kernel
+        .events()
+        .request_to(
+            ID,
+            EventEnvelope::new(
+                "tools.invoke.present_deliverable",
+                "agistack.agent-runtime",
+                &caller,
+                json!({
+                    "session_id": "s-wasm-remote",
+                    "call_id": "wasm-remote-1",
+                    "arguments": {
+                        "title": "Live Wasm Report",
+                        "kind": "file_ref",
+                        "path": "/workspace/reports/wasm-live.md"
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let item: serde_json::Value = serde_json::from_str(resp["output"].as_str().unwrap()).unwrap();
+    assert_eq!(item["content"], "# Live Wasm Deliverable\n");
+    kernel.dispose().await;
+}

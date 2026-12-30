@@ -170,6 +170,36 @@ pub struct WorkspaceVolumeGcRecord {
     pub last_error: Option<String>,
 }
 
+/// Reconciling workspace paired with its live `workspace_leases.lease_epoch` (C1 / I5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcilingWorkspaceRecord {
+    pub workspace: WorkspaceRecord,
+    pub lease_epoch: i64,
+}
+
+/// Parameters for intent-fenced reconciliation completion (Condition A / Condition B).
+#[derive(Debug, Clone)]
+pub struct CompleteReconcileSpec {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub workspace_id: String,
+    pub expected_intent_id: Option<String>,
+    pub caller_lease_owner: Option<String>,
+    pub preserve_interrupted: bool,
+}
+
+/// Parameters for fenced `active_sandbox_state` transitions (e.g. `'paused'` / `'running'`).
+#[derive(Debug, Clone)]
+pub struct UpdateActiveSandboxStateSpec {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub workspace_id: String,
+    pub lease_owner: String,
+    pub lease_epoch: i64,
+    pub expected_sandbox_id: String,
+    pub sandbox_state: String,
+}
+
 /// Encrypted secret port strictly isolating per-sandbox `envdAccessToken` values
 /// (backed in Cloud by PG `plugin_encrypted_secrets` AES-256-GCM AAD, never stored in
 /// `agent_workspaces` or structured logs).
@@ -199,6 +229,9 @@ pub trait WorkspaceCoordinationPort: Send + Sync {
     fn default_project_id(&self) -> &str;
     fn default_volume_driver(&self) -> &str {
         "juicefs"
+    }
+    fn lease_ttl_ms(&self) -> i64 {
+        DEFAULT_WORKSPACE_LEASE_TTL_MS
     }
     fn provider_enforced_fencing(&self) -> bool {
         false
@@ -242,6 +275,13 @@ pub trait WorkspaceCoordinationPort: Send + Sync {
         &self,
         binding: WorkspaceSessionBinding,
     ) -> SandboxProviderResult<()>;
+
+    /// Atomically claim the initial session binding (`ON CONFLICT DO NOTHING`, returning
+    /// `(binding, true)` if newly claimed or `(winner, false)` if already bound).
+    async fn claim_initial_session_binding(
+        &self,
+        binding: WorkspaceSessionBinding,
+    ) -> SandboxProviderResult<(WorkspaceSessionBinding, bool)>;
 
     async fn acquire_lease(
         &self,
@@ -316,10 +356,7 @@ pub trait WorkspaceCoordinationPort: Send + Sync {
 
     async fn tx_complete_reconcile_condition_a(
         &self,
-        tenant_id: &str,
-        project_id: &str,
-        workspace_id: &str,
-        preserve_interrupted: bool,
+        spec: CompleteReconcileSpec,
     ) -> SandboxProviderResult<bool>;
 
     async fn tx_admin_recover_reconciling(
@@ -339,6 +376,11 @@ pub trait WorkspaceCoordinationPort: Send + Sync {
         expected_sandbox_id: &str,
     ) -> SandboxProviderResult<bool>;
 
+    async fn tx_update_active_sandbox_state(
+        &self,
+        spec: UpdateActiveSandboxStateSpec,
+    ) -> SandboxProviderResult<bool>;
+
     async fn update_persistence_status(
         &self,
         update: PersistenceStatusUpdate,
@@ -347,7 +389,7 @@ pub trait WorkspaceCoordinationPort: Send + Sync {
     async fn list_reconciling_workspaces(
         &self,
         limit: i64,
-    ) -> SandboxProviderResult<Vec<WorkspaceRecord>>;
+    ) -> SandboxProviderResult<Vec<ReconcilingWorkspaceRecord>>;
 
     async fn list_stale_provisioning_workspaces(
         &self,

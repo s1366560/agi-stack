@@ -35,6 +35,12 @@ fn generate_cube_volume_id_is_scoped_unguessable_and_valid_cube_ident() {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
         "cube_volume_id must match ^[a-zA-Z0-9_-]{{1,128}}$"
     );
+    assert_eq!(validate_cube_volume_id("tenant-alpha", &v1).unwrap(), v1);
+    // Reject cross-tenant, raw client input, empty suffix, and illegal chars (I3).
+    assert!(validate_cube_volume_id("tenant-alpha", &v_other).is_err());
+    assert!(validate_cube_volume_id("tenant-alpha", "raw-client-vol").is_err());
+    assert!(validate_cube_volume_id("tenant-alpha", &v1[..16]).is_err());
+    assert!(validate_cube_volume_id("tenant-alpha", &format!("{v1}/escape")).is_err());
 }
 
 #[test]
@@ -249,9 +255,42 @@ async fn pg_workspace_leases_single_writer_fencing_and_clock_expiry_takeover() {
         .await
         .unwrap());
 
+    // M2: same lease_owner restarting after lease expiry still triggers took_over_expired=true.
+    assert!(ws_store
+        .renew_lease("tenant-a", "proj-1", "ws-1", "pod-b:s2:t2", epoch_b, 150)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(ws_store
+        .set_dirty_exec("tenant-a", "proj-1", "ws-1", "pod-b:s2:t2", epoch_b, true)
+        .await
+        .unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+    let same_pod_restart = ws_store
+        .acquire_lease("tenant-a", "proj-1", "ws-1", "pod-b:s2:t2", 5_000)
+        .await
+        .expect("same-pod restart takeover");
+    let epoch_b2 = match same_pod_restart {
+        PgWorkspaceLeaseAcquireOutcome::Acquired {
+            lease_epoch,
+            took_over_expired,
+            dirty_exec_in_flight,
+            ..
+        } => {
+            assert_eq!(lease_epoch, 3);
+            assert!(
+                took_over_expired,
+                "same-Pod expired lease must trigger crash recovery"
+            );
+            assert!(dirty_exec_in_flight);
+            lease_epoch
+        }
+        other => panic!("expected Acquired same-Pod restart takeover, got {other:?}"),
+    };
+
     // Live Pod B release succeeds.
     assert!(ws_store
-        .release_lease("tenant-a", "proj-1", "ws-1", "pod-b:s2:t2", epoch_b)
+        .release_lease("tenant-a", "proj-1", "ws-1", "pod-b:s2:t2", epoch_b2)
         .await
         .unwrap());
 
@@ -287,6 +326,23 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
         .tx_record_create_intent("tenant-a", "proj-1", "ws-tx", "pod-a", e1, "intent-1")
         .await
         .unwrap();
+    // C1: Healthy in-flight TX-Intent under a live lease MUST NOT appear in list_reconciling_workspaces!
+    assert!(
+        ws_store.list_reconciling_workspaces(20).await.unwrap().is_empty(),
+        "healthy in-flight TX-Intent with live lease must never be returned for background reconciliation"
+    );
+    // C1: Unowned background reconciler MUST NOT clear a healthy live-lease TX-Intent!
+    assert!(!ws_store
+        .tx_complete_reconcile_condition_a(PgCompleteReconcileInput {
+            tenant_id: "tenant-a".into(),
+            project_id: "proj-1".into(),
+            workspace_id: "ws-tx".into(),
+            expected_intent_id: Some("intent-1".into()),
+            caller_lease_owner: None,
+            preserve_interrupted: false,
+        })
+        .await
+        .unwrap());
     let dup = ws_store
         .tx_record_create_intent("tenant-a", "proj-1", "ws-tx", "pod-a", e1, "intent-2")
         .await
@@ -324,6 +380,20 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
         .await
         .unwrap();
 
+    // C1: Stale tx_complete_reconcile_condition_a(Some("intent-1")) after TX-Commit returns Ok(false)
+    // and leaves the newly attached active_sandbox_id intact!
+    assert!(!ws_store
+        .tx_complete_reconcile_condition_a(PgCompleteReconcileInput {
+            tenant_id: "tenant-a".into(),
+            project_id: "proj-1".into(),
+            workspace_id: "ws-tx".into(),
+            expected_intent_id: Some("intent-1".into()),
+            caller_lease_owner: None,
+            preserve_interrupted: false,
+        })
+        .await
+        .unwrap());
+
     let attached = ws_store
         .get_workspace("tenant-a", "proj-1", "ws-tx")
         .await
@@ -344,11 +414,12 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
         .unwrap());
     let rec_list = ws_store.list_reconciling_workspaces(20).await.unwrap();
     assert_eq!(rec_list.len(), 1);
-    assert_eq!(rec_list[0].lifecycle_state, "reconciling");
+    assert_eq!(rec_list[0].workspace.lifecycle_state, "reconciling");
     assert_eq!(
-        rec_list[0].pending_create_intent_id.as_deref(),
+        rec_list[0].workspace.pending_create_intent_id.as_deref(),
         Some("intent-2")
     );
+    assert_eq!(rec_list[0].lease_epoch, e1);
 
     let blocked = ws_store
         .tx_record_create_intent("tenant-a", "proj-1", "ws-tx", "pod-a", e1, "intent-3")
@@ -356,13 +427,31 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
         .unwrap_err();
     assert!(blocked.to_string().contains("WORKSPACE_RECONCILING"));
 
-    // Condition A recovery clears intent & active sandbox while preserving interrupted if dirty.
+    // Condition A recovery with wrong expected_intent_id returns Ok(false); matching clears cleanly.
     assert!(ws_store
         .set_dirty_exec("tenant-a", "proj-1", "ws-tx", "pod-a", e1, true)
         .await
         .unwrap());
+    assert!(!ws_store
+        .tx_complete_reconcile_condition_a(PgCompleteReconcileInput {
+            tenant_id: "tenant-a".into(),
+            project_id: "proj-1".into(),
+            workspace_id: "ws-tx".into(),
+            expected_intent_id: Some("stale-intent".into()),
+            caller_lease_owner: None,
+            preserve_interrupted: false,
+        })
+        .await
+        .unwrap());
     assert!(ws_store
-        .tx_complete_reconcile_condition_a("tenant-a", "proj-1", "ws-tx", false)
+        .tx_complete_reconcile_condition_a(PgCompleteReconcileInput {
+            tenant_id: "tenant-a".into(),
+            project_id: "proj-1".into(),
+            workspace_id: "ws-tx".into(),
+            expected_intent_id: Some("intent-2".into()),
+            caller_lease_owner: None,
+            preserve_interrupted: false,
+        })
         .await
         .unwrap());
     let after_cond_a = ws_store
@@ -483,6 +572,85 @@ async fn pg_workspace_snapshots_versions_gc_and_cross_tenant_acl_isolation() {
         .await
         .unwrap()
         .is_none());
+
+    // I2: User B creates > limit newer private workspaces; User A must still see older workspaces.
+    for idx in 0..4 {
+        ws_store
+            .create_workspace(durable_input(
+                "tenant-a",
+                "proj-1",
+                &format!("ws-bob-priv-{idx}"),
+                "bob",
+                "private",
+            ))
+            .await
+            .unwrap();
+    }
+    let alice_listed = ws_store.list_workspaces_for_actor(&alice, 2).await.unwrap();
+    assert_eq!(
+        alice_listed.len(),
+        2,
+        "SQL ACL pushdown must not let bob's private rows push alice out of LIMIT"
+    );
+    assert!(alice_listed.iter().any(|w| w.workspace_id == "ws-priv"));
+    assert!(alice_listed.iter().any(|w| w.workspace_id == "ws-shared"));
+
+    // I3: Reject raw client cube_volume_id, cross-tenant prefix, and ephemeral cube_volume_id.
+    let mut bad_raw = durable_input("tenant-a", "proj-1", "ws-bad-raw", "alice", "private");
+    bad_raw.cube_volume_id = Some("raw-user-vol".into());
+    assert!(ws_store.create_workspace(bad_raw).await.is_err());
+
+    let mut bad_cross = durable_input("tenant-a", "proj-1", "ws-bad-cross", "alice", "private");
+    bad_cross.cube_volume_id = Some(generate_cube_volume_id("tenant-b"));
+    assert!(ws_store.create_workspace(bad_cross).await.is_err());
+
+    let mut bad_ephem = durable_input("tenant-a", "proj-1", "ws-bad-ephem", "alice", "private");
+    bad_ephem.persistence_mode = "ephemeral_local_dev".into();
+    bad_ephem.cube_volume_id = Some(generate_cube_volume_id("tenant-a"));
+    assert!(ws_store.create_workspace(bad_ephem).await.is_err());
+
+    // M1: claim_initial_session_binding first writer wins; second returns (winner, false).
+    let (b1, claimed1) = ws_store
+        .claim_initial_session_binding(
+            "tenant-a",
+            "proj-1",
+            "sess-race",
+            "ws-priv",
+            "read_write",
+            "idle",
+        )
+        .await
+        .unwrap();
+    assert!(claimed1);
+    assert_eq!(b1.workspace_id, "ws-priv");
+    let (b2, claimed2) = ws_store
+        .claim_initial_session_binding(
+            "tenant-a",
+            "proj-1",
+            "sess-race",
+            "ws-shared",
+            "read_write",
+            "idle",
+        )
+        .await
+        .unwrap();
+    assert!(!claimed2);
+    assert_eq!(b2.workspace_id, "ws-priv");
+
+    // I5: confirm_volume_deleted with no matching GC queue row returns Ok(false) and leaves ws intact.
+    assert!(!ws_store
+        .confirm_volume_deleted("tenant-a", "proj-1", "ws-priv", "ws-missing-vol")
+        .await
+        .unwrap());
+    assert_eq!(
+        ws_store
+            .get_workspace("tenant-a", "proj-1", "ws-priv")
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle_state,
+        "ready"
+    );
 
     // VM snapshot DB CHECK (covers_external_volume = FALSE) MUST reject TRUE.
     let bad_snap = sqlx::query(

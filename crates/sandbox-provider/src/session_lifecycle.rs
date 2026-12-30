@@ -57,6 +57,8 @@ impl SessionSandboxManager {
             return Err(err);
         }
         self.sync_lease_state(&key, sandbox_id, SandboxState::Paused);
+        self.sync_coordinated_sandbox_state(&key, sandbox_id, "paused")
+            .await;
         self.notify_quota_sandbox_state(&current.provider_id, sandbox_id, "paused")
             .await;
         Ok(())
@@ -83,8 +85,12 @@ impl SessionSandboxManager {
         self.enforce_provider_durability(&provider)?;
 
         let is_durable = self.persistence_mode() == WorkspacePersistenceMode::DurableVolume;
+        let coordinated = self.workspace_coordinator();
         let mounts = if is_durable {
-            if self.has_pending_durable_create(&current.tenant_id, &current.session_id) {
+            if let Some(ref coord) = coordinated {
+                self.verify_coordinated_resume_ownership(coord, &key, sandbox_id)
+                    .await?;
+            } else if self.has_pending_durable_create(&current.tenant_id, &current.session_id) {
                 return Err(SandboxProviderError::Conflict(format!(
                     "WORKSPACE_RECONCILING: cannot resume sandbox '{sandbox_id}' while a durable create intent is unresolved"
                 )));
@@ -124,7 +130,9 @@ impl SessionSandboxManager {
                     current.tenant_id, current.session_id
                 )));
             }
-            if !self.session_owns_writable_mounts(&key, &live.volume_mounts) {
+            if coordinated.is_none()
+                && !self.session_owns_writable_mounts(&key, &live.volume_mounts)
+            {
                 return Err(SandboxProviderError::Conflict(format!(
                     "WORKSPACE_LEASE_HELD: session ({}, {}) does not hold writer ownership for paused sandbox '{sandbox_id}' writable mounts",
                     current.tenant_id, current.session_id
@@ -155,8 +163,10 @@ impl SessionSandboxManager {
         };
         let updated = SessionSandboxLease::from(&resumed);
         if let Ok(mut leases) = self.leases.write() {
-            leases.insert(key, updated.clone());
+            leases.insert(key.clone(), updated.clone());
         }
+        self.sync_coordinated_sandbox_state(&key, &updated.sandbox_id, "running")
+            .await;
         self.notify_quota_sandbox_state(&updated.provider_id, &updated.sandbox_id, "running")
             .await;
         Ok(updated)
@@ -406,6 +416,8 @@ impl SessionSandboxManager {
                                 }
                             }
                         }
+                        self.sync_coordinated_sandbox_state(&key, &current.sandbox_id, "paused")
+                            .await;
                         self.notify_quota_sandbox_state(
                             &current.provider_id,
                             &current.sandbox_id,

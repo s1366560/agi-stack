@@ -12,6 +12,9 @@ use crate::provider::{
 use crate::provider_workspace::{
     verify_durable_volume_mounts_contract, VolumeCreateSpec, VolumeMountSpec,
 };
+use crate::session_coordinated_reconnect::{
+    CoordinatedLeaseHeartbeat, PostCreateCleanupContext, WarmReconnectContext,
+};
 use crate::session_durable::is_definite_non_creating_error;
 use crate::session_fallback::{SessionSandboxConfig, SessionSandboxLease};
 use crate::session_manager::{CreateSpecParams, SessionSandboxManager};
@@ -20,9 +23,9 @@ use crate::workspace_reconcile::{
     WorkspaceReconcileOutcome, WorkspaceReconcileRequest, META_TENANT_ID,
 };
 use crate::workspace_store_port::{
-    CommitSandboxAttachSpec, CreateWorkspaceSpec, PersistenceStatusUpdate,
+    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, PersistenceStatusUpdate,
     WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord,
-    WorkspaceSessionBinding, DEFAULT_WORKSPACE_LEASE_TTL_MS,
+    WorkspaceSessionBinding,
 };
 
 type SessionKey = (String, String);
@@ -189,6 +192,42 @@ impl SessionSandboxManager {
             .await;
     }
 
+    async fn ensure_existing_workspace_volume_ready(
+        &self,
+        coord: &Arc<dyn WorkspaceCoordinationPort>,
+        provider: &Arc<dyn CloudSandboxProvider>,
+        mut ws: WorkspaceRecord,
+    ) -> SandboxProviderResult<(WorkspaceRecord, String)> {
+        if matches!(ws.lifecycle_state.as_str(), "deleting" | "deleted") {
+            return Err(SandboxProviderError::Conflict(format!(
+                "WORKSPACE_DELETING: workspace '{}' is in state '{}'",
+                ws.workspace_id, ws.lifecycle_state
+            )));
+        }
+        let vol_id = ws.cube_volume_id.clone().ok_or_else(|| {
+            SandboxProviderError::DurabilityViolation(format!(
+                "workspace '{}' has no cube_volume_id bound",
+                ws.workspace_id
+            ))
+        })?;
+        if ws.lifecycle_state == "provisioning" {
+            if provider.get_volume(&vol_id).await?.is_none() {
+                provider
+                    .create_volume(VolumeCreateSpec {
+                        name: vol_id.clone(),
+                        driver: ws.volume_driver.clone(),
+                        private_data: None,
+                    })
+                    .await?;
+            }
+            let _ = coord
+                .mark_workspace_ready(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
+                .await?;
+            ws.lifecycle_state = "ready".into();
+        }
+        Ok((ws, vol_id))
+    }
+
     /// Ensure the session has a bound durable JuiceFS workspace + Volume in PostgreSQL.
     async fn ensure_coordinated_workspace_and_volume(
         &self,
@@ -197,46 +236,13 @@ impl SessionSandboxManager {
         key: &SessionKey,
     ) -> SandboxProviderResult<(WorkspaceRecord, String)> {
         let project_id = coord.default_project_id().to_string();
-        if let Some((mut ws, _binding)) = coord
+        if let Some((ws, _binding)) = coord
             .find_workspace_for_session(&key.0, &project_id, &key.1)
             .await?
         {
-            if matches!(ws.lifecycle_state.as_str(), "deleting" | "deleted") {
-                return Err(SandboxProviderError::Conflict(format!(
-                    "WORKSPACE_DELETING: workspace '{}' is in state '{}'",
-                    ws.workspace_id, ws.lifecycle_state
-                )));
-            }
-            let vol_id = ws.cube_volume_id.clone().ok_or_else(|| {
-                SandboxProviderError::DurabilityViolation(format!(
-                    "workspace '{}' has no cube_volume_id bound",
-                    ws.workspace_id
-                ))
-            })?;
-            if ws.lifecycle_state == "provisioning" {
-                match provider.get_volume(&vol_id).await? {
-                    Some(_) => {
-                        let _ = coord
-                            .mark_workspace_ready(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
-                            .await?;
-                        ws.lifecycle_state = "ready".into();
-                    }
-                    None => {
-                        provider
-                            .create_volume(VolumeCreateSpec {
-                                name: vol_id.clone(),
-                                driver: ws.volume_driver.clone(),
-                                private_data: None,
-                            })
-                            .await?;
-                        let _ = coord
-                            .mark_workspace_ready(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
-                            .await?;
-                        ws.lifecycle_state = "ready".into();
-                    }
-                }
-            }
-            return Ok((ws, vol_id));
+            return self
+                .ensure_existing_workspace_volume_ready(coord, provider, ws)
+                .await;
         }
 
         // Auto-create durable workspace + JuiceFS Volume for first-time Cloud session.
@@ -264,6 +270,38 @@ impl SessionSandboxManager {
             .await?;
         let vol_id = created_ws.cube_volume_id.clone().unwrap_or(cube_volume_id);
 
+        // Claim the initial session binding BEFORE calling `POST /volumes` so concurrent
+        // first requests for the same session can never orphan a remote JuiceFS volume (M1).
+        let (winning_binding, claimed) = coord
+            .claim_initial_session_binding(WorkspaceSessionBinding {
+                tenant_id: key.0.clone(),
+                project_id: project_id.clone(),
+                session_id: key.1.clone(),
+                workspace_id: workspace_id.clone(),
+                access_mode: "read_write".into(),
+                task_state: "idle".into(),
+                updated_at_ms: now_ms() as i64,
+            })
+            .await?;
+
+        if !claimed {
+            let _ = coord
+                .mark_workspace_failed(&key.0, &project_id, &workspace_id)
+                .await;
+            let winner = coord
+                .get_workspace(&key.0, &project_id, &winning_binding.workspace_id)
+                .await?
+                .ok_or_else(|| {
+                    SandboxProviderError::NotFound(format!(
+                        "winning workspace '{}' for session '{}'",
+                        winning_binding.workspace_id, key.1
+                    ))
+                })?;
+            return self
+                .ensure_existing_workspace_volume_ready(coord, provider, winner)
+                .await;
+        }
+
         if let Err(err) = provider
             .create_volume(VolumeCreateSpec {
                 name: vol_id.clone(),
@@ -283,17 +321,6 @@ impl SessionSandboxManager {
         coord
             .mark_workspace_ready(&key.0, &project_id, &workspace_id)
             .await?;
-        coord
-            .upsert_session_binding(WorkspaceSessionBinding {
-                tenant_id: key.0.clone(),
-                project_id: project_id.clone(),
-                session_id: key.1.clone(),
-                workspace_id: workspace_id.clone(),
-                access_mode: "read_write".into(),
-                task_state: "idle".into(),
-                updated_at_ms: now_ms() as i64,
-            })
-            .await?;
 
         let refreshed = coord
             .get_workspace(&key.0, &project_id, &workspace_id)
@@ -309,6 +336,7 @@ impl SessionSandboxManager {
         ws: &WorkspaceRecord,
     ) -> SandboxProviderResult<WorkspaceLeaseGrant> {
         let lease_owner = format!("{}:{}:{}", coord.replica_id(), key.0, key.1);
+        let ttl_ms = coord.lease_ttl_ms().max(100);
         if let Some(existing) = self.active_coordinated_lease(key) {
             if existing.workspace_id == ws.workspace_id && existing.lease_owner == lease_owner {
                 if let Some(exp) = coord
@@ -318,7 +346,7 @@ impl SessionSandboxManager {
                         &ws.workspace_id,
                         &existing.lease_owner,
                         existing.lease_epoch,
-                        DEFAULT_WORKSPACE_LEASE_TTL_MS,
+                        ttl_ms,
                     )
                     .await?
                 {
@@ -338,7 +366,7 @@ impl SessionSandboxManager {
                 &ws.project_id,
                 &ws.workspace_id,
                 &lease_owner,
-                DEFAULT_WORKSPACE_LEASE_TTL_MS,
+                ttl_ms,
             )
             .await?
         {
@@ -436,12 +464,14 @@ impl SessionSandboxManager {
                             .await;
                     }
                     coord
-                        .tx_complete_reconcile_condition_a(
-                            &ws.tenant_id,
-                            &ws.project_id,
-                            &ws.workspace_id,
-                            grant.dirty_exec_in_flight,
-                        )
+                        .tx_complete_reconcile_condition_a(CompleteReconcileSpec {
+                            tenant_id: ws.tenant_id.clone(),
+                            project_id: ws.project_id.clone(),
+                            workspace_id: ws.workspace_id.clone(),
+                            expected_intent_id: ws.pending_create_intent_id.clone(),
+                            caller_lease_owner: Some(grant.lease_owner.clone()),
+                            preserve_interrupted: grant.dirty_exec_in_flight,
+                        })
                         .await?;
                     ws = coord
                         .get_workspace(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
@@ -490,15 +520,15 @@ impl SessionSandboxManager {
         // Step B: Cross-Pod warm reconnect if PG already records an active_sandbox_id.
         if let Some(ref active_sbx_id) = ws.active_sandbox_id {
             if let Some(reused) = self
-                .try_warm_reconnect_coordinated(
+                .try_warm_reconnect_coordinated(WarmReconnectContext {
                     coord,
                     provider,
                     key,
-                    &ws,
+                    ws: &ws,
                     active_sbx_id,
-                    &mounts,
-                    &grant,
-                )
+                    mounts: &mounts,
+                    grant: &grant,
+                })
                 .await?
             {
                 self.store_coordinated_lease(key, &ws, &grant);
@@ -551,7 +581,18 @@ impl SessionSandboxManager {
             return Err(err);
         }
 
-        match provider.create_sandbox(spec.clone()).await {
+        let create_heartbeat = CoordinatedLeaseHeartbeat::spawn(
+            Arc::clone(coord),
+            ws.tenant_id.clone(),
+            ws.project_id.clone(),
+            ws.workspace_id.clone(),
+            grant.lease_owner.clone(),
+            grant.lease_epoch,
+        );
+        let create_res = provider.create_sandbox(spec.clone()).await;
+        drop(create_heartbeat);
+
+        match create_res {
             Ok(created) => {
                 // Verify durable mount contract & Running state before committing.
                 let contract_err = if created.state != SandboxState::Running {
@@ -570,15 +611,15 @@ impl SessionSandboxManager {
                 };
                 if let Some(reason) = contract_err {
                     self.release_sandbox_quota(reserved_quota).await;
-                    let _ = provider.destroy_sandbox(&created.sandbox_id).await;
-                    let _ = coord
-                        .tx_mark_reconciling(
-                            &ws.tenant_id,
-                            &ws.project_id,
-                            &ws.workspace_id,
-                            Some(&intent_id),
-                        )
-                        .await;
+                    self.cleanup_post_create_failure(PostCreateCleanupContext {
+                        coord,
+                        provider,
+                        ws: &ws,
+                        grant: &grant,
+                        intent_id: &intent_id,
+                        sandbox_id: &created.sandbox_id,
+                    })
+                    .await;
                     return Err(SandboxProviderError::DurabilityViolation(reason));
                 }
 
@@ -590,15 +631,15 @@ impl SessionSandboxManager {
                         .await
                     {
                         self.release_sandbox_quota(reserved_quota).await;
-                        let _ = provider.destroy_sandbox(&created.sandbox_id).await;
-                        let _ = coord
-                            .tx_mark_reconciling(
-                                &ws.tenant_id,
-                                &ws.project_id,
-                                &ws.workspace_id,
-                                Some(&intent_id),
-                            )
-                            .await;
+                        self.cleanup_post_create_failure(PostCreateCleanupContext {
+                            coord,
+                            provider,
+                            ws: &ws,
+                            grant: &grant,
+                            intent_id: &intent_id,
+                            sandbox_id: &created.sandbox_id,
+                        })
+                        .await;
                         return Err(tok_err);
                     }
                 }
@@ -618,13 +659,18 @@ impl SessionSandboxManager {
                     })
                     .await;
                 if let Err(commit_err) = commit_res {
-                    // Lease preempted or commit rejected: best-effort destroy + purge encrypted token!
+                    // Lease preempted or commit rejected: destroy, verify absence, and recover
+                    // via intent-fenced Condition A (or hold reconciling fail-closed if delete failed).
                     self.release_sandbox_quota(reserved_quota).await;
-                    let _ = provider.destroy_sandbox(&created.sandbox_id).await;
-                    let _ = coord
-                        .token_vault()
-                        .delete_token(&ws.tenant_id, &created.sandbox_id)
-                        .await;
+                    self.cleanup_post_create_failure(PostCreateCleanupContext {
+                        coord,
+                        provider,
+                        ws: &ws,
+                        grant: &grant,
+                        intent_id: &intent_id,
+                        sandbox_id: &created.sandbox_id,
+                    })
+                    .await;
                     return Err(commit_err);
                 }
 
@@ -690,12 +736,14 @@ impl SessionSandboxManager {
                                 .await;
                         }
                         let _ = coord
-                            .tx_complete_reconcile_condition_a(
-                                &ws.tenant_id,
-                                &ws.project_id,
-                                &ws.workspace_id,
-                                false,
-                            )
+                            .tx_complete_reconcile_condition_a(CompleteReconcileSpec {
+                                tenant_id: ws.tenant_id.clone(),
+                                project_id: ws.project_id.clone(),
+                                workspace_id: ws.workspace_id.clone(),
+                                expected_intent_id: Some(intent_id.clone()),
+                                caller_lease_owner: Some(grant.lease_owner.clone()),
+                                preserve_interrupted: false,
+                            })
                             .await;
                         Err(err)
                     }

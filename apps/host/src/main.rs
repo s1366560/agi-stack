@@ -248,15 +248,15 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     let env_sandbox_mode = std::env::var("AGISTACK_SANDBOX_MODE").ok();
     let env_require_docker = std::env::var("AGISTACK_REQUIRE_DOCKER_ON_BOOT").ok();
     let env_sandbox_provider = std::env::var("AGISTACK_SANDBOX_ACTIVE_PROVIDER").ok();
-    let resolved_sandbox = resolve_sandbox_config(
-        cli.profile,
-        &profile_cfg.sandbox,
-        &legacy,
-        env_sandbox_mode.as_deref(),
-        env_require_docker.as_deref(),
-        cloud_pg.is_some(),
-        env_sandbox_provider.as_deref(),
-    )?;
+    let resolved_sandbox = resolve_sandbox_config(crate::sandbox_wiring::SandboxWiringInput {
+        profile: cli.profile,
+        section: &profile_cfg.sandbox,
+        legacy: &legacy,
+        env_sandbox_mode: env_sandbox_mode.as_deref(),
+        env_require_docker_on_boot: env_require_docker.as_deref(),
+        is_cloud_pg_s3: cloud_pg.is_some(),
+        env_active_provider: env_sandbox_provider.as_deref(),
+    })?;
     if resolved_sandbox.require_docker_on_boot {
         DockerContainerRuntime::connect().await.map_err(|err| {
             format!("AGISTACK_REQUIRE_DOCKER_ON_BOOT=1 failed: Docker daemon unreachable: {err}")

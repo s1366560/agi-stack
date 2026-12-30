@@ -155,6 +155,16 @@ impl std::fmt::Debug for CubeSandboxEnvConfig {
     }
 }
 
+/// Canonicalize operator `AGISTACK_SANDBOX_ACTIVE_PROVIDER` aliases so `sandbox_wiring.rs`
+/// and `agistack.cloud-sandbox` plugin settings overlays always agree (I6).
+pub fn canonicalize_active_sandbox_provider(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dind" | "container" | "docker" => "docker".to_string(),
+        "cube" | "cube_sandbox" | "cubesandbox" => "cubesandbox".to_string(),
+        other => other.to_string(),
+    }
+}
+
 impl CubeSandboxEnvConfig {
     pub fn from_process_env() -> Self {
         let non_empty = |name: &str| {
@@ -164,7 +174,8 @@ impl CubeSandboxEnvConfig {
                 .filter(|s| !s.is_empty())
         };
         Self {
-            active_provider: non_empty("AGISTACK_SANDBOX_ACTIVE_PROVIDER"),
+            active_provider: non_empty("AGISTACK_SANDBOX_ACTIVE_PROVIDER")
+                .map(|raw| canonicalize_active_sandbox_provider(&raw)),
             persistence_mode: non_empty("AGISTACK_SANDBOX_PERSISTENCE_MODE"),
             fallback_enabled: parse_bool_flag(
                 std::env::var("AGISTACK_SANDBOX_FALLBACK_ENABLED")
@@ -235,7 +246,7 @@ pub fn build_cubesandbox_settings_overlay(env: &CubeSandboxEnvConfig) -> Option<
     {
         map.insert(
             "active_provider".into(),
-            Value::String(provider.to_ascii_lowercase()),
+            Value::String(canonicalize_active_sandbox_provider(provider)),
         );
     }
     if let Some(mode) = env

@@ -580,7 +580,9 @@ impl SessionSandboxManager {
 
         let primary_id = self.active_provider_id();
         self.set_coordinated_dirty_exec(&key, true).await;
+        let _lease_heartbeat = self.spawn_active_coordinated_heartbeat(&key);
         let res = provider.exec(&lease.sandbox_id, req.clone()).await;
+        drop(_lease_heartbeat);
         if res.is_ok() {
             self.set_coordinated_dirty_exec(&key, false).await;
         }

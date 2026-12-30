@@ -493,3 +493,23 @@ async fn cached_s3_readiness_probe_caches_within_ttl_and_surfaces_failure() {
     probe.check().await.expect("must recover after TTL");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn cubesandbox_env_overlay_canonicalizes_provider_aliases() {
+    for (raw, expected) in [
+        ("dind", "docker"),
+        ("CONTAINER", "docker"),
+        ("docker", "docker"),
+        ("cube", "cubesandbox"),
+        ("cube_sandbox", "cubesandbox"),
+        ("CubeSandbox", "cubesandbox"),
+    ] {
+        assert_eq!(canonicalize_active_sandbox_provider(raw), expected);
+        let cfg = CubeSandboxEnvConfig {
+            active_provider: Some(raw.into()),
+            ..Default::default()
+        };
+        let overlay = build_cubesandbox_settings_overlay(&cfg).expect("overlay");
+        assert_eq!(overlay["active_provider"], expected);
+    }
+}

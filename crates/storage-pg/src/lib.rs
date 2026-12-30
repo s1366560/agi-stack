@@ -59,10 +59,12 @@ pub use tunnel_broker::{
     MAX_PG_NOTIFY_PAYLOAD_BYTES, MAX_TUNNEL_HINT_PAYLOAD_BYTES,
 };
 pub use workspace_store::{
-    generate_cube_volume_id, PgAgentWorkspaceRow, PgCommitSandboxAttach, PgCreateWorkspaceInput,
-    PgPersistenceStatusUpdate, PgRecordVmSnapshot, PgRecordVolumeVersion, PgVmSnapshotRow,
-    PgVolumeGcRow, PgVolumeVersionRow, PgWorkspaceActor, PgWorkspaceLeaseAcquireOutcome,
-    PgWorkspaceLeaseRow, PgWorkspaceSessionBindingRow, PgWorkspaceStore,
+    generate_cube_volume_id, validate_cube_volume_id, PgAgentWorkspaceRow, PgCommitSandboxAttach,
+    PgCompleteReconcileInput, PgCreateWorkspaceInput, PgPersistenceStatusUpdate,
+    PgReconcilingWorkspaceRow, PgRecordVmSnapshot, PgRecordVolumeVersion,
+    PgUpdateActiveSandboxState, PgVmSnapshotRow, PgVolumeGcRow, PgVolumeVersionRow,
+    PgWorkspaceActor, PgWorkspaceLeaseAcquireOutcome, PgWorkspaceLeaseRow,
+    PgWorkspaceSessionBindingRow, PgWorkspaceStore,
 };
 
 /// Default bounded connect / pool acquisition timeout for [`PgStore::connect`].

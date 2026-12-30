@@ -208,6 +208,7 @@ pub(crate) async fn invoke_remote_worktree(
                 git_args.push("-b".into());
                 git_args.push(clean_branch);
             }
+            git_args.push("--".into());
             git_args.push(format!("{REMOTE_WORKSPACE_ROOT}/{safe_rel}"));
         }
         "remove" => {
@@ -222,6 +223,7 @@ pub(crate) async fn invoke_remote_worktree(
                 )));
             }
             git_args.push("remove".into());
+            git_args.push("--".into());
             git_args.push(format!("{REMOTE_WORKSPACE_ROOT}/{safe_rel}"));
         }
         other => {

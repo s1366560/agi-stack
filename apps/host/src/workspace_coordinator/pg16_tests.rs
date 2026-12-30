@@ -135,6 +135,34 @@ async fn start_loopback_cube_server() -> (u16, Arc<Mutex<LoopbackCubeState>>) {
             ),
         )
         .route(
+            "/sandboxes/{id}/pause",
+            post(
+                |AxumState(st): AxumState<Arc<Mutex<LoopbackCubeState>>>,
+                 AxumPath(id): AxumPath<String>| async move {
+                    let mut g = st.lock().unwrap();
+                    if let Some(sbx) = g.sandboxes.get_mut(&id) {
+                        sbx["state"] = json!("paused");
+                        return StatusCode::NO_CONTENT;
+                    }
+                    StatusCode::NOT_FOUND
+                },
+            ),
+        )
+        .route(
+            "/sandboxes/{id}/resume",
+            post(
+                |AxumState(st): AxumState<Arc<Mutex<LoopbackCubeState>>>,
+                 AxumPath(id): AxumPath<String>| async move {
+                    let mut g = st.lock().unwrap();
+                    if let Some(sbx) = g.sandboxes.get_mut(&id) {
+                        sbx["state"] = json!("running");
+                        return (StatusCode::OK, Json(sbx.clone()));
+                    }
+                    (StatusCode::NOT_FOUND, Json(json!({ "message": "not found" })))
+                },
+            ),
+        )
+        .route(
             "/files",
             get(
                 |AxumState(st): AxumState<Arc<Mutex<LoopbackCubeState>>>,
@@ -418,4 +446,184 @@ async fn pg16_dual_pod_warm_reconnect_shutdown_reconciling_and_volume_gc_end_to_
         .unwrap();
     assert_eq!(ws_deleted.lifecycle_state, "deleted");
     assert!(!cube_state.lock().unwrap().volumes.contains_key(&vol_id));
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to PostgreSQL 16"]
+async fn pg16_c1_healthy_inflight_and_i4_coordinated_pause_resume_destroy() {
+    let url =
+        std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must point to PostgreSQL 16");
+    let pg = agistack_storage_pg::PgStore::connect(&url, 8)
+        .await
+        .unwrap();
+    pg.migrate().await.unwrap();
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let tenant = format!("tenant-r1-{suffix}");
+    let project = format!("proj-r1-{suffix}");
+    let session = format!("sess-r1-{suffix}");
+
+    let cipher = agistack_vault_auth::SecretCipher::from_master_key_bytes([0x55u8; 32]).unwrap();
+    let secrets: Arc<dyn ScopedSecretPort> =
+        Arc::new(PgScopedSecretAdapter::new(pg.secret_store(), cipher));
+    let coord = Arc::new(PgWorkspaceCoordinator::new(
+        pg.workspace_store(),
+        Arc::clone(&secrets),
+        "pod-r1",
+        &project,
+    ));
+
+    let (port, _cube_state) = start_loopback_cube_server().await;
+    let prov = Arc::new(
+        CubeSandboxProvider::new(CubeSandboxConfig {
+            api_url: format!("http://127.0.0.1:{port}"),
+            domain: "localhost".into(),
+            api_key: Some("test-api-key".into()),
+            default_template_id: "base".into(),
+            proxy_node_ip: Some("127.0.0.1".into()),
+            proxy_port: port,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let reg = SandboxProviderRegistry::new();
+    let mgr = SessionSandboxManager::new_durable(
+        reg,
+        Arc::clone(&prov) as Arc<dyn agistack_sandbox_provider::CloudSandboxProvider>,
+        SessionSandboxConfig {
+            fallback_enabled: false,
+            fallback_provider: None,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_workspace_coordinator(Arc::clone(&coord) as Arc<dyn WorkspaceCoordinationPort>);
+
+    // 1. C1: Healthy in-flight TX-Intent under live PG lease is untouched by background reconciler.
+    let ws_inflight = coord
+        .create_workspace(CreateWorkspaceSpec {
+            tenant_id: tenant.clone(),
+            project_id: project.clone(),
+            workspace_id: format!("ws-inflight-{suffix}"),
+            owner_user_id: "u1".into(),
+            name: "Inflight".into(),
+            visibility: "private".into(),
+            provider_id: "cubesandbox".into(),
+            persistence_mode: "durable_volume".into(),
+            cube_volume_id: None,
+            volume_driver: Some("juicefs".into()),
+            mount_path: "/workspace".into(),
+            writeback_mode: "sync_on_close".into(),
+            lifecycle_state: "ready".into(),
+            persistence_status: "unavailable".into(),
+            quota_max_bytes: None,
+        })
+        .await
+        .unwrap();
+    let WorkspaceLeaseAcquireResult::Acquired(grant) = coord
+        .acquire_lease(
+            &tenant,
+            &project,
+            &ws_inflight.workspace_id,
+            "pod-r1",
+            30_000,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected acquired lease");
+    };
+    coord
+        .tx_record_create_intent(
+            &tenant,
+            &project,
+            &ws_inflight.workspace_id,
+            "pod-r1",
+            grant.lease_epoch,
+            "intent-healthy-live",
+        )
+        .await
+        .unwrap();
+    let rec_report = run_workspace_reconcile_pass(coord.as_ref(), prov.as_ref()).await;
+    assert_eq!(rec_report.reconciled_cleared, 0);
+    assert_eq!(rec_report.reconciled_held, 0);
+    let still_inflight = coord
+        .get_workspace(&tenant, &project, &ws_inflight.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_inflight.pending_create_intent_id.as_deref(),
+        Some("intent-healthy-live")
+    );
+
+    // 2. I4: Pause, Resume, and Destroy in PG-coordinated mode update PG state and purge secret token.
+    let (_, lease) = mgr
+        .ensure_session_sandbox(&tenant, &session, None, None)
+        .await
+        .unwrap();
+    let (ws, _) = coord
+        .find_workspace_for_session(&tenant, &project, &session)
+        .await
+        .unwrap()
+        .unwrap();
+    mgr.pause_sandbox_by_id(&tenant, &lease.sandbox_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        coord
+            .get_workspace(&tenant, &project, &ws.workspace_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_sandbox_state
+            .as_deref(),
+        Some("paused")
+    );
+    let resumed = mgr
+        .resume_sandbox_by_id(&tenant, &lease.sandbox_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed.state,
+        agistack_sandbox_provider::SandboxState::Running
+    );
+    assert_eq!(
+        coord
+            .get_workspace(&tenant, &project, &ws.workspace_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_sandbox_state
+            .as_deref(),
+        Some("running")
+    );
+    mgr.destroy_sandbox_by_id(&tenant, &lease.sandbox_id)
+        .await
+        .unwrap();
+    assert!(
+        coord
+            .token_vault()
+            .load_token(&tenant, &lease.sandbox_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "destroy_sandbox_by_id must purge encrypted envdAccessToken from PG Vault"
+    );
+    let ws_after = coord
+        .get_workspace(&tenant, &project, &ws.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ws_after.active_sandbox_id.is_none());
+    let lease_after = pg
+        .workspace_store()
+        .get_lease(&tenant, &project, &ws.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        lease_after.lease_owner.is_none(),
+        "destroy_sandbox_by_id must release PG single-writer workspace lease"
+    );
 }

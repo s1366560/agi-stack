@@ -248,6 +248,8 @@ impl SessionSandboxManager {
         sandbox_id: &str,
     ) {
         self.sync_lease_state(key, sandbox_id, crate::provider::SandboxState::Unknown);
+        self.clear_coordinated_sandbox_after_termination(key, sandbox_id, false)
+            .await;
         self.notify_quota_sandbox_state(provider_id, sandbox_id, "stopped")
             .await;
     }

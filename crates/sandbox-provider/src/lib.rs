@@ -63,7 +63,8 @@ pub use workspace_reconcile::{
     META_LEASE_EPOCH, META_PROJECT_ID, META_TENANT_ID, META_VOLUME_ID, META_WORKSPACE_ID,
 };
 pub use workspace_store_port::{
-    CommitSandboxAttachSpec, CreateWorkspaceSpec, PersistenceStatusUpdate, SandboxTokenSecretPort,
+    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, PersistenceStatusUpdate,
+    ReconcilingWorkspaceRecord, SandboxTokenSecretPort, UpdateActiveSandboxStateSpec,
     WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord,
     WorkspaceSessionBinding, WorkspaceVmSnapshotRecord, WorkspaceVolumeGcRecord,
     WorkspaceVolumeVersionRecord, DEFAULT_WORKSPACE_LEASE_TTL_MS,

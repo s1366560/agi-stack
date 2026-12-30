@@ -43,10 +43,12 @@ pub async fn run_workspace_reconcile_pass(
 ) -> WorkspaceReconcileReport {
     let mut report = WorkspaceReconcileReport::default();
 
-    // 1. Reconcile `reconciling` workspaces.
+    // 1. Reconcile `reconciling` workspaces (and expired-lease abandoned TX-Intents).
     match coord.list_reconciling_workspaces(64).await {
         Ok(workspaces) => {
-            for ws in workspaces {
+            for item in workspaces {
+                let ws = item.workspace;
+                let live_lease_epoch = item.lease_epoch;
                 let Some(vol_id) = ws.cube_volume_id.as_deref() else {
                     continue;
                 };
@@ -65,7 +67,7 @@ pub async fn run_workspace_reconcile_pass(
                     workspace_id: ws.workspace_id.clone(),
                     volume_id: vol_id.to_string(),
                     known_active_sandbox_id: ws.active_sandbox_id.clone(),
-                    current_lease_epoch: ws.pending_create_lease_epoch.unwrap_or(0),
+                    current_lease_epoch: live_lease_epoch,
                     pending_intent,
                     provider_enforced_fencing: coord.provider_enforced_fencing(),
                     include_readonly_mounts: false,
@@ -89,10 +91,14 @@ pub async fn run_workspace_reconcile_pass(
                         }
                         match coord
                             .tx_complete_reconcile_condition_a(
-                                &ws.tenant_id,
-                                &ws.project_id,
-                                &ws.workspace_id,
-                                false,
+                                agistack_sandbox_provider::CompleteReconcileSpec {
+                                    tenant_id: ws.tenant_id.clone(),
+                                    project_id: ws.project_id.clone(),
+                                    workspace_id: ws.workspace_id.clone(),
+                                    expected_intent_id: ws.pending_create_intent_id.clone(),
+                                    caller_lease_owner: None,
+                                    preserve_interrupted: false,
+                                },
                             )
                             .await
                         {
