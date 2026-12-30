@@ -1,0 +1,757 @@
+{
+  "schema_version": 1,
+  "mode": "plan",
+  "status": "READY",
+  "plan_id": "plan-f0e6b1e18b04",
+  "plan_sha256": "f0e6b1e18b049343e97a55d3967a49d262d2b5b1b13392da68e5c248768c0c75",
+  "base_source_sha": "59d38662909a0dd5a57c44762f05d4f115da74e7",
+  "consumed_changesets": [
+    {
+      "file": ".changesets/20261230-automation-components.json",
+      "id": "20261230-automation-components",
+      "sha256": "34f550d854bb687315cb1df30984968b62435fb2f55566d569a8064a346d0622",
+      "summary": "Ship scheduling and workflows together while keeping their permissions and histories separate"
+    }
+  ],
+  "deferred_changesets": [
+    {
+      "file": ".changesets/20261229-plugin-hot-upgrade-optimization.json",
+      "id": "20261229-plugin-hot-upgrade-optimization",
+      "sha256": "b31cbc9c6069198b8aaba494c6fbf726453659a292e5da6196816485c5943caf",
+      "summary": "Decouple first-party plugins from host internals, extract ptc-wasm and memory-graph to standalone Wasm guests, and declare explicit service contracts for hot-upgrade compatibility"
+    },
+    {
+      "file": ".changesets/20261230-execution-scope.json",
+      "id": "20261230-execution-scope",
+      "sha256": "f7e5218575641f4b0f3a92681c5c5e59f1973abbd9154ddc4b5f86bf247f8223",
+      "summary": "Verify cloud and memory destinations, narrow Bot stop actions, preserve routine edits and clarify unavailable Opensky workflows."
+    },
+    {
+      "file": ".changesets/20261230-task-flow.json",
+      "id": "20261230-task-flow",
+      "sha256": "63d064fe00b49835e25e0e962dc2cbc77cda5ce71b339afc65f63d0008bf8593",
+      "summary": "Streamline model setup and the first task."
+    },
+    {
+      "file": ".changesets/20261230-workspace-review.json",
+      "id": "20261230-workspace-review",
+      "sha256": "3c44f87546f360bec33ce7d1e5d5de08a322f8269034dbcb9f7e416818616ee8",
+      "summary": "Keep file reviews and deliveries consistent across conversation, panel and page, and verify file access before offering a revert."
+    },
+    {
+      "file": ".changesets/retire-tool-outcome-reviews.json",
+      "id": "retire-tool-outcome-reviews",
+      "sha256": "13fd253e06f1ce7b9698a0498d85698e26926ad9bedb15e41722388532a39ad5",
+      "summary": "Return failed tool calls to the model and remove manual outcome tracking from Agent and Bot."
+    }
+  ],
+  "summary": {
+    "total": 30,
+    "publish": 3,
+    "reuse": 27,
+    "pending_matrix_verify": 0,
+    "blocked": 0,
+    "warnings": 0
+  },
+  "items": [
+    {
+      "plugin_id": "agistack-plugin-json-tools",
+      "origin": "curated",
+      "action": "reuse",
+      "verdict": "REUSE_NOOP_DIFF",
+      "from_version": "2.0.1",
+      "to_version": "2.0.1",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "27199abdaca8b26e809e70d97d18a4ad6475f2b30ede69d2d3fdff8ad00ed378",
+      "content_digest": "ddd5770296ded601cf2cb0915c4285bece801617664055a69043e4c5e4ec80ea",
+      "expected_checksums_sha256": "cc3dc2e3e496dc118b6bf3a1c0e730e54a45374f9a68e1bff3b732b2c344daed",
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Layer-1 inputs touched, but all target payloads match published baseline"
+      ]
+    },
+    {
+      "plugin_id": "agistack-plugin-nextgen-preview",
+      "origin": "curated",
+      "action": "reuse",
+      "verdict": "REUSE_NOOP_DIFF",
+      "from_version": "9.0.0-alpha.1",
+      "to_version": "9.0.0-alpha.1",
+      "bump_source": "none",
+      "prerelease": true,
+      "input_digest": "27199abdaca8b26e809e70d97d18a4ad6475f2b30ede69d2d3fdff8ad00ed378",
+      "content_digest": "ddd5770296ded601cf2cb0915c4285bece801617664055a69043e4c5e4ec80ea",
+      "expected_checksums_sha256": "2615c16156636f8d41ebd950c8e189229f3c961871f2f1d90ee3441e2adff0c6",
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Layer-1 inputs touched, but all target payloads match published baseline"
+      ]
+    },
+    {
+      "plugin_id": "agistack-plugin-release-pack",
+      "origin": "curated",
+      "action": "reuse",
+      "verdict": "REUSE_NOOP_DIFF",
+      "from_version": "2.0.1",
+      "to_version": "2.0.1",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "27199abdaca8b26e809e70d97d18a4ad6475f2b30ede69d2d3fdff8ad00ed378",
+      "content_digest": "ddd5770296ded601cf2cb0915c4285bece801617664055a69043e4c5e4ec80ea",
+      "expected_checksums_sha256": "50dab7a442d3383b2eb0151b69c35c82692679ec29f1c8938c2b30224cbbb892",
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Layer-1 inputs touched, but all target payloads match published baseline"
+      ]
+    },
+    {
+      "plugin_id": "agistack-plugin-text-metrics",
+      "origin": "curated",
+      "action": "reuse",
+      "verdict": "REUSE_NOOP_DIFF",
+      "from_version": "2.0.1",
+      "to_version": "2.0.1",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "27199abdaca8b26e809e70d97d18a4ad6475f2b30ede69d2d3fdff8ad00ed378",
+      "content_digest": "ddd5770296ded601cf2cb0915c4285bece801617664055a69043e4c5e4ec80ea",
+      "expected_checksums_sha256": "cd3d1a0ddc43fd1294dc7f11feb74bde8b0392c8352a3988dd712cfe3be65027",
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Layer-1 inputs touched, but all target payloads match published baseline"
+      ]
+    },
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": true,
+          "target": "capability:llm",
+          "version_range": null
+        },
+        {
+          "optional": true,
+          "target": "capability:workspace-tools",
+          "version_range": null
+        },
+        {
+          "optional": true,
+          "target": "capability:dev-workspace",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.5.0",
+      "to_version": "0.5.0",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "6b4ea3a8d737a9a4f1202bf3d8c9aac218fb431c90c74f2992721d087d5b35c6",
+      "content_digest": "771d98f25fb2d7335d10a18864c785882ca4ec765f6e84854f3bbeb1b64c48b2",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.agent-runtime@0.5.0 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.automations",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_INITIAL",
+      "from_version": null,
+      "to_version": "0.1.0",
+      "bump_source": "initial",
+      "prerelease": false,
+      "input_digest": "623c481b3c4c4da64d76cc1010845e289625e73a09fac6cb1a7ca1a8b32b625b",
+      "content_digest": "e4c58e9ca9c84b52deb73247a86e792802f836e9d25ab544a0bbc33e3f3a24f6",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "new_unreleased_plugin"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:e2437bfeab0e9a6502192b5008abb8899d3a530bb06d8bafb10b14ce562d0783",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "package:automations-v1"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_client_version": "0.4.5",
+      "satisfied_by_client_version": "0.4.5"
+    },
+    {
+      "plugin_id": "agistack.bot",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": false,
+          "target": "capability:llm",
+          "version_range": null
+        },
+        {
+          "optional": true,
+          "target": "capability:workspace-tools",
+          "version_range": null
+        },
+        {
+          "optional": true,
+          "target": "capability:mcp",
+          "version_range": null
+        },
+        {
+          "optional": true,
+          "target": "capability:bot.agent.v1",
+          "version_range": null
+        },
+        {
+          "optional": true,
+          "target": "capability:bot.acp.v1",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.5.1",
+      "to_version": "0.5.1",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "9f02a81a9466ebe763f0e67b34dd10e68d50b433b5372ed81e3adb0dcc975a7f",
+      "content_digest": "9bc1d7d59fb0c17fed2363aa245f95681014a7c801e5edf7b8a0ec8f13048225",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.bot@0.5.1 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.bot-acp",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [],
+      "from_version": "0.3.8",
+      "to_version": "0.3.8",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "9c72addd6aa5e44cac92a991b371808c903a446c1a6786103431cb74e1217625",
+      "content_digest": "dd732a99f8e0bda2e672bc5fb0f2c80b9774555747bb325313747b2b127e8ca4",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.bot-acp@0.3.8 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.bot-agent-bridge",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": true,
+          "target": "capability:agent-runtime",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.3.9",
+      "to_version": "0.3.9",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "1efe71eb3327e19774d2e2324830804518ce8c9b023b6dbfac9769c37726ef33",
+      "content_digest": "dc4ac5399ad3a2a504389ebe052052862ce0323250de1261db79b431c42da894",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.bot-agent-bridge@0.3.9 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.browser",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": false,
+          "target": "agistack.mcp",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.4.2",
+      "to_version": "0.4.2",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "8566f0d47453572e87d3909e0916d807125d8e65991d41ae07d6bb3b56f57d4d",
+      "content_digest": "6def1fbf93981b3a82c8fe5ba15bf0e647ee9cad622b6c5e87c786b38ad6f08b",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.browser@0.4.2 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [],
+      "from_version": "0.2.14",
+      "to_version": "0.2.14",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "cd090776599bdba41deec1514e6cf1360a45c66b73653fabfa91596ed2d248ae",
+      "content_digest": "965dc110c5af13d3bacb2c4511da63301b6f08583f8a90da2deb394d138c1f58",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.cloud-edge@0.2.14 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [],
+      "from_version": "0.3.2",
+      "to_version": "0.3.2",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "b775ef23e1a107a175892dad848a1e6d3b659f352d13529b4d84d2b494de06bb",
+      "content_digest": "b325495778ab58b1662146aee2a053574e7eb3a802cdba6ef62a934717767300",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.cloud-sandbox@0.3.2 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.cua",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": true,
+          "target": "capability:skills",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.5.0",
+      "to_version": "0.5.0",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "342f5cf80bb006b202c4a0ea856526b8d5ca8826c4d2f1b497a3e5fa069958d9",
+      "content_digest": "d60842c05617506def7a41a5beebe914c732682ffbf67c6e1963cc5b422550ed",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.cua@0.5.0 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.deliverables",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": false,
+          "target": "capability:agent-runtime",
+          "version_range": null
+        },
+        {
+          "optional": true,
+          "target": "capability:dev-workspace",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.3.9",
+      "to_version": "0.3.9",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "163310a04c6d4e275c05be44604b182e58c1e828b41048dc5ff61547760270c4",
+      "content_digest": "93ddd327b92b1587605e3358ff82d1328db504a284e22e3460b94bff1d20bbe6",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.deliverables@0.3.9 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.dev-workspace",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [],
+      "from_version": "0.3.9",
+      "to_version": "0.3.9",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "0de391aa04ff4eacf0c39d86495c79ff2690b06efc09e1c20d7122472ba0d744",
+      "content_digest": "03afb547a8dca4aa60aa76832ba4066e83c53cc52c5a0722089cc67f7dadc902",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.dev-workspace@0.3.9 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.llm-router",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [],
+      "from_version": "0.4.2",
+      "to_version": "0.4.2",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "ed1d57f2343a4eab0413633275d6e9bd809ea24d4854773db7b484558d1e8ba3",
+      "content_digest": "2e77f77756f0719190a5c61a2e078e89c5c017e796a85e1f22d5c3eccebe5457",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.llm-router@0.4.2 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.lsp",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": false,
+          "target": "agistack.mcp",
+          "version_range": null
+        },
+        {
+          "optional": true,
+          "target": "agistack.dev-workspace",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.4.2",
+      "to_version": "0.4.2",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "289ef177836371a6feb5744827a404d9eb01a5f156ddb06a4bfa36871aa1ffb8",
+      "content_digest": "ec4586019e508bd22a57c75c2634a5f513f47b3fade352afdf8231c2be14db6e",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.lsp@0.4.2 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.mcp",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [],
+      "from_version": "0.4.2",
+      "to_version": "0.4.2",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "36012ec37f36a6cf1db3cca699c7b5e307ca66c31a3a46d955f86dd494cc8d8f",
+      "content_digest": "c91533608afc40f8bfc47af57130675f72f419c45ab88579a4647a8478f6e7ce",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.mcp@0.4.2 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.memory-graph",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": true,
+          "target": "capability:agent-runtime",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.5.0",
+      "to_version": "0.5.0",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "c949a3e9fe607f5608eceec35e42e3fa5366fc9ccd552417aaa5cc66ccacab90",
+      "content_digest": "f081c6e5a42bd8c28f06edcfb702751d60935ceeed7fb0deab79f3d8a9d6eef3",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.memory-graph@0.5.0 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.observability",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": false,
+          "target": "capability:agent-runtime",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.3.9",
+      "to_version": "0.3.9",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "ade9dd5bc44cb60a9e77abfb27c2fddc8c33248e083dc26f23e42094cefa0a46",
+      "content_digest": "ff72f75ddf07375336d9a41f5c5eee291435e7b806104736ecce386246a46e5f",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.observability@0.3.9 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.opensky",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": true,
+          "target": "capability:llm",
+          "version_range": null
+        },
+        {
+          "optional": true,
+          "target": "capability:agent-runtime",
+          "version_range": null
+        },
+        {
+          "optional": true,
+          "target": "capability:skills",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.2.0",
+      "to_version": "0.2.0",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "9018bdd018d4f6668ee8cbff2934524069c0ce1341828d8b05218261a7e85207",
+      "content_digest": "06941389d809ff872811ae4405af56f5e91ffd39d1f9511bdfa328a8a27a6682",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.opensky@0.2.0 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.orchestration",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.4.2",
+      "to_version": "0.4.3",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "064945ba2bacd7d96fe0b9d08811fa5e001587375c3f6e2213915c4912a85e0f",
+      "content_digest": "d12d68b65f5dd9384b50e83eb0fa07dd07e7e199845d72f7348db691bb59d589",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261230-automation-components(patch)"
+      ],
+      "requires_client_first": false,
+      "contract_fingerprint": "sha256:0bec347429949aac16f721c0addce9c4047368c733f632dd48437ca7739ef80b",
+      "required_service_contracts": {
+        "orchestration": "^1.0.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_host_version": "0.4.0",
+      "min_client_version": "0.4.0"
+    },
+    {
+      "plugin_id": "agistack.plan-todo",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": false,
+          "target": "capability:agent-runtime",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.3.10",
+      "to_version": "0.3.10",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "ccf2dfaecb1487647edacb189aabdb834f1a24a475eae8dee192664cb82a9861",
+      "content_digest": "a941b4187e79787ba8c52cb318c3ce2f9eeb25150633ae5a3f3d86a732c50218",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.plan-todo@0.3.10 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.plugin-tools",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [],
+      "from_version": "0.3.2",
+      "to_version": "0.3.2",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "82ecc1f8078f5d668327357e6ea9ed9240716d3c33938122c3d46efb8f5f44d0",
+      "content_digest": "f3010e9ad36e34514ba672c25a4ba534b80d8f28146faaa18de68e11c7055cc6",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.plugin-tools@0.3.2 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.ptc-wasm",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [],
+      "from_version": "0.3.9",
+      "to_version": "0.3.9",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "12de12f14964060b046d47927d6775ad8f69218be8e3ec8f0028f67954d1ad22",
+      "content_digest": "2e234382ba21236ac31f57d5a367229fdf8e50d789d58332dabf458b54513ab0",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.ptc-wasm@0.3.9 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.rightbar",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [],
+      "from_version": "0.3.8",
+      "to_version": "0.3.8",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "b31ffba441dccf9d92b1785e7b43d5f5a8f903be5809bace62ce61407b1744f8",
+      "content_digest": "67ee6efba9109da28ee491fe3e61cb11764e9f8fbb00c5a7fa5b1b55046c0849",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.rightbar@0.3.8 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.skills-rules",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": true,
+          "target": "capability:dev-workspace",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.5.0",
+      "to_version": "0.5.0",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "424d4e1300b725f3d166128429637774e77766247e5f09c436f40159faf1fd0b",
+      "content_digest": "d2e935aa9c83662bc8fe8c1b554417dbd724dcb35fbd0ad5d3d10be295c16b88",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.skills-rules@0.5.0 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.subagent-team",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": false,
+          "target": "capability:agent-runtime",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.5.1",
+      "to_version": "0.5.1",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "d52d92ed37c58bbc456711a64f3e2903cbf474fed9ac0fecffd92cb9daebb3c0",
+      "content_digest": "3c0108c41141193e54e964dc102bee92c0f3674bd675e9f932b00d499db6b96d",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.subagent-team@0.5.1 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.tools-workspace",
+      "origin": "official",
+      "action": "reuse",
+      "verdict": "DEFERRED_OUT_OF_SCOPE",
+      "retained_dependencies": [
+        {
+          "optional": true,
+          "target": "capability:dev-workspace",
+          "version_range": null
+        }
+      ],
+      "from_version": "0.3.8",
+      "to_version": "0.3.8",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "3e74a8a8e2e39142adca4e2aff6076d64c4e1465080df3dd06af7009bb34b930",
+      "content_digest": "b7f789b432aab46ed1a9a42d9f45236e3423c8f755a585731710afcf0ab55a54",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Retain published agistack.tools-workspace@0.3.8 outside this release"
+      ]
+    },
+    {
+      "plugin_id": "agistack.workflows",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.5.1",
+      "to_version": "0.5.2",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "fa8e90fbe085775668d6301c3f4df5c1cac156ca181e62098aa27c4e12372d69",
+      "content_digest": "08207c4b1183b28ebe9074fc19a2e9d8807d7a6c208dd6e4c464dcee953322f4",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261230-automation-components(patch)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:fcf7b16de7a3d3d5a6c38cbb89b38d70d7117e5260ceaace762ff4125d1d1323",
+      "required_service_contracts": {
+        "workflows": "^1.0.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_client_version": "0.4.5",
+      "satisfied_by_client_version": "0.4.5"
+    }
+  ],
+  "blockers": [],
+  "warnings": []
+}
