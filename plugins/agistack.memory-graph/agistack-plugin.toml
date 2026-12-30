@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "2.2"
 id = "agistack.memory-graph"
 name = "Memory & Knowledge Graph"
 version = "0.5.0"
@@ -18,11 +18,13 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
-required_capabilities = ["host_port:memory_graph"]
+required_capabilities = ["execution:process:v2", "host_port:memory_graph"]
 
 [runtime]
 kind = "wasm_module"
 parallel = true
+execution = "process"
+activation = "on_request"
 entry = "backend/plugin.wasm"
 tools = []
 allowed_host_tools = []
