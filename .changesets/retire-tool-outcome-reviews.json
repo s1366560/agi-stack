@@ -38,18 +38,6 @@
       "bump": "patch",
       "prerelease_tag": null,
       "reason": "Report Bot shell timeouts and cancellations as tool errors."
-    },
-    {
-      "plugin_id": "agistack.orchestration",
-      "bump": "patch",
-      "prerelease_tag": null,
-      "reason": "Clarify execution constraints without requesting manual tool review."
-    },
-    {
-      "plugin_id": "agistack.workflows",
-      "bump": "patch",
-      "prerelease_tag": null,
-      "reason": "Clarify execution constraints without requesting manual tool review."
     }
   ]
 }

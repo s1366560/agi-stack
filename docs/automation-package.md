@@ -55,6 +55,12 @@ agistack-host plugin verify "$release" --trusted-keys "$TRUSTED_KEYS"
 
 市场只在 v2 索引提供外层包。发布前仍须有满足能力要求的已发布客户端，旧版客户端继续获取独立组件。详情见[插件版本治理](plugin-version-governance.md)。
 
+### 只发布自动化组件
+
+统一发布计划支持 `plan --only agistack.automations,agistack.orchestration,agistack.workflows`。这三个 ID 必须一起选择，计划仍按实际变更决定哪些组件需要新版本。跨越本批范围的变更声明须先按插件拆成独立文件。为保证客户端可用，请传入已验证的正式客户端发布信息和受信公钥。涉及精选插件的共享打包输入发生变化时，仍需按[版本治理](plugin-version-governance.md)比对真实载荷。
+
+范围外的已发布插件继续使用受信索引中的原归档。计划用 `DEFERRED_OUT_OF_SCOPE` 标识暂缓更新的插件，并在 `deferred_changesets` 保留对应声明的摘要。刷新发布记录时保留它们之前的源码和制品摘要，后续计划仍会检测尚未交付的变更。
+
 ### 复用组件在 v2 索引中缺失时
 
 合包发布会停止，保留原发布计划。GitHub Release 的文件名和本地发布记录都不能替代线上签名索引。请先单独修复索引。

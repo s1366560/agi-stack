@@ -15,6 +15,7 @@ import {
   trySatisfiesRange,
 } from './semver.mjs';
 
+const OUT_OF_SCOPE = 'DEFERRED_OUT_OF_SCOPE';
 const BLOCKING_VERDICTS = new Set([
   VERDICT.BLOCK_REBUILD_NOISE,
   VERDICT.BLOCK_IMMUTABILITY_VIOLATION,
@@ -128,6 +129,29 @@ function resolveAggregatedBump(pluginChanges) {
   return { level: 'patch', prereleaseTag: null, targetLevel: 'patch', bumpSource: 'transitive' };
 }
 
+// A scoped release holds back whole changesets. The live dispatch still
+// verifies each retained archive against the signed index and release state.
+function validateSelection(only, inventory, changesets) {
+  if (!Array.isArray(only) || !only.length || only.some(id => !id)) {
+    throw new Error('--only requires a non-empty list of plugin IDs');
+  }
+  const selected = new Set(only);
+  for (const id of selected) {
+    if (!inventory.byId.has(id)) throw new Error(`Unknown plugin in --only: ${id}`);
+  }
+  const bundle = [AUTOMATIONS, ...COMPONENTS];
+  if (inventory.byId.has(AUTOMATIONS) && bundle.some(id => selected.has(id)) && !bundle.every(id => selected.has(id))) {
+    throw new Error(`Select the automation package and both components together: ${bundle.join(',')}`);
+  }
+  for (const file of changesets.files) {
+    const included = file.changes.filter(c => selected.has(c.plugin_id));
+    if (included.length && included.length !== file.changes.length) {
+      throw new Error(`Selection would partially consume ${file.file}. Split the changeset or select all its plugins.`);
+    }
+  }
+  return selected;
+}
+
 export function buildReleasePlan({
   inventory,
   graph,
@@ -141,7 +165,9 @@ export function buildReleasePlan({
   hostCompatibilityPolicy = null,
   clientReleases = null,
   trustedClientKeys = null,
+  only = null,
 }) {
+  const selected = only === null ? null : validateSelection(only, inventory, changesets);
   const blockers = [];
   const warnings = [];
   const items = [];
@@ -243,6 +269,21 @@ export function buildReleasePlan({
       continue;
     }
 
+    // Pin the old version even when this checkout has changed. This makes
+    // no claim that a rebuild (including native variants) would be identical.
+    if (selected && !selected.has(plugin.id)
+        && [VERDICT.PLAN_INITIAL, VERDICT.PLAN_BUMP, VERDICT.PLAN_TRANSITIVE_PATCH, VERDICT.PENDING_MATRIX_VERIFY].includes(det.verdict)) {
+      const digest = basePkg?.version_digests?.[reusableVersion]
+        ?? (reusableVersion === (basePkg?.latest_stable_version ?? basePkg?.latest_prerelease_version) ? basePkg?.archive_sha256 : null);
+      if (plugin.origin !== 'official' || !/^[a-f0-9]{64}$/.test(digest ?? '') || reusableVersion !== plugin.version) {
+        throw new Error(`Cannot defer ${plugin.id} without a published archive for the current version`);
+      }
+      det = {
+        ...det, verdict: OUT_OF_SCOPE, checksumsSha256: basePkg.checksums_sha256,
+        reasons: [`Retain published ${plugin.id}@${reusableVersion} outside this release`],
+      };
+    }
+
     if (det.verdict === VERDICT.PENDING_MATRIX_VERIFY || det.verdict === VERDICT.PENDING_CURATED_VERIFY) {
       if (mode !== 'pr-precheck') {
         blockers.push({
@@ -276,7 +317,7 @@ export function buildReleasePlan({
       continue;
     }
 
-    if (det.verdict === VERDICT.REUSE_PUBLISHED || det.verdict === VERDICT.REUSE_NOOP_DIFF) {
+    if (det.verdict === VERDICT.REUSE_PUBLISHED || det.verdict === VERDICT.REUSE_NOOP_DIFF || det.verdict === OUT_OF_SCOPE) {
       items.push({
         plugin_id: plugin.id,
         origin: plugin.origin,
@@ -530,7 +571,7 @@ export function buildReleasePlan({
     };
     const touchesDeferred = Array.isArray(f.changes)
       && f.changes.some((c) => deferredPluginIds.has(c.plugin_id));
-    if (touchesDeferred) deferredChangesets.push(entry);
+    if (touchesDeferred || (selected && f.changes.some(c => !selected.has(c.plugin_id)))) deferredChangesets.push(entry);
     else consumedChangesets.push(entry);
   }
 
