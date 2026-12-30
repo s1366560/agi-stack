@@ -6,7 +6,9 @@ use std::sync::Arc;
 use agistack_agent_runtime_contracts::normalize_tenant_id;
 use agistack_core::model::Memory;
 use agistack_core::ports::{CoreError, EmbeddingPort, GraphStore};
-use agistack_memory_graph_contracts::storage::TenantMemoryResolver;
+use agistack_memory_graph_contracts::storage::{
+    StaticTenantGraphResolver, TenantGraphResolver, TenantMemoryResolver,
+};
 use agistack_runtime::{
     EventEnvelope, HostKernel, PermissionGrantTable, PrincipalContext, RuntimeError, RuntimeResult,
     ScopedIdentityPort, CAP_HOST_PORT_MEMORY_GRAPH, HOST_GRAPH, HOST_MEMORY,
@@ -108,7 +110,7 @@ enum GraphRequest {
 struct MemoryGraphAuthority {
     kernel: HostKernel,
     memory_resolver: Arc<dyn TenantMemoryResolver>,
-    graph: Arc<dyn GraphStore>,
+    graph_resolver: Arc<dyn TenantGraphResolver>,
     embedder: Option<Arc<dyn EmbeddingPort>>,
     permissions: PermissionGrantTable,
     identity: Option<Arc<dyn ScopedIdentityPort>>,
@@ -121,10 +123,26 @@ pub(crate) fn register(
     embedder: Option<Arc<dyn EmbeddingPort>>,
     identity: Option<Arc<dyn ScopedIdentityPort>>,
 ) -> RuntimeResult<()> {
+    register_with_graph_resolver(
+        kernel,
+        memory_resolver,
+        Arc::new(StaticTenantGraphResolver::new(graph)),
+        embedder,
+        identity,
+    )
+}
+
+pub(crate) fn register_with_graph_resolver(
+    kernel: &HostKernel,
+    memory_resolver: Arc<dyn TenantMemoryResolver>,
+    graph_resolver: Arc<dyn TenantGraphResolver>,
+    embedder: Option<Arc<dyn EmbeddingPort>>,
+    identity: Option<Arc<dyn ScopedIdentityPort>>,
+) -> RuntimeResult<()> {
     let authority = Arc::new(MemoryGraphAuthority {
         kernel: kernel.clone(),
         memory_resolver,
-        graph,
+        graph_resolver,
         embedder,
         permissions: kernel.permissions().clone(),
         identity,
@@ -626,7 +644,9 @@ impl MemoryGraphAuthority {
                     Ok(p) => p,
                     Err((status, msg)) => return Ok(err_response(status, msg)),
                 };
-                match self.graph.project_slice(&project).await {
+                let tenant = resolve_memory_tenant_id(&principal, &project);
+                let graph = self.graph_resolver.graph_for_tenant(&tenant);
+                match graph.project_slice(&project).await {
                     Ok((nodes, edges)) => Ok(ok_response(json!({
                         "project_id": project,
                         "nodes": nodes,
@@ -647,13 +667,15 @@ impl MemoryGraphAuthority {
                     Ok(p) => p,
                     Err((status, msg)) => return Ok(err_response(status, msg)),
                 };
+                let tenant = resolve_memory_tenant_id(&principal, &project);
+                let graph = self.graph_resolver.graph_for_tenant(&tenant);
                 let raw = serde_json::to_string(&json!({
                     "query": query,
                     "depth": depth,
                     "limit": limit,
                 }))
                 .map_err(|e| RuntimeError::Other(e.to_string()))?;
-                match memory_tools::tool_graph_query(&project, &self.graph, &raw).await {
+                match memory_tools::tool_graph_query(&project, &graph, &raw).await {
                     Ok(output) => Ok(ok_response(json!({ "output": output }))),
                     Err(CoreError::ToolRejected(msg)) => Ok(err_response(400, msg)),
                     Err(e) => Ok(err_response(500, e.to_string())),
@@ -674,6 +696,8 @@ impl MemoryGraphAuthority {
                     Ok(p) => p,
                     Err((status, msg)) => return Ok(err_response(status, msg)),
                 };
+                let tenant = resolve_memory_tenant_id(&principal, &project);
+                let graph = self.graph_resolver.graph_for_tenant(&tenant);
                 let raw = serde_json::to_string(&json!({
                     "source": source,
                     "relation": relation,
@@ -683,7 +707,7 @@ impl MemoryGraphAuthority {
                     "fact": fact,
                 }))
                 .map_err(|e| RuntimeError::Other(e.to_string()))?;
-                match memory_tools::tool_graph_upsert(&project, &self.graph, &raw).await {
+                match memory_tools::tool_graph_upsert(&project, &graph, &raw).await {
                     Ok(output) => Ok(ok_response(json!({ "output": output }))),
                     Err(CoreError::ToolRejected(msg)) => Ok(err_response(400, msg)),
                     Err(e) => Ok(err_response(500, e.to_string())),

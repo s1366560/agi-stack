@@ -691,3 +691,79 @@ async fn mode_transitions_fail_closed_when_active_leases_exist_and_docker_report
     assert_eq!(final_st["persistence_mode"], "ephemeral_local_dev");
     assert_eq!(final_st["durable_workspace_supported"], false);
 }
+
+#[tokio::test]
+async fn require_durable_workspace_rejects_persisted_ephemeral_kv_on_activate_and_configure() {
+    let stub = LoopbackCubeStub::start();
+    let kernel = HostKernel::new("cloud");
+    // Step 1: First mount without require_durable_workspace and persist ephemeral docker config into KV.
+    let init_factory =
+        CloudSandboxFactory::new("agistack/execd:latest", DockerHardeningPolicy::default());
+    kernel
+        .mount_plugin(init_factory.build(), None, None)
+        .await
+        .unwrap();
+    let save_eph = call_route(
+        &kernel,
+        "POST",
+        "/configure",
+        Some(json!({
+            "active_provider": "docker",
+            "persistence_mode": "ephemeral_local_dev",
+            "fallback_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(save_eph.status, 200);
+    kernel
+        .unload_plugin(crate::CLOUD_SANDBOX_PLUGIN_ID, false)
+        .await
+        .unwrap();
+
+    // Step 2: Re-mount with require_durable_workspace=true (simulating AGISTACK_REQUIRE_DURABLE_WORKSPACE=1
+    // after persisted KV was saved) -> MUST fail closed on activate()!
+    let strict_factory =
+        CloudSandboxFactory::new("agistack/execd:latest", DockerHardeningPolicy::default())
+            .with_require_durable_workspace(true);
+    let boot_err = kernel
+        .mount_plugin(strict_factory.build(), None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        boot_err
+            .to_string()
+            .contains("AGISTACK_REQUIRE_DURABLE_WORKSPACE=1"),
+        "expected fail-closed require_durable_workspace error, got: {boot_err}"
+    );
+
+    // Step 3: Fresh kernel booting in durable_volume with require_durable_workspace=true succeeds,
+    // and runtime POST /configure attempting to switch to ephemeral_local_dev returns 400!
+    let strict_kernel = HostKernel::new("cloud");
+    let strict_ok =
+        CloudSandboxFactory::new("agistack/execd:latest", DockerHardeningPolicy::default())
+            .with_require_durable_workspace(true);
+    strict_kernel
+        .mount_plugin(
+            strict_ok.build(),
+            Some(json!({
+                "active_provider": "cubesandbox",
+                "persistence_mode": "durable_volume",
+                "cubesandbox_api_url": format!("http://127.0.0.1:{}", stub.port),
+                "cubesandbox_domain": "cube.local",
+                "cubesandbox_proxy_node_ip": "127.0.0.1",
+                "cubesandbox_proxy_port": stub.port,
+                "fallback_enabled": false
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+    let cfg_reject = call_route(
+        &strict_kernel,
+        "POST",
+        "/configure",
+        Some(json!({ "persistence_mode": "ephemeral_local_dev" })),
+    )
+    .await;
+    assert_eq!(cfg_reject.status, 400);
+}

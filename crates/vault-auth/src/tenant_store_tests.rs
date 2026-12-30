@@ -175,7 +175,8 @@ fn legacy_host_api_keys_schema_migrates_cleanly_on_open() {
             "CREATE TABLE host_tenants (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
              CREATE TABLE host_users (id TEXT PRIMARY KEY NOT NULL, email TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
              CREATE TABLE host_memberships (tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (tenant_id, user_id));
-             CREATE TABLE host_api_keys (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, label TEXT NOT NULL, key_prefix TEXT NOT NULL, key_hash TEXT NOT NULL, role TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
+             CREATE TABLE host_api_keys (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, label TEXT NOT NULL, key_prefix TEXT NOT NULL, key_hash TEXT NOT NULL, role TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+             INSERT INTO host_users (id, email, display_name, password_hash, created_at_ms) VALUES ('usr-1', 'usr1@example.test', 'User 1', 'hash', 100);",
         )
         .unwrap();
         let legacy_key = crate::auth::mint_api_key();

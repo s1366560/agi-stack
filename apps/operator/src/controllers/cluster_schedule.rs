@@ -20,6 +20,43 @@ use super::{
     BACKUP_TRIGGER_SCHEDULED, CLUSTER_REF_LABEL,
 };
 
+const MAX_CATCHUP_TICKS: usize = 11_000;
+
+fn latest_due_slot(
+    schedule: &cron::Schedule,
+    tz: chrono_tz::Tz,
+    anchor: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let seven_days_ago = now - chrono::Duration::days(7);
+    let window_start = if anchor > seven_days_ago {
+        anchor
+    } else {
+        seven_days_ago
+    };
+    let window_start_tz = window_start.with_timezone(&tz);
+    let mut latest: Option<DateTime<Utc>> = None;
+    for tick in schedule.after(&window_start_tz).take(MAX_CATCHUP_TICKS) {
+        let tick_utc = tick.with_timezone(&Utc);
+        if tick_utc <= now {
+            latest = Some(tick_utc);
+        } else {
+            break;
+        }
+    }
+    if latest.is_some() {
+        return latest;
+    }
+    if anchor < window_start {
+        if let Some(first_due) = schedule.after(&anchor.with_timezone(&tz)).next() {
+            if first_due.with_timezone(&Utc) <= now {
+                return Some(now);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) async fn reconcile_scheduled_backups(
     ctx: &ClusterCtx<'_>,
     status: &mut AgiStackClusterStatus,
@@ -59,7 +96,9 @@ pub(crate) async fn reconcile_scheduled_backups(
     let mut next_wait: Option<Duration> = None;
 
     if let Some(ref cron_expr) = backup_cfg.schedule {
-        if let Ok(schedule) = parse_k8s_cron(cron_expr) {
+        if let (Ok(schedule), Ok(tz)) =
+            (parse_k8s_cron(cron_expr), backup_cfg.effective_time_zone())
+        {
             let has_active_scheduled = existing_backups.iter().any(|b| {
                 is_owned_scheduled(b)
                     && b.metadata.deletion_timestamp.is_none()
@@ -74,72 +113,60 @@ pub(crate) async fn reconcile_scheduled_backups(
 
             if !has_active_scheduled {
                 let anchor = schedule_anchor_time(ctx.cluster, status, ctx.now);
-                if let Some(first_due) = schedule.after(&anchor).next() {
-                    if first_due <= ctx.now {
-                        let mut latest = first_due;
-                        for tick in schedule.after(&first_due).take(168) {
-                            if tick <= ctx.now {
-                                latest = tick;
-                            } else {
-                                break;
-                            }
-                        }
-                        let slot =
-                            if ctx.now.signed_duration_since(latest) > chrono::Duration::days(7) {
-                                ctx.now
-                            } else {
-                                latest
-                            };
-                        let bk_name = make_k8s_name(
-                            &format!("{}-sched-{}", ctx.name, slot.format("%Y%m%d%H%M")),
-                            "",
-                        );
-                        let mut labels = common_labels(ctx.cluster, COMPONENT_BACKUP);
-                        labels.insert(
-                            BACKUP_TRIGGER_LABEL.to_string(),
-                            BACKUP_TRIGGER_SCHEDULED.to_string(),
-                        );
-                        labels.insert(
-                            CLUSTER_REF_LABEL.to_string(),
-                            sanitize_k8s_label_value(&ctx.name),
-                        );
+                if let Some(slot) = latest_due_slot(&schedule, tz, anchor, ctx.now) {
+                    let bk_name = make_k8s_name(
+                        &format!("{}-sched-{}", ctx.name, slot.format("%Y%m%d%H%M")),
+                        "",
+                    );
+                    let mut labels = common_labels(ctx.cluster, COMPONENT_BACKUP);
+                    labels.insert(
+                        BACKUP_TRIGGER_LABEL.to_string(),
+                        BACKUP_TRIGGER_SCHEDULED.to_string(),
+                    );
+                    labels.insert(
+                        CLUSTER_REF_LABEL.to_string(),
+                        sanitize_k8s_label_value(&ctx.name),
+                    );
 
-                        let bk = AgiStackBackup {
-                            metadata: ObjectMeta {
-                                name: Some(bk_name.clone()),
-                                namespace: Some(ctx.ns.clone()),
-                                labels: Some(labels),
-                                owner_references: controller_owner_refs(ctx.cluster),
-                                ..Default::default()
-                            },
-                            spec: AgiStackBackupSpec {
-                                cluster_ref: ctx.name.clone(),
-                                destination: Some(backup_cfg.destination.clone()),
-                                tools_image: backup_cfg.tools_image.clone(),
-                                include_s3_artifacts: backup_cfg.include_s3_artifacts,
-                                delete_remote_on_delete: true,
-                                active_deadline_seconds: 3600,
-                            },
-                            status: None,
-                        };
-                        ctx.api.create_backup(&ctx.ns, &bk).await?;
-                        status.last_scheduled_backup_time = Some(ctx.now.to_rfc3339());
-                        ctx.api
-                            .emit_event(
-                                &ctx.obj_ref,
-                                K8sEventSpec::normal(
-                                    "ScheduledBackupCreated",
-                                    "ScheduleBackup",
-                                    format!("Created scheduled AgiStackBackup '{bk_name}'"),
-                                ),
-                            )
-                            .await?;
-                    }
+                    let bk = AgiStackBackup {
+                        metadata: ObjectMeta {
+                            name: Some(bk_name.clone()),
+                            namespace: Some(ctx.ns.clone()),
+                            labels: Some(labels),
+                            owner_references: controller_owner_refs(ctx.cluster),
+                            ..Default::default()
+                        },
+                        spec: AgiStackBackupSpec {
+                            cluster_ref: ctx.name.clone(),
+                            destination: Some(backup_cfg.destination.clone()),
+                            tools_image: backup_cfg.tools_image.clone(),
+                            include_s3_artifacts: backup_cfg.include_s3_artifacts,
+                            delete_remote_on_delete: true,
+                            active_deadline_seconds: backup_cfg.effective_active_deadline_seconds(),
+                        },
+                        status: None,
+                    };
+                    ctx.api.create_backup(&ctx.ns, &bk).await?;
+                    status.last_scheduled_backup_time = Some(ctx.now.to_rfc3339());
+                    ctx.api
+                        .emit_event(
+                            &ctx.obj_ref,
+                            K8sEventSpec::normal(
+                                "ScheduledBackupCreated",
+                                "ScheduleBackup",
+                                format!("Created scheduled AgiStackBackup '{bk_name}'"),
+                            ),
+                        )
+                        .await?;
                 }
             }
 
-            if let Some(next_tick) = schedule.after(&ctx.now).next() {
-                if let Ok(wait) = next_tick.signed_duration_since(ctx.now).to_std() {
+            if let Some(next_tick) = schedule.after(&ctx.now.with_timezone(&tz)).next() {
+                if let Ok(wait) = next_tick
+                    .with_timezone(&Utc)
+                    .signed_duration_since(ctx.now)
+                    .to_std()
+                {
                     next_wait = Some(wait);
                 }
             }
@@ -180,6 +207,27 @@ pub(crate) async fn reconcile_scheduled_backups(
     if survivors.len() > max_keep {
         let excess = survivors.len() - max_keep;
         for (_, bk_name) in survivors.into_iter().take(excess) {
+            to_delete.push(bk_name);
+        }
+    }
+
+    // Prune Failed owned scheduled backups exceeding failedBackupsHistoryLimit (oldest-first).
+    let mut failed: Vec<(DateTime<Utc>, String)> = existing_backups
+        .iter()
+        .filter(|b| {
+            is_owned_scheduled(b)
+                && b.metadata.deletion_timestamp.is_none()
+                && b.status
+                    .as_ref()
+                    .is_some_and(|s| s.phase == BackupPhase::Failed)
+        })
+        .map(|b| (backup_timestamp(b, ctx.now), b.name_any()))
+        .collect();
+    failed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let max_failed = backup_cfg.effective_failed_backups_history_limit();
+    if failed.len() > max_failed {
+        let excess = failed.len() - max_failed;
+        for (_, bk_name) in failed.into_iter().take(excess) {
             to_delete.push(bk_name);
         }
     }

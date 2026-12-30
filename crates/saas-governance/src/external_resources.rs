@@ -202,6 +202,124 @@ pub trait ExternalResourceStore: Send + Sync {
     async fn count_active_sandboxes_all(&self) -> GovernanceResult<u64>;
 }
 
+/// Age threshold (5 minutes) after which a provider's last health check transitions from
+/// [`FreshnessState::Fresh`] to [`FreshnessState::Stale`].
+pub const PROVIDER_FRESHNESS_STALE_MS: i64 = 5 * 60 * 1000;
+
+/// Compute canonical provider telemetry freshness identically across PostgreSQL and in-memory stores.
+pub fn derive_provider_freshness(
+    health_status: &str,
+    last_health_check_ms: Option<i64>,
+    now: i64,
+) -> FreshnessState {
+    let Some(checked_at) = last_health_check_ms else {
+        return FreshnessState::Unknown;
+    };
+    if !matches!(health_status, "healthy" | "degraded" | "unhealthy") {
+        return FreshnessState::Unknown;
+    }
+    if now.saturating_sub(checked_at) > PROVIDER_FRESHNESS_STALE_MS {
+        FreshnessState::Stale
+    } else {
+        FreshnessState::Fresh
+    }
+}
+
+pub(crate) fn validate_provider_endpoint_url(raw: &str) -> GovernanceResult<()> {
+    let url = raw.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| {
+            GovernanceError::Validation(
+                "endpoint_url must be a valid http:// or https:// URL".into(),
+            )
+        })?;
+    if rest.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(GovernanceError::Validation(
+            "endpoint_url must have a valid host and no whitespace".into(),
+        ));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(GovernanceError::Validation(
+            "endpoint_url must include a non-empty host".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_upsert_provider(input: &UpsertProviderInput) -> GovernanceResult<()> {
+    if input.provider_id.trim().is_empty() {
+        return Err(GovernanceError::Validation(
+            "provider_id must be non-empty".into(),
+        ));
+    }
+    if input.display_name.trim().is_empty() {
+        return Err(GovernanceError::Validation(
+            "display_name must be non-empty".into(),
+        ));
+    }
+    validate_provider_endpoint_url(&input.endpoint_url)
+}
+
+pub(crate) fn validate_upsert_templates(
+    provider_id: &str,
+    templates: &[ExternalTemplateDto],
+) -> GovernanceResult<()> {
+    if provider_id.trim().is_empty() {
+        return Err(GovernanceError::Validation(
+            "provider_id must be non-empty".into(),
+        ));
+    }
+    if templates.iter().any(|t| t.template_id.trim().is_empty()) {
+        return Err(GovernanceError::Validation(
+            "template_id must be non-empty".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_upsert_instance_base(
+    input: &UpsertSandboxInstanceInput,
+) -> GovernanceResult<()> {
+    if input.provider_id.trim().is_empty() {
+        return Err(GovernanceError::Validation(
+            "provider_id must be non-empty".into(),
+        ));
+    }
+    if input.external_sandbox_id.trim().is_empty() {
+        return Err(GovernanceError::Validation(
+            "external_sandbox_id must be non-empty".into(),
+        ));
+    }
+    if input.state.trim().is_empty() {
+        return Err(GovernanceError::Validation(
+            "state must be non-empty".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_record_webhook(input: &RecordWebhookInput) -> GovernanceResult<()> {
+    if input.provider_id.trim().is_empty()
+        || input.delivery_id.trim().is_empty()
+        || input.event_type.trim().is_empty()
+        || input.external_resource_id.trim().is_empty()
+    {
+        return Err(GovernanceError::Validation(
+            "provider_id, delivery_id, event_type, and external_resource_id must be non-empty"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct MemExternalState {
     providers: BTreeMap<String, ExternalProviderDto>,
@@ -221,6 +339,11 @@ impl InMemoryExternalResourceStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn materialize_provider(mut p: ExternalProviderDto, now: i64) -> ExternalProviderDto {
+        p.freshness = derive_provider_freshness(&p.health_status, p.last_health_check_ms, now);
+        p
+    }
 }
 
 #[async_trait]
@@ -230,7 +353,12 @@ impl ExternalResourceStore for InMemoryExternalResourceStore {
             .state
             .read()
             .map_err(|_| GovernanceError::Storage("external store lock poisoned".into()))?;
-        Ok(g.providers.values().cloned().collect())
+        let now = now_ms();
+        Ok(g.providers
+            .values()
+            .cloned()
+            .map(|p| Self::materialize_provider(p, now))
+            .collect())
     }
 
     async fn get_provider(
@@ -241,25 +369,31 @@ impl ExternalResourceStore for InMemoryExternalResourceStore {
             .state
             .read()
             .map_err(|_| GovernanceError::Storage("external store lock poisoned".into()))?;
-        Ok(g.providers.get(provider_id).cloned())
+        let now = now_ms();
+        Ok(g.providers
+            .get(provider_id)
+            .cloned()
+            .map(|p| Self::materialize_provider(p, now)))
     }
 
     async fn upsert_provider(
         &self,
         input: UpsertProviderInput,
     ) -> GovernanceResult<ExternalProviderDto> {
-        if input.provider_id.trim().is_empty() || input.endpoint_url.trim().is_empty() {
-            return Err(GovernanceError::Validation(
-                "provider_id and endpoint_url must be non-empty".into(),
-            ));
-        }
+        validate_upsert_provider(&input)?;
+        let provider_id = input.provider_id.trim().to_string();
         let mut g = self
             .state
             .write()
             .map_err(|_| GovernanceError::Storage("external store lock poisoned".into()))?;
-        let existing = g.providers.get(&input.provider_id);
+        let existing = g.providers.get(&provider_id);
+        let health_status = existing
+            .map(|p| p.health_status.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let last_health_check_ms = existing.and_then(|p| p.last_health_check_ms);
+        let now = now_ms();
         let dto = ExternalProviderDto {
-            provider_id: input.provider_id.trim().to_string(),
+            provider_id: provider_id.clone(),
             kind: input.kind,
             display_name: input.display_name.trim().to_string(),
             endpoint_url: input.endpoint_url.trim().to_string(),
@@ -268,17 +402,13 @@ impl ExternalResourceStore for InMemoryExternalResourceStore {
             has_credentials: input.secret_record_key.is_some()
                 || existing.is_some_and(|p| p.has_credentials),
             operator_cr_ref: input.operator_cr_ref,
-            health_status: existing
-                .map(|p| p.health_status.clone())
-                .unwrap_or_else(|| "unknown".to_string()),
-            freshness: existing
-                .map(|p| p.freshness)
-                .unwrap_or(FreshnessState::Unknown),
-            last_health_check_ms: existing.and_then(|p| p.last_health_check_ms),
+            freshness: derive_provider_freshness(&health_status, last_health_check_ms, now),
+            health_status,
+            last_health_check_ms,
             capabilities: input.capabilities,
             limitations_note: input.limitations_note,
         };
-        g.providers.insert(dto.provider_id.clone(), dto.clone());
+        g.providers.insert(provider_id, dto.clone());
         Ok(dto)
     }
 
@@ -291,6 +421,8 @@ impl ExternalResourceStore for InMemoryExternalResourceStore {
         if removed {
             g.templates.retain(|(pid, _), _| pid != provider_id);
             g.instances.retain(|(pid, _), _| pid != provider_id);
+            g.receipts.retain(|r| r.provider_id != provider_id);
+            g.receipt_keys.retain(|(pid, _), _| pid != provider_id);
         }
         Ok(removed)
     }
@@ -311,10 +443,7 @@ impl ExternalResourceStore for InMemoryExternalResourceStore {
             .ok_or_else(|| GovernanceError::NotFound(format!("provider '{provider_id}'")))?;
         p.health_status = health_status.to_string();
         p.last_health_check_ms = Some(checked_at_ms);
-        p.freshness = match health_status {
-            "healthy" | "degraded" => FreshnessState::Fresh,
-            _ => FreshnessState::Unknown,
-        };
+        p.freshness = derive_provider_freshness(&p.health_status, p.last_health_check_ms, now_ms());
         Ok(p.clone())
     }
 
@@ -338,6 +467,8 @@ impl ExternalResourceStore for InMemoryExternalResourceStore {
         provider_id: &str,
         templates: Vec<ExternalTemplateDto>,
     ) -> GovernanceResult<Vec<ExternalTemplateDto>> {
+        validate_upsert_templates(provider_id, &templates)?;
+        let provider_id = provider_id.trim();
         let mut g = self
             .state
             .write()
@@ -349,6 +480,7 @@ impl ExternalResourceStore for InMemoryExternalResourceStore {
         }
         for mut tmpl in templates {
             tmpl.provider_id = provider_id.to_string();
+            tmpl.template_id = tmpl.template_id.trim().to_string();
             g.templates
                 .insert((provider_id.to_string(), tmpl.template_id.clone()), tmpl);
         }
@@ -400,24 +532,33 @@ impl ExternalResourceStore for InMemoryExternalResourceStore {
         &self,
         input: UpsertSandboxInstanceInput,
     ) -> GovernanceResult<ExternalSandboxInstanceDto> {
+        validate_upsert_instance_base(&input)?;
+        let provider_id = input.provider_id.trim().to_string();
+        let external_sandbox_id = input.external_sandbox_id.trim().to_string();
+        let template_id = input.template_id.trim().to_string();
+        let state_str = input.state.trim().to_string();
         let mut g = self
             .state
             .write()
             .map_err(|_| GovernanceError::Storage("external store lock poisoned".into()))?;
-        if !g.providers.contains_key(&input.provider_id) {
+        if !g.providers.contains_key(&provider_id) {
             return Err(GovernanceError::NotFound(format!(
-                "provider '{}'",
-                input.provider_id
+                "provider '{provider_id}'"
             )));
         }
         let now = now_ms();
-        let key = (input.provider_id.clone(), input.external_sandbox_id.clone());
+        let key = (provider_id.clone(), external_sandbox_id.clone());
         let prev = g.instances.get(&key);
+        if prev.is_none() && template_id.is_empty() {
+            return Err(GovernanceError::Validation(
+                "template_id must be non-empty".into(),
+            ));
+        }
         let created_at_ms = prev.map(|(i, _)| i.created_at_ms).unwrap_or(now);
         let prev_token = prev.and_then(|(_, t)| t.clone());
         let dto = ExternalSandboxInstanceDto {
-            provider_id: input.provider_id,
-            external_sandbox_id: input.external_sandbox_id,
+            provider_id,
+            external_sandbox_id,
             tenant_id: input
                 .tenant_id
                 .or_else(|| prev.and_then(|(i, _)| i.tenant_id.clone())),
@@ -427,12 +568,12 @@ impl ExternalResourceStore for InMemoryExternalResourceStore {
             session_id: input
                 .session_id
                 .or_else(|| prev.and_then(|(i, _)| i.session_id.clone())),
-            template_id: if input.template_id.is_empty() {
+            template_id: if template_id.is_empty() {
                 prev.map(|(i, _)| i.template_id.clone()).unwrap_or_default()
             } else {
-                input.template_id
+                template_id
             },
-            state: input.state,
+            state: state_str,
             attribution: input.attribution,
             vcpu_millis: input
                 .vcpu_millis
@@ -478,27 +619,31 @@ impl ExternalResourceStore for InMemoryExternalResourceStore {
         &self,
         input: RecordWebhookInput,
     ) -> GovernanceResult<WebhookRecordOutcome> {
+        validate_record_webhook(&input)?;
+        let provider_id = input.provider_id.trim().to_string();
+        let delivery_id = input.delivery_id.trim().to_string();
+        let event_type = input.event_type.trim().to_string();
+        let external_resource_id = input.external_resource_id.trim().to_string();
         let mut g = self
             .state
             .write()
             .map_err(|_| GovernanceError::Storage("external store lock poisoned".into()))?;
-        if !g.providers.contains_key(&input.provider_id) {
+        if !g.providers.contains_key(&provider_id) {
             return Err(GovernanceError::NotFound(format!(
-                "provider '{}'",
-                input.provider_id
+                "provider '{provider_id}'"
             )));
         }
-        let dedup_key = (input.provider_id.clone(), input.delivery_id.clone());
+        let dedup_key = (provider_id.clone(), delivery_id.clone());
         if let Some(existing) = g.receipt_keys.get(&dedup_key) {
             return Ok(WebhookRecordOutcome::Duplicate(existing.clone()));
         }
         let _redacted = redact_audit_json(&input.payload);
         let dto = WebhookReceiptDto {
             receipt_id: format!("whr_{}", Uuid::new_v4().simple()),
-            provider_id: input.provider_id,
-            delivery_id: input.delivery_id,
-            event_type: input.event_type,
-            external_resource_id: input.external_resource_id,
+            provider_id,
+            delivery_id,
+            event_type,
+            external_resource_id,
             tenant_id: input.tenant_id,
             processed_status: input.processed_status,
             received_at_ms: now_ms(),

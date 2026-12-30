@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "20261229-pr2a-quota-enforcement",
+  "summary": "Wire data-plane quota admission and HTTP 429 quota_exceeded responses in agent-runtime and cloud-sandbox",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Map Sessions, StorageBytes, and MonthlyModelTokens quota rejections to HTTP 429 quota_exceeded with Cache-Control: no-store and attribute attachment uploads to the authoritative session owner tenant"
+    },
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Thread optional SandboxQuotaPort into SessionSandboxManager during activation and map SandboxProviderError::QuotaExceeded to HTTP 429 quota_exceeded with Cache-Control: no-store"
+    }
+  ]
+}

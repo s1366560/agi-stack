@@ -120,27 +120,41 @@ impl ZeroPrivilegePlugin for SkillsRulesPlugin {
                             .cloned()
                             .unwrap_or_default();
                         if phase == "workspace" {
-                            let roots = agistack_harness::event_bridge::resolve_call_roots(
-                                &env,
-                                r.workspace_roots(),
-                                is_cloud,
-                            )?;
-                            let rule_sections = mounts.rules(&api, &r, &roots).sections();
-                            let index = if legacy {
-                                legacy::prompt_skills(
-                                    &api,
-                                    &skills,
-                                    &mounts,
-                                    &env.to_principal(),
-                                    &roots,
+                            let principal = env.to_principal();
+                            let session_id = env
+                                .payload
+                                .get("session_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let (rule_sections, index) = if api.sandbox_uses_remote_fs(session_id) {
+                                let mut combined = crate::remote_sandbox::discover_remote_rules(
+                                    &api, &principal, session_id,
                                 )
-                                .await
+                                .await;
+                                // Merge plugin-mounted rules only (never Host Pod local `--workspace`).
+                                combined.extend(mounts.rules(&api, &r, &[]).sections());
+                                (combined, Vec::new())
                             } else {
-                                Vec::new()
+                                let roots = agistack_harness::event_bridge::resolve_call_roots(
+                                    &env,
+                                    r.workspace_roots(),
+                                    is_cloud,
+                                )?;
+                                let rule_sections = mounts.rules(&api, &r, &roots).sections();
+                                let index = if legacy {
+                                    legacy::prompt_skills(
+                                        &api, &skills, &mounts, &principal, &roots,
+                                    )
+                                    .await
+                                } else {
+                                    Vec::new()
+                                };
+                                (rule_sections, index)
                             };
                             let result = provider::policy(
                                 &api,
-                                &env.to_principal(),
+                                &principal,
                                 "skills.sections",
                                 json!({ "rules": rule_sections, "skills": index }),
                             )

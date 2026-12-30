@@ -1,4 +1,7 @@
 use super::*;
+use crate::confirm_store::ConfirmRedemptionStore;
+use crate::error::{now_ms, GovernanceError};
+use agistack_admin_contracts::QuotaReservationState;
 
 fn token_event(tenant: &str, delta: i64, key: &str) -> RecordUsageInput {
     RecordUsageInput {
@@ -244,4 +247,267 @@ async fn renew_reservation_extends_active_lease_and_rejects_settled_expired_or_m
         ledger.renew_reservation("qres_nonexistent", 60_000).await,
         Err(GovernanceError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn ui_leases_enforces_256_platform_cap_and_hardened_reservation_state_machine() {
+    let ledger = InMemoryQuotaLedger::new();
+
+    // 1. Default policy caps UiLeases at 256 even when max_ui_leases is None or > 256.
+    assert_eq!(
+        limit_for_dimension(&TenantQuotaLimitsDto::default(), QuotaDimension::UiLeases),
+        Some(DEFAULT_UI_LEASE_CAP)
+    );
+    assert_eq!(
+        limit_for_dimension(
+            &TenantQuotaLimitsDto {
+                max_ui_leases: Some(999),
+                ..Default::default()
+            },
+            QuotaDimension::UiLeases
+        ),
+        Some(DEFAULT_UI_LEASE_CAP)
+    );
+    assert_eq!(
+        limit_for_dimension(
+            &TenantQuotaLimitsDto {
+                max_ui_leases: Some(12),
+                ..Default::default()
+            },
+            QuotaDimension::UiLeases
+        ),
+        Some(12)
+    );
+
+    ledger.set_counters(
+        "t-ui-cap",
+        AuthoritativeCounters {
+            ui_leases: 256,
+            ..Default::default()
+        },
+    );
+    let over_default = ledger
+        .reserve(ReserveQuotaInput {
+            tenant_id: "t-ui-cap".into(),
+            dimension: QuotaDimension::UiLeases,
+            amount: 1,
+            resource_ref: "lease-257".into(),
+            idempotency_key: "ui-cap-257".into(),
+            ttl_ms: DEFAULT_SHORT_RESERVATION_TTL_MS,
+        })
+        .await;
+    assert!(matches!(
+        over_default,
+        Err(GovernanceError::QuotaExceeded {
+            current: 256,
+            limit: 256,
+            ..
+        })
+    ));
+
+    // 2. Reservation amount > i64::MAX is rejected with Validation.
+    let overflow = ledger
+        .reserve(ReserveQuotaInput {
+            tenant_id: "t-ui-cap".into(),
+            dimension: QuotaDimension::StorageBytes,
+            amount: (i64::MAX as u64) + 1,
+            resource_ref: "huge".into(),
+            idempotency_key: "overflow-key".into(),
+            ttl_ms: DEFAULT_SHORT_RESERVATION_TTL_MS,
+        })
+        .await;
+    assert!(matches!(overflow, Err(GovernanceError::Validation(_))));
+
+    // 3. commit_reservation succeeds for active unexpired row, is idempotent on committed,
+    //    and rejects released or expired rows with Conflict.
+    let ReserveOutcome::Reserved(r1) = ledger
+        .reserve(ReserveQuotaInput {
+            tenant_id: "t-sm".into(),
+            dimension: QuotaDimension::Sessions,
+            amount: 1,
+            resource_ref: "s1".into(),
+            idempotency_key: "sm-k1".into(),
+            ttl_ms: 60_000,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reserved");
+    };
+    let committed = ledger.commit_reservation(&r1.reservation_id).await.unwrap();
+    assert_eq!(committed.state, QuotaReservationState::Committed);
+    // Idempotent re-commit on already-committed row succeeds.
+    assert_eq!(
+        ledger
+            .commit_reservation(&r1.reservation_id)
+            .await
+            .unwrap()
+            .state,
+        QuotaReservationState::Committed
+    );
+    // Replaying a committed idempotency key fails closed with Conflict.
+    assert!(matches!(
+        ledger
+            .reserve(ReserveQuotaInput {
+                tenant_id: "t-sm".into(),
+                dimension: QuotaDimension::Sessions,
+                amount: 1,
+                resource_ref: "s1".into(),
+                idempotency_key: "sm-k1".into(),
+                ttl_ms: 60_000,
+            })
+            .await,
+        Err(GovernanceError::Conflict(_))
+    ));
+
+    // Released row cannot be committed.
+    let ReserveOutcome::Reserved(r2) = ledger
+        .reserve(ReserveQuotaInput {
+            tenant_id: "t-sm".into(),
+            dimension: QuotaDimension::Sessions,
+            amount: 1,
+            resource_ref: "s2".into(),
+            idempotency_key: "sm-k2".into(),
+            ttl_ms: 60_000,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reserved");
+    };
+    ledger
+        .release_reservation(&r2.reservation_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ledger.commit_reservation(&r2.reservation_id).await,
+        Err(GovernanceError::Conflict(_))
+    ));
+
+    // Expired row cannot be committed and transitions to Expired.
+    let ReserveOutcome::Reserved(r3) = ledger
+        .reserve(ReserveQuotaInput {
+            tenant_id: "t-sm".into(),
+            dimension: QuotaDimension::Sessions,
+            amount: 1,
+            resource_ref: "s3".into(),
+            idempotency_key: "sm-k3".into(),
+            ttl_ms: 60_000,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reserved");
+    };
+    {
+        let mut guard = ledger.state.lock().unwrap();
+        guard
+            .reservations
+            .get_mut(&r3.reservation_id)
+            .unwrap()
+            .lease_expires_at_ms = crate::error::now_ms() - 1;
+    }
+    assert!(matches!(
+        ledger.commit_reservation(&r3.reservation_id).await,
+        Err(GovernanceError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn double_confirm_enforces_32_byte_secret_and_blocks_jti_and_idempotency_replay() {
+    use agistack_admin_contracts::ConfirmSubmissionDto;
+    use serde_json::json;
+
+    // Secret < 32 bytes is rejected.
+    assert!(matches!(
+        crate::DoubleConfirmService::new(b"too-short-secret-31-bytes-only!"),
+        Err(crate::GovernanceError::Validation(_))
+    ));
+
+    let svc = crate::DoubleConfirmService::new(b"0123456789abcdef0123456789abcdef")
+        .expect("32-byte secret accepted")
+        .with_ttl_ms(60_000);
+    let store = crate::InMemoryConfirmRedemptionStore::new();
+    let payload = json!({ "tenant_id": "t-1", "action": "suspend" });
+    let ch1 = svc
+        .issue_challenge_at(
+            crate::ConfirmChallengeInput {
+                actor_user_id: "u-root",
+                actor_session_id: Some("sess-1"),
+                actor_platform_role: "platform_superadmin",
+                action: "tenant_suspend",
+                target_ref: "t-1",
+                payload: &payload,
+                impact_summary: "Suspend tenant".into(),
+                affected_tenants: vec!["t-1".into()],
+                rollback_guidance: "Reactivate tenant".into(),
+            },
+            1_000_000,
+        )
+        .unwrap();
+    let ch2 = svc
+        .issue_challenge_at(
+            crate::ConfirmChallengeInput {
+                actor_user_id: "u-root",
+                actor_session_id: Some("sess-1"),
+                actor_platform_role: "platform_superadmin",
+                action: "tenant_suspend",
+                target_ref: "t-1",
+                payload: &payload,
+                impact_summary: "Suspend tenant".into(),
+                affected_tenants: vec!["t-1".into()],
+                rollback_guidance: "Reactivate tenant".into(),
+            },
+            1_000_000,
+        )
+        .unwrap();
+    assert_ne!(
+        ch1.confirm_token, ch2.confirm_token,
+        "distinct jti per issue"
+    );
+
+    let verify_ctx = crate::ConfirmVerifyInput {
+        actor_user_id: "u-root",
+        actor_session_id: Some("sess-1"),
+        actor_platform_role: "platform_superadmin",
+        action: "tenant_suspend",
+        target_ref: "t-1",
+        payload: &payload,
+    };
+    let sub1 = ConfirmSubmissionDto {
+        confirm_token: ch1.confirm_token.clone(),
+        confirm_phrase: ch1.required_phrase.clone(),
+        idempotency_key: "idem-confirm-1".into(),
+    };
+    // First redemption succeeds.
+    svc.verify_and_redeem_at(&store, &verify_ctx, &sub1, 1_010_000)
+        .await
+        .expect("first redeem");
+
+    // Replaying exact same token with a DIFFERENT idempotency_key is blocked (same jti).
+    let replay_jti = ConfirmSubmissionDto {
+        confirm_token: ch1.confirm_token.clone(),
+        confirm_phrase: ch1.required_phrase.clone(),
+        idempotency_key: "idem-confirm-2".into(),
+    };
+    assert!(matches!(
+        svc.verify_and_redeem_at(&store, &verify_ctx, &replay_jti, 1_010_000)
+            .await,
+        Err(crate::GovernanceError::ConfirmationInvalid(_))
+    ));
+
+    // Using a FRESH token with the SAME idempotency_key is also blocked.
+    let replay_idem = ConfirmSubmissionDto {
+        confirm_token: ch2.confirm_token.clone(),
+        confirm_phrase: ch2.required_phrase.clone(),
+        idempotency_key: "idem-confirm-1".into(),
+    };
+    assert!(matches!(
+        svc.verify_and_redeem_at(&store, &verify_ctx, &replay_idem, 1_010_000)
+            .await,
+        Err(crate::GovernanceError::ConfirmationInvalid(_))
+    ));
+
+    // Pruning after expiry removes expired records.
+    assert_eq!(store.prune_expired(1_070_000).await.unwrap(), 1);
 }

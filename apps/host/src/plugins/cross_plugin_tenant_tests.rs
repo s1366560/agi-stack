@@ -689,3 +689,6 @@ mod reserved_scopes;
 
 #[path = "plan_todo_authorization_tests.rs"]
 mod plan_todo_authorization_tests;
+
+#[path = "memory_graph_resolver_tests.rs"]
+mod memory_graph_resolver_tests;

@@ -102,6 +102,9 @@ mod unix_volume_remediation_tests {
         created_volumes: Vec<(String, serde_json::Value)>,
         deleted_volumes: Vec<String>,
         container_inspect_json: Option<String>,
+        ping_count: usize,
+        fail_ping: bool,
+        hang_ping: bool,
     }
 
     async fn read_req(stream: &mut tokio::net::UnixStream) -> (String, String) {
@@ -167,6 +170,23 @@ mod unix_volume_remediation_tests {
                         let path = req_line.split_whitespace().nth(1).unwrap_or("");
                         let method = req_line.split_whitespace().next().unwrap_or("");
                         if path.ends_with("/_ping") {
+                            let (fail_ping, hang_ping) = {
+                                let mut g = st.lock().unwrap();
+                                g.ping_count += 1;
+                                (g.fail_ping, g.hang_ping)
+                            };
+                            if hang_ping {
+                                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                                break;
+                            }
+                            if fail_ping {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 26\r\n\r\n{\"message\":\"daemon error\"}",
+                                    )
+                                    .await;
+                                break;
+                            }
                             let _ = stream
                                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
                                 .await;
@@ -366,6 +386,84 @@ mod unix_volume_remediation_tests {
             vec![orphan_vol.to_string()],
             "destroy_sandbox must inspect container mounts to recover untracked managed volumes"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn docker_provider_health_check_pings_cached_runtime_evicts_on_failure_and_bounds_hang() {
+        let (sock, state, server) = spawn_mock_daemon(None).await;
+        let provider = DockerCloudSandboxProvider::new(DockerCloudSandboxConfig::default())
+            .with_socket_path(sock.to_str().unwrap());
+
+        // 1. Initial call connects, pings, and populates cache.
+        let h1 = provider.health_check().await.unwrap();
+        assert!(
+            h1.healthy,
+            "initial health_check must succeed: {}",
+            h1.message
+        );
+        assert!(provider.has_cached_docker_runtime().await);
+        assert_eq!(state.lock().unwrap().ping_count, 1);
+
+        // 2. Second call must actively ping the cached runtime rather than blindly succeeding.
+        let h2 = provider.health_check().await.unwrap();
+        assert!(
+            h2.healthy,
+            "second health_check must succeed: {}",
+            h2.message
+        );
+        assert!(provider.has_cached_docker_runtime().await);
+        assert_eq!(
+            state.lock().unwrap().ping_count,
+            2,
+            "health_check must ping cached Docker runtime on every probe"
+        );
+
+        // 3. When /_ping fails, health_check must report unhealthy and evict the cached client.
+        state.lock().unwrap().fail_ping = true;
+        let h3 = provider.health_check().await.unwrap();
+        assert!(!h3.healthy, "failed /_ping must report healthy=false");
+        assert!(
+            !provider.has_cached_docker_runtime().await,
+            "failed /_ping must evict cached Docker runtime"
+        );
+        assert_eq!(state.lock().unwrap().ping_count, 3);
+
+        // 4. Recovery: once /_ping succeeds again, next health_check reconnects cleanly.
+        state.lock().unwrap().fail_ping = false;
+        let h4 = provider.health_check().await.unwrap();
+        assert!(h4.healthy, "recovered daemon must report healthy=true");
+        assert!(provider.has_cached_docker_runtime().await);
+
+        // 5. Hung /_ping on cached runtime must time out within ~1s and evict cache.
+        state.lock().unwrap().hang_ping = true;
+        let started_cached_hang = std::time::Instant::now();
+        let h5 = provider.health_check().await.unwrap();
+        let elapsed_cached_hang = started_cached_hang.elapsed();
+        assert!(!h5.healthy, "hung cached /_ping must report healthy=false");
+        assert!(
+            elapsed_cached_hang < std::time::Duration::from_millis(2500),
+            "cached health_check ping timeout must be bounded near 1s, took {elapsed_cached_hang:?}"
+        );
+        assert!(
+            !provider.has_cached_docker_runtime().await,
+            "timed-out cached /_ping must evict cached Docker runtime"
+        );
+
+        // 6. Hung /_ping on uncached provider must also be bounded to ~1s.
+        let started_uncached_hang = std::time::Instant::now();
+        let h6 = provider.health_check().await.unwrap();
+        let elapsed_uncached_hang = started_uncached_hang.elapsed();
+        assert!(
+            !h6.healthy,
+            "hung uncached connect+ping must report healthy=false"
+        );
+        assert!(
+            elapsed_uncached_hang < std::time::Duration::from_millis(2500),
+            "uncached health_check connect+ping timeout must be bounded near 1s, took {elapsed_uncached_hang:?}"
+        );
+        assert!(!provider.has_cached_docker_runtime().await);
 
         server.abort();
     }

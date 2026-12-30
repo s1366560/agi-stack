@@ -14,19 +14,26 @@ COPY apps/lsp-mcp apps/lsp-mcp
 COPY apps/opensky-ui apps/opensky-ui
 COPY apps/guest-adapters apps/guest-adapters
 COPY apps/operator apps/operator
+COPY apps/admin-api apps/admin-api
 COPY tests tests
 COPY plugins plugins
 COPY schemas schemas
 COPY profiles profiles
-RUN cargo build --locked --release -p agistack-operator
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    cargo build --locked --release -p agistack-operator \
+    && mkdir -p /out \
+    && cp /app/target/release/agistack-operator /out/
 
 FROM debian:trixie-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates postgresql-client \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tini postgresql-client-17 \
     && rm -rf /var/lib/apt/lists/* \
     && pg_dump --version && pg_restore --version && psql --version \
-    && useradd -m -u 10001 agistack
+    && groupadd -g 10001 agistack \
+    && useradd -m -u 10001 -g 10001 agistack
 WORKDIR /srv/agistack
-COPY --from=rust-builder /app/target/release/agistack-operator /usr/local/bin/agistack-operator
-RUN chown -R agistack:agistack /srv/agistack
-USER agistack
-ENTRYPOINT ["/usr/local/bin/agistack-operator"]
+COPY --from=rust-builder /out/agistack-operator /usr/local/bin/agistack-operator
+RUN chown root:root /srv/agistack && chmod 0755 /srv/agistack
+USER 10001:10001
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/agistack-operator"]

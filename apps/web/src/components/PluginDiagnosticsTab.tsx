@@ -47,7 +47,7 @@ export function PluginDiagnosticsTab({
   exemptions,
   logs,
   diagnostics,
-  canEditIndexes = true, onFailure, onSuccess, onSaveIndexes,
+  canEditIndexes = true, writesPaused = false, onFailure, onSuccess, onSaveIndexes,
   onRefreshIndexes,
   onAddPublisher,
   onRemovePublisher,
@@ -61,6 +61,7 @@ export function PluginDiagnosticsTab({
   logs: PluginLogEntryDto[];
   diagnostics: PluginDiagnosticsDto | null;
   canEditIndexes?: boolean;
+  writesPaused?: boolean;
   onFailure?: (id: string, label: string) => void;
   onSuccess?: (id: string) => void;
   onSaveIndexes: (next: MarketIndexConfigDto[]) => Promise<void>;
@@ -328,7 +329,7 @@ export function PluginDiagnosticsTab({
                   type="button"
                   className="btn ghost sm"
                   aria-label={t('plugin.diag.removePublisher', { id: pub.key_id })}
-                  disabled={editing}
+                  disabled={editing || writesPaused}
                   onClick={() =>
                     setPendingConfirm({
                       title: t('plugin.diag.confirmRemovePublisherTitle'),
@@ -353,6 +354,7 @@ export function PluginDiagnosticsTab({
               style={{ width: 160 }}
               placeholder={t('plugin.diag.label')}
               value={pubLabelInput}
+              disabled={writesPaused}
               onChange={(e) => setPubLabelInput(e.target.value)}
             />
             <input
@@ -361,9 +363,10 @@ export function PluginDiagnosticsTab({
               style={{ flex: '1 1 240px', minWidth: 0 }}
               placeholder={t('plugin.diag.keyPlaceholder')}
               value={pubKeyInput}
+              disabled={writesPaused}
               onChange={(e) => setPubKeyInput(e.target.value)}
             />
-            <button type="button" className="btn sm" disabled={editing} onClick={() => {
+            <button type="button" className="btn sm" disabled={editing || writesPaused} onClick={() => {
               if (pubKeyInput.trim()) void run('trust', t('plugin.diag.trust'), handleAddPublisher);
             }}>
               <Plus size={12} /> {t('plugin.diag.trust')}
@@ -392,7 +395,7 @@ export function PluginDiagnosticsTab({
               <button
                 type="button"
                 className="btn ghost sm"
-                disabled={editing}
+                disabled={editing || writesPaused}
                 onClick={() =>
                   setPendingConfirm({
                     title: t('plugin.diag.confirmRevokeTitle'),
@@ -423,7 +426,7 @@ export function PluginDiagnosticsTab({
           <button
             type="button"
             className="btn ghost sm"
-            disabled={editing || logs.length === 0}
+            disabled={editing || writesPaused || logs.length === 0}
             onClick={() =>
               setPendingConfirm({
                 title: t('plugin.diag.confirmClearLogsTitle'),

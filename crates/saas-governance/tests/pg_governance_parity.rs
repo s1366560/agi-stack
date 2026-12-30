@@ -38,6 +38,12 @@ const MIGRATION_0014: &str =
     include_str!("../../storage-pg/migrations/0014_saas_admin_governance.sql");
 const MIGRATION_0015: &str =
     include_str!("../../storage-pg/migrations/0015_external_resources.sql");
+const MIGRATION_0016: &str =
+    include_str!("../../storage-pg/migrations/0016_cloud_plugin_registry.sql");
+const MIGRATION_0017: &str =
+    include_str!("../../storage-pg/migrations/0017_cloud_seed_installations.sql");
+const MIGRATION_0018: &str =
+    include_str!("../../storage-pg/migrations/0018_saas_governance_hardening.sql");
 
 async fn isolated_pool(base_url: &str, schema: &str) -> PgPool {
     let admin = PgPoolOptions::new()
@@ -143,9 +149,12 @@ async fn pg_role_revocation_attachment_metering_and_replay_consistency() {
         .unwrap();
     }
 
-    // 2. Apply migrations 0014 & 0015 and verify unambiguous historical backfill.
+    // 2. Apply migrations 0014..0018 and verify unambiguous historical backfill.
     run_sql_batch(&pool, MIGRATION_0014).await;
     run_sql_batch(&pool, MIGRATION_0015).await;
+    run_sql_batch(&pool, MIGRATION_0016).await;
+    run_sql_batch(&pool, MIGRATION_0017).await;
+    run_sql_batch(&pool, MIGRATION_0018).await;
 
     let pre_alpha_tid: Option<String> =
         sqlx::query_scalar("SELECT tenant_id FROM attachments WHERE id = 'att-pre-alpha'")

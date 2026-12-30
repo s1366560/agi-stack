@@ -91,6 +91,15 @@ pub struct CubeSandboxDeploymentDto {
     pub observed_at_ms: i64,
 }
 
+/// Explicit container images for stateless `OperatorManaged` CubeSandbox control-plane Pods.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../packages/admin-contracts/src/generated/")]
+pub struct CubeSandboxControlPlaneImagesDto {
+    pub api: String,
+    pub master: String,
+    pub proxy: String,
+}
+
 /// Declarative request to deploy or register CubeSandbox via `AgiStackCubeSandbox` CR.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../packages/admin-contracts/src/generated/")]
@@ -105,6 +114,9 @@ pub struct CreateCubeSandboxDeploymentRequest {
     pub api_replicas: Option<i32>,
     #[serde(default)]
     pub compute_enabled: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub control_plane_images: Option<CubeSandboxControlPlaneImagesDto>,
     #[serde(default)]
     pub api_key_secret_name: Option<String>,
     #[serde(default)]

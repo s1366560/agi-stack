@@ -61,15 +61,35 @@ const NAMED_SECRET_KEYS: &[&str] = &[
     "token",
 ];
 
+fn eq_normalized_secret_key(candidate: &[u8], key: &[u8]) -> bool {
+    if candidate.len() != key.len() {
+        return false;
+    }
+    candidate.iter().zip(key.iter()).all(|(&a, &b)| {
+        let na = if a == b'-' {
+            b'_'
+        } else {
+            a.to_ascii_lowercase()
+        };
+        let nb = if b == b'-' {
+            b'_'
+        } else {
+            b.to_ascii_lowercase()
+        };
+        na == nb
+    })
+}
+
 /// Return true when a structured log field name denotes sensitive credential material.
 ///
-/// Explicitly preserves non-secret telemetry counters such as `prompt_tokens` and
+/// Treats `-` and `_` equivalently (for example `api-key`, `x_api_key`, `client-secret`)
+/// while preserving non-secret telemetry counters such as `prompt_tokens` and
 /// `completion_tokens`.
 pub fn is_sensitive_field_name(name: &str) -> bool {
-    let trimmed = name.trim();
+    let trimmed = name.trim().as_bytes();
     NAMED_SECRET_KEYS
         .iter()
-        .any(|key| trimmed.eq_ignore_ascii_case(key))
+        .any(|key| eq_normalized_secret_key(trimmed, key.as_bytes()))
 }
 
 /// Strip complete ANSI CSI (`ESC [ ...`) and OSC (`ESC ] ... BEL/ST`) escape sequences
@@ -402,7 +422,7 @@ fn redact_named_kv_secrets(input: &str) -> String {
             for &key in NAMED_SECRET_KEYS {
                 let klen = key.len();
                 if bytes.len() <= i + klen
-                    || !bytes[i..i + klen].eq_ignore_ascii_case(key.as_bytes())
+                    || !eq_normalized_secret_key(&bytes[i..i + klen], key.as_bytes())
                 {
                     continue;
                 }
@@ -545,11 +565,18 @@ mod tests {
         for sensitive in [
             "api_key",
             "API_KEY",
+            "api-key",
             "password",
             "token",
             "client_secret",
+            "client-secret",
+            "access-token",
+            "secret-key",
+            "jwt-secret",
             "X-API-Key",
+            "x_api_key",
             "X-AgiStack-IPC-Secret",
+            "x_agistack_ipc_secret",
         ] {
             assert!(
                 is_sensitive_field_name(sensitive),
@@ -559,6 +586,7 @@ mod tests {
         for telemetry in [
             "prompt_tokens",
             "completion_tokens",
+            "completion-tokens",
             "cached_tokens",
             "latency_ms",
             "status",

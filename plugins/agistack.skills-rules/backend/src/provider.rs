@@ -133,12 +133,18 @@ impl SkillsRulesPlugin {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let (env, roots) = agistack_harness::event_bridge::resolve_tool_roots(
-                        env,
-                        rules.workspace_roots(),
-                        cloud,
-                    )
-                    .await?;
+                    let session_opt = (!session_id.is_empty()).then_some(session_id.as_str());
+                    let use_remote_fs = api.sandbox_uses_remote_fs(session_opt);
+                    let (env, roots) = if use_remote_fs {
+                        (env, Vec::new())
+                    } else {
+                        agistack_harness::event_bridge::resolve_tool_roots(
+                            env,
+                            rules.workspace_roots(),
+                            cloud,
+                        )
+                        .await?
+                    };
                     let raw_args = env.payload.get("arguments").unwrap_or(&env.payload);
                     let args: SkillToolArgs = serde_json::from_value(raw_args.clone())
                         .map_err(|e| RuntimeError::Other(format!("invalid skill args: {e}")))?;
@@ -169,6 +175,15 @@ impl SkillsRulesPlugin {
                         Some(&overrides.toggles),
                         Some(cloud),
                     );
+                    if use_remote_fs {
+                        let remote_skills = crate::remote_sandbox::discover_remote_skills(
+                            &api,
+                            &principal,
+                            session_opt,
+                        )
+                        .await;
+                        scoped.merge_remote_workspace_skills(remote_skills, Some(&overrides.toggles));
+                    }
 
                     let rec = scoped.get_record(name).ok_or_else(|| {
                         RuntimeError::Other(format!("SKILL_NOT_FOUND: unknown skill '{name}'"))

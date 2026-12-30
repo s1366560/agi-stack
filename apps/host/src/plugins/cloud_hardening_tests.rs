@@ -493,6 +493,7 @@ async fn cloud_profile_enforces_docker_only_workspace_schema_and_rejects_local_d
         no_new_privileges: cloud_cfg.sandbox.no_new_privileges,
         pids_limit: cloud_cfg.sandbox.pids_limit,
         bind_loopback_only: cloud_cfg.sandbox.bind_loopback_only,
+        egress_network: None,
     };
 
     let kernel = HostKernel::new("cloud");

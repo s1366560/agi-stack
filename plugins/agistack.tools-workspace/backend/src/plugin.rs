@@ -82,8 +82,12 @@ impl WorkspaceToolsPlugin {
     pub fn with_enforce_docker(mut self, enforce_docker: bool) -> Self {
         self.enforce_docker = enforce_docker;
         if enforce_docker {
-            self.initial_backend = "docker".to_string();
-            self.tools.set_sandbox_backend(SandboxBackendMode::Docker);
+            let resolved = match SandboxBackendMode::parse(&self.initial_backend) {
+                Some(SandboxBackendMode::CubeSandbox) => SandboxBackendMode::CubeSandbox,
+                _ => SandboxBackendMode::Docker,
+            };
+            self.initial_backend = resolved.as_str().to_string();
+            self.tools.set_sandbox_backend(resolved);
         }
         self
     }
@@ -103,10 +107,17 @@ impl WorkspaceToolsPlugin {
     ) -> PluginManifestV2 {
         let mut m = crate::manifest();
         m.runtime.parallel = false;
-        let default_backend = if enforce_docker { "docker" } else { backend };
+        let default_backend = if enforce_docker {
+            match SandboxBackendMode::parse(backend) {
+                Some(SandboxBackendMode::CubeSandbox) => "cubesandbox",
+                _ => "docker",
+            }
+        } else {
+            backend
+        };
         if enforce_docker {
             if let Some(schema) = m.settings.schema.as_mut() {
-                schema["properties"]["backend"]["enum"] = json!(["docker"]);
+                schema["properties"]["backend"]["enum"] = json!(["cubesandbox", "docker"]);
             }
         }
         m.settings.defaults = json!({
@@ -138,12 +149,35 @@ impl WorkspaceToolsPlugin {
     }
 }
 
-fn apply_workspace_tools_settings(tools: &BuiltinToolsHost, val: &Value, enforce_docker: bool) {
+fn resolve_enforced_cloud_backend(
+    raw: Option<&str>,
+    fallback: SandboxBackendMode,
+) -> SandboxBackendMode {
+    match raw.and_then(SandboxBackendMode::parse) {
+        Some(SandboxBackendMode::CubeSandbox) => SandboxBackendMode::CubeSandbox,
+        Some(SandboxBackendMode::Docker) => SandboxBackendMode::Docker,
+        _ => match fallback {
+            SandboxBackendMode::CubeSandbox => SandboxBackendMode::CubeSandbox,
+            _ => SandboxBackendMode::Docker,
+        },
+    }
+}
+
+fn apply_workspace_tools_settings(
+    tools: &BuiltinToolsHost,
+    val: &Value,
+    enforce_docker: bool,
+    enforced_default: SandboxBackendMode,
+) {
     if let Some(allow) = val.get("allow_network").and_then(Value::as_bool) {
         tools.set_allow_network(allow);
     }
     if enforce_docker {
-        tools.set_sandbox_backend(SandboxBackendMode::Docker);
+        let next = resolve_enforced_cloud_backend(
+            val.get("backend").and_then(Value::as_str),
+            enforced_default,
+        );
+        tools.set_sandbox_backend(next);
     } else if let Some(backend) = val.get("backend").and_then(Value::as_str) {
         if let Some(mode) = SandboxBackendMode::parse(backend) {
             tools.set_sandbox_backend(mode);
@@ -163,13 +197,18 @@ fn apply_workspace_tools_settings(tools: &BuiltinToolsHost, val: &Value, enforce
 
 fn normalize_enforced_docker_settings(
     raw: &Value,
+    enforced_default: SandboxBackendMode,
     default_docker_image: &str,
     default_sandbox_mode: SandboxMode,
     default_allow_network: bool,
     default_timeout_ms: u64,
 ) -> Value {
     let mut obj = raw.as_object().cloned().unwrap_or_default();
-    obj.insert("backend".to_string(), json!("docker"));
+    let valid_backend = resolve_enforced_cloud_backend(
+        obj.get("backend").and_then(Value::as_str),
+        enforced_default,
+    );
+    obj.insert("backend".to_string(), json!(valid_backend.as_str()));
     let valid_image = obj
         .get("docker_image")
         .and_then(Value::as_str)
@@ -212,10 +251,13 @@ impl ZeroPrivilegePlugin for WorkspaceToolsPlugin {
     }
 
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+        let enforced_default =
+            resolve_enforced_cloud_backend(Some(&self.initial_backend), SandboxBackendMode::Docker);
         let mut initial_settings = host.settings_get();
         if self.enforce_docker {
             let normalized = normalize_enforced_docker_settings(
                 &initial_settings,
+                enforced_default,
                 &self.initial_docker_image,
                 self.initial_sandbox_mode,
                 self.initial_allow_network,
@@ -234,7 +276,12 @@ impl ZeroPrivilegePlugin for WorkspaceToolsPlugin {
                 }
             }
         }
-        apply_workspace_tools_settings(&self.tools, &initial_settings, self.enforce_docker);
+        apply_workspace_tools_settings(
+            &self.tools,
+            &initial_settings,
+            self.enforce_docker,
+            enforced_default,
+        );
         let initial_timeout_ms = initial_settings
             .get("timeout_ms")
             .and_then(Value::as_u64)
@@ -288,15 +335,17 @@ impl ZeroPrivilegePlugin for WorkspaceToolsPlugin {
         // Bot terminals retain their own backend selection and approval bindings.
         // Desktop sessions share the live access policy but always use the local OS.
         let enforced_backend = if self.enforce_docker {
-            Some(SandboxBackendMode::Docker)
+            Some(enforced_default)
         } else if host.runtime_profile().eq_ignore_ascii_case("desktop") {
             Some(SandboxBackendMode::Local)
         } else {
             None
         };
         let session_tools = match enforced_backend {
-            Some(backend) => Arc::new(self.tools.clone_with_sandbox_backend(backend)),
-            None => Arc::clone(&self.tools),
+            Some(backend) if !self.enforce_docker => {
+                Arc::new(self.tools.clone_with_sandbox_backend(backend))
+            }
+            _ => Arc::clone(&self.tools),
         };
         for def in defs {
             let tname = def.name.clone();
@@ -411,7 +460,7 @@ impl ZeroPrivilegePlugin for WorkspaceToolsPlugin {
                 if !h.is_current() {
                     return;
                 }
-                apply_workspace_tools_settings(&bt, val, enforce_docker);
+                apply_workspace_tools_settings(&bt, val, enforce_docker, enforced_default);
                 let timeout = val.get("timeout_ms").and_then(Value::as_u64);
                 let h_bg = h.clone();
                 let payload = json!({ "timeout_ms": timeout });

@@ -59,8 +59,11 @@ fn map_gc_queue_row(row: &PgRow) -> PluginS3GcQueueEntry {
 
 const UNREFERENCED_ARTIFACT_PREDICATES: &str = "
                AND (
-                   (a.gc_state = 'active' AND a.gc_after_ms IS NOT NULL AND a.gc_after_ms <= $2)
-                   OR (a.gc_state = 'staging' AND a.created_at_ms <= $3)
+                   (a.gc_state = 'active'
+                    AND a.gc_after_ms IS NOT NULL
+                    AND a.gc_after_ms <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
+                   OR (a.gc_state = 'staging'
+                       AND a.created_at_ms <= ((EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT - $2))
                )
                AND NOT EXISTS (
                    SELECT 1 FROM plugin_desired_packages p
@@ -89,7 +92,7 @@ const UNREFERENCED_ARTIFACT_PREDICATES: &str = "
                             END
                         ) AS elem
                    WHERE r.project_id = a.project_id
-                     AND r.lease_expires_at_ms >= $2
+                     AND r.lease_expires_at_ms >= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
                      AND (elem->>'dir_sha256' = a.dir_sha256
                           OR elem->>'archive_sha256' = a.archive_sha256)
                )
@@ -102,7 +105,7 @@ const UNREFERENCED_ARTIFACT_PREDICATES: &str = "
                AND NOT EXISTS (
                    SELECT 1 FROM client_ui_leases l
                    WHERE l.project_id = a.project_id
-                     AND l.expires_at_ms >= $2
+                     AND l.expires_at_ms >= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
                      AND (
                          jsonb_typeof(l.payload_json) IS DISTINCT FROM 'object'
                          OR jsonb_typeof(l.payload_json->'pins') IS DISTINCT FROM 'object'
@@ -123,12 +126,57 @@ const UNREFERENCED_ARTIFACT_PREDICATES: &str = "
                    WHERE s.tenant = ''
                      AND s.owner = ''
                      AND s.body <> 'retired'
-                     AND s.plugin_id LIKE ':policy:[%'
-                     AND (substring(s.plugin_id FROM 9)::jsonb)->>0 = a.plugin_id
-                     AND ((substring(s.plugin_id FROM 9)::jsonb)->>1 IS NULL
-                          OR (substring(s.plugin_id FROM 9)::jsonb)->>1 = a.project_id)
-                     AND (substring(s.plugin_id FROM 9)::jsonb)->>2 = a.dir_sha256
+                     AND (
+                         s.plugin_id = ':policy:[' || to_json(a.plugin_id)::text || ',null,' || to_json(a.dir_sha256)::text || ']'
+                         OR s.plugin_id = ':policy:[' || to_json(a.plugin_id)::text || ',' || to_json(a.project_id)::text || ',' || to_json(a.dir_sha256)::text || ']'
+                         OR s.plugin_id = ':policy:' || jsonb_build_array(a.plugin_id, NULL::text, a.dir_sha256)::text
+                         OR s.plugin_id = ':policy:' || jsonb_build_array(a.plugin_id, a.project_id, a.dir_sha256)::text
+                     )
                )";
+
+/// Parse active `:policy:[...` keys from `plugin_journal_state` into protected
+/// `(plugin_id, dir_sha256)` pairs for `project_id`, safely logging and ignoring malformed JSON
+/// rows so a single corrupt row can never abort project GC.
+fn collect_protected_policy_artifacts(
+    raw_policy_keys: &[String],
+    project_id: &str,
+) -> std::collections::HashSet<(String, String)> {
+    let mut protected = std::collections::HashSet::new();
+    for raw in raw_policy_keys {
+        let Some(json_part) = raw.strip_prefix(":policy:") else {
+            continue;
+        };
+        let parsed: Vec<serde_json::Value> = match serde_json::from_str(json_part) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(
+                    policy_key = %raw,
+                    error = %err,
+                    "ignoring malformed :policy:[ journal row during plugin artifact GC"
+                );
+                continue;
+            }
+        };
+        if parsed.len() < 3 {
+            tracing::warn!(
+                policy_key = %raw,
+                "ignoring truncated :policy:[ journal row during plugin artifact GC"
+            );
+            continue;
+        }
+        let Some(plugin_id) = parsed[0].as_str() else {
+            continue;
+        };
+        let scope_matches = parsed[1].is_null() || parsed[1].as_str() == Some(project_id);
+        let Some(dir_sha256) = parsed[2].as_str() else {
+            continue;
+        };
+        if scope_matches {
+            protected.insert((plugin_id.to_string(), dir_sha256.to_string()));
+        }
+    }
+    protected
+}
 
 impl PgPluginRegistryStore {
     /// Stage 1 GC (RFC 0001 v1.1 Section 5.4):
@@ -160,11 +208,10 @@ impl PgPluginRegistryStore {
                 SELECT 1 FROM plugin_artifact_pins
                 WHERE project_id = $1
                   AND pin_kind = 'backup_snapshot'
-                  AND expires_at_ms > $2
+                  AND expires_at_ms > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
              )",
         )
         .bind(&self.project_id)
-        .bind(opts.now_ms)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg stage gc backup barrier check: {e}")))?;
@@ -175,33 +222,52 @@ impl PgPluginRegistryStore {
             return Ok(Vec::new());
         }
 
-        let staging_cutoff = opts
-            .now_ms
-            .saturating_sub(opts.staging_orphan_grace_ms.max(0));
+        let staging_grace_ms = opts.staging_orphan_grace_ms.max(0);
         let select_candidates_sql = format!(
-            "SELECT a.archive_sha256, a.storage_generation, a.s3_object_key
+            "SELECT a.archive_sha256, a.storage_generation, a.s3_object_key, a.plugin_id, a.dir_sha256
              FROM plugin_artifacts a
              WHERE a.project_id = $1
                {UNREFERENCED_ARTIFACT_PREDICATES}
              ORDER BY a.created_at_ms ASC, a.archive_sha256 ASC
-             LIMIT $4
+             LIMIT $3
              FOR UPDATE OF a SKIP LOCKED"
         );
         let candidates = sqlx::query(&select_candidates_sql)
             .bind(&self.project_id)
-            .bind(opts.now_ms)
-            .bind(staging_cutoff)
+            .bind(staging_grace_ms)
             .bind(opts.limit)
             .fetch_all(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(format!("pg select gc candidates: {e}")))?;
+
+        if candidates.is_empty() {
+            tx.commit()
+                .await
+                .map_err(|e| CoreError::Storage(format!("pg commit empty stage gc: {e}")))?;
+            return Ok(Vec::new());
+        }
+
+        // Fresh post-lock snapshot check for `:policy:[%` journal rows (handles arbitrary JSON
+        // whitespace while safely skipping malformed rows without throwing a SQL cast error).
+        let raw_policy_keys: Vec<String> = sqlx::query_scalar(
+            "SELECT plugin_id FROM plugin_journal_state
+             WHERE tenant = ''
+               AND owner = ''
+               AND body <> 'retired'
+               AND plugin_id LIKE ':policy:[%'",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg load active policy rows for gc: {e}")))?;
+        let protected_policies =
+            collect_protected_policy_artifacts(&raw_policy_keys, &self.project_id);
 
         let recheck_sql = format!(
             "SELECT EXISTS (
                 SELECT 1
                 FROM plugin_artifacts a
                 WHERE a.project_id = $1
-                  AND a.archive_sha256 = $4
+                  AND a.archive_sha256 = $3
                   {UNREFERENCED_ARTIFACT_PREDICATES}
              )"
         );
@@ -211,14 +277,19 @@ impl PgPluginRegistryStore {
             let archive_sha256: String = cand.get("archive_sha256");
             let storage_generation: i64 = cand.get("storage_generation");
             let s3_object_key: String = cand.get("s3_object_key");
+            let plugin_id: String = cand.get("plugin_id");
+            let dir_sha256: String = cand.get("dir_sha256");
+
+            if protected_policies.contains(&(plugin_id, dir_sha256)) {
+                continue;
+            }
 
             // Separate statement strictly after acquiring `FOR UPDATE` on `a`: in PostgreSQL
             // `READ COMMITTED`, this takes a fresh snapshot that observes every concurrent
             // admission (`FOR SHARE` on `a`) that committed before `FOR UPDATE` succeeded.
             let still_unreferenced: bool = sqlx::query_scalar(&recheck_sql)
                 .bind(&self.project_id)
-                .bind(opts.now_ms)
-                .bind(staging_cutoff)
+                .bind(staging_grace_ms)
                 .bind(&archive_sha256)
                 .fetch_one(&mut *tx)
                 .await
@@ -230,12 +301,11 @@ impl PgPluginRegistryStore {
             sqlx::query(
                 "UPDATE plugin_artifacts
                  SET gc_state = 'deleting',
-                     gc_deleting_since_ms = $3
+                     gc_deleting_since_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
                  WHERE project_id = $1 AND archive_sha256 = $2",
             )
             .bind(&self.project_id)
             .bind(&archive_sha256)
-            .bind(opts.now_ms)
             .execute(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(format!("pg mark artifact deleting: {e}")))?;
@@ -243,7 +313,7 @@ impl PgPluginRegistryStore {
             let qrow = sqlx::query(
                 "INSERT INTO plugin_s3_gc_queue
                     (project_id, archive_sha256, storage_generation, s3_object_key, enqueued_at_ms)
-                 VALUES ($1, $2, $3, $4, $5)
+                 VALUES ($1, $2, $3, $4, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
                  ON CONFLICT (project_id, archive_sha256, storage_generation) DO UPDATE SET
                     s3_object_key = EXCLUDED.s3_object_key
                  RETURNING *",
@@ -252,7 +322,6 @@ impl PgPluginRegistryStore {
             .bind(&archive_sha256)
             .bind(storage_generation)
             .bind(&s3_object_key)
-            .bind(opts.now_ms)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(format!("pg enqueue s3 gc item: {e}")))?;
@@ -274,7 +343,7 @@ impl PgPluginRegistryStore {
         &self,
         worker_id: &str,
         lease_ttl_ms: i64,
-        now_ms: i64,
+        _now_ms: i64,
         limit: i64,
     ) -> CoreResult<Vec<PluginS3GcQueueEntry>> {
         if worker_id.trim().is_empty() || lease_ttl_ms <= 0 || limit <= 0 {
@@ -299,11 +368,10 @@ impl PgPluginRegistryStore {
                 SELECT 1 FROM plugin_artifact_pins
                 WHERE project_id = $1
                   AND pin_kind = 'backup_snapshot'
-                  AND expires_at_ms > $2
+                  AND expires_at_ms > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
              )",
         )
         .bind(&self.project_id)
-        .bind(now_ms)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg claim gc backup barrier check: {e}")))?;
@@ -314,21 +382,21 @@ impl PgPluginRegistryStore {
             return Ok(Vec::new());
         }
 
-        let lease_expires_at_ms = now_ms.saturating_add(lease_ttl_ms);
         let rows = sqlx::query(
             "WITH claimed AS (
                 SELECT project_id, archive_sha256, storage_generation
                 FROM plugin_s3_gc_queue
                 WHERE project_id = $1
-                  AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= $2)
+                  AND (lease_expires_at_ms IS NULL
+                       OR lease_expires_at_ms <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
                 ORDER BY enqueued_at_ms ASC, archive_sha256 ASC, storage_generation ASC
-                LIMIT $3
+                LIMIT $2
                 FOR UPDATE SKIP LOCKED
              )
              UPDATE plugin_s3_gc_queue q
-             SET lease_owner = $4,
-                 lease_expires_at_ms = $5,
-                 last_attempt_ms = $2,
+             SET lease_owner = $3,
+                 lease_expires_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $4,
+                 last_attempt_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT,
                  attempt_count = q.attempt_count + 1
              FROM claimed c
              WHERE q.project_id = c.project_id
@@ -337,10 +405,9 @@ impl PgPluginRegistryStore {
              RETURNING q.*",
         )
         .bind(&self.project_id)
-        .bind(now_ms)
         .bind(limit)
         .bind(worker_id.trim())
-        .bind(lease_expires_at_ms)
+        .bind(lease_ttl_ms)
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg claim s3 gc queue batch: {e}")))?;
@@ -384,7 +451,7 @@ impl PgPluginRegistryStore {
     /// barrier is active). For S3 deletion workers, use [`Self::claim_gc_queue_batch`].
     pub async fn list_gc_queue(
         &self,
-        now_ms: i64,
+        _now_ms: i64,
         limit: i64,
     ) -> CoreResult<Vec<PluginS3GcQueueEntry>> {
         if limit <= 0 {
@@ -406,11 +473,10 @@ impl PgPluginRegistryStore {
                 SELECT 1 FROM plugin_artifact_pins
                 WHERE project_id = $1
                   AND pin_kind = 'backup_snapshot'
-                  AND expires_at_ms > $2
+                  AND expires_at_ms > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
              )",
         )
         .bind(&self.project_id)
-        .bind(now_ms)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg list gc backup check: {e}")))?;
@@ -442,20 +508,19 @@ impl PgPluginRegistryStore {
         &self,
         archive_sha256: &str,
         storage_generation: i64,
-        now_ms: i64,
+        _now_ms: i64,
     ) -> CoreResult<bool> {
         validate_archive_sha256(archive_sha256)?;
         validate_storage_generation(storage_generation)?;
         let done = sqlx::query(
             "UPDATE plugin_s3_gc_queue
              SET attempt_count = attempt_count + 1,
-                 last_attempt_ms = $4
+                 last_attempt_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
              WHERE project_id = $1 AND archive_sha256 = $2 AND storage_generation = $3",
         )
         .bind(&self.project_id)
         .bind(archive_sha256)
         .bind(storage_generation)
-        .bind(now_ms)
         .execute(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg record s3 gc attempt: {e}")))?;
@@ -537,7 +602,7 @@ impl PgPluginRegistryStore {
     /// worker leases, and transitions any interrupted `running` tasks to `failed`.
     pub async fn cleanup_after_restore(
         &self,
-        now_ms: i64,
+        _now_ms: i64,
         reason: &str,
     ) -> CoreResult<RestoreCleanupSummary> {
         let mut tx = self
@@ -587,14 +652,13 @@ impl PgPluginRegistryStore {
             "UPDATE plugin_tasks
              SET status = 'failed',
                  error_message = $3,
-                 finished_at_ms = $4,
+                 finished_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT,
                  lease_expires_at_ms = NULL
              WHERE project_id = $1 AND profile_name = $2 AND status = 'running'",
         )
         .bind(&self.project_id)
         .bind(&self.profile_name)
         .bind(reason)
-        .bind(now_ms)
         .execute(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg fail interrupted restored tasks: {e}")))?

@@ -2,7 +2,7 @@
 
 use agistack_admin_contracts::{
     ExternalProviderDto, ExternalProviderKind, ExternalSandboxInstanceDto, ExternalTemplateDto,
-    FreshnessState, ProviderCapabilityMatrixDto, SandboxAttributionStatus, WebhookReceiptDto,
+    ProviderCapabilityMatrixDto, SandboxAttributionStatus, WebhookReceiptDto,
 };
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
@@ -11,8 +11,9 @@ use uuid::Uuid;
 use crate::audit::redact_audit_json;
 use crate::error::{now_ms, GovernanceError, GovernanceResult};
 use crate::external_resources::{
-    ExternalResourceStore, RecordWebhookInput, UpsertProviderInput, UpsertSandboxInstanceInput,
-    WebhookRecordOutcome,
+    derive_provider_freshness, validate_record_webhook, validate_upsert_instance_base,
+    validate_upsert_provider, validate_upsert_templates, ExternalResourceStore, RecordWebhookInput,
+    UpsertProviderInput, UpsertSandboxInstanceInput, WebhookRecordOutcome,
 };
 
 fn pg_err(ctx: &str, err: sqlx::Error) -> GovernanceError {
@@ -29,6 +30,39 @@ impl PgExternalResourceStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    /// Idempotently ensure a parent row exists in `external_resource_providers` so
+    /// `external_sandbox_instances` writes on a fresh cluster never violate the foreign key.
+    pub async fn ensure_provider_exists(
+        &self,
+        provider_id: &str,
+        kind: ExternalProviderKind,
+        display_name: &str,
+        endpoint_url: &str,
+    ) -> GovernanceResult<()> {
+        let caps = serde_json::to_value(crate::external_resources::default_capabilities_for_kind(
+            kind,
+        ))
+        .unwrap_or_default();
+        let note = crate::external_resources::default_limitations_note(kind);
+        sqlx::query(
+            "INSERT INTO external_resource_providers \
+             (provider_id, kind, display_name, endpoint_url, capabilities_json, enabled, limitations_note, updated_at_ms) \
+             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7) \
+             ON CONFLICT (provider_id) DO NOTHING",
+        )
+        .bind(provider_id.trim())
+        .bind(kind.as_str())
+        .bind(display_name.trim())
+        .bind(endpoint_url.trim())
+        .bind(&caps)
+        .bind(note)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| pg_err("ensure external provider exists", e))?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -41,7 +75,8 @@ impl ExternalResourceStore for PgExternalResourceStore {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| pg_err("list external providers", e))?;
-        Ok(rows.into_iter().map(row_to_provider).collect())
+        let now = now_ms();
+        Ok(rows.into_iter().map(|r| row_to_provider(r, now)).collect())
     }
 
     async fn get_provider(
@@ -56,16 +91,19 @@ impl ExternalResourceStore for PgExternalResourceStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| pg_err("get external provider", e))?;
-        Ok(row.map(row_to_provider))
+        let now = now_ms();
+        Ok(row.map(|r| row_to_provider(r, now)))
     }
 
     async fn upsert_provider(
         &self,
         input: UpsertProviderInput,
     ) -> GovernanceResult<ExternalProviderDto> {
+        validate_upsert_provider(&input)?;
         let caps = serde_json::to_value(&input.capabilities)
             .map_err(|e| GovernanceError::Storage(format!("serialize capabilities: {e}")))?;
         let now = now_ms();
+        let provider_id = input.provider_id.trim();
         sqlx::query(
             "INSERT INTO external_resource_providers \
              (provider_id, kind, display_name, endpoint_url, domain, capabilities_json, secret_record_key, operator_cr_ref, enabled, limitations_note, updated_at_ms) \
@@ -82,7 +120,7 @@ impl ExternalResourceStore for PgExternalResourceStore {
                limitations_note = EXCLUDED.limitations_note, \
                updated_at_ms = EXCLUDED.updated_at_ms",
         )
-        .bind(input.provider_id.trim())
+        .bind(provider_id)
         .bind(input.kind.as_str())
         .bind(input.display_name.trim())
         .bind(input.endpoint_url.trim())
@@ -96,9 +134,9 @@ impl ExternalResourceStore for PgExternalResourceStore {
         .execute(&self.pool)
         .await
         .map_err(|e| pg_err("upsert external provider", e))?;
-        self.get_provider(input.provider_id.trim())
+        self.get_provider(provider_id)
             .await?
-            .ok_or_else(|| GovernanceError::NotFound(format!("provider '{}'", input.provider_id)))
+            .ok_or_else(|| GovernanceError::NotFound(format!("provider '{provider_id}'")))
     }
 
     async fn delete_provider(&self, provider_id: &str) -> GovernanceResult<bool> {
@@ -152,6 +190,8 @@ impl ExternalResourceStore for PgExternalResourceStore {
         provider_id: &str,
         templates: Vec<ExternalTemplateDto>,
     ) -> GovernanceResult<Vec<ExternalTemplateDto>> {
+        validate_upsert_templates(provider_id, &templates)?;
+        let provider_id = provider_id.trim();
         let mut tx = self.pool.begin().await.map_err(|e| pg_err("begin tx", e))?;
         let exists: Option<i32> =
             sqlx::query_scalar("SELECT 1 FROM external_resource_providers WHERE provider_id = $1")
@@ -180,7 +220,7 @@ impl ExternalResourceStore for PgExternalResourceStore {
                    synced_at_ms = EXCLUDED.synced_at_ms",
             )
             .bind(provider_id)
-            .bind(&tmpl.template_id)
+            .bind(tmpl.template_id.trim())
             .bind(&tmpl.alias)
             .bind(&tmpl.status)
             .bind(tmpl.vcpu_millis.map(|v| v as i64))
@@ -242,8 +282,45 @@ impl ExternalResourceStore for PgExternalResourceStore {
         &self,
         input: UpsertSandboxInstanceInput,
     ) -> GovernanceResult<ExternalSandboxInstanceDto> {
+        validate_upsert_instance_base(&input)?;
+        let provider_id = input.provider_id.trim();
+        let external_sandbox_id = input.external_sandbox_id.trim();
+        let template_id = input.template_id.trim();
+        let state_str = input.state.trim();
         let now = now_ms();
         let attr_str = attribution_as_str(input.attribution);
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| pg_err("begin upsert external instance tx", e))?;
+        let provider_exists: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM external_resource_providers WHERE provider_id = $1")
+                .bind(provider_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| pg_err("check provider exists for instance", e))?;
+        if provider_exists.is_none() {
+            return Err(GovernanceError::NotFound(format!(
+                "provider '{provider_id}'"
+            )));
+        }
+        if template_id.is_empty() {
+            let existing: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM external_sandbox_instances WHERE provider_id = $1 AND external_sandbox_id = $2",
+            )
+            .bind(provider_id)
+            .bind(external_sandbox_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| pg_err("check existing external instance", e))?;
+            if existing.is_none() {
+                return Err(GovernanceError::Validation(
+                    "template_id must be non-empty".into(),
+                ));
+            }
+        }
         sqlx::query(
             "INSERT INTO external_sandbox_instances \
              (provider_id, external_sandbox_id, tenant_id, user_id, session_id, template_id, state, attribution_status, vcpu_millis, memory_mb, encrypted_envd_token, created_at_ms, last_seen_at_ms, expires_at_ms) \
@@ -261,30 +338,30 @@ impl ExternalResourceStore for PgExternalResourceStore {
                last_seen_at_ms = EXCLUDED.last_seen_at_ms, \
                expires_at_ms = COALESCE(EXCLUDED.expires_at_ms, external_sandbox_instances.expires_at_ms)",
         )
-        .bind(&input.provider_id)
-        .bind(&input.external_sandbox_id)
+        .bind(provider_id)
+        .bind(external_sandbox_id)
         .bind(&input.tenant_id)
         .bind(&input.user_id)
         .bind(&input.session_id)
-        .bind(&input.template_id)
-        .bind(&input.state)
+        .bind(template_id)
+        .bind(state_str)
         .bind(attr_str)
         .bind(input.vcpu_millis.map(|v| v as i64))
         .bind(input.memory_mb.map(|v| v as i64))
         .bind(&input.encrypted_envd_token)
         .bind(now)
         .bind(input.expires_at_ms)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| pg_err("upsert external instance", e))?;
-        self.get_instance(&input.provider_id, &input.external_sandbox_id)
+        tx.commit()
+            .await
+            .map_err(|e| pg_err("commit upsert external instance tx", e))?;
+        self.get_instance(provider_id, external_sandbox_id)
             .await?
             .map(|(dto, _)| dto)
             .ok_or_else(|| {
-                GovernanceError::NotFound(format!(
-                    "instance '{}/{}'",
-                    input.provider_id, input.external_sandbox_id
-                ))
+                GovernanceError::NotFound(format!("instance '{provider_id}/{external_sandbox_id}'"))
             })
     }
 
@@ -320,6 +397,11 @@ impl ExternalResourceStore for PgExternalResourceStore {
         &self,
         input: RecordWebhookInput,
     ) -> GovernanceResult<WebhookRecordOutcome> {
+        validate_record_webhook(&input)?;
+        let provider_id = input.provider_id.trim();
+        let delivery_id = input.delivery_id.trim();
+        let event_type = input.event_type.trim();
+        let external_resource_id = input.external_resource_id.trim();
         let receipt_id = format!("whr_{}", Uuid::new_v4().simple());
         let now = now_ms();
         let payload_redacted = redact_audit_json(&input.payload);
@@ -330,10 +412,10 @@ impl ExternalResourceStore for PgExternalResourceStore {
              ON CONFLICT (provider_id, delivery_id) DO NOTHING",
         )
         .bind(&receipt_id)
-        .bind(&input.provider_id)
-        .bind(&input.delivery_id)
-        .bind(&input.event_type)
-        .bind(&input.external_resource_id)
+        .bind(provider_id)
+        .bind(delivery_id)
+        .bind(event_type)
+        .bind(external_resource_id)
         .bind(&input.tenant_id)
         .bind(&payload_redacted)
         .bind(&input.processed_status)
@@ -345,8 +427,8 @@ impl ExternalResourceStore for PgExternalResourceStore {
             "SELECT receipt_id, provider_id, delivery_id, event_type, external_resource_id, tenant_id, processed_status, received_at_ms \
              FROM external_webhook_receipts WHERE provider_id = $1 AND delivery_id = $2",
         )
-        .bind(&input.provider_id)
-        .bind(&input.delivery_id)
+        .bind(provider_id)
+        .bind(delivery_id)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| pg_err("select webhook receipt", e))?;
@@ -420,17 +502,15 @@ fn attribution_as_str(status: SandboxAttributionStatus) -> &'static str {
     }
 }
 
-fn row_to_provider(r: sqlx::postgres::PgRow) -> ExternalProviderDto {
+fn row_to_provider(r: sqlx::postgres::PgRow, now: i64) -> ExternalProviderDto {
     let kind = ExternalProviderKind::parse(&r.get::<String, _>("kind"))
         .unwrap_or(ExternalProviderKind::Custom);
     let caps_json: serde_json::Value = r.get("capabilities_json");
     let capabilities: ProviderCapabilityMatrixDto =
         serde_json::from_value(caps_json).unwrap_or_default();
     let health_status: String = r.get("health_status");
-    let freshness = match health_status.as_str() {
-        "healthy" | "degraded" => FreshnessState::Fresh,
-        _ => FreshnessState::Unknown,
-    };
+    let last_health_check_ms: Option<i64> = r.get("last_health_check_ms");
+    let freshness = derive_provider_freshness(&health_status, last_health_check_ms, now);
     let secret_key: Option<String> = r.get("secret_record_key");
     ExternalProviderDto {
         provider_id: r.get("provider_id"),
@@ -443,7 +523,7 @@ fn row_to_provider(r: sqlx::postgres::PgRow) -> ExternalProviderDto {
         operator_cr_ref: r.get("operator_cr_ref"),
         health_status,
         freshness,
-        last_health_check_ms: r.get("last_health_check_ms"),
+        last_health_check_ms,
         capabilities,
         limitations_note: r.get("limitations_note"),
     }

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { StatusBanner } from '@agistack/ui-primitives';
 
 import { FirstBootSetup, SetupDetails } from '@/components/FirstBootSetupOverlay';
+import { isClusterWritesPaused, PluginClusterSyncBanner } from '@/components/PluginClusterSyncBanner';
 import { PluginInstallReview } from '@/components/PluginInstallReview';
 import { PluginInstalledTab, type PluginEditorOptions, type InstalledLocation } from '@/components/PluginInstalledTab';
 import { matchesBatchSelection, needsApproval, PluginBatchUpdateReview } from './PluginUpdateReview';
@@ -182,7 +183,7 @@ export function PluginsPanel({
       // Once polling starts it owns the terminal transition and refreshes
       // the assembly, even if an overview sees the completed batch first.
       if (revision === taskRevision.current) {
-        applyTasks?.(ov.tasks, ov.pending_restarts);
+        applyTasks?.(ov.tasks, ov.pending_restarts, ov.cluster_sync);
         setTasks(current => current.some(inProgress) ? current : ov.tasks);
       }
       // The full Host assembly owns slots when this panel is embedded in the shell.
@@ -373,7 +374,7 @@ export function PluginsPanel({
         setError({ key: 'plugin.toggleConflict' });
         return;
       }
-      panel.report('toggle','notice.checkTask');
+      panel.report('toggle', ...marketIssueArgs(err, 'notice.checkTask'));
     }
   };
   const handleUpdatePermissions = async (pluginId: string, permissions: string[], revision: number) => {
@@ -581,7 +582,7 @@ export function PluginsPanel({
       tracking?.submitted([task]);
       await showQueuedTasks([task]);
     } catch (err) {
-      panel.report('uninstall','notice.checkTask');
+      panel.report('uninstall', ...marketIssueArgs(err, 'notice.checkTask'));
     }
   };
   const handleInspect = async (spec: string): Promise<PluginInspectDto | null> => {
@@ -594,6 +595,8 @@ export function PluginsPanel({
     }
   };
 
+  const writesPaused = isClusterWritesPaused(overview?.cluster_sync);
+  const writeAccess = writesPaused ? { ...access, can_manage_plugins: false, can_manage_grants: false } : access;
   const developerMode = useDeveloperMode();
   const hasPluginIssues =
     Boolean(overview?.plugins.some((p) => p.state === 'failed' || Boolean(p.last_error))) ||
@@ -609,6 +612,7 @@ export function PluginsPanel({
         onSelect={(id) => { setNotice(null); location.choose(id); }}
         onRefresh={() => selectedTab === 'tasks' ? refreshTasks() : void loadAll()}
       />
+      <PluginClusterSyncBanner clusterSync={overview?.cluster_sync} refreshing={loading} onRefresh={() => void loadAll()} />
 
       {manage && receipt?.tab === selectedTab && selectedTab !== 'tasks' && (
         <TaskReceipt count={receipt.tasks.length} open={() => openTasks(receipt.tasks.length === 1 ? receipt.tasks[0].id : undefined)} />
@@ -630,7 +634,7 @@ export function PluginsPanel({
 
       {navigation && <SetupDetails />}
       {!navigation && access.can_inspect_plugins && (
-        <FirstBootSetup activePluginCount={overview?.plugins.length} manage={manage} onOpen={setSubTab} onRefresh={onAssemblyChanged ?? loadAll} />
+        <FirstBootSetup activePluginCount={overview?.plugins.length} manage={manage && !writesPaused} onOpen={setSubTab} onRefresh={onAssemblyChanged ?? loadAll} />
       )}
 
       {selectedTab === 'market' && marketReady && (
@@ -655,26 +659,21 @@ export function PluginsPanel({
           onKindChange={(k) => { setKind(k); setPage(1); }}
           onIndexIdChange={changeIndex}
           onUpdatesOnlyChange={(v) => { setUpdatesOnly(v); setPage(1); }}
-          onPageChange={setPage}
-          onSortChange={setSort}
-          onSearch={() => void loadMarket()}
+          onPageChange={setPage} onSortChange={setSort} onSearch={() => void loadMarket()}
           onRefreshIndexes={() => handleRefreshIndexes(indexId || undefined)}
           onListVersions={(pluginId) => hostApiClient.listMarketVersions(pluginId)}
-          onPlanInstall={handlePlanInstall}
-          onBatchInstall={handleBatchInstall}
-          profile={profile ?? diagnostics?.profile}
-          onInstall={handleInstall}
-          onUpdate={handleUpdate}
-          canManageGrants={access.can_manage_grants}
-          onInspect={handleInspect}
+          onPlanInstall={handlePlanInstall} onBatchInstall={handleBatchInstall}
+          profile={profile ?? diagnostics?.profile} onInstall={handleInstall} onUpdate={handleUpdate}
+          canManageGrants={writeAccess.can_manage_grants} writesPaused={writesPaused} onInspect={handleInspect}
         />
       )}
 
       {selectedTab === 'installed' && (
         <>
-          {batch && (batch.phase === 'review' ? (
+          {batch && !writesPaused && (batch.phase === 'review' ? (
             <PluginBatchUpdateReview
-              reviews={batch.rows} errors={batch.errors} canManageGrants={!!access.can_manage_grants}
+              reviews={batch.rows} errors={batch.errors} canManageGrants={!!writeAccess.can_manage_grants}
+              writesPaused={writesPaused}
               onConfirm={rows => void applyReviewedUpdates(rows)} onCancel={cancelPreview}
             />
           ) : (
@@ -685,7 +684,7 @@ export function PluginsPanel({
               )}
             </div>
           ))}
-          {pendingUpdate && (
+          {pendingUpdate && !writesPaused && (
             <div className="card" data-testid="installed-update-review-card">
               <div className="card-title">
                 {t('plugin.hub.update', {
@@ -694,7 +693,8 @@ export function PluginsPanel({
               </div>
               <PluginInstallReview
                 spec={pendingUpdate.spec} installedPlugins={overview?.plugins} report={pendingUpdate.report}
-                profile={profile ?? diagnostics?.profile} mode="update" canManageGrants={access.can_manage_grants}
+                profile={profile ?? diagnostics?.profile} mode="update" canManageGrants={writeAccess.can_manage_grants}
+                writesPaused={writesPaused}
                 onInstall={handleInstall} onUpdate={handleUpdate} onCancel={() => setPendingUpdate(null)}
               />
             </div>
@@ -702,7 +702,7 @@ export function PluginsPanel({
           <PluginInstalledTab
             location={installedLocation} progress={progress} plugins={overview?.plugins ?? []} updates={updates}
             checkingUpdates={checkingUpdates} batchState={batch?.phase} refreshing={loading}
-            patchRevision={overview?.patchRevision} access={access} sections={sections}
+            patchRevision={overview?.patchRevision} access={writeAccess} sections={sections}
             onConfigure={onConfigure} onToggle={handleToggle} onUpdatePermissions={handleUpdatePermissions}
             onUpdate={handleReviewUpdate} onRollback={(id, ...args) => handleUpdate(id, undefined, args)}
             onCheckUpdates={handleCheckUpdates} onUpdateAll={handleUpdateAll} onUninstall={handleUninstall}
@@ -713,14 +713,15 @@ export function PluginsPanel({
       {selectedTab === 'custom' && (
         <PluginCustomInstallTab
           installedPlugins={overview?.plugins} onInspect={handleInspect} profile={profile ?? diagnostics?.profile}
-          canManageGrants={access.can_manage_grants} onInstall={handleInstall}
+          canManageGrants={writeAccess.can_manage_grants} writesPaused={writesPaused} onInstall={handleInstall}
         />
       )}
 
       {selectedTab === 'tasks' && (
         <PluginTasksTab
-          tasks={tasks} profile={profile ?? diagnostics?.profile} panel={panel} canManage={manage}
+          tasks={tasks} profile={profile ?? diagnostics?.profile} panel={panel} canManage={manage && !writesPaused}
           pageUpdates={pageUpdates} onReloadPage={onReloadPage} pendingRestarts={overview?.pending_restarts ?? []}
+          writesPaused={writesPaused}
           onRetryTask={async (task) => {
             if (task.spec.startsWith('rollback:')) {
               const targetRev = task.spec.slice('rollback:'.length);
@@ -743,25 +744,21 @@ export function PluginsPanel({
               await hostApiClient.cancelPluginTask(taskId);
               panel.resolve('cancel');
               refreshTasks();
-            } catch { panel.report('cancel','notice.checkTask'); }
+            } catch (err) { panel.report('cancel', ...marketIssueArgs(err, 'notice.checkTask')); }
           }}
         />
       )}
 
       {selectedTab === 'diagnostics' && (
         <PluginDiagnosticsTab
-          plugins={overview?.plugins}
-          canEditIndexes={canEditIndexes && !loading}
+          plugins={overview?.plugins} canEditIndexes={canEditIndexes && !loading && !writesPaused}
+          writesPaused={writesPaused}
           onFailure={(id, label) => {
             if (id === 'indexes') setCanEditIndexes(false);
             panel.report('edit:' + id, 'notice.checkChange', label);
           }}
           onSuccess={id => panel.resolve('edit:' + id)}
-          indexes={indexes}
-          publishers={publishers}
-          exemptions={exemptions}
-          logs={logs}
-          diagnostics={diagnostics}
+          indexes={indexes} publishers={publishers} exemptions={exemptions} logs={logs} diagnostics={diagnostics}
           onSaveIndexes={async (next) => {
             const saved = await hostApiClient.replaceMarketIndexes(next.filter(i => i.kind !== 'local_dir'));
             setIndexes(saved);

@@ -35,15 +35,18 @@ pub mod subagent_coordinator;
 mod subagent_queries;
 mod subagent_storage;
 mod sweeper;
-pub use sweeper::IdleSweepReport;
+pub use sweeper::{IdleSweepReport, TurnDrainReport};
+mod token_quota_model;
 pub mod turn_executor;
 mod turn_flush;
 pub mod turn_quota;
-pub use turn_quota::{TurnQuotaConfig, TurnQuotaLease, TurnQuotaPort, TurnQuotaRejection};
+pub use turn_quota::{
+    ModelTokenUsageRecord, TurnQuotaConfig, TurnQuotaLease, TurnQuotaPort, TurnQuotaRejection,
+};
 pub mod turn_overrides;
 pub use turn_overrides::{
-    narrow_allowed_tools, persist_inline_attachments, InlineAttachmentInput, SendOperationOptions,
-    TurnExecutionOverrides,
+    narrow_allowed_tools, persist_inline_attachments, persist_inline_attachments_for_tenant,
+    InlineAttachmentInput, SendOperationOptions, TurnExecutionOverrides,
 };
 mod upgrade;
 pub use upgrade::AgentAdmission;

@@ -24,6 +24,8 @@ struct MockMultipartState {
     uploads: BTreeMap<String, (String, BTreeMap<usize, Vec<u8>>)>,
     next_upload_seq: usize,
     fail_part_number: Option<usize>,
+    slow_part_number: Option<usize>,
+    no_such_bucket: bool,
     aborted_uploads: Vec<String>,
     get_mode: GetMode,
 }
@@ -199,11 +201,69 @@ async fn handle_conn(
     let (path, query_str) = target.split_once('?').unwrap_or((&target, ""));
     let query = parse_query(query_str);
     let trimmed = path.trim_start_matches('/');
+    if state.lock().unwrap().no_such_bucket {
+        let xml = "<Error><Code>NoSuchBucket</Code><Message>bucket missing</Message></Error>";
+        return write_response(&mut stream, "404 Not Found", &[], xml.as_bytes()).await;
+    }
     let (bucket, key) = match trimmed.split_once('/') {
         Some((b, k)) if !k.is_empty() => (b, k),
         _ => {
             if method == "HEAD" {
                 return write_response(&mut stream, "200 OK", &[], &[]).await;
+            }
+            if method == "GET" && query.get("list-type").map(String::as_str) == Some("2") {
+                let raw_prefix = query.get("prefix").cloned().unwrap_or_default();
+                let prefix = raw_prefix.replace("%2F", "/").replace("%2f", "/");
+                let keys: Vec<String> = state
+                    .lock()
+                    .unwrap()
+                    .objects
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                let mut xml = String::from(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>",
+                );
+                for k in keys {
+                    xml.push_str(&format!("<Contents><Key>{k}</Key></Contents>"));
+                }
+                xml.push_str("</ListBucketResult>");
+                return write_response(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/xml")],
+                    xml.as_bytes(),
+                )
+                .await;
+            }
+            if method == "POST" && query.contains_key("delete") {
+                let text = String::from_utf8_lossy(&body);
+                let mut deleted = Vec::new();
+                let mut rest = text.as_ref();
+                while let Some(start) = rest.find("<Key>") {
+                    let after = &rest[start + 5..];
+                    if let Some(end) = after.find("</Key>") {
+                        deleted.push(after[..end].to_string());
+                        rest = &after[end + 6..];
+                    } else {
+                        break;
+                    }
+                }
+                {
+                    let mut st = state.lock().unwrap();
+                    for k in &deleted {
+                        st.objects.remove(k);
+                    }
+                }
+                let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult></DeleteResult>";
+                return write_response(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/xml")],
+                    xml.as_bytes(),
+                )
+                .await;
             }
             return write_response(&mut stream, "404 Not Found", &[], &[]).await;
         }
@@ -239,6 +299,10 @@ async fn handle_conn(
                 .get("partNumber")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
+            let is_slow = state.lock().unwrap().slow_part_number == Some(part_num);
+            if is_slow {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
             let outcome = {
                 let mut st = state.lock().unwrap();
                 if st.fail_part_number == Some(part_num) {
@@ -479,5 +543,133 @@ async fn multipart_upload_download_abort_and_streaming_bounds_work_over_http() {
         "partial destination file must be removed on streamed overflow"
     );
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn delete_prefix_batches_deletions_and_treats_no_such_bucket_as_zero() {
+    let server = MiniS3::start().await;
+    let store = connect_with_config(&server.config())
+        .await
+        .expect("connect to mini s3");
+    {
+        let mut st = server.state.lock().unwrap();
+        st.objects
+            .insert("nightly/bk1/manifest.json".into(), b"{}".to_vec());
+        st.objects
+            .insert("nightly/bk1/postgres.dump".into(), b"dump".to_vec());
+        st.objects
+            .insert("nightly/bk2/manifest.json".into(), b"keep".to_vec());
+    }
+
+    assert!(store.delete_prefix("").await.is_err());
+    assert!(store.delete_prefix("   ").await.is_err());
+
+    let deleted = store
+        .delete_prefix("nightly/bk1/")
+        .await
+        .expect("delete_prefix succeeds");
+    assert_eq!(deleted, 2);
+    {
+        let st = server.state.lock().unwrap();
+        assert!(!st.objects.contains_key("nightly/bk1/manifest.json"));
+        assert!(!st.objects.contains_key("nightly/bk1/postgres.dump"));
+        assert!(st.objects.contains_key("nightly/bk2/manifest.json"));
+    }
+
+    server.state.lock().unwrap().no_such_bucket = true;
+    let missing_deleted = store
+        .delete_prefix("nightly/bk1/")
+        .await
+        .expect("NoSuchBucket treated as 0 deleted");
+    assert_eq!(missing_deleted, 0);
+}
+
+#[tokio::test]
+async fn delete_prefix_enforces_segment_boundary_and_rejects_slash_only_prefixes() {
+    let server = MiniS3::start().await;
+    let store = connect_with_config(&server.config())
+        .await
+        .expect("connect to mini s3");
+    {
+        let mut st = server.state.lock().unwrap();
+        st.objects.insert("nightly/bk-1/a".into(), b"a".to_vec());
+        st.objects
+            .insert("nightly/bk-1/nested/c".into(), b"c".to_vec());
+        st.objects
+            .insert("nightly/bk-10/b".into(), b"keep".to_vec());
+    }
+
+    for invalid in [
+        "",
+        "   ",
+        "/",
+        "///",
+        " / / ",
+        "../escape",
+        "nightly/../other",
+    ] {
+        assert!(
+            store.delete_prefix(invalid).await.is_err(),
+            "prefix '{invalid}' must be rejected by delete_prefix"
+        );
+    }
+
+    // Passing prefix without trailing '/' must normalize to 'nightly/bk-1/' and preserve sibling 'nightly/bk-10/b'.
+    let deleted = store
+        .delete_prefix("nightly/bk-1")
+        .await
+        .expect("delete_prefix without trailing slash succeeds");
+    assert_eq!(deleted, 2);
+    let st = server.state.lock().unwrap();
+    assert!(!st.objects.contains_key("nightly/bk-1/a"));
+    assert!(!st.objects.contains_key("nightly/bk-1/nested/c"));
+    assert!(
+        st.objects.contains_key("nightly/bk-10/b"),
+        "sibling prefix nightly/bk-10/b must never be deleted by delete_prefix(\"nightly/bk-1\")"
+    );
+}
+
+#[tokio::test]
+async fn put_file_bounded_cancellable_aborts_inflight_multipart_upload() {
+    let server = MiniS3::start().await;
+    let store = connect_with_config(&server.config())
+        .await
+        .expect("connect to mini s3");
+    let tmp = std::env::temp_dir().join(format!(
+        "agistack-s3-cancel-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mp_path = tmp.join("multi.dump");
+    std::fs::write(&mp_path, vec![0x42u8; 256]).unwrap();
+
+    server.state.lock().unwrap().slow_part_number = Some(2);
+    let err = store
+        .put_file_bounded_with_part_size_cancellable(
+            "b1/cancelled.dump",
+            &mp_path,
+            None,
+            1024,
+            64,
+            tokio::time::sleep(std::time::Duration::from_millis(80)),
+        )
+        .await
+        .expect_err("cancelled multipart upload must return error");
+    assert!(err.to_string().contains("cancelled"));
+    {
+        let st = server.state.lock().unwrap();
+        assert_eq!(
+            st.aborted_uploads.len(),
+            1,
+            "cancelling mid-multipart upload must issue AbortMultipartUpload"
+        );
+        assert!(st.uploads.is_empty());
+        assert!(!st.objects.contains_key("b1/cancelled.dump"));
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }

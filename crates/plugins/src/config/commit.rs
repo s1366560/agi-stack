@@ -33,7 +33,7 @@ pub(crate) struct ConfigCommit<'a> {
 
 impl PluginManager {
     fn rollback_key(&self) -> String {
-        let digest = Sha256::digest(self.profile_name.as_bytes());
+        let digest = Sha256::digest(self.logical_scope_bytes());
         format!("__host_cfg_undo_{digest:x}")
     }
 
@@ -49,7 +49,7 @@ impl PluginManager {
             .await
     }
 
-    pub(super) async fn write_resource_secret(
+    pub(crate) async fn write_resource_secret(
         &self,
         resource: &str,
         key: &str,

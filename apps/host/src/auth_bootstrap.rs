@@ -31,9 +31,9 @@ pub(crate) fn resolve_bootstrap_admin_config(
         return Ok(None);
     };
     let password = password_env.unwrap_or_default();
-    if password.trim().len() < 4 {
+    if password.trim().len() < 8 {
         return Err(
-            "AGISTACK_BOOTSTRAP_ADMIN_PASSWORD must be set and contain at least 4 non-whitespace characters when AGISTACK_BOOTSTRAP_ADMIN_EMAIL is set"
+            "AGISTACK_BOOTSTRAP_ADMIN_PASSWORD must be set and contain at least 8 non-whitespace characters when AGISTACK_BOOTSTRAP_ADMIN_EMAIL is set"
                 .into(),
         );
     }
@@ -108,14 +108,28 @@ pub(crate) fn resolve_desktop_ipc_secret(
     Ok(None)
 }
 
-/// Resolve effective CORS origins, letting a non-empty `AGISTACK_CORS_ORIGINS`
-/// comma-separated environment variable explicitly override the profile default.
+/// Resolve effective CORS origins.
+///
+/// In non-loopback Cloud mode (`is_cloud && !is_loopback`):
+/// - Rejects wildcard `"*"` fail-closed.
+/// - Returns an empty allowlist when `AGISTACK_CORS_ORIGINS` is unset or empty
+///   (never falls back to profile localhost defaults).
+///
+/// In Desktop or loopback dev mode, lets a non-empty `AGISTACK_CORS_ORIGINS`
+/// comma-separated value explicitly override `profile_origins`.
 pub(crate) fn resolve_cors_origins(
     profile_origins: &[String],
     env_origins: Option<&str>,
-) -> Vec<String> {
+    is_cloud: bool,
+    is_loopback: bool,
+) -> Result<Vec<String>, String> {
+    let non_loopback_cloud = is_cloud && !is_loopback;
     let Some(raw) = env_origins else {
-        return profile_origins.to_vec();
+        return if non_loopback_cloud {
+            Ok(Vec::new())
+        } else {
+            Ok(profile_origins.to_vec())
+        };
     };
     let mut seen = HashSet::new();
     let mut resolved = Vec::new();
@@ -129,6 +143,12 @@ pub(crate) fn resolve_cors_origins(
             continue;
         }
         let normalized = if trimmed == "*" {
+            if non_loopback_cloud {
+                return Err(
+                    "AGISTACK_CORS_ORIGINS must not contain wildcard '*' in non-loopback cloud mode"
+                        .into(),
+                );
+            }
             "*".to_string()
         } else {
             trimmed.trim_end_matches('/').to_string()
@@ -141,9 +161,13 @@ pub(crate) fn resolve_cors_origins(
         }
     }
     if resolved.is_empty() {
-        profile_origins.to_vec()
+        if non_loopback_cloud {
+            Ok(Vec::new())
+        } else {
+            Ok(profile_origins.to_vec())
+        }
     } else {
-        resolved
+        Ok(resolved)
     }
 }
 
@@ -161,4 +185,44 @@ pub(crate) fn open_credential_vault(data_dir: &Path) -> Option<Arc<ApplicationCr
             None
         }
     }
+}
+
+/// Bootstrap an initial platform administrator when `AGISTACK_BOOTSTRAP_ADMIN_*` env vars are set
+/// and the identity store is currently empty.
+pub(crate) fn maybe_bootstrap_initial_admin(
+    identity: &agistack_vault_auth::TenantUserStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(cfg) = resolve_bootstrap_admin_config(
+        std::env::var("AGISTACK_BOOTSTRAP_ADMIN_EMAIL")
+            .ok()
+            .as_deref(),
+        std::env::var("AGISTACK_BOOTSTRAP_ADMIN_PASSWORD")
+            .ok()
+            .as_deref(),
+        std::env::var("AGISTACK_BOOTSTRAP_ADMIN_ROLE")
+            .ok()
+            .as_deref(),
+        std::env::var("AGISTACK_BOOTSTRAP_ADMIN_TENANT")
+            .ok()
+            .as_deref(),
+    )? {
+        let created = identity
+            .bootstrap_admin_if_empty(
+                &cfg.email,
+                "Platform Administrator",
+                &cfg.password,
+                &cfg.tenant_id,
+                cfg.role,
+            )
+            .map_err(|err| format!("failed to bootstrap initial admin account: {err}"))?;
+        if created {
+            tracing::info!(
+                email = %cfg.email,
+                tenant = %cfg.tenant_id,
+                role = cfg.role.as_str(),
+                "bootstrapped initial platform admin account"
+            );
+        }
+    }
+    Ok(())
 }

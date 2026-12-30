@@ -444,6 +444,38 @@ impl PluginManager {
         patch.original = Some(bytes);
         Ok(())
     }
+
+    /// Atomically replace this replica's local `profile.patch.yaml`, `installed-versions.json`,
+    /// and in-memory `packages` map from an authoritative PostgreSQL desired-state snapshot.
+    pub(crate) fn replace_cluster_projection(
+        &self,
+        next_patch: ProfilePatchFile,
+        next_ledger: InstalledVersionsLedger,
+        next_packages: BTreeMap<String, InstalledPackageState>,
+    ) -> Result<(), String> {
+        next_patch.validate_supported()?;
+        let patch_bytes = serde_yaml::to_string(&next_patch)
+            .map_err(|_| SAVE_ERROR)?
+            .into_bytes();
+        let ledger_bytes = serde_json::to_vec_pretty(&next_ledger).map_err(|_| SAVE_ERROR)?;
+        self.retire_update_view();
+        let mut patch = self.patch.write().map_err(|_| RECOVERY_PENDING)?;
+        let mut ledger = self
+            .ledger
+            .write()
+            .map_err(|_| "package ledger unavailable")?;
+        let mut packages = self
+            .packages
+            .write()
+            .map_err(|_| "package registry unavailable")?;
+        ProfilePatchFile::write_bytes(&self.patch_path, &patch_bytes)?;
+        crate::agipkg::write_atomic(&self.ledger_path, &ledger_bytes)?;
+        patch.current = next_patch;
+        patch.original = Some(patch_bytes);
+        *ledger = next_ledger;
+        *packages = next_packages;
+        Ok(())
+    }
 }
 
 /// Keep readers behind the same synchronous commit until the new release,

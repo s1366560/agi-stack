@@ -3,8 +3,8 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -13,38 +13,59 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
 
+use crate::crd::AgiStackClusterStatus;
+use crate::metrics_domain::DomainMetrics;
+
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 /// Controller label values emitted in Prometheus reconcile/error counters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ControllerKind {
     Cluster,
     Backup,
     Restore,
+    AdminPortal,
+    CubeSandbox,
 }
 
 impl ControllerKind {
+    pub const ALL: [Self; 5] = [
+        Self::Cluster,
+        Self::Backup,
+        Self::Restore,
+        Self::AdminPortal,
+        Self::CubeSandbox,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cluster => "cluster",
             Self::Backup => "backup",
             Self::Restore => "restore",
+            Self::AdminPortal => "admin_portal",
+            Self::CubeSandbox => "cubesandbox",
         }
     }
 }
 
-/// Lock-free telemetry counters and readiness/leadership gauges for `agistack-operator`.
+/// Lock-free telemetry counters, domain metrics, and readiness/leadership gauges for `agistack-operator`.
 #[derive(Debug)]
 pub struct OperatorMetrics {
     started_at: Instant,
     cluster_reconciles: AtomicU64,
     backup_reconciles: AtomicU64,
     restore_reconciles: AtomicU64,
+    admin_portal_reconciles: AtomicU64,
+    cubesandbox_reconciles: AtomicU64,
     cluster_errors: AtomicU64,
     backup_errors: AtomicU64,
     restore_errors: AtomicU64,
+    admin_portal_errors: AtomicU64,
+    cubesandbox_errors: AtomicU64,
     leader: AtomicBool,
     shutting_down: AtomicBool,
+    unhealthy_reason: Mutex<Option<String>>,
+    domain: DomainMetrics,
 }
 
 impl Default for OperatorMetrics {
@@ -60,11 +81,17 @@ impl OperatorMetrics {
             cluster_reconciles: AtomicU64::new(0),
             backup_reconciles: AtomicU64::new(0),
             restore_reconciles: AtomicU64::new(0),
+            admin_portal_reconciles: AtomicU64::new(0),
+            cubesandbox_reconciles: AtomicU64::new(0),
             cluster_errors: AtomicU64::new(0),
             backup_errors: AtomicU64::new(0),
             restore_errors: AtomicU64::new(0),
+            admin_portal_errors: AtomicU64::new(0),
+            cubesandbox_errors: AtomicU64::new(0),
             leader: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            unhealthy_reason: Mutex::new(None),
+            domain: DomainMetrics::new(),
         }
     }
 
@@ -73,6 +100,8 @@ impl OperatorMetrics {
             ControllerKind::Cluster => &self.cluster_reconciles,
             ControllerKind::Backup => &self.backup_reconciles,
             ControllerKind::Restore => &self.restore_reconciles,
+            ControllerKind::AdminPortal => &self.admin_portal_reconciles,
+            ControllerKind::CubeSandbox => &self.cubesandbox_reconciles,
         }
     }
 
@@ -81,6 +110,8 @@ impl OperatorMetrics {
             ControllerKind::Cluster => &self.cluster_errors,
             ControllerKind::Backup => &self.backup_errors,
             ControllerKind::Restore => &self.restore_errors,
+            ControllerKind::AdminPortal => &self.admin_portal_errors,
+            ControllerKind::CubeSandbox => &self.cubesandbox_errors,
         }
     }
 
@@ -92,6 +123,108 @@ impl OperatorMetrics {
     pub fn record_error(&self, controller: ControllerKind) {
         self.error_counter(controller)
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_reconcile_duration(&self, controller: ControllerKind, elapsed: Duration) {
+        self.domain.record_reconcile_duration(controller, elapsed);
+    }
+
+    pub fn record_lease_renew_error(&self) {
+        self.domain.record_lease_renew_error();
+    }
+
+    pub fn lease_renew_errors(&self) -> u64 {
+        self.domain.lease_renew_errors()
+    }
+
+    pub fn record_watch_ok(&self, controller: ControllerKind) {
+        self.domain.record_watch_ok(controller);
+    }
+
+    pub fn record_watch_error(&self, controller: ControllerKind) {
+        self.domain.record_watch_error(controller);
+    }
+
+    pub fn is_watch_healthy(&self) -> bool {
+        self.domain.is_watch_healthy()
+    }
+
+    pub fn observe_cluster_status(
+        &self,
+        namespace: &str,
+        cluster: &str,
+        status: &AgiStackClusterStatus,
+    ) {
+        self.domain
+            .observe_cluster_status(namespace, cluster, status);
+    }
+
+    pub fn remove_cluster(&self, namespace: &str, cluster: &str) {
+        self.domain.remove_cluster(namespace, cluster);
+    }
+
+    pub fn prune_clusters(&self, live: &std::collections::HashSet<(String, String)>) {
+        self.domain.prune_clusters(live);
+    }
+
+    pub fn hydrate_backup_terminal(
+        &self,
+        namespace: &str,
+        cluster: &str,
+        dedup_key: &str,
+        succeeded: bool,
+        completed_unix_secs: Option<i64>,
+        postgres_dump_bytes: Option<u64>,
+    ) {
+        self.domain.hydrate_backup_terminal(
+            namespace,
+            cluster,
+            dedup_key,
+            succeeded,
+            completed_unix_secs,
+            postgres_dump_bytes,
+        );
+    }
+
+    pub fn record_backup_terminal(
+        &self,
+        namespace: &str,
+        cluster: &str,
+        dedup_key: &str,
+        succeeded: bool,
+        completed_unix_secs: Option<i64>,
+        postgres_dump_bytes: Option<u64>,
+    ) -> bool {
+        self.domain.record_backup_terminal(
+            namespace,
+            cluster,
+            dedup_key,
+            succeeded,
+            completed_unix_secs,
+            postgres_dump_bytes,
+        )
+    }
+
+    pub fn hydrate_restore_terminal(
+        &self,
+        namespace: &str,
+        cluster: &str,
+        dedup_key: &str,
+        succeeded: bool,
+    ) {
+        self.domain
+            .hydrate_restore_terminal(namespace, cluster, dedup_key, succeeded);
+    }
+
+    pub fn record_restore_terminal(
+        &self,
+        namespace: &str,
+        cluster: &str,
+        dedup_key: &str,
+        succeeded: bool,
+    ) -> bool {
+        self.domain
+            .record_restore_terminal(namespace, cluster, dedup_key, succeeded)
     }
 
     pub fn reconciles(&self, controller: ControllerKind) -> u64 {
@@ -118,15 +251,40 @@ impl OperatorMetrics {
         self.shutting_down.load(Ordering::Acquire)
     }
 
+    /// Mark `/healthz` permanently unhealthy (HTTP 503) with a machine-readable reason.
+    pub fn mark_unhealthy(&self, reason: impl Into<String>) {
+        let mut guard = self
+            .unhealthy_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(reason.into());
+    }
+
+    /// Whether `/healthz` reports healthy (HTTP 200).
+    pub fn is_healthy(&self) -> bool {
+        self.unhealthy_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+
+    /// Machine-readable reason recorded when `/healthz` was flipped unhealthy.
+    pub fn unhealthy_reason(&self) -> Option<String> {
+        self.unhealthy_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Whether this replica is healthy and ready to serve probes/metrics (true for both leader
-    /// and standby replicas until graceful shutdown or fatal lease loss).
+    /// and standby replicas until graceful shutdown, fatal lease loss, or repeated kube watch failure).
     pub fn is_ready(&self) -> bool {
-        !self.is_shutting_down()
+        !self.is_shutting_down() && self.is_healthy() && self.is_watch_healthy()
     }
 
     /// Whether this replica currently holds leadership and is not shutting down.
     pub fn is_leader_ready(&self) -> bool {
-        self.is_leader() && !self.is_shutting_down()
+        self.is_leader() && self.is_ready()
     }
 
     pub fn uptime_seconds(&self) -> u64 {
@@ -135,36 +293,23 @@ impl OperatorMetrics {
 
     /// Render operator metrics in Prometheus text exposition format 0.0.4.
     pub fn render_prometheus(&self) -> String {
-        let cluster_rec = self.reconciles(ControllerKind::Cluster);
-        let backup_rec = self.reconciles(ControllerKind::Backup);
-        let restore_rec = self.reconciles(ControllerKind::Restore);
-        let cluster_err = self.errors(ControllerKind::Cluster);
-        let backup_err = self.errors(ControllerKind::Backup);
-        let restore_err = self.errors(ControllerKind::Restore);
         let leader = u8::from(self.is_leader());
         let uptime = self.uptime_seconds();
 
-        let mut body = String::with_capacity(768);
+        let mut body = String::with_capacity(2048);
         let _ = writeln!(
             body,
             "# HELP agistack_operator_reconciles_total Total reconciliations invoked per controller."
         );
         let _ = writeln!(body, "# TYPE agistack_operator_reconciles_total counter");
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconciles_total{{controller="{}"}} {cluster_rec}"#,
-            ControllerKind::Cluster.as_str()
-        );
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconciles_total{{controller="{}"}} {backup_rec}"#,
-            ControllerKind::Backup.as_str()
-        );
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconciles_total{{controller="{}"}} {restore_rec}"#,
-            ControllerKind::Restore.as_str()
-        );
+        for kind in ControllerKind::ALL {
+            let count = self.reconciles(kind);
+            let _ = writeln!(
+                body,
+                r#"agistack_operator_reconciles_total{{controller="{}"}} {count}"#,
+                kind.as_str()
+            );
+        }
 
         let _ = writeln!(
             body,
@@ -174,21 +319,14 @@ impl OperatorMetrics {
             body,
             "# TYPE agistack_operator_reconcile_errors_total counter"
         );
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconcile_errors_total{{controller="{}"}} {cluster_err}"#,
-            ControllerKind::Cluster.as_str()
-        );
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconcile_errors_total{{controller="{}"}} {backup_err}"#,
-            ControllerKind::Backup.as_str()
-        );
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconcile_errors_total{{controller="{}"}} {restore_err}"#,
-            ControllerKind::Restore.as_str()
-        );
+        for kind in ControllerKind::ALL {
+            let count = self.errors(kind);
+            let _ = writeln!(
+                body,
+                r#"agistack_operator_reconcile_errors_total{{controller="{}"}} {count}"#,
+                kind.as_str()
+            );
+        }
 
         let _ = writeln!(
             body,
@@ -203,11 +341,21 @@ impl OperatorMetrics {
         );
         let _ = writeln!(body, "# TYPE agistack_operator_uptime_seconds gauge");
         let _ = writeln!(body, "agistack_operator_uptime_seconds {uptime}");
+
+        self.domain.render_prometheus(&mut body);
         body
     }
 }
 
-async fn healthz_handler() -> Response {
+async fn healthz_handler(State(metrics): State<Arc<OperatorMetrics>>) -> Response {
+    if let Some(reason) = metrics.unhealthy_reason() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({ "status": "unhealthy", "reason": reason })),
+        )
+            .into_response();
+    }
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -219,6 +367,7 @@ async fn healthz_handler() -> Response {
 async fn readyz_handler(State(metrics): State<Arc<OperatorMetrics>>) -> Response {
     let leader = metrics.is_leader();
     let shutting_down = metrics.is_shutting_down();
+    let watch_healthy = metrics.is_watch_healthy();
     let ready = metrics.is_ready();
     let status = if ready {
         StatusCode::OK
@@ -232,6 +381,7 @@ async fn readyz_handler(State(metrics): State<Arc<OperatorMetrics>>) -> Response
             "ready": ready,
             "leader": leader,
             "shutting_down": shutting_down,
+            "watch_healthy": watch_healthy,
         })),
     )
         .into_response()
@@ -393,6 +543,9 @@ mod tests {
         metrics.record_reconcile(ControllerKind::Restore);
         metrics.record_error(ControllerKind::Restore);
         metrics.record_error(ControllerKind::Restore);
+        metrics.record_reconcile(ControllerKind::AdminPortal);
+        metrics.record_reconcile(ControllerKind::CubeSandbox);
+        metrics.record_error(ControllerKind::CubeSandbox);
 
         let ready_leader = app
             .clone()
@@ -453,6 +606,14 @@ mod tests {
             .contains(r#"agistack_operator_reconcile_errors_total{controller="backup"} 0"#));
         assert!(text_after
             .contains(r#"agistack_operator_reconcile_errors_total{controller="restore"} 2"#));
+        assert!(text_after
+            .contains(r#"agistack_operator_reconciles_total{controller="admin_portal"} 1"#));
+        assert!(text_after
+            .contains(r#"agistack_operator_reconciles_total{controller="cubesandbox"} 1"#));
+        assert!(text_after
+            .contains(r#"agistack_operator_reconcile_errors_total{controller="admin_portal"} 0"#));
+        assert!(text_after
+            .contains(r#"agistack_operator_reconcile_errors_total{controller="cubesandbox"} 1"#));
         assert!(text_after.contains("agistack_operator_leader 1\n"));
         assert!(text_after.contains("agistack_operator_uptime_seconds "));
 
@@ -505,3 +666,11 @@ mod tests {
         assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
     }
 }
+
+#[cfg(test)]
+#[path = "metrics_domain_tests.rs"]
+mod domain_tests;
+
+#[cfg(test)]
+#[path = "metrics_domain_hardening_tests.rs"]
+mod domain_hardening_tests;

@@ -165,6 +165,13 @@ pub struct SandboxFsRequest {
     pub content_base64: Option<String>,
     #[serde(default)]
     pub recursive: bool,
+    /// When `true`, strictly read from an already-existing session sandbox without
+    /// auto-provisioning a new PG workspace, volume, or MicroVM.
+    #[serde(default)]
+    pub no_auto_provision: bool,
+    /// Optional upper bound (bytes) enforced during streaming `ReadFile` responses.
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
 }
 
 /// Directory entry returned by [`SandboxFsOp::ListDir`].

@@ -71,11 +71,12 @@ export function PluginUpdateChanges({ review }: { review: PluginUpdateReviewDto 
 }
 
 export function PluginBatchUpdateReview({
-  reviews, errors = [], canManageGrants, onConfirm, onCancel,
+  reviews, errors = [], canManageGrants, writesPaused = false, onConfirm, onCancel,
 }: {
   reviews: PluginUpdateReviewDto[];
   errors?: readonly PluginUpdatePreviewErrorDto[];
   canManageGrants: boolean;
+  writesPaused?: boolean;
   onConfirm: (reviews: PluginUpdateReviewDto[]) => void;
   onCancel: () => void;
 }) {
@@ -85,6 +86,7 @@ export function PluginBatchUpdateReview({
   const selectedReviews = reviews.filter(row => !excluded.has(row.plugin_id));
   const changes = selectedReviews.filter(row => needsApproval(row) || declaresNotifications(row));
   const blocked = selectedReviews.length === 0 || (!canManageGrants && selectedReviews.some(needsApproval));
+  const confirmDisabled = blocked || writesPaused;
   const toggleIncluded = (pluginId: string, included: boolean) => {
     setExcluded(prev => {
       const next = new Set(prev);
@@ -93,9 +95,12 @@ export function PluginBatchUpdateReview({
       return next;
     });
   };
-  const confirm = () => onConfirm(selectedReviews.map(row =>
-    canManageGrants && declaresNotifications(row) && Object.hasOwn(choices, row.review_token)
-      ? { ...row, allow_notifications: choices[row.review_token] } : row));
+  const confirm = () => {
+    if (confirmDisabled) return;
+    onConfirm(selectedReviews.map(row =>
+      canManageGrants && declaresNotifications(row) && Object.hasOwn(choices, row.review_token)
+        ? { ...row, allow_notifications: choices[row.review_token] } : row));
+  };
   const formatErr = (raw: string) => marketIssueText(t, raw) || displayText(raw) || t('plugin.update.reviewFailed');
   return (
     <section className="card" data-testid="plugin-batch-update-review" style={{ display: 'grid', gap: 10 }}>
@@ -123,6 +128,7 @@ export function PluginBatchUpdateReview({
                 <input
                   type="checkbox"
                   checked={included}
+                  disabled={writesPaused}
                   data-testid={`plugin-batch-select-${review.plugin_id}`}
                   aria-label={t('plugin.update.includePlugin', { plugin: review.plugin_id })}
                   onChange={e => toggleIncluded(review.plugin_id, e.target.checked)}
@@ -133,7 +139,7 @@ export function PluginBatchUpdateReview({
               {included && (
                 <>
                   <PluginUpdateChanges review={review} />
-                  {declaresNotifications(review) && <NotificationGrant disabled={!canManageGrants}
+                  {declaresNotifications(review) && <NotificationGrant disabled={!canManageGrants || writesPaused}
                     checked={choices[review.review_token] ?? review.notification_granted ?? false}
                     onChange={value => setChoices(previous => ({ ...previous, [review.review_token]: value }))} />}
                 </>
@@ -147,7 +153,7 @@ export function PluginBatchUpdateReview({
       )}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <button type="button" className="btn primary" data-testid="plugin-batch-update-confirm"
-          disabled={blocked} onClick={confirm}>
+          disabled={confirmDisabled} onClick={confirm}>
           <ShieldCheck size={14} /> {t('plugin.update.confirm', { count: selectedReviews.length })}
         </button>
         <button type="button" className="btn ghost" data-testid="plugin-batch-update-cancel" onClick={onCancel}>
@@ -157,4 +163,3 @@ export function PluginBatchUpdateReview({
     </section>
   );
 }
-

@@ -234,6 +234,7 @@ async fn cleanup_matches_only_exact_renderer_scopes_and_the_local_ipc_owner() {
     let row = Lease {
         session: None,
         owner: owner.clone(),
+        tenant_id: None,
         plugin_id: ID.into(),
         scope: page(),
         entry: "ui/main.mjs".into(),

@@ -61,5 +61,6 @@ agistack-llm = { path = "../../crates/llm" }
 agistack-ptc-wasm = { path = "../../crates/ptc-wasm" }
 agistack-runtime = { path = "../../crates/runtime" }
 agistack-sandbox-docker = { path = "../../crates/sandbox-docker" }
+agistack-sandbox-provider = { path = "../../crates/sandbox-provider" }
 async-trait.workspace = true
 tokio.workspace = true

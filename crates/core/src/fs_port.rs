@@ -249,6 +249,17 @@ impl FsVersionHasher {
     }
 }
 
+/// Compute lowercase hex-encoded SHA-256 digest (wasm32-clean, zero extra dependencies in callers).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
 pub fn compute_fs_version_from_bytes(
     dev: u64,
     ino: u64,

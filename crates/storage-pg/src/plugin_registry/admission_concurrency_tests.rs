@@ -81,6 +81,9 @@ async fn pg_live_0016_document_and_ui_lease_admission_serialize_with_gc_and_reje
     let docs = store.plugin_documents(&proj);
     let ui_leases = store.ui_leases(&proj);
 
+    let now = reg.server_now_ms().await.unwrap();
+    let gc_due_ms = now - 1_000;
+
     // 1. Tombstone SHA_1 first; admitting a session document binding or UI lease pin to the
     //    deleting artifact MUST be rejected (never creating a retained ref to a deleting artifact).
     let dir_1 = format!("dir-doc-1-{suffix}");
@@ -91,7 +94,7 @@ async fn pg_live_0016_document_and_ui_lease_admission_serialize_with_gc_and_reje
         SHA_1,
         &dir_1,
         true,
-        Some(2_000),
+        Some(gc_due_ms),
     )
     .await;
 
@@ -118,7 +121,7 @@ async fn pg_live_0016_document_and_ui_lease_admission_serialize_with_gc_and_reje
 
     let staged = reg
         .stage_unreferenced_for_gc(StageGcOptions {
-            now_ms: 3_000,
+            now_ms: now,
             staging_orphan_grace_ms: 1_000,
             limit: 10,
         })
@@ -152,11 +155,12 @@ async fn pg_live_0016_document_and_ui_lease_admission_serialize_with_gc_and_reje
         .upsert(&PgUiLeaseRow {
             lease_id: format!("lease-del-{suffix}"),
             owner_tenant: "org-1".into(),
+            tenant_id: Some("org-1".into()),
             owner_user: "user-1".into(),
             plugin_id: "agistack.root-ui".into(),
             payload_json: json!({
                 "plugin_id": "agistack.root-ui",
-                "expires_at_ms": 10_000,
+                "expires_at_ms": now + 60_000,
                 "pins": {
                     "agistack.doc-plugin": {
                         "artifact": dir_1,
@@ -166,7 +170,7 @@ async fn pg_live_0016_document_and_ui_lease_admission_serialize_with_gc_and_reje
                     }
                 }
             }),
-            expires_at_ms: 10_000,
+            expires_at_ms: now + 60_000,
         })
         .await;
     assert!(
@@ -187,7 +191,7 @@ async fn pg_live_0016_document_and_ui_lease_admission_serialize_with_gc_and_reje
             &sha,
             &dir,
             true,
-            Some(2_000),
+            Some(gc_due_ms),
         )
         .await;
         sqlx::query(
@@ -222,7 +226,7 @@ async fn pg_live_0016_document_and_ui_lease_admission_serialize_with_gc_and_reje
                 },
             ),
             reg.stage_unreferenced_for_gc(StageGcOptions {
-                now_ms: 3_000,
+                now_ms: now,
                 staging_orphan_grace_ms: 1_000,
                 limit: 10,
             }),

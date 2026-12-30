@@ -5,6 +5,7 @@ mod abi_v1_tests;
 mod host_ops;
 mod instance;
 mod portable;
+mod sandbox_fs;
 mod session;
 #[cfg(test)]
 pub(crate) mod tests;

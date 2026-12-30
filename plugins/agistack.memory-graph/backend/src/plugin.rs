@@ -23,14 +23,17 @@ use crate::tools::{
     is_project_authorized, resolve_authorized_project_id, resolve_memory_tenant_id,
     MemoryGraphToolHost,
 };
-use crate::{StaticTenantMemoryResolver, TenantMemoryResolver};
+use crate::{
+    StaticTenantGraphResolver, StaticTenantMemoryResolver, TenantGraphResolver,
+    TenantMemoryResolver,
+};
 use agistack_agent_runtime_contracts::{normalize_tenant_id, validate_session_id};
 
 pub const MEMORY_PLUGIN_ID: &str = "agistack.memory-graph";
 
 pub struct MemoryGraphPlugin {
     memory_resolver: Arc<dyn TenantMemoryResolver>,
-    graph: Arc<dyn GraphStore>,
+    graph_resolver: Arc<dyn TenantGraphResolver>,
     embedder: Option<Arc<dyn EmbeddingPort>>,
 }
 
@@ -64,9 +67,21 @@ impl MemoryGraphPlugin {
         graph: Arc<dyn GraphStore>,
         embedder: Option<Arc<dyn EmbeddingPort>>,
     ) -> Self {
+        Self::with_resolvers(
+            memory_resolver,
+            Arc::new(StaticTenantGraphResolver::new(graph)),
+            embedder,
+        )
+    }
+
+    pub fn with_resolvers(
+        memory_resolver: Arc<dyn TenantMemoryResolver>,
+        graph_resolver: Arc<dyn TenantGraphResolver>,
+        embedder: Option<Arc<dyn EmbeddingPort>>,
+    ) -> Self {
         Self {
             memory_resolver,
-            graph,
+            graph_resolver,
             embedder,
         }
     }
@@ -88,7 +103,7 @@ impl ZeroPrivilegePlugin for MemoryGraphPlugin {
         let sample = MemoryGraphToolHost {
             project_id: "default".into(),
             memories: self.memory_resolver.memories_for_tenant("default"),
-            graph: Arc::clone(&self.graph),
+            graph: self.graph_resolver.graph_for_tenant("default"),
             vectors: self.memory_resolver.vectors_for_tenant("default"),
             embedder: self.embedder.clone(),
         };
@@ -136,7 +151,7 @@ impl ZeroPrivilegePlugin for MemoryGraphPlugin {
             "graph_upsert",
         ] {
             let resolver = Arc::clone(&self.memory_resolver);
-            let graph = Arc::clone(&self.graph);
+            let graph_resolver = Arc::clone(&self.graph_resolver);
             let embedder = self.embedder.clone();
             let host_c = host.clone();
             let tname = tool_name.to_string();
@@ -144,7 +159,7 @@ impl ZeroPrivilegePlugin for MemoryGraphPlugin {
                 tool_invoke_topic(tool_name),
                 Arc::new(move |env| {
                     let res = Arc::clone(&resolver);
-                    let gr = Arc::clone(&graph);
+                    let g_res = Arc::clone(&graph_resolver);
                     let emb = embedder.clone();
                     let h = host_c.clone();
                     let name = tname.clone();
@@ -199,7 +214,7 @@ impl ZeroPrivilegePlugin for MemoryGraphPlugin {
                         let th = MemoryGraphToolHost {
                             project_id,
                             memories: res.memories_for_tenant(&tenant_id),
-                            graph: gr,
+                            graph: g_res.graph_for_tenant(&tenant_id),
                             vectors: res.vectors_for_tenant(&tenant_id),
                             embedder: emb,
                         };
@@ -447,12 +462,12 @@ impl ZeroPrivilegePlugin for MemoryGraphPlugin {
             )?;
         }
         {
-            let graph = Arc::clone(&self.graph);
+            let graph_resolver = Arc::clone(&self.graph_resolver);
             host.routes_register(
                 "GET",
                 "/graph",
                 route_handler(move |req| {
-                    let g = Arc::clone(&graph);
+                    let g_res = Arc::clone(&graph_resolver);
                     async move {
                         let project_id = match resolve_authorized_project_id(
                             &req.principal,
@@ -461,6 +476,8 @@ impl ZeroPrivilegePlugin for MemoryGraphPlugin {
                             Ok(p) => p,
                             Err(resp) => return resp,
                         };
+                        let tenant_id = resolve_memory_tenant_id(&req.principal, &project_id);
+                        let g = g_res.graph_for_tenant(&tenant_id);
                         let Ok((nodes, edges)) = g.project_slice(&project_id).await else {
                             return PluginHttpResponse::error(503, "Knowledge graph unavailable");
                         };
@@ -532,7 +549,7 @@ impl ZeroPrivilegePlugin for MemoryGraphPlugin {
 
 pub struct MemoryGraphFactory {
     memory_resolver: Arc<dyn TenantMemoryResolver>,
-    graph: Arc<dyn GraphStore>,
+    graph_resolver: Arc<dyn TenantGraphResolver>,
     embedder: Option<Arc<dyn EmbeddingPort>>,
 }
 
@@ -545,13 +562,18 @@ impl MemoryGraphFactory {
     ) -> Self {
         Self {
             memory_resolver: Arc::new(StaticTenantMemoryResolver::new(memories, vectors)),
-            graph,
+            graph_resolver: Arc::new(StaticTenantGraphResolver::new(graph)),
             embedder,
         }
     }
 
     pub fn with_memory_resolver(mut self, memory_resolver: Arc<dyn TenantMemoryResolver>) -> Self {
         self.memory_resolver = memory_resolver;
+        self
+    }
+
+    pub fn with_graph_resolver(mut self, graph_resolver: Arc<dyn TenantGraphResolver>) -> Self {
+        self.graph_resolver = graph_resolver;
         self
     }
 }
@@ -564,9 +586,9 @@ impl PluginFactory for MemoryGraphFactory {
         MemoryGraphPlugin::build_manifest()
     }
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
-        Arc::new(MemoryGraphPlugin::with_resolver(
+        Arc::new(MemoryGraphPlugin::with_resolvers(
             Arc::clone(&self.memory_resolver),
-            Arc::clone(&self.graph),
+            Arc::clone(&self.graph_resolver),
             self.embedder.clone(),
         ))
     }
@@ -576,6 +598,31 @@ impl PluginFactory for MemoryGraphFactory {
 mod tests {
     use super::*;
     use agistack_core::agent::tool_pipeline::ToolRiskMetadata;
+    use std::collections::BTreeMap;
+    use std::sync::RwLock;
+
+    struct PerTenantSqliteGraphResolver {
+        stores: RwLock<BTreeMap<String, Arc<dyn GraphStore>>>,
+    }
+
+    impl PerTenantSqliteGraphResolver {
+        fn new() -> Self {
+            Self {
+                stores: RwLock::new(BTreeMap::new()),
+            }
+        }
+    }
+
+    impl TenantGraphResolver for PerTenantSqliteGraphResolver {
+        fn graph_for_tenant(&self, tenant_id: &str) -> Arc<dyn GraphStore> {
+            let key = normalize_tenant_id(tenant_id);
+            let mut guard = self.stores.write().unwrap();
+            Arc::clone(guard.entry(key).or_insert_with(|| {
+                let sqlite = agistack_storage_sqlite::SqliteStore::open_in_memory().unwrap();
+                Arc::new(sqlite.graph())
+            }))
+        }
+    }
 
     #[test]
     fn memory_graph_tool_host_risk_is_explicit_and_fails_closed() {
@@ -624,5 +671,89 @@ mod tests {
             host.call("graph_query", "{}").await.unwrap_err(),
             agistack_core::ports::CoreError::ToolRejected(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn tenant_graph_resolver_isolates_graph_stores_per_tenant() {
+        let sqlite = agistack_storage_sqlite::SqliteStore::open_in_memory().unwrap();
+        let graph_resolver = Arc::new(PerTenantSqliteGraphResolver::new());
+        let plugin = MemoryGraphPlugin::with_resolvers(
+            Arc::new(StaticTenantMemoryResolver::new(
+                Arc::new(sqlite.memories()),
+                None,
+            )),
+            Arc::clone(&graph_resolver) as Arc<dyn TenantGraphResolver>,
+            None,
+        );
+
+        // Tenant A upserts an entity/edge into its resolved graph store.
+        let host_a = MemoryGraphToolHost {
+            project_id: "tenant-a".into(),
+            memories: plugin.memory_resolver.memories_for_tenant("tenant-a"),
+            graph: plugin.graph_resolver.graph_for_tenant("tenant-a"),
+            vectors: None,
+            embedder: None,
+        };
+        host_a
+            .call(
+                "graph_upsert",
+                &json!({
+                    "source": "AlphaSecretService",
+                    "relation": "DEPENDS_ON",
+                    "target": "AlphaVaultDb",
+                    "fact": "tenant-a confidential architecture"
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        let qa = host_a
+            .call(
+                "graph_query",
+                &json!({ "query": "AlphaSecretService" }).to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(qa.contains("AlphaVaultDb"));
+        assert!(qa.contains("tenant-a confidential architecture"));
+
+        // Tenant B resolves an isolated graph store and MUST NOT see Tenant A's data,
+        // even if queried under the same project_id string.
+        let host_b = MemoryGraphToolHost {
+            project_id: "tenant-a".into(),
+            memories: plugin.memory_resolver.memories_for_tenant("tenant-b"),
+            graph: plugin.graph_resolver.graph_for_tenant("tenant-b"),
+            vectors: None,
+            embedder: None,
+        };
+        let qb = host_b
+            .call(
+                "graph_query",
+                &json!({ "query": "AlphaSecretService" }).to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(!qb.contains("AlphaVaultDb"));
+        assert!(!qb.contains("tenant-a confidential architecture"));
+        assert!(plugin
+            .graph_resolver
+            .graph_for_tenant("tenant-b")
+            .project_slice("tenant-a")
+            .await
+            .unwrap()
+            .0
+            .is_empty());
+        assert_eq!(
+            plugin
+                .graph_resolver
+                .graph_for_tenant("tenant-a")
+                .project_slice("tenant-a")
+                .await
+                .unwrap()
+                .0
+                .len(),
+            2
+        );
     }
 }

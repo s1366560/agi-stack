@@ -264,12 +264,13 @@ test('real workspace: all 23 wasm_module plugins resolve complete=true with exac
   assert.equal(botAcp.excludedRsFiles.has('plugins/agistack.bot-acp/backend/src/plugin/acp/cursor.rs'), false);
   assert.equal(botAcp.excludedRsFiles.has('plugins/agistack.bot-acp/backend/src/plugin/acp/agi.rs'), true);
 
-  // Real-repo nested submodule in guest.rs: agistack.deliverables -> guest/records.rs
+  // Real-repo nested submodule in guest.rs: agistack.deliverables -> guest/records.rs + remote_fs.rs
   const deliv = byId.get('agistack.deliverables');
   assert.deepEqual([...deliv.reachableRsFiles].sort(), [
     'plugins/agistack.deliverables/backend/src/guest.rs',
     'plugins/agistack.deliverables/backend/src/guest/records.rs',
     'plugins/agistack.deliverables/backend/src/lib.rs',
+    'plugins/agistack.deliverables/backend/src/remote_fs.rs',
   ]);
 
   // Real-repo unconditional wasm32 plugins must retain all runtime modules

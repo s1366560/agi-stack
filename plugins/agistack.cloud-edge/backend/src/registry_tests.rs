@@ -414,6 +414,61 @@ async fn ordinary_tasks_do_not_authorize_an_unverified_approval() {
     kernel.dispose().await;
 }
 
+#[tokio::test]
+async fn dropped_frames_counter_tracks_local_and_relayed_backpressure_drops() {
+    let (kernel, devices, owner) = registry().await;
+    // `register` allocates an mpsc channel of capacity 1.
+    let _rx = register(&devices, &owner, "mac").await;
+    assert_eq!(devices.dropped_frames(), 0);
+
+    // Fill the single buffer slot.
+    devices
+        .send_to_device(
+            &owner,
+            "mac",
+            None,
+            DeviceTunnelFrame::TaskCancel {
+                task_id: "t-fill".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(devices.dropped_frames(), 0);
+
+    // Second local send hits channel_full -> error + dropped_frames incremented to 1.
+    let err = devices
+        .send_to_device(
+            &owner,
+            "mac",
+            None,
+            DeviceTunnelFrame::TaskCancel {
+                task_id: "t-drop-local".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unavailable"));
+    assert_eq!(devices.dropped_frames(), 1);
+
+    // Relayed frame onto the full tunnel returns false + increments dropped_frames to 2.
+    let delivered = devices.deliver_relayed_frame(
+        "replica-local",
+        RelayedTunnelFrame {
+            origin_replica_id: "replica-peer".into(),
+            tenant_id: owner.tenant_id.clone(),
+            user_id: owner.user_id.clone(),
+            target_device_id: "mac".into(),
+            frame: DeviceTunnelFrame::TaskCancel {
+                task_id: "t-drop-relayed".into(),
+            },
+        },
+    );
+    assert!(!delivered);
+    assert_eq!(devices.dropped_frames(), 2);
+
+    kernel.dispose().await;
+}
+
 fn test_model(name: &str) -> ExecutionModelDto {
     ExecutionModelDto {
         provider: "ollama".into(),

@@ -35,24 +35,87 @@ pub trait AttachmentStorePort: Send + Sync {
         bytes: &[u8],
     ) -> CoreResult<AttachmentMeta>;
 
+    /// Persist attachment bytes attributed to an explicit authoritative `tenant_id`
+    /// (enforcing `StorageBytes` quota in Cloud PostgreSQL+S3 deployments).
+    fn save_bytes_for_tenant(
+        &self,
+        _tenant_id: &str,
+        session_id: &str,
+        filename: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> CoreResult<AttachmentMeta> {
+        self.save_bytes(session_id, filename, mime_type, bytes)
+    }
+
     fn get_meta(&self, id: &str) -> CoreResult<Option<AttachmentMeta>>;
+
+    fn get_meta_for_tenant(
+        &self,
+        _tenant_id: &str,
+        id: &str,
+    ) -> CoreResult<Option<AttachmentMeta>> {
+        self.get_meta(id)
+    }
 
     fn read_bytes(&self, id: &str) -> CoreResult<Option<(AttachmentMeta, Vec<u8>)>>;
 
+    fn read_bytes_for_tenant(
+        &self,
+        _tenant_id: &str,
+        id: &str,
+    ) -> CoreResult<Option<(AttachmentMeta, Vec<u8>)>> {
+        self.read_bytes(id)
+    }
+
     fn list_for_session(&self, session_id: &str) -> CoreResult<Vec<AttachmentMeta>>;
 
+    fn list_for_session_for_tenant(
+        &self,
+        _tenant_id: &str,
+        session_id: &str,
+    ) -> CoreResult<Vec<AttachmentMeta>> {
+        self.list_for_session(session_id)
+    }
+
     fn exists_for_session(&self, session_id: &str, media_id: &str) -> CoreResult<bool>;
+
+    fn exists_for_session_for_tenant(
+        &self,
+        _tenant_id: &str,
+        session_id: &str,
+        media_id: &str,
+    ) -> CoreResult<bool> {
+        self.exists_for_session(session_id, media_id)
+    }
 }
 
 /// Real `ImageOffloadAuthority` validating local content-addressed blobs before
 /// `CompactionSeam` offloads historical image blocks from model context.
 pub struct LocalImageOffloadAuthority {
     store: Arc<dyn AttachmentStorePort>,
+    tenant_id: Option<String>,
 }
 
 impl LocalImageOffloadAuthority {
     pub fn new(store: Arc<dyn AttachmentStorePort>) -> Self {
-        Self { store }
+        Self {
+            store,
+            tenant_id: None,
+        }
+    }
+
+    pub fn for_tenant(store: Arc<dyn AttachmentStorePort>, tenant_id: impl Into<String>) -> Self {
+        let raw = tenant_id.into();
+        let normalized = if raw.trim().is_empty() {
+            "default".to_string()
+        } else {
+            raw.trim().to_string()
+        };
+        Self {
+            store,
+            tenant_id: Some(normalized),
+        }
     }
 }
 
@@ -64,7 +127,12 @@ impl ImageOffloadAuthority for LocalImageOffloadAuthority {
         _generation: &str,
         media_id: &str,
     ) -> CoreResult<bool> {
-        self.store.exists_for_session(session_id, media_id)
+        if let Some(tid) = &self.tenant_id {
+            self.store
+                .exists_for_session_for_tenant(tid, session_id, media_id)
+        } else {
+            self.store.exists_for_session(session_id, media_id)
+        }
     }
 }
 

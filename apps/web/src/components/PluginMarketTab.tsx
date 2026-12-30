@@ -45,6 +45,7 @@ export interface PluginMarketTabProps extends PluginMarketSearchProps {
   onInstall: InstallPlugin;
   profile?: string;
   canManageGrants?: boolean;
+  writesPaused?: boolean;
   installedPlugins?: readonly InstalledPluginDto[];
   onUpdate: UpdatePlugin;
   onInspect: (spec: string) => Promise<PluginInspectDto | null>;
@@ -76,6 +77,7 @@ export function PluginMarketTab({
   packs = [],
   profile,
   canManageGrants,
+  writesPaused = false,
   installedPlugins, progress, submitted,
   page = 1,
   onPageChange,
@@ -243,6 +245,7 @@ export function PluginMarketTab({
       {!local && packs.length > 0 && onPlanInstall && onBatchInstall && !filtered && (
         <PluginMarketPacks
           canManageGrants={canManageGrants}
+          writesPaused={writesPaused}
           packs={packs}
           onPlanInstall={onPlanInstall}
           onBatchInstall={onBatchInstall}
@@ -262,7 +265,7 @@ export function PluginMarketTab({
 
       {local && market?.total === 0 && !filtered && !refreshing && <LocalMarketEmpty />}
 
-      {pending && (
+      {pending && !writesPaused && (
         <div className="card" data-testid="plugin-install-review-card">
           <div className="card-title">
             {t(`plugin.action.${pending.mode}`)} {pending.report.name} (
@@ -276,6 +279,7 @@ export function PluginMarketTab({
             installedPlugins={installedPlugins}
             profile={profile}
             canManageGrants={canManageGrants}
+            writesPaused={writesPaused}
             mode={pending.mode}
             onInstall={onInstall}
             onUpdate={onUpdate}
@@ -471,7 +475,7 @@ export function PluginMarketTab({
                     type="button"
                     className="btn primary sm"
                     data-testid={`market-install-${item.id}`}
-                    disabled={busyId !== null || refreshing}
+                    disabled={writesPaused || busyId !== null || refreshing}
                     onClick={() => void handleInspect(local ? item.install_spec : `${item.id}@${item.version}`, 'update')}
                   >
                     {t('plugin.marketUpdate', { version: item.version })}
@@ -481,7 +485,7 @@ export function PluginMarketTab({
                     type="button"
                     className={item.installed ? 'btn sm' : 'btn primary sm'}
                     data-testid={`market-install-${item.id}`}
-                    disabled={olderLocal || busyId !== null || refreshing}
+                    disabled={writesPaused || olderLocal || busyId !== null || refreshing}
                     onClick={() => void handleInspect(installableTarget, local && item.installed ? 'update' : 'install')}
                   >
                     {!olderLocal && <Download size={12} />}
@@ -694,6 +698,7 @@ export function PluginMarketTab({
                       className="btn sm"
                       data-testid={`market-version-action-${ver.version}`}
                       disabled={
+                        writesPaused ||
                         busyId !== null ||
                         (local && !ver.install_spec) ||
                         (!local && detail.installed && detail.installed_version === ver.version) ||

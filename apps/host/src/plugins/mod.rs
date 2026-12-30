@@ -52,11 +52,15 @@ mod m3a_zero_priv_tests;
 #[cfg(test)]
 mod m3b_iter2_tests;
 #[cfg(test)]
+mod mcp_cloud_kv_tests;
+#[cfg(test)]
 mod mcp_vault_secrets_tests;
 #[cfg(test)]
 mod plan_todo_dynamic_tests;
 #[cfg(test)]
 mod profile_snapshot_tests;
+#[cfg(test)]
+mod remote_workspace_convergence_tests;
 #[cfg(test)]
 mod session_concurrency_tests;
 #[cfg(test)]

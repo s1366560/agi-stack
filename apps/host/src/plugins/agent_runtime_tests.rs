@@ -783,3 +783,6 @@ mod plugin_projection_tests;
 
 #[path = "shared_recovery_tests.rs"]
 mod shared_recovery_tests;
+
+#[path = "attachment_tenant_isolation_tests.rs"]
+mod attachment_tenant_isolation_tests;

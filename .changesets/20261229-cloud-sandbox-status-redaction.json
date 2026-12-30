@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261229-cloud-sandbox-status-redaction",
+  "summary": "Redact cloud-sandbox infrastructure topology fields in GET /status for non-superadmin callers",
+  "changes": [
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Hide internal CubeSandbox endpoint URLs, proxy node IPs/ports, secret presence, and raw fallback diagnostics from authenticated non-superadmin callers in Cloud mode while preserving capability fields"
+    }
+  ]
+}

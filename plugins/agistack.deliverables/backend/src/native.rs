@@ -104,14 +104,15 @@ impl ZeroPrivilegePlugin for DeliverablesPlugin {
                             .get("session_id")
                             .and_then(Value::as_str)
                             .unwrap_or("default");
-                        let args = env
+                        let mut args = env
                             .payload
                             .get("arguments")
                             .cloned()
                             .unwrap_or_else(|| json!({}));
+                        let principal = env.to_principal();
                         let out = if !env.caller_superadmin {
                             let caller_tenant = normalize_tenant_id(&env.tenant_id);
-                            authorize_session_via_bus(&host, &env.to_principal(), sid)
+                            authorize_session_via_bus(&host, &principal, sid)
                                 .await
                                 .map_err(|_| RuntimeError::PermissionDenied {
                                     plugin: DELIVERABLES_PLUGIN_ID.into(),
@@ -137,15 +138,10 @@ impl ZeroPrivilegePlugin for DeliverablesPlugin {
                                     )
                                 })?
                                 .to_string();
-                            let content = args
-                                .get("content")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    RuntimeError::Other(
-                                        "invalid present_deliverable args: missing content".into(),
-                                    )
-                                })?
-                                .to_string();
+                            let content = crate::remote_fs::resolve_deliverable_content(
+                                &host, &principal, sid, &args,
+                            )
+                            .await?;
                             let path = args.get("path").and_then(Value::as_str).map(str::to_string);
                             let item = d
                                 .add_for_tenant(sid, &caller_tenant, title, kind, content, path)
@@ -159,6 +155,16 @@ impl ZeroPrivilegePlugin for DeliverablesPlugin {
                                 })?;
                             serde_json::to_string(&item).unwrap_or_default()
                         } else {
+                            if host.sandbox_uses_remote_fs(Some(sid)) {
+                                let resolved = crate::remote_fs::resolve_deliverable_content(
+                                    &host, &principal, sid, &args,
+                                )
+                                .await?;
+                                if let Some(obj) = args.as_object_mut() {
+                                    obj.insert("content".into(), Value::String(resolved));
+                                    obj.remove("read_from_workspace");
+                                }
+                            }
                             let raw = serde_json::to_string(&args)
                                 .map_err(|e| RuntimeError::Other(e.to_string()))?;
                             let th = DeliverablesTools::new(sid, d);

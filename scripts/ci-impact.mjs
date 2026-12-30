@@ -11,6 +11,7 @@ import {
   PLUGIN_E2E_SUITES,
   E2E_TEST_OWNER,
   MARKET_PROGRAM_CRATE_DIRS,
+  PG_INTEGRATION_PATTERNS,
   PLUGIN_COMPANION_CRATES,
   SIGNED_SUITE_NAMES,
   WASM_CORE_CRATES,
@@ -18,10 +19,14 @@ import {
   affectsDesktopRelease,
   affectedE2eSuitesForPlugins,
   findCrateDirForFile,
+  formatGithubOutputs,
+  formatStepSummary,
   forwardClosure,
   loadCargoWorkspaceGraph,
   reverseClosure,
 } from './lib/ci-graph.mjs';
+
+export { formatGithubOutputs, formatStepSummary };
 
 const HIGH_FANOUT_CRATE_THRESHOLD = 60;
 
@@ -47,7 +52,6 @@ const DOC_OR_META_PATTERNS = [
   /^LICENSE(?:\.[^/]+)?$/,
   /^\.(?:editorconfig|gitignore|gitattributes|env\.example|dockerignore|stitch\.json)$/,
   /^\.githooks\//,
-  /^docker-compose\.yml$/,
   /^packages\/README\.md$/,
   /^\.github\/(?!workflows\/ci\.yml$)/,
 ];
@@ -62,7 +66,7 @@ const RUST_METADATA_SCRIPT_PATTERNS = [
 ];
 
 const SHARED_E2E_INFRA_PATTERNS = [
-  /^tests\/e2e\/lib\//,
+  /^tests\/e2e\/lib\/(?!admin_portal_harness\.mjs$)/,
   /^profiles\//,
   /^schemas\//,
   /^market\//,
@@ -156,6 +160,8 @@ function buildFullPlan(reasons, changedFiles) {
       parallel_records: true,
     },
     run_k8s: true,
+    run_pg_integration: true,
+    run_containers: true,
     run_quickjs: true,
     run_bench: true,
     run_tools_rust: true,
@@ -233,6 +239,8 @@ export function planCiImpact({
   let runWebFrontend = false;
   let runDesktopFrontend = false;
   let runK8s = false;
+  let runPgIntegration = false;
+  let runContainers = false;
   let runQuickjs = false;
   let runExportTsFull = false;
   let runMarketPrograms = false;
@@ -243,6 +251,10 @@ export function planCiImpact({
   for (const file of files) {
     if (changesetsAreMetadata && file.startsWith('.changesets/')) continue;
     let classified = false;
+
+    if (PG_INTEGRATION_PATTERNS.some((re) => re.test(file))) {
+      runPgIntegration = true;
+    }
 
     const crateDir = findCrateDirForFile(graph, file);
     if (crateDir) {
@@ -308,7 +320,7 @@ export function planCiImpact({
       }
     }
 
-    if (/^(?:apps\/web\/|pnpm-lock\.yaml$|pnpm-workspace\.yaml$)/.test(file)) {
+    if (/^(?:apps\/(?:web|admin-web)\/|pnpm-lock\.yaml$|pnpm-workspace\.yaml$)/.test(file)) {
       runWebFrontend = true;
       classified = true;
       if (file.startsWith('apps/web/src/generated/')) {
@@ -360,7 +372,13 @@ export function planCiImpact({
 
     if (/^Dockerfile(?:\.[^/]+)?$/.test(file)) {
       runK8s = true;
+      runContainers = true;
       runScriptTests = true;
+      classified = true;
+    }
+
+    if (file === 'docker-compose.yml') {
+      runContainers = true;
       classified = true;
     }
 
@@ -371,7 +389,12 @@ export function planCiImpact({
         runWebFrontend = true;
       }
       if (affectsDesktopRelease(file)) runDesktopFrontend = true;
-      if (file.startsWith('scripts/check-k8s-chart') || file === 'scripts/lib/dockerfile-workspace.mjs') {
+      if (
+        file.startsWith('scripts/check-k8s-chart')
+        || file === 'scripts/lib/dockerfile-workspace.mjs'
+        || file === 'scripts/lib/k8s-examples-check.mjs'
+        || file === 'scripts/lib/k8s-rbac-check.mjs'
+      ) {
         runK8s = true;
       }
       if (
@@ -436,6 +459,12 @@ export function planCiImpact({
 
     if (file === 'tests/e2e/cua/window_filter.test.mjs' || file === 'tests/e2e/cua/window_filter.mjs') {
       runScriptTests = true;
+      classified = true;
+    } else if (
+      file === 'tests/e2e/admin_portal_isolation.mjs' ||
+      file === 'tests/e2e/lib/admin_portal_harness.mjs'
+    ) {
+      runPgIntegration = true;
       classified = true;
     } else if (file === 'tests/e2e/cua/linux.py' || file === 'tests/e2e/cua/linux_wayland.py') {
       signedSuites.add('tools-e2e');
@@ -632,6 +661,8 @@ export function planCiImpact({
   if (frontendScope === 'desktop_only') reasons.push('desktop shell/release scripts impacted');
   else if (runFrontend) reasons.push('frontend/UI/contracts impacted');
   if (runK8s) reasons.push('k8s/operator impacted');
+  if (runPgIntegration) reasons.push('pg16 integration targets impacted');
+  if (runContainers) reasons.push('container/compose files impacted');
   if (runScriptTests) reasons.push('scripts changed');
   if (reasons.length === 0) reasons.push('docs/metadata-only change');
 
@@ -654,6 +685,8 @@ export function planCiImpact({
     export_ts_packages: exportTsScope === 'scoped' ? [...exportTsCrates].sort() : [],
     wasm_plan: wasmPlan,
     run_k8s: runK8s,
+    run_pg_integration: runPgIntegration,
+    run_containers: runContainers,
     run_quickjs: runQuickjs,
     run_bench: runBench,
     run_tools_rust: runToolsRust,
@@ -667,67 +700,6 @@ export function planCiImpact({
     run_script_tests: runScriptTests,
     run_market_programs: runMarketPrograms,
   };
-}
-
-export function formatGithubOutputs(plan) {
-  const entries = {
-    mode: plan.mode,
-    rust_scope: plan.rust_scope,
-    run_rust: String(plan.run_rust),
-    run_rust_lint_wasm: String(plan.run_rust_lint_wasm),
-    rust_packages: plan.rust_packages.join(','),
-    run_script_rust_tests: String(plan.run_script_rust_tests),
-    run_export_ts: String(plan.run_export_ts),
-    export_ts_scope: plan.export_ts_scope,
-    export_ts_packages: plan.export_ts_packages.join(','),
-    wasm_plan_json: JSON.stringify(plan.wasm_plan),
-    run_k8s: String(plan.run_k8s),
-    run_quickjs: String(plan.run_quickjs),
-    run_bench: String(plan.run_bench),
-    run_tools_rust: String(plan.run_tools_rust),
-    run_signed_catalog: String(plan.run_signed_catalog),
-    run_signed_sessions: String(plan.run_signed_sessions),
-    run_signed_automation: String(plan.run_signed_automation),
-    run_tools_e2e: String(plan.run_tools_e2e),
-    run_plugin_host: String(plan.run_plugin_host),
-    run_frontend: String(plan.run_frontend),
-    frontend_scope: plan.frontend_scope,
-    run_script_tests: String(plan.run_script_tests),
-    run_market_programs: String(plan.run_market_programs),
-  };
-  return `${Object.entries(entries).map(([k, v]) => `${k}=${v}`).join('\n')}\n`;
-}
-
-export function formatStepSummary(plan) {
-  const rows = [
-    ['rust', plan.run_rust ? (plan.rust_scope === 'scoped' ? `run (${plan.rust_packages.length} crates)` : `run (${plan.rust_scope})`) : 'skip'],
-    ['rust-lint-wasm', plan.run_rust_lint_wasm ? (plan.rust_scope === 'scoped' ? `run (${plan.rust_packages.length} crates)` : `run (${plan.rust_scope})`) : 'skip'],
-    ['wasm', plan.wasm_plan.mode === 'none' ? 'skip' : `${plan.wasm_plan.mode} (guests: ${plan.wasm_plan.guest_crates.length})`],
-    ['export-ts', plan.run_export_ts ? `${plan.export_ts_scope}${plan.export_ts_packages.length ? ` (${plan.export_ts_packages.length} crates)` : ''}` : 'skip'],
-    ['k8s', plan.run_k8s ? 'run' : 'skip'],
-    ['quickjs', plan.run_quickjs ? 'run' : 'skip'],
-    ['bench', plan.run_bench ? 'run' : 'skip'],
-    ['tools-rust', plan.run_tools_rust ? 'run' : 'skip'],
-    ['plugin-host', plan.run_plugin_host ? 'run' : 'skip'],
-    ['signed-catalog', plan.run_signed_catalog ? 'run' : 'skip'],
-    ['signed-sessions', plan.run_signed_sessions ? 'run' : 'skip'],
-    ['signed-automation', plan.run_signed_automation ? 'run' : 'skip'],
-    ['tools-e2e', plan.run_tools_e2e ? 'run' : 'skip'],
-    ['frontend', plan.run_frontend ? `run (${plan.frontend_scope})` : 'skip'],
-    ['script-tests', plan.run_script_tests ? 'run' : 'skip'],
-  ];
-  const lines = [
-    '### CI Impact Plan',
-    '',
-    `- Mode: \`${plan.mode}\` (changed files: ${plan.changed_files_count})`,
-    `- Reasons: ${plan.reasons.join('; ')}`,
-    '',
-    '| Target | Action |',
-    '| --- | --- |',
-    ...rows.map(([name, action]) => `| \`${name}\` | ${action} |`),
-    '',
-  ];
-  return `${lines.join('\n')}\n`;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

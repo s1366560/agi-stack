@@ -10,13 +10,14 @@ import type { MarketPackSummaryDto } from '@/generated/MarketPackSummaryDto';
 
 export interface PluginMarketPacksProps {
   canManageGrants?: boolean;
+  writesPaused?: boolean;
   packs: MarketPackSummaryDto[];
   onPlanInstall: (specs: string[]) => Promise<InstallPlanDto | null>;
   onBatchInstall: (specs: string[], planSha256: string, grants?: string[]) => Promise<void>;
 }
 
 export function PluginMarketPacks({
-  packs, canManageGrants,
+  packs, canManageGrants, writesPaused = false,
   onPlanInstall,
   onBatchInstall,
 }: PluginMarketPacksProps): React.JSX.Element | null {
@@ -35,10 +36,10 @@ export function PluginMarketPacks({
     ? preview : null;
   const plan = previewPack?.plan;
   const incomplete = !plan?.plan_sha256 || !plan.steps.length || plan.unresolved.length > 0;
-  const blocked = busyPackId !== null || incomplete || !plan?.to_install_count;
+  const blocked = writesPaused || busyPackId !== null || incomplete || !plan?.to_install_count;
 
   const handlePreview = async (pack: MarketPackSummaryDto): Promise<void> => {
-    if (busyPackId !== null) return;
+    if (writesPaused || busyPackId !== null) return;
     setPreviewPack(null);
     setGrants([]);
     setBusyPackId(pack.id);
@@ -138,7 +139,7 @@ export function PluginMarketPacks({
                   <button
                     type="button"
                     className="btn sm primary"
-                    disabled={busyPackId !== null}
+                    disabled={writesPaused || busyPackId !== null}
                     onClick={() => void handlePreview(pack)}
                   >
                     {busy ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
@@ -173,7 +174,7 @@ export function PluginMarketPacks({
                 {!step.official && !step.already_installed && <span className="badge">{t('plugin.packOther')}</span>}
                 {step.required_by.length > 0 && <div>{t('plugin.packRequired', { ids: step.required_by.join(', ') })}</div>}
                 {canManageGrants && !step.already_installed && declaresNotifications(step) &&
-                  <NotificationGrant checked={grants.includes(step.plugin_id)} disabled={!!busyPackId}
+                  <NotificationGrant checked={grants.includes(step.plugin_id)} disabled={writesPaused || !!busyPackId}
                     onChange={checked => setGrants(prev => checked ? [...prev, step.plugin_id] :
                       prev.filter(id => id !== step.plugin_id))} />}
                 {step.permissions.length > 0 && <div>{t('plugin.packPermissions', { ids: step.permissions.join(', ') })}</div>}

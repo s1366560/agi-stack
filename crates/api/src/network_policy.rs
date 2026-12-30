@@ -5,11 +5,14 @@
 //! `agistack_net_guard::set_global_policy` so all outbound clients observe changes
 //! immediately without restart.
 
+use std::sync::Arc;
+
 use agistack_net_guard::{
     dev_market_fake_dns_enabled, evaluate_url_policy, global_policy_config, set_global_policy,
     GlobalNetworkPolicyConfig, NetworkPolicyMode, NetworkPurpose,
 };
 use agistack_runtime::{HostKernel, PrincipalContext};
+use async_trait::async_trait;
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -21,8 +24,37 @@ use crate::contracts_host::{
     TestGlobalNetworkPolicyResponse, UpdateGlobalNetworkPolicyRequest,
 };
 
-const STORAGE_TENANT: &str = "default";
-const STORAGE_NAMESPACE: &str = "host.security";
+pub const STORAGE_TENANT: &str = "default";
+pub const STORAGE_NAMESPACE: &str = "host.security";
+pub const NETWORK_POLICY_NOTIFY_CHANNEL: &str = "agistack_network_policy";
+
+/// Outcome of an atomic cross-replica compare-and-swap network policy update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasOutcome {
+    Committed,
+    Conflict { current_revision: u32 },
+}
+
+/// Optional shared multi-replica persistence backend (e.g. PostgreSQL `plugin_scoped_kv`
+/// with `SELECT ... FOR UPDATE` CAS + `NOTIFY`) for [`HostNetworkPolicyManager`].
+#[async_trait]
+pub trait NetworkPolicyCasBackend: Send + Sync {
+    async fn load(&self, profile: &str)
+        -> Result<Option<(u32, GlobalNetworkPolicyConfig)>, String>;
+
+    async fn compare_and_swap(
+        &self,
+        profile: &str,
+        expected_revision: u32,
+        next_revision: u32,
+        policy: &GlobalNetworkPolicyConfig,
+    ) -> Result<CasOutcome, String>;
+}
+
+/// Return the canonical `plugin_scoped_kv` key for a runtime profile's global network policy.
+pub fn network_policy_storage_key(profile: &str) -> String {
+    format!("global_network_policy_v1.{profile}")
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoredNetworkPolicy {
@@ -33,6 +65,7 @@ struct StoredNetworkPolicy {
 /// Thread-safe Host manager for the global network security policy.
 pub struct HostNetworkPolicyManager {
     state: Mutex<StoredNetworkPolicy>,
+    cas_backend: Option<Arc<dyn NetworkPolicyCasBackend>>,
 }
 
 impl Default for HostNetworkPolicyManager {
@@ -59,6 +92,7 @@ impl HostNetworkPolicyManager {
                 revision: 0,
                 policy: global_policy_config(),
             }),
+            cas_backend: None,
         }
     }
 
@@ -68,45 +102,80 @@ impl HostNetworkPolicyManager {
                 revision: 0,
                 policy: default_policy_for_profile(profile),
             }),
+            cas_backend: None,
         }
     }
 
-    fn storage_key(profile: &str) -> String {
-        format!("global_network_policy_v1.{profile}")
+    /// Attach a cross-replica atomic CAS backend (e.g. PostgreSQL `plugin_scoped_kv`).
+    pub fn with_cas_backend(mut self, backend: Arc<dyn NetworkPolicyCasBackend>) -> Self {
+        self.cas_backend = Some(backend);
+        self
     }
 
-    /// Load the persisted global policy for `profile` from `HostKernel::storage_port`
-    /// and publish it to `agistack_net_guard`. Falls back to the profile's default
-    /// (`Strict` on Cloud, `Unrestricted` on Desktop) if no policy has been saved yet.
+    fn storage_key(profile: &str) -> String {
+        network_policy_storage_key(profile)
+    }
+
+    /// Load the persisted global policy for `profile` from the attached CAS backend (if any)
+    /// or `HostKernel::storage_port`, and publish it to `agistack_net_guard`. Falls back to
+    /// the profile's default (`Strict` on Cloud, `Unrestricted` on Desktop) if no policy has
+    /// been saved yet.
     pub async fn load_from_storage(&self, kernel: &HostKernel, profile: &str) {
         let default_policy = default_policy_for_profile(profile);
-        let loaded = match kernel.storage_port() {
-            Ok(port) => match port
-                .get_value(
-                    STORAGE_TENANT,
-                    STORAGE_NAMESPACE,
-                    &Self::storage_key(profile),
-                )
-                .await
-            {
-                Ok(Some(val)) => serde_json::from_value::<StoredNetworkPolicy>(val)
-                    .ok()
-                    .and_then(|mut stored| {
-                        stored.policy.normalize_and_validate().ok()?;
-                        Some(stored)
-                    }),
+        let loaded = if let Some(backend) = self.cas_backend.as_ref() {
+            match backend.load(profile).await {
+                Ok(Some((revision, mut policy))) => {
+                    if policy.normalize_and_validate().is_ok() {
+                        Some(StoredNetworkPolicy { revision, policy })
+                    } else {
+                        tracing::warn!(
+                            profile = %profile,
+                            default_mode = mode_to_str(default_policy.mode),
+                            "persisted CAS global network policy failed validation; using profile default"
+                        );
+                        None
+                    }
+                }
                 Ok(None) => None,
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
                         profile = %profile,
                         default_mode = mode_to_str(default_policy.mode),
-                        "failed to read persisted global network policy; using profile default"
+                        "failed to read persisted CAS global network policy; using profile default"
                     );
                     None
                 }
-            },
-            Err(_) => None,
+            }
+        } else {
+            match kernel.storage_port() {
+                Ok(port) => match port
+                    .get_value(
+                        STORAGE_TENANT,
+                        STORAGE_NAMESPACE,
+                        &Self::storage_key(profile),
+                    )
+                    .await
+                {
+                    Ok(Some(val)) => serde_json::from_value::<StoredNetworkPolicy>(val)
+                        .ok()
+                        .and_then(|mut stored| {
+                            stored.policy.normalize_and_validate().ok()?;
+                            Some(stored)
+                        }),
+                    Ok(None) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            profile = %profile,
+                            default_mode = mode_to_str(default_policy.mode),
+                            "failed to read persisted global network policy; using profile default"
+                        );
+                        None
+                    }
+                },
+                Err(_) => None,
+            }
         };
         let next = loaded.unwrap_or(StoredNetworkPolicy {
             revision: 0,
@@ -114,6 +183,25 @@ impl HostNetworkPolicyManager {
         });
         set_global_policy(next.policy.clone());
         *self.state.lock().await = next;
+    }
+
+    /// Refresh in-memory and process-wide `agistack_net_guard` policy from the attached
+    /// cross-replica CAS backend. Returns `Ok(true)` if the local policy or revision changed.
+    pub async fn refresh_from_backend(&self, profile: &str) -> Result<bool, String> {
+        let Some(backend) = self.cas_backend.as_ref() else {
+            return Ok(false);
+        };
+        let Some((revision, mut policy)) = backend.load(profile).await? else {
+            return Ok(false);
+        };
+        policy.normalize_and_validate()?;
+        let mut guard = self.state.lock().await;
+        if revision < guard.revision || (revision == guard.revision && guard.policy == policy) {
+            return Ok(false);
+        }
+        set_global_policy(policy.clone());
+        *guard = StoredNetworkPolicy { revision, policy };
+        Ok(true)
     }
 
     /// Inspect the current global network security policy.
@@ -141,6 +229,62 @@ impl HostNetworkPolicyManager {
         candidate
             .normalize_and_validate()
             .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))))?;
+
+        if let Some(backend) = self.cas_backend.as_ref() {
+            let next_revision = req.revision.checked_add(1).ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "network policy revision overflow" })),
+                )
+            })?;
+            match backend
+                .compare_and_swap(profile, req.revision, next_revision, &candidate)
+                .await
+            {
+                Ok(CasOutcome::Committed) => {
+                    let next = StoredNetworkPolicy {
+                        revision: next_revision,
+                        policy: candidate,
+                    };
+                    let mut guard = self.state.lock().await;
+                    if next.revision >= guard.revision {
+                        set_global_policy(next.policy.clone());
+                        *guard = next.clone();
+                    }
+                    drop(guard);
+                    tracing::info!(
+                        actor = %principal.user_id,
+                        profile = %profile,
+                        revision = next.revision,
+                        mode = ?next.policy.mode,
+                        "global network security policy updated (CAS)"
+                    );
+                    return Ok(GlobalNetworkPolicyDto {
+                        profile: profile.to_string(),
+                        can_manage: true,
+                        dev_market_fake_dns: dev_market_fake_dns_enabled().then_some(true),
+                        revision: next.revision,
+                        policy: GlobalNetworkPolicyConfigDto::from(next.policy),
+                    });
+                }
+                Ok(CasOutcome::Conflict { current_revision }) => {
+                    let _ = self.refresh_from_backend(profile).await;
+                    return Err((
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "Global network policy revision conflict; reload and retry",
+                            "current_revision": current_revision
+                        })),
+                    ));
+                }
+                Err(e) => {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": format!("failed to persist network policy: {e}") })),
+                    ));
+                }
+            }
+        }
 
         let mut guard = self.state.lock().await;
         if guard.revision != req.revision {
@@ -440,6 +584,142 @@ mod tests {
             assert_eq!(
                 desktop.get("desktop", true).await.policy.mode,
                 "unrestricted"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cas_backend_detects_cross_replica_conflict_and_refresh_updates_global_policy() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex as StdMutex;
+
+        struct InMemoryCas {
+            rows: StdMutex<BTreeMap<String, (u32, GlobalNetworkPolicyConfig)>>,
+        }
+
+        #[async_trait]
+        impl NetworkPolicyCasBackend for InMemoryCas {
+            async fn load(
+                &self,
+                profile: &str,
+            ) -> Result<Option<(u32, GlobalNetworkPolicyConfig)>, String> {
+                Ok(self.rows.lock().unwrap().get(profile).cloned())
+            }
+
+            async fn compare_and_swap(
+                &self,
+                profile: &str,
+                expected_revision: u32,
+                next_revision: u32,
+                policy: &GlobalNetworkPolicyConfig,
+            ) -> Result<CasOutcome, String> {
+                let mut rows = self.rows.lock().unwrap();
+                let current_rev = rows.get(profile).map(|(r, _)| *r).unwrap_or(0);
+                if current_rev != expected_revision {
+                    return Ok(CasOutcome::Conflict {
+                        current_revision: current_rev,
+                    });
+                }
+                rows.insert(profile.to_string(), (next_revision, policy.clone()));
+                Ok(CasOutcome::Committed)
+            }
+        }
+
+        with_global_policy_async(GlobalNetworkPolicyConfig::strict(), || async {
+            let cas = Arc::new(InMemoryCas {
+                rows: StdMutex::new(BTreeMap::new()),
+            });
+            let kernel = HostKernel::new("cloud");
+            let replica_a =
+                HostNetworkPolicyManager::for_profile("cloud").with_cas_backend(cas.clone());
+            let replica_b =
+                HostNetworkPolicyManager::for_profile("cloud").with_cas_backend(cas.clone());
+            replica_a.load_from_storage(&kernel, "cloud").await;
+            replica_b.load_from_storage(&kernel, "cloud").await;
+
+            let principal = PrincipalContext::local_desktop();
+            let allow_custom = GlobalNetworkPolicyConfigDto {
+                synthetic_dns_grants: None,
+                mode: "custom".into(),
+                allow_loopback: true,
+                allow_private_ips: false,
+                allow_synthetic_dns: false,
+                allow_special_ips: false,
+                allow_redirects: false,
+                allow_system_proxy: false,
+                allowed_hosts: vec![],
+                blocked_hosts: vec!["blocked.peer.test".into()],
+            };
+            // Replica A commits revision 0 -> 1.
+            let committed = replica_a
+                .update(
+                    &kernel,
+                    &principal,
+                    "cloud",
+                    UpdateGlobalNetworkPolicyRequest {
+                        revision: 0,
+                        policy: allow_custom.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(committed.revision, 1);
+
+            // Reset process global policy to strict to simulate peer replica B's separate process state.
+            set_global_policy(GlobalNetworkPolicyConfig::strict());
+            assert_eq!(global_policy_config().mode, NetworkPolicyMode::Strict);
+
+            // Replica B tries stale revision 0 -> 409 CONFLICT with current_revision = 1, and refreshes!
+            let stale_err = replica_b
+                .update(
+                    &kernel,
+                    &principal,
+                    "cloud",
+                    UpdateGlobalNetworkPolicyRequest {
+                        revision: 0,
+                        policy: GlobalNetworkPolicyConfigDto {
+                            mode: "unrestricted".into(),
+                            ..allow_custom.clone()
+                        },
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(stale_err.0, StatusCode::CONFLICT);
+            assert_eq!(stale_err.1["current_revision"], json!(1));
+            assert_eq!(replica_b.get("cloud", true).await.revision, 1);
+            assert_eq!(global_policy_config().mode, NetworkPolicyMode::Custom);
+            assert_eq!(
+                global_policy_config().blocked_hosts,
+                vec!["blocked.peer.test".to_string()]
+            );
+
+            // Explicit refresh_from_backend on a fresh Replica C observes rev 1 and updates global policy.
+            set_global_policy(GlobalNetworkPolicyConfig::strict());
+            let replica_c =
+                HostNetworkPolicyManager::for_profile("cloud").with_cas_backend(cas.clone());
+            assert!(replica_c.refresh_from_backend("cloud").await.unwrap());
+            assert_eq!(replica_c.get("cloud", true).await.revision, 1);
+            assert_eq!(global_policy_config().mode, NetworkPolicyMode::Custom);
+            // Second refresh with no change returns false.
+            assert!(!replica_c.refresh_from_backend("cloud").await.unwrap());
+
+            // Stale backend snapshot (revision 0 < local revision 1) must NEVER regress
+            // local state.revision or process global_policy_config().
+            cas.rows
+                .lock()
+                .unwrap()
+                .insert("cloud".into(), (0, GlobalNetworkPolicyConfig::strict()));
+            assert!(
+                !replica_c.refresh_from_backend("cloud").await.unwrap(),
+                "stale revision snapshot must be ignored monotonically"
+            );
+            assert_eq!(replica_c.get("cloud", true).await.revision, 1);
+            assert_eq!(global_policy_config().mode, NetworkPolicyMode::Custom);
+            assert_eq!(
+                global_policy_config().blocked_hosts,
+                vec!["blocked.peer.test".to_string()]
             );
         })
         .await;

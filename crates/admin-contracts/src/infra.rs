@@ -121,6 +121,8 @@ pub struct ClusterOverviewDto {
     pub max_replicas: Option<i32>,
     pub maintenance_paused: bool,
     pub maintenance_owner: Option<String>,
+    #[serde(default)]
+    pub active_restore_owner: Option<String>,
     pub sandbox_mode: String,
     pub backup_schedule: Option<String>,
     pub last_scheduled_backup_time: Option<String>,

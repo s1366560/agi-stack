@@ -387,3 +387,78 @@ async fn cubesandbox_sends_remote_kill_signal_on_timeout() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn cubesandbox_runtime_succeeds_under_strict_global_policy_without_weakening_global() {
+    with_global_policy_async(GlobalNetworkPolicyConfig::strict(), || async {
+        let app = Router::new()
+            .route(
+                "/sandboxes",
+                get(|| async { Json(json!([])) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "sandboxID": "sbx-strict-1",
+                            "templateID": "base",
+                            "envdAccessToken": "tok-strict",
+                            "domain": "cube.local"
+                        })),
+                    )
+                }),
+            )
+            .route("/health", get(|| async { StatusCode::NO_CONTENT }))
+            .route(
+                "/process.Process/Start",
+                post(|| async { Json(json!({ "exitCode": 0, "stdout": "ok\n", "stderr": "" })) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let provider = CubeSandboxProvider::new(CubeSandboxConfig {
+            api_url: format!("http://127.0.0.1:{port}"),
+            domain: "cube.local".into(),
+            proxy_node_ip: Some("127.0.0.1".into()),
+            proxy_port: port,
+            proxy_scheme: Some("http".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let health = provider.health_check().await.unwrap();
+        assert!(
+            health.healthy,
+            "configured CubeSandbox endpoint must succeed under strict global policy; msg={}",
+            health.message
+        );
+        let inst = provider
+            .create_sandbox(SandboxCreateSpec {
+                tenant_id: "t1".into(),
+                session_id: "s1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let exec = provider
+            .exec(
+                &inst.sandbox_id,
+                SandboxExecRequest {
+                    command: "echo".into(),
+                    args: vec!["ok".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec.exit_code, 0);
+        assert_eq!(exec.stdout, "ok\n");
+
+        // Global NetGuardPolicy MUST remain strict (not weakened for unrelated callers).
+        assert!(!agistack_net_guard::NetGuardPolicy::global().allow_private_ips);
+        assert!(!agistack_net_guard::NetGuardPolicy::global().allow_loopback);
+    })
+    .await;
+}

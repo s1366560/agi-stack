@@ -75,6 +75,7 @@ impl PluginManager {
         update_req: PluginUpdateRequest,
         mut options: UpdateExecutionOptions,
     ) -> Result<PreparedTask, String> {
+        self.ensure_writes_allowed()?;
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
         }
@@ -157,6 +158,7 @@ impl PluginManager {
         self: &Arc<Self>,
         plugin_ids: Option<Vec<String>>,
     ) -> Result<Vec<PluginTaskSnapshot>, String> {
+        self.ensure_writes_allowed()?;
         let candidates = self.check_updates(false).await?;
         let filter: Option<std::collections::BTreeSet<String>> =
             plugin_ids.map(|ids| ids.into_iter().map(|s| s.trim().to_owned()).collect());

@@ -1,9 +1,7 @@
 //! Narrowing turn-override and bounded inline-attachment parsing helpers for
 //! `agent.command.send_message`.
 
-use agistack_harness::{
-    persist_inline_attachments, HarnessRuntime, InlineAttachmentInput, TurnExecutionOverrides,
-};
+use agistack_harness::{HarnessRuntime, InlineAttachmentInput, TurnExecutionOverrides};
 use agistack_plugin_sdk::native::{RuntimeError, RuntimeResult};
 use serde_json::Value;
 
@@ -112,8 +110,13 @@ pub(super) async fn ingest_inline_attachments(
             "cross-tenant access denied for session '{session_id}'"
         )));
     }
-    let saved = persist_inline_attachments(store.as_ref(), session_id, inline)
-        .map_err(|e| RuntimeError::Other(e.to_string()))?;
+    let saved = agistack_harness::persist_inline_attachments_for_tenant(
+        store.as_ref(),
+        owner_tenant,
+        session_id,
+        inline,
+    )
+    .map_err(|e| super::super::auth::map_tenant_write_runtime_error(&e))?;
     attachment_ids.extend(saved);
     Ok(())
 }

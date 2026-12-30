@@ -382,6 +382,88 @@ export function affectedE2eSuitesForPlugins(pluginIds) {
   return { suites, unmappedPlugins };
 }
 
+export const PG_INTEGRATION_PATTERNS = Object.freeze([
+  /^crates\/storage-pg\//,
+  /^crates\/saas-governance\//,
+  /^apps\/admin-api\//,
+  /^apps\/host\/src\/governance/,
+  /^apps\/host\/src\/cloud_bootstrap/,
+  /^apps\/host\/src\/sandbox_quota/,
+  /^apps\/host\/src\/storage_wiring/,
+  /^apps\/host\/src\/storage_plan/,
+  /^apps\/host\/src\/plugins\/attachment_tenant_isolation_tests\.rs$/,
+  /^apps\/operator\/src\/backup_exec\//,
+  /^apps\/operator\/tests\/pg_restore_docker\.rs$/,
+  /^crates\/api\/src\/network_policy\.rs$/,
+  /^tests\/e2e\/admin_portal_isolation\.mjs$/,
+  /^tests\/e2e\/lib\/admin_portal_harness\.mjs$/,
+]);
+
+export function formatGithubOutputs(plan) {
+  const entries = {
+    mode: plan.mode,
+    rust_scope: plan.rust_scope,
+    run_rust: String(plan.run_rust),
+    run_rust_lint_wasm: String(plan.run_rust_lint_wasm),
+    rust_packages: plan.rust_packages.join(','),
+    run_script_rust_tests: String(plan.run_script_rust_tests),
+    run_export_ts: String(plan.run_export_ts),
+    export_ts_scope: plan.export_ts_scope,
+    export_ts_packages: plan.export_ts_packages.join(','),
+    wasm_plan_json: JSON.stringify(plan.wasm_plan),
+    run_k8s: String(plan.run_k8s),
+    run_pg_integration: String(plan.run_pg_integration),
+    run_containers: String(plan.run_containers),
+    run_quickjs: String(plan.run_quickjs),
+    run_bench: String(plan.run_bench),
+    run_tools_rust: String(plan.run_tools_rust),
+    run_signed_catalog: String(plan.run_signed_catalog),
+    run_signed_sessions: String(plan.run_signed_sessions),
+    run_signed_automation: String(plan.run_signed_automation),
+    run_tools_e2e: String(plan.run_tools_e2e),
+    run_plugin_host: String(plan.run_plugin_host),
+    run_frontend: String(plan.run_frontend),
+    frontend_scope: plan.frontend_scope,
+    run_script_tests: String(plan.run_script_tests),
+    run_market_programs: String(plan.run_market_programs),
+  };
+  return `${Object.entries(entries).map(([k, v]) => `${k}=${v}`).join('\n')}\n`;
+}
+
+export function formatStepSummary(plan) {
+  const rows = [
+    ['rust', plan.run_rust ? (plan.rust_scope === 'scoped' ? `run (${plan.rust_packages.length} crates)` : `run (${plan.rust_scope})`) : 'skip'],
+    ['rust-lint-wasm', plan.run_rust_lint_wasm ? (plan.rust_scope === 'scoped' ? `run (${plan.rust_packages.length} crates)` : `run (${plan.rust_scope})`) : 'skip'],
+    ['wasm', plan.wasm_plan.mode === 'none' ? 'skip' : `${plan.wasm_plan.mode} (guests: ${plan.wasm_plan.guest_crates.length})`],
+    ['export-ts', plan.run_export_ts ? `${plan.export_ts_scope}${plan.export_ts_packages.length ? ` (${plan.export_ts_packages.length} crates)` : ''}` : 'skip'],
+    ['k8s', plan.run_k8s ? 'run' : 'skip'],
+    ['pg-integration', plan.run_pg_integration ? 'run' : 'skip'],
+    ['containers', plan.run_containers ? 'run' : 'skip'],
+    ['quickjs', plan.run_quickjs ? 'run' : 'skip'],
+    ['bench', plan.run_bench ? 'run' : 'skip'],
+    ['tools-rust', plan.run_tools_rust ? 'run' : 'skip'],
+    ['plugin-host', plan.run_plugin_host ? 'run' : 'skip'],
+    ['signed-catalog', plan.run_signed_catalog ? 'run' : 'skip'],
+    ['signed-sessions', plan.run_signed_sessions ? 'run' : 'skip'],
+    ['signed-automation', plan.run_signed_automation ? 'run' : 'skip'],
+    ['tools-e2e', plan.run_tools_e2e ? 'run' : 'skip'],
+    ['frontend', plan.run_frontend ? `run (${plan.frontend_scope})` : 'skip'],
+    ['script-tests', plan.run_script_tests ? 'run' : 'skip'],
+  ];
+  const lines = [
+    '### CI Impact Plan',
+    '',
+    `- Mode: \`${plan.mode}\` (changed files: ${plan.changed_files_count})`,
+    `- Reasons: ${plan.reasons.join('; ')}`,
+    '',
+    '| Target | Action |',
+    '| --- | --- |',
+    ...rows.map(([name, action]) => `| \`${name}\` | ${action} |`),
+    '',
+  ];
+  return `${lines.join('\n')}\n`;
+}
+
 // The desktop manifest checks client readiness before shipping a package.
 const DESKTOP_RELEASE_INPUTS = new Set([
   'scripts/lib/rfc2253-dn.mjs',

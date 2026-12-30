@@ -192,7 +192,7 @@ impl PluginManager {
         self.open_artifact_cached(id, &record).ok()
     }
 
-    pub(super) fn artifact_dir(&self, digest: &str) -> Result<PathBuf, String> {
+    pub(crate) fn artifact_dir(&self, digest: &str) -> Result<PathBuf, String> {
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid artifact digest".into());
         }
@@ -203,7 +203,7 @@ impl PluginManager {
         Ok(root.join(digest))
     }
 
-    pub(super) fn store_artifact(&self, src: &Path, digest: &str) -> Result<(), String> {
+    pub(crate) fn store_artifact(&self, src: &Path, digest: &str) -> Result<(), String> {
         let target = self.artifact_dir(digest)?;
         if target.try_exists().map_err(|e| e.to_string())? {
             return unchanged(&target, digest);

@@ -9,7 +9,7 @@ use crate::sql_util::advisory_lock_key;
 
 impl PgUiLeaseStore {
     // Every operation adding a pin and every retirement must use the same
-    // lock and read AFTER acquiring it, even when updating just one lease.
+    // project-scoped lock and read AFTER acquiring it, even when updating just one lease.
     pub(super) async fn locked_lease_tx(&self) -> CoreResult<Transaction<'_, Postgres>> {
         let mut tx = self
             .pool
@@ -21,18 +21,6 @@ impl PgUiLeaseStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(format!("pg ui lease lock: {e}")))?;
-        Ok(tx)
-    }
-
-    // Leases are per project, but plugin KV and vault records are shared by
-    // all projects. Claims and retirements always take these locks in order.
-    async fn locked_seed_tx(&self, plugin_id: &str) -> CoreResult<Transaction<'_, Postgres>> {
-        let mut tx = self.locked_lease_tx().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(advisory_lock_key("plugin_seed_installations", plugin_id))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| CoreError::Storage(format!("pg seed installation lock: {e}")))?;
         Ok(tx)
     }
 
@@ -48,7 +36,7 @@ impl PgUiLeaseStore {
         }
         crate::plugin_registry::validate_archive_sha256(artifact)
             .map_err(|_| CoreError::Plan("invalid seed directory sha256".into()))?;
-        let mut tx = self.locked_seed_tx(plugin_id).await?;
+        let mut tx = self.locked_lease_tx().await?;
         let id = sqlx::query_scalar(
             "WITH claimed AS (
                 INSERT INTO plugin_seed_installations (project_id, plugin_id, dir_sha256)
@@ -73,93 +61,54 @@ impl PgUiLeaseStore {
         Ok(id)
     }
 
-    /// Retire just this installation and its dependent leases. An old caller
-    /// retrying after a reinstall cannot retire the replacement.
+    /// Retire just this project-scoped installation row and its dependent UI leases.
+    ///
+    /// Never purges `plugin_scoped_kv` or `plugin_encrypted_secrets` because neither
+    /// table is scoped by `project_id` and `plugin_encrypted_secrets` binds `record_key`
+    /// into AES-256-GCM AAD. An old caller retrying after a reinstall cannot retire the
+    /// replacement.
     pub async fn retire_seed_installation(
         &self,
         plugin_id: &str,
         installation: &str,
     ) -> CoreResult<()> {
-        self.retire_seed_installation_with(plugin_id, installation, || Ok(()))
+        let mut tx = self.locked_lease_tx().await?;
+        sqlx::query(
+            "WITH retired AS (
+                DELETE FROM plugin_seed_installations
+                WHERE project_id = $1 AND plugin_id = $2 AND installation_id = $3
+                RETURNING installation_id
+             )
+             DELETE FROM client_ui_leases AS l USING retired AS r
+             WHERE l.project_id = $1
+               AND l.payload_json -> 'pins' -> ($2::text) ->> 'installation' = r.installation_id",
+        )
+        .bind(&self.project_id)
+        .bind(plugin_id)
+        .bind(installation)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg retire seed installation: {e}")))?;
+        tx.commit()
             .await
+            .map_err(|e| CoreError::Storage(format!("pg commit seed retirement: {e}")))
     }
 
-    /// Run the local publication after staging retirement, including on an
-    /// idempotent retry. An error also rolls back the deletion of shared data.
-    /// The callback must not re-enter the project's UI lease or plugin seed lock.
+    /// Run synchronous local publication first outside any PostgreSQL transaction or
+    /// advisory lock, then retire the project-scoped seed identity and pinned UI leases.
+    ///
+    /// If `publish()` fails, PostgreSQL is left untouched. If `publish()` succeeds (recording
+    /// `pending_seed_retirement` in the local ledger) and the subsequent DB retirement fails,
+    /// callers retry the idempotent exact-generation DB delete via `retire_seed_installation`.
     pub async fn retire_seed_installation_with(
         &self,
         plugin_id: &str,
         installation: &str,
         publish: impl FnOnce() -> CoreResult<()> + Send,
     ) -> CoreResult<()> {
-        let mut tx = self.locked_seed_tx(plugin_id).await?;
-        let retired: bool = sqlx::query_scalar(
-            "WITH retired AS (
-                DELETE FROM plugin_seed_installations
-                WHERE project_id = $1 AND plugin_id = $2 AND installation_id = $3
-                RETURNING installation_id
-             ), revoked AS (
-                DELETE FROM client_ui_leases AS l USING retired AS r
-                WHERE l.project_id = $1
-                  AND l.payload_json -> 'pins' -> ($2::text) ->> 'installation' = r.installation_id
-             )
-             SELECT EXISTS (SELECT 1 FROM retired)",
-        )
-        .bind(&self.project_id)
-        .bind(plugin_id)
-        .bind(installation)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(format!("pg retire seed installation: {e}")))?;
-        if retired {
-            purge_last_seed_data(&mut tx, plugin_id, self.uses_shared_vault()).await?;
-        }
         publish()?;
-        tx.commit()
-            .await
-            .map_err(|e| CoreError::Storage(format!("pg commit seed retirement: {e}")))
+        self.retire_seed_installation(plugin_id, installation).await
     }
-}
-
-async fn purge_last_seed_data(
-    tx: &mut Transaction<'_, Postgres>,
-    plugin_id: &str,
-    shared_vault: bool,
-) -> CoreResult<()> {
-    // Use a fresh statement after DELETE so the check sees its result. The
-    // plugin lock excludes a new claim in every project until commit.
-    let still_installed: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM plugin_seed_installations WHERE plugin_id = $1)",
-    )
-    .bind(plugin_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|e| CoreError::Storage(format!("pg check remaining seed installations: {e}")))?;
-    if still_installed {
-        return Ok(());
-    }
-    sqlx::query("DELETE FROM plugin_scoped_kv WHERE plugin_id = $1")
-        .bind(plugin_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| CoreError::Storage(format!("pg purge retired seed KV: {e}")))?;
-    if shared_vault {
-        // Match the Host's scoped AAD format, comparing the plugin segment
-        // literally. Plugin names may contain '.' and '_' pattern characters.
-        sqlx::query(
-            "DELETE FROM plugin_encrypted_secrets
-             WHERE split_part(record_key, ':', 4) = $1
-               AND record_key ~ '^tenant:[^:/[:cntrl:]]+:plugin:[^:/[:cntrl:]]+:[^:/[:cntrl:]]+$'
-               AND strpos(record_key, '..') = 0
-               AND octet_length(record_key) <= 512",
-        )
-        .bind(plugin_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| CoreError::Storage(format!("pg purge retired seed vault: {e}")))?;
-    }
-    Ok(())
 }
 
 /// Validate all seed pins in one round trip. The seed directory identifies

@@ -7,6 +7,7 @@
 node_modules/
 .pnpm-store/
 apps/web/dist/
+apps/admin-web/dist/
 apps/desktop/dist/
 apps/desktop/staged/
 apps/desktop/release/

@@ -15,7 +15,7 @@ host_api = "^0.2.0"
 platforms = ["*"]
 
 [compatibility.service_contracts]
-cloud-sandbox = "^0.2.6"
+cloud-sandbox = "^0.2.7"
 
 [runtime]
 kind = "wasm_module"
@@ -43,6 +43,11 @@ required = [
     "route:register:/sandboxes/{sandbox_id}/pause",
     "route:register:/sandboxes/{sandbox_id}/resume",
     "route:register:/sandboxes/{sandbox_id}",
+    "route:register:/workspaces",
+    "route:register:/workspaces/{workspace_id}",
+    "route:register:/workspaces/{workspace_id}/snapshots",
+    "route:register:/workspaces/{workspace_id}/versions",
+    "route:register:/workspaces/{workspace_id}/recover",
     "ui:view",
     "ui:client_module",
 ]
@@ -139,6 +144,70 @@ path = "/sandboxes/{sandbox_id}"
 auth = "required"
 permission = "agistack.cloud-sandbox:configure"
 description = "Destroy a cloud sandbox"
+
+[[routes]]
+response_mode = "unary"
+method = "GET"
+path = "/workspaces"
+auth = "required"
+permission = "agistack.cloud-sandbox:read"
+description = "List coordinated cloud agent workspaces visible to the authenticated actor"
+
+[[routes]]
+response_mode = "unary"
+method = "GET"
+path = "/workspaces/{workspace_id}"
+auth = "required"
+permission = "agistack.cloud-sandbox:read"
+description = "Inspect one coordinated workspace alongside separated VM snapshots and external volume versions"
+
+[[routes]]
+response_mode = "unary"
+method = "GET"
+path = "/workspaces/{workspace_id}/snapshots"
+auth = "required"
+permission = "agistack.cloud-sandbox:read"
+description = "List VM snapshots (memory and rootfs only; excludes external volume) for a workspace"
+
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/workspaces/{workspace_id}/snapshots"
+auth = "required"
+permission = "agistack.cloud-sandbox:configure"
+description = "Create a VM snapshot for the active sandbox attached to a workspace"
+
+[[routes]]
+response_mode = "unary"
+method = "GET"
+path = "/workspaces/{workspace_id}/versions"
+auth = "required"
+permission = "agistack.cloud-sandbox:read"
+description = "List logical external volume versions decoupled from VM snapshots"
+
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/workspaces/{workspace_id}/versions"
+auth = "required"
+permission = "agistack.cloud-sandbox:configure"
+description = "Record a logical external volume version reference (git_commit, storage_native_clone, backup_checkpoint)"
+
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/workspaces/{workspace_id}/recover"
+auth = "required"
+permission = "agistack.cloud-sandbox:configure"
+description = "Audited platform-superadmin recovery for a reconciling workspace after verifying empty remote sandboxes"
+
+[[routes]]
+response_mode = "unary"
+method = "DELETE"
+path = "/workspaces/{workspace_id}"
+auth = "required"
+permission = "agistack.cloud-sandbox:configure"
+description = "Execute 3-phase safe deletion for a coordinated workspace and its external volume"
 
 [settings]
 scope = "global"

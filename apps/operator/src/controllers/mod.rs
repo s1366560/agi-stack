@@ -1,38 +1,52 @@
-//! Kubernetes reconciler state machines for `AgiStackCluster`, `AgiStackBackup`, and `AgiStackRestore`.
+//! Kubernetes reconciler state machines for `agistack.io/v1alpha1` CRDs.
 
+pub mod admin_portal;
 pub mod backup;
 pub mod cluster;
 mod cluster_schedule;
 mod cluster_upgrade;
+pub mod cubesandbox;
+pub mod event_dedup;
 #[cfg(test)]
 pub mod fake_k8s;
 pub mod k8s_port;
-pub mod remote_cleaner;
 pub mod restore;
 mod restore_phases;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+#[cfg(test)]
+mod tests_active_restore;
+#[cfg(test)]
+mod tests_admin_cube;
+#[cfg(test)]
+mod tests_backup_cleanup;
 #[cfg(test)]
 mod tests_cluster;
+#[cfg(test)]
+mod tests_pr2c_controllers;
 #[cfg(test)]
 mod tests_regressions;
 #[cfg(test)]
 mod tests_restore;
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
 use crate::backup_exec::{sha256_bytes_hex, TerminationSummary};
 use crate::crd::{AgiStackRestore, Condition, RestorePhase};
+use crate::metrics::OperatorMetrics;
 
-pub use backup::reconcile_backup;
+pub use admin_portal::reconcile_admin_portal;
+pub use backup::{reconcile_backup, FORCE_FINALIZE_ANNOTATION};
 pub use cluster::reconcile_cluster;
+pub use cubesandbox::reconcile_cubesandbox;
 pub use k8s_port::{K8sApiPort, K8sEventSpec, K8sEventType, KubeApiPort};
-pub use remote_cleaner::{RemoteBackupCleaner, S3RemoteBackupCleaner};
 pub use restore::reconcile_restore;
 
 /// Default runner image used when neither a backup/restore CR nor cluster spec overrides `toolsImage`.
@@ -47,15 +61,25 @@ pub const BACKUP_TRIGGER_PRE_UPGRADE: &str = "pre-upgrade";
 pub const CLUSTER_REF_LABEL: &str = "agistack.io/cluster";
 
 /// Static operator configuration injected into reconciler state machines.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ControllerConfig {
     pub default_backup_tools_image: String,
+    pub metrics: Option<Arc<OperatorMetrics>>,
 }
+
+impl PartialEq for ControllerConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.default_backup_tools_image == other.default_backup_tools_image
+    }
+}
+
+impl Eq for ControllerConfig {}
 
 impl Default for ControllerConfig {
     fn default() -> Self {
         Self {
             default_backup_tools_image: DEFAULT_BACKUP_TOOLS_IMAGE.to_string(),
+            metrics: None,
         }
     }
 }
@@ -262,4 +286,56 @@ pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}...", &input[..end])
+}
+
+/// Return `true` only when a Kubernetes Deployment has converged on its latest
+/// `metadata.generation` with all desired replicas updated, ready, and available, zero
+/// unavailable replicas, and no lingering surge/old-revision replicas.
+pub(crate) fn is_deployment_rollout_ready(dep: &Deployment, desired: i32) -> bool {
+    let Some(status) = dep.status.as_ref() else {
+        return false;
+    };
+    if let Some(expected_gen) = dep.metadata.generation {
+        if status
+            .observed_generation
+            .is_none_or(|obs| obs < expected_gen)
+        {
+            return false;
+        }
+    }
+    let updated = status.updated_replicas.unwrap_or(0);
+    let ready = status.ready_replicas.unwrap_or(0);
+    let available = status.available_replicas.unwrap_or(0);
+    let unavailable = status.unavailable_replicas.unwrap_or(0);
+    let replicas = status.replicas.unwrap_or(0);
+    updated >= desired
+        && ready >= desired
+        && available >= desired
+        && unavailable == 0
+        && replicas <= updated
+}
+
+/// Return `true` when an unconverged Deployment is in an active rollout (stale
+/// `observedGeneration`, incomplete `updatedReplicas`, surge/old replicas, or unavailable surge
+/// pods while existing replicas still satisfy `desired`).
+pub(crate) fn is_deployment_rolling_out(dep: &Deployment, desired: i32) -> bool {
+    if is_deployment_rollout_ready(dep, desired) {
+        return false;
+    }
+    let Some(status) = dep.status.as_ref() else {
+        return true;
+    };
+    if let Some(expected_gen) = dep.metadata.generation {
+        if status
+            .observed_generation
+            .is_none_or(|obs| obs < expected_gen)
+        {
+            return true;
+        }
+    }
+    let updated = status.updated_replicas.unwrap_or(0);
+    let ready = status.ready_replicas.unwrap_or(0);
+    let unavailable = status.unavailable_replicas.unwrap_or(0);
+    let replicas = status.replicas.unwrap_or(0);
+    updated < desired || replicas > updated || (unavailable > 0 && ready >= desired)
 }

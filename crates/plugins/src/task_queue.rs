@@ -55,6 +55,8 @@ pub struct PluginTaskSnapshot {
     pub started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_desired_revision: Option<u64>,
 }
 
 /// Outcome returned by a task runner upon successful completion.
@@ -196,6 +198,7 @@ impl PreparedTask {
             created_at_ms: now_ms,
             started_at_ms: None,
             finished_at_ms: None,
+            target_desired_revision: None,
         }
     }
 }

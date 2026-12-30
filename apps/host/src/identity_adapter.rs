@@ -76,8 +76,8 @@ fn normalize_email(email: &str) -> Result<String, String> {
 }
 
 fn validate_password(password: &str) -> Result<(), String> {
-    if password.trim().len() < 4 {
-        return Err("password must contain at least 4 non-whitespace characters".into());
+    if password.trim().len() < 8 {
+        return Err("password must contain at least 8 non-whitespace characters".into());
     }
     Ok(())
 }
@@ -626,8 +626,10 @@ mod tests {
         assert!(normalize_email("not-an-email").is_err());
         assert!(normalize_email("  ").is_err());
 
-        assert!(validate_password("abcd").is_ok());
-        assert!(validate_password("  abc  ").is_err());
+        assert!(validate_password("abcd").is_err());
+        assert!(validate_password("1234567").is_err());
+        assert!(validate_password("  1234567  ").is_err());
+        assert!(validate_password("12345678").is_ok());
 
         assert_eq!(
             validate_device_id("  macbook-pro:01_a.b ").unwrap(),

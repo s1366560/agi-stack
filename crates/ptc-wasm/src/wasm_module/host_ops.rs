@@ -462,6 +462,22 @@ pub(super) async fn dispatch_host_op(
                 .map(|res| json!(res))
                 .map_err(|e| map_host_err("journal_compare_and_append", e)))
         }
+        b"sandbox_uses_remote_fs" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SandboxSessionReq {
+                #[serde(default)]
+                session_id: Option<String>,
+            }
+            let req: SandboxSessionReq = serde_json::from_slice(raw)
+                .map_err(|_| Error::msg("invalid sandbox_uses_remote_fs request"))?;
+            Ok(Ok(Value::Bool(
+                host.sandbox_uses_remote_fs(req.session_id.as_deref()),
+            )))
+        }
+        b"sandbox_fs_read_file" => {
+            super::sandbox_fs::handle_sandbox_fs_read_file(host, principal, raw).await
+        }
         _ => Err(Error::msg("unsupported guest operation")),
     }
 }

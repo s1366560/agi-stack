@@ -267,6 +267,8 @@ impl PgAssetTicketStore {
 pub struct PgUiLeaseRow {
     pub lease_id: String,
     pub owner_tenant: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
     pub owner_user: String,
     pub plugin_id: String,
     pub payload_json: Value,
@@ -287,7 +289,7 @@ pub struct PgUiLeaseStore {
 macro_rules! visible_ui_leases {
     ($suffix:literal) => {
         concat!(
-            "SELECT lease_id, owner_tenant, owner_user, plugin_id, payload_json, expires_at_ms
+            "SELECT lease_id, owner_tenant, tenant_id, owner_user, plugin_id, payload_json, expires_at_ms
              FROM client_ui_leases AS l
              WHERE l.project_id = $1 AND NOT EXISTS (
                  SELECT 1 FROM jsonb_each(
@@ -315,7 +317,8 @@ impl PgUiLeaseStore {
         }
     }
 
-    /// Only hosts configured for the shared vault may purge PG secrets on uninstall.
+    /// Record whether this host uses the shared PostgreSQL vault (local seed vaults are
+    /// purged locally by the plugin manager; shared PG KV and vault rows are preserved).
     pub fn with_shared_vault(mut self, enabled: bool) -> Self {
         self.shared_vault = enabled;
         self
@@ -345,10 +348,11 @@ impl PgUiLeaseStore {
         .await?;
         sqlx::query(
             "INSERT INTO client_ui_leases
-                (lease_id, project_id, owner_tenant, owner_user, plugin_id, payload_json, expires_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+                (lease_id, project_id, owner_tenant, tenant_id, owner_user, plugin_id, payload_json, expires_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (project_id, lease_id) DO UPDATE SET
                owner_tenant = EXCLUDED.owner_tenant,
+               tenant_id = EXCLUDED.tenant_id,
                owner_user = EXCLUDED.owner_user,
                plugin_id = EXCLUDED.plugin_id,
                payload_json = EXCLUDED.payload_json,
@@ -357,6 +361,7 @@ impl PgUiLeaseStore {
         .bind(row.lease_id.trim())
         .bind(&self.project_id)
         .bind(&row.owner_tenant)
+        .bind(row.tenant_id.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .bind(&row.owner_user)
         .bind(row.plugin_id.trim())
         .bind(&row.payload_json)
@@ -451,10 +456,11 @@ impl PgUiLeaseStore {
         for row in rows {
             sqlx::query(
                 "INSERT INTO client_ui_leases
-                    (lease_id, project_id, owner_tenant, owner_user, plugin_id, payload_json, expires_at_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    (lease_id, project_id, owner_tenant, tenant_id, owner_user, plugin_id, payload_json, expires_at_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                  ON CONFLICT (project_id, lease_id) DO UPDATE SET
                    owner_tenant = EXCLUDED.owner_tenant,
+                   tenant_id = EXCLUDED.tenant_id,
                    owner_user = EXCLUDED.owner_user,
                    plugin_id = EXCLUDED.plugin_id,
                    payload_json = EXCLUDED.payload_json,
@@ -463,6 +469,12 @@ impl PgUiLeaseStore {
             .bind(row.lease_id.trim())
             .bind(&self.project_id)
             .bind(&row.owner_tenant)
+            .bind(
+                row.tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
             .bind(&row.owner_user)
             .bind(row.plugin_id.trim())
             .bind(&row.payload_json)
@@ -547,10 +559,11 @@ impl PgUiLeaseStore {
             }
             sqlx::query(
                 "INSERT INTO client_ui_leases
-                    (lease_id, project_id, owner_tenant, owner_user, plugin_id, payload_json, expires_at_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    (lease_id, project_id, owner_tenant, tenant_id, owner_user, plugin_id, payload_json, expires_at_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                  ON CONFLICT (project_id, lease_id) DO UPDATE SET
                    owner_tenant = EXCLUDED.owner_tenant,
+                   tenant_id = EXCLUDED.tenant_id,
                    owner_user = EXCLUDED.owner_user,
                    plugin_id = EXCLUDED.plugin_id,
                    payload_json = EXCLUDED.payload_json,
@@ -559,6 +572,12 @@ impl PgUiLeaseStore {
             .bind(clean_id)
             .bind(&self.project_id)
             .bind(&row.owner_tenant)
+            .bind(
+                row.tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
             .bind(&row.owner_user)
             .bind(row.plugin_id.trim())
             .bind(&row.payload_json)
@@ -583,6 +602,16 @@ impl PgUiLeaseStore {
         .execute(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg prune expired ui leases: {e}")))?;
+        Ok(done.rows_affected())
+    }
+
+    /// Prune expired UI leases across all projects (used by periodic governance retention).
+    pub async fn prune_expired_global(pool: &PgPool, now_ms: i64) -> CoreResult<u64> {
+        let done = sqlx::query("DELETE FROM client_ui_leases WHERE expires_at_ms <= $1")
+            .bind(now_ms)
+            .execute(pool)
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg prune expired ui leases global: {e}")))?;
         Ok(done.rows_affected())
     }
 
@@ -664,6 +693,7 @@ fn map_ui_lease(row: &sqlx::postgres::PgRow) -> PgUiLeaseRow {
     PgUiLeaseRow {
         lease_id: row.get("lease_id"),
         owner_tenant: row.get("owner_tenant"),
+        tenant_id: row.get("tenant_id"),
         owner_user: row.get("owner_user"),
         plugin_id: row.get("plugin_id"),
         payload_json: row.get("payload_json"),

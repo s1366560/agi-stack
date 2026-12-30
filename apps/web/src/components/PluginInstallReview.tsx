@@ -78,6 +78,7 @@ export function PluginInstallReview({
   profile,
   mode = 'install',
   canManageGrants = false,
+  writesPaused = false,
   installedPlugins,
   onInstall,
   onUpdate,
@@ -90,6 +91,7 @@ export function PluginInstallReview({
   profile: string | undefined;
   mode?: ReviewMode;
   canManageGrants?: boolean;
+  writesPaused?: boolean;
   installedPlugins?: readonly InstalledPluginDto[];
   onInstall: InstallPlugin;
   onUpdate?: UpdatePlugin;
@@ -166,6 +168,7 @@ export function PluginInstallReview({
   const missing=missingDependencies(report,installedPlugins);
   const profileBlock=incompatibleProfile(report.platforms,profile);
   const blocked =
+    writesPaused ||
     busy || running || profileBlock !== null || missing.length>0 ||
     missingDigest ||
     (review && !matchesReport) ||

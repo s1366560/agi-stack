@@ -38,6 +38,10 @@ pub enum SandboxProviderError {
     Conflict(String),
     #[error("durable workspace requirement violated: {0}")]
     DurabilityViolation(String),
+    #[error("sandbox quota exceeded: {0}")]
+    QuotaExceeded(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
 }
 
 pub type SandboxProviderResult<T> = Result<T, SandboxProviderError>;
@@ -105,6 +109,10 @@ pub struct SandboxCreateSpec {
     pub volume_mounts: Vec<VolumeMountSpec>,
     #[serde(default)]
     pub require_durable_volume: bool,
+    #[serde(default)]
+    pub vcpu_millis: Option<u64>,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
 }
 
 /// Descriptor for a provisioned cloud sandbox instance.

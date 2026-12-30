@@ -29,6 +29,8 @@ use super::{
     ReconcileDecision,
 };
 
+use crate::metrics::{ControllerKind, OperatorMetrics};
+
 pub(crate) const REQUEUE_FAST: Duration = Duration::from_secs(1);
 pub(crate) const REQUEUE_POLL: Duration = Duration::from_secs(5);
 pub(crate) const REQUEUE_DEGRADED: Duration = Duration::from_secs(10);
@@ -43,6 +45,7 @@ pub(crate) const CONDITION_ROLLOUT_VERIFYING: &str = "RolloutVerifying";
 pub(crate) struct ClusterCtx<'a> {
     pub(crate) cluster: &'a AgiStackCluster,
     pub(crate) api: &'a dyn K8sApiPort,
+    pub(crate) metrics: Option<&'a OperatorMetrics>,
     pub(crate) ns: String,
     pub(crate) name: String,
     pub(crate) gen: Option<i64>,
@@ -51,20 +54,54 @@ pub(crate) struct ClusterCtx<'a> {
     pub(crate) now: DateTime<Utc>,
 }
 
+/// Persist `AgiStackCluster` status to Kubernetes first, then update cluster gauges and
+/// (only on a freshly persisted transition into `UpgradePhase::Failed`) record the
+/// upgrade-failure domain error counter so 409 Conflicts never cause phantom gauge writes
+/// or duplicate error increments.
+pub(crate) async fn persist_cluster_status(
+    ctx: &ClusterCtx<'_>,
+    status: AgiStackClusterStatus,
+) -> Result<(), ControllerError> {
+    let prev_upgrade_phase = ctx
+        .cluster
+        .status
+        .as_ref()
+        .map(|s| s.upgrade_phase)
+        .unwrap_or(UpgradePhase::Idle);
+    let entered_upgrade_failed =
+        prev_upgrade_phase != UpgradePhase::Failed && status.upgrade_phase == UpgradePhase::Failed;
+    ctx.api
+        .update_cluster_status(ctx.cluster, status.clone())
+        .await?;
+    if let Some(m) = ctx.metrics {
+        m.observe_cluster_status(&ctx.ns, &ctx.name, &status);
+        if entered_upgrade_failed {
+            m.record_error(ControllerKind::Cluster);
+        }
+    }
+    Ok(())
+}
+
 /// Reconcile an `AgiStackCluster` CR.
 pub async fn reconcile_cluster(
     cluster: &AgiStackCluster,
     api: &dyn K8sApiPort,
-    _config: &ControllerConfig,
+    config: &ControllerConfig,
     clock: &(dyn Fn() -> DateTime<Utc> + Sync),
 ) -> Result<ReconcileDecision, ControllerError> {
     if cluster.metadata.deletion_timestamp.is_some() {
+        if let Some(m) = config.metrics.as_deref() {
+            let ns = cluster.namespace().unwrap_or_else(|| "default".to_string());
+            let name = cluster.name_any();
+            m.remove_cluster(&ns, &name);
+        }
         return Ok(ReconcileDecision::AwaitChange);
     }
 
     let ctx = ClusterCtx {
         cluster,
         api,
+        metrics: config.metrics.as_deref(),
         ns: cluster.namespace().unwrap_or_else(|| "default".to_string()),
         name: cluster.name_any(),
         gen: cluster.metadata.generation,
@@ -94,7 +131,7 @@ pub async fn reconcile_cluster(
                 K8sEventSpec::warning("InvalidSpec", "ValidateSpec", err),
             )
             .await?;
-        ctx.api.update_cluster_status(cluster, status).await?;
+        persist_cluster_status(&ctx, status).await?;
         return Ok(ReconcileDecision::AwaitChange);
     }
 
@@ -108,9 +145,12 @@ pub async fn reconcile_cluster(
         return reconcile_quiesced(&ctx, manual_paused, status).await;
     }
 
-    // 3. Recovery from UpgradePhase::Failed when user updates spec.image away from failed target.
+    // 3. Recovery from UpgradePhase::Failed when user updates spec.image away from failed target
+    //    (blocked while active_restore_owner holds the restore mutex).
     if status.upgrade_phase == UpgradePhase::Failed {
-        if status.target_image.as_deref() != Some(ctx.target_image.as_str()) {
+        if status.active_restore_owner.is_none()
+            && status.target_image.as_deref() != Some(ctx.target_image.as_str())
+        {
             status.upgrade_phase = UpgradePhase::Idle;
             status.active_migration_job = None;
             status.active_pre_upgrade_backup = None;
@@ -133,8 +173,73 @@ pub async fn reconcile_cluster(
         }
     }
 
-    // 4. Kick off initial install or upgrade from Idle when target image differs from current.
+    // 3b. Mid-upgrade retargeting: if the operator updates spec.image while an upgrade is active
+    //     (e.g. fixing a typoed image tag), immediately pivot without waiting for the rollout deadline.
+    if matches!(
+        status.upgrade_phase,
+        UpgradePhase::PreUpgradeBackup
+            | UpgradePhase::Migrating
+            | UpgradePhase::RollingOut
+            | UpgradePhase::Verifying
+    ) && status.active_restore_owner.is_none()
+        && status.target_image.as_deref() != Some(ctx.target_image.as_str())
+    {
+        let prev_phase = status.upgrade_phase;
+        let old_target = status
+            .target_image
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        status.active_migration_job = None;
+        status.active_pre_upgrade_backup = None;
+        upsert_condition(
+            &mut status.conditions,
+            condition_at(
+                CONDITION_ROLLOUT_VERIFYING,
+                "False",
+                "UpgradeRetargeted",
+                format!(
+                    "Retargeting upgrade from '{old_target}' to '{}'",
+                    ctx.target_image
+                ),
+                ctx.gen,
+                ctx.now,
+            ),
+        );
+        if status.current_image.as_deref() == Some(ctx.target_image.as_str()) {
+            status.target_image = None;
+            status.upgrade_phase = UpgradePhase::Idle;
+        } else {
+            status.target_image = Some(ctx.target_image.clone());
+            status.upgrade_phase = if prev_phase == UpgradePhase::PreUpgradeBackup
+                && cluster.spec.upgrade.backup_before_upgrade
+                && cluster.spec.backup.is_some()
+            {
+                UpgradePhase::PreUpgradeBackup
+            } else if cluster.spec.upgrade.run_migration_job {
+                UpgradePhase::Migrating
+            } else {
+                UpgradePhase::RollingOut
+            };
+        }
+        ctx.api
+            .emit_event(
+                &ctx.obj_ref,
+                K8sEventSpec::normal(
+                    "UpgradeRetargeted",
+                    "RetargetUpgrade",
+                    format!(
+                        "Target image changed mid-upgrade from '{old_target}' to '{}'; retargeting immediately",
+                        ctx.target_image
+                    ),
+                ),
+            )
+            .await?;
+    }
+
+    // 4. Kick off initial install or upgrade from Idle when target image differs from current
+    //    and no non-suspended restore holds active_restore_owner.
     if status.upgrade_phase == UpgradePhase::Idle
+        && status.active_restore_owner.is_none()
         && status.current_image.as_deref() != Some(ctx.target_image.as_str())
     {
         status.target_image = Some(ctx.target_image.clone());
@@ -175,7 +280,7 @@ pub async fn reconcile_cluster(
     // 5. Execute active upgrade phase or steady-state reconciliation.
     if status.upgrade_phase == UpgradePhase::PreUpgradeBackup {
         if let Some(decision) = reconcile_pre_upgrade_backup(&ctx, &mut status).await? {
-            ctx.api.update_cluster_status(cluster, status).await?;
+            persist_cluster_status(&ctx, status).await?;
             return Ok(decision);
         }
     }
@@ -187,7 +292,7 @@ pub async fn reconcile_cluster(
         UpgradePhase::Idle => reconcile_steady_state(&ctx, &mut status).await?,
         UpgradePhase::PreUpgradeBackup | UpgradePhase::Failed => ReconcileDecision::AwaitChange,
     };
-    ctx.api.update_cluster_status(cluster, status).await?;
+    persist_cluster_status(&ctx, status).await?;
     Ok(decision)
 }
 
@@ -206,35 +311,46 @@ async fn evaluate_force_resume_token(
     else {
         return Ok(());
     };
-    let Some(owner_name) = status.maintenance_owner.clone() else {
+    let owners: Vec<String> = [
+        status.maintenance_owner.clone(),
+        status.active_restore_owner.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if owners.is_empty() {
         return Ok(());
-    };
+    }
     if status.acknowledged_resume_token.as_deref() == Some(token) {
         return Ok(());
     }
 
-    if let Some(owner_restore) = ctx.api.get_restore(&ctx.ns, &owner_name).await? {
-        if is_restore_active(&owner_restore) {
-            // Consume the premature token so if the active restore later fails, the stale token
-            // cannot automatically unquiesce the cluster against a half-restored database.
-            status.acknowledged_resume_token = Some(token.to_string());
-            ctx.api
-                .emit_event(
-                    &ctx.obj_ref,
-                    K8sEventSpec::warning(
-                        "ForceResumeBlocked",
-                        "ForceResume",
-                        format!(
-                            "Consumed and ignored premature forceResumeToken while AgiStackRestore '{owner_name}' is actively running; set a new token after failure to resume"
+    for owner_name in &owners {
+        if let Some(owner_restore) = ctx.api.get_restore(&ctx.ns, owner_name).await? {
+            if is_restore_active(&owner_restore) {
+                // Consume the premature token so if the active restore later fails, the stale token
+                // cannot automatically clear the lock against a half-restored database.
+                status.acknowledged_resume_token = Some(token.to_string());
+                ctx.api
+                    .emit_event(
+                        &ctx.obj_ref,
+                        K8sEventSpec::warning(
+                            "ForceResumeBlocked",
+                            "ForceResume",
+                            format!(
+                                "Consumed and ignored premature forceResumeToken while AgiStackRestore '{owner_name}' is actively running; set a new token after failure to resume"
+                            ),
                         ),
-                    ),
-                )
-                .await?;
-            return Ok(());
+                    )
+                    .await?;
+                return Ok(());
+            }
         }
     }
 
+    let cleared = owners.join(", ");
     status.maintenance_owner = None;
+    status.active_restore_owner = None;
     status.acknowledged_resume_token = Some(token.to_string());
     ctx.api
         .emit_event(
@@ -242,7 +358,7 @@ async fn evaluate_force_resume_token(
             K8sEventSpec::normal(
                 "MaintenanceForceResumed",
                 "ForceResume",
-                format!("Cleared maintenance lock '{owner_name}' via forceResumeToken"),
+                format!("Cleared restore/maintenance lock '{cleared}' via forceResumeToken"),
             ),
         )
         .await?;
@@ -270,6 +386,7 @@ async fn reconcile_quiesced(
             image_override: Some(held_image),
             quiesced: true,
             skip_auto_migrate: ctx.cluster.spec.upgrade.run_migration_job,
+            restore_rollout_annotation: status.last_restore_rollout.clone(),
         },
     );
     let applied = ctx.api.apply_deployment(&ctx.ns, &dep).await?;
@@ -339,7 +456,7 @@ async fn reconcile_quiesced(
             .await?;
     }
 
-    ctx.api.update_cluster_status(ctx.cluster, status).await?;
+    persist_cluster_status(ctx, status).await?;
     if ready_replicas > 0 {
         Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
     } else {
@@ -351,7 +468,15 @@ async fn reconcile_steady_state(
     ctx: &ClusterCtx<'_>,
     status: &mut AgiStackClusterStatus,
 ) -> Result<ReconcileDecision, ControllerError> {
-    let applied_dep = apply_cluster_workloads(ctx, None).await?;
+    // Hold current_image while a non-suspended restore holds active_restore_owner so editing
+    // spec.image cannot bypass migration and roll out mid-restore.
+    let held_image = if status.active_restore_owner.is_some() {
+        status.current_image.clone()
+    } else {
+        None
+    };
+    let applied_dep =
+        apply_cluster_workloads(ctx, held_image, status.last_restore_rollout.clone()).await?;
 
     let desired = effective_desired_replicas(ctx.cluster, Some(&applied_dep), false);
     let ready = applied_dep
@@ -390,21 +515,35 @@ async fn reconcile_steady_state(
             ctx.now,
         ),
     );
+    let (upg_reason, upg_msg) = if let Some(ref owner) = status.active_restore_owner {
+        (
+            "RestoreInProgress",
+            format!("Upgrades blocked while restore '{owner}' holds activeRestoreOwner"),
+        )
+    } else {
+        ("Idle", "No upgrade in progress".to_string())
+    };
     upsert_condition(
         &mut status.conditions,
         condition_at(
             CONDITION_UPGRADING,
             "False",
-            "Idle",
-            "No upgrade in progress",
+            upg_reason,
+            upg_msg,
             ctx.gen,
             ctx.now,
         ),
     );
 
-    let next_wait = reconcile_scheduled_backups(ctx, status).await?;
+    let next_wait = if status.active_restore_owner.is_none() {
+        reconcile_scheduled_backups(ctx, status).await?
+    } else {
+        None
+    };
     if ready < desired {
         Ok(ReconcileDecision::RequeueAfter(REQUEUE_DEGRADED))
+    } else if status.active_restore_owner.is_some() {
+        Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
     } else {
         Ok(ReconcileDecision::RequeueAfter(
             next_wait
@@ -417,6 +556,7 @@ async fn reconcile_steady_state(
 pub(crate) async fn apply_cluster_workloads(
     ctx: &ClusterCtx<'_>,
     image_override: Option<String>,
+    restore_rollout_annotation: Option<String>,
 ) -> Result<Deployment, ControllerError> {
     let res_name = cluster_resource_name(ctx.cluster);
 
@@ -465,6 +605,7 @@ pub(crate) async fn apply_cluster_workloads(
             image_override,
             quiesced: false,
             skip_auto_migrate: ctx.cluster.spec.upgrade.run_migration_job,
+            restore_rollout_annotation,
         },
     );
     let applied = ctx.api.apply_deployment(&ctx.ns, &dep).await?;

@@ -23,6 +23,7 @@ mod session_visibility;
 pub mod spill_reservations;
 mod sql_util;
 pub mod tunnel_broker;
+pub mod workspace_store;
 
 use std::time::Duration;
 
@@ -44,16 +45,26 @@ pub use identity_store::{
 };
 pub use memory_store::{PgMemoryStore, DEFAULT_MAX_VECTOR_CANDIDATES};
 pub use plugin_registry::{
-    PgPluginRegistryStore, PgPluginSyncBroker, PluginSyncHintEnvelope, PluginSyncHintKind,
-    MIN_PLUGIN_REGISTRY_MIGRATION_VERSION, PLUGIN_SYNC_NOTIFY_CHANNEL,
+    PgPluginRegistryStore, PgPluginSyncBroker, PgPluginSyncListener, PluginSyncHintEnvelope,
+    PluginSyncHintKind, MIN_PLUGIN_REGISTRY_MIGRATION_VERSION, PLUGIN_SYNC_NOTIFY_CHANNEL,
 };
-pub use scoped_kv::PgScopedStorage;
+pub use scoped_kv::{PgKvCasOutcome, PgKvCasRequest, PgScopedStorage};
 pub use secret_store::PgSecretStore;
 pub use session_store::{PgSessionLease, PgSessionSearchHit, PgSessionStore};
 pub use spill_reservations::{PgSpillReservation, PgSpillReservationStore, PgSpillReserveOutcome};
 pub use tunnel_broker::{
-    PgDeviceTunnelBroker, TunnelBrokerEnvelope, DEVICE_TUNNEL_NOTIFY_CHANNEL,
-    MAX_PG_NOTIFY_PAYLOAD_BYTES,
+    is_critical_control_frame, should_journal_envelope, PgDeviceTunnelBroker, ResolvedTunnelFrame,
+    TunnelBrokerEnvelope, TunnelBrokerHint, TunnelBrokerMessage, DEFAULT_TUNNEL_JOURNAL_TTL_MS,
+    DEVICE_TUNNEL_JOURNAL_NAMESPACE, DEVICE_TUNNEL_JOURNAL_TENANT, DEVICE_TUNNEL_NOTIFY_CHANNEL,
+    MAX_PG_NOTIFY_PAYLOAD_BYTES, MAX_TUNNEL_HINT_PAYLOAD_BYTES,
+};
+pub use workspace_store::{
+    generate_cube_volume_id, validate_cube_volume_id, PgAgentWorkspaceRow, PgCommitSandboxAttach,
+    PgCompleteReconcileInput, PgCreateWorkspaceInput, PgMarkReconcilingInput,
+    PgPersistenceStatusUpdate, PgReconcilingWorkspaceRow, PgRecordVmSnapshot,
+    PgRecordVolumeVersion, PgUpdateActiveSandboxState, PgVmSnapshotRow, PgVolumeGcRow,
+    PgVolumeVersionRow, PgWorkspaceActor, PgWorkspaceLeaseAcquireOutcome, PgWorkspaceLeaseRow,
+    PgWorkspaceSessionBindingRow, PgWorkspaceStore,
 };
 
 /// Default bounded connect / pool acquisition timeout for [`PgStore::connect`].
@@ -100,6 +111,18 @@ pub const MIGRATION_0013_SQL: &str =
 
 /// Static SQL for migration `0016` (RFC 0001 Phase 1B Cloud multi-replica plugin registry).
 pub const MIGRATION_0016_SQL: &str = include_str!("../migrations/0016_cloud_plugin_registry.sql");
+
+/// Minimum applied `_sqlx_migrations` version required by this release.
+pub const MIN_REQUIRED_MIGRATION_VERSION: i64 = 19;
+
+/// Static SQL for migration `0018` (SaaS governance hardening: UI lease tenant attribution,
+/// tenant status constraint, double-confirm redemption ledger, and retention indexes).
+pub const MIGRATION_0018_SQL: &str =
+    include_str!("../migrations/0018_saas_governance_hardening.sql");
+
+/// Static SQL for migration `0019` (RFC 0002 Stage 3 Cloud multi-replica agent workspaces,
+/// single-writer fencing leases, separated VM snapshot & volume version ledgers, and GC queue).
+pub const MIGRATION_0019_SQL: &str = include_str!("../migrations/0019_cloud_agent_workspaces.sql");
 
 /// Connection handle to the AGI Stack PostgreSQL database.
 #[derive(Clone)]
@@ -209,14 +232,23 @@ impl PgStore {
         Ok(())
     }
 
-    /// Fast schema-presence check (`SELECT 1 FROM _sqlx_migrations LIMIT 1`) used when
-    /// serving pods boot with `AGISTACK_SKIP_AUTO_MIGRATE=1`.
-    pub async fn verify_migrations_present(&self) -> CoreResult<()> {
-        let _: i32 = sqlx::query_scalar("SELECT 1 FROM _sqlx_migrations LIMIT 1")
-            .fetch_one(&self.pool)
+    /// Lightweight connectivity probe (`SELECT 1`) executed on the dedicated
+    /// `lease_pool` so `/ready` probes remain immune to general query pool saturation.
+    pub async fn check_lease_health(&self) -> CoreResult<()> {
+        let _: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&self.lease_pool)
             .await
-            .map_err(|e| CoreError::Storage(format!("pg verify migrations present: {e}")))?;
+            .map_err(|e| CoreError::Storage(format!("pg lease health check: {e}")))?;
         Ok(())
+    }
+
+    /// Strict schema-version check ensuring at least [`MIN_REQUIRED_MIGRATION_VERSION`] has been
+    /// applied successfully in `_sqlx_migrations` when serving pods boot with
+    /// `AGISTACK_SKIP_AUTO_MIGRATE=1`.
+    pub async fn verify_migrations_present(&self) -> CoreResult<()> {
+        self.verify_min_migration_version(MIN_REQUIRED_MIGRATION_VERSION)
+            .await
+            .map(|_| ())
     }
 
     /// Strict schema-version readiness check ensuring at least `min_version` has been
@@ -350,6 +382,12 @@ impl PgStore {
     /// Cross-replica PostgreSQL `LISTEN`/`NOTIFY` hint-only plugin sync broker.
     pub fn plugin_sync_broker(&self, replica_id: impl Into<String>) -> PgPluginSyncBroker {
         PgPluginSyncBroker::new(self.pool.clone(), replica_id)
+    }
+
+    /// Authoritative Cloud multi-replica Agent Workspace store (RFC 0002 Stage 3),
+    /// routing lease & fencing transactions onto the dedicated `lease_pool`.
+    pub fn workspace_store(&self) -> PgWorkspaceStore {
+        PgWorkspaceStore::new(self.pool.clone(), self.lease_pool.clone())
     }
 }
 

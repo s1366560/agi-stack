@@ -49,9 +49,17 @@ impl Peer {
 }
 
 impl Instance {
-    pub fn new(config_file: PathBuf, shared: Arc<Shared>) -> Arc<Self> {
+    pub fn new(
+        config_file: PathBuf,
+        config_store: Option<Arc<dyn McpConfigStore>>,
+        shared: Arc<Shared>,
+    ) -> Arc<Self> {
+        let mut managed = McpManager::new().with_config_file(config_file);
+        if let Some(store) = config_store {
+            managed = managed.with_config_store(store);
+        }
         Arc::new(Self {
-            managed: Arc::new(McpManager::new().with_config_file(config_file)),
+            managed: Arc::new(managed),
             shared,
             registration: AsyncMutex::default(),
             peers: Mutex::default(),

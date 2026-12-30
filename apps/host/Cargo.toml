@@ -15,6 +15,7 @@ default = ["native-ports", "legacy-compat"]
 native-ports = ["agistack-guest-adapters/current"]
 legacy-compat = ["agistack-guest-adapters/legacy-memory-graph", "agistack-guest-adapters/legacy-ptc-wasm"]
 legacy-plans = ["agistack-guest-adapters/legacy-plans"]
+otel = []
 
 [dependencies]
 agistack-guest-adapters = { path = "../guest-adapters" }

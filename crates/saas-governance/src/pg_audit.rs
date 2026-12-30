@@ -14,6 +14,23 @@ fn pg_audit_err(ctx: &str, err: sqlx::Error) -> GovernanceError {
     GovernanceError::Storage(format!("{ctx}: {err}"))
 }
 
+/// Escape PostgreSQL `LIKE` metacharacters (`\`, `%`, `_`) so `filter.action`
+/// matches literally with `ESCAPE '\'` (matching `InMemoryPlatformAuditStore::query`).
+pub(crate) fn escape_like_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// PostgreSQL-backed durable [`PlatformAuditStore`].
 #[derive(Clone)]
 pub struct PgPlatformAuditStore {
@@ -99,19 +116,20 @@ impl PlatformAuditStore for PgPlatformAuditStore {
             PlatformAuditOutcome::Denied => "denied",
             PlatformAuditOutcome::Failed => "failed",
         });
+        let escaped_action = filter.action.as_deref().map(escape_like_literal);
         let limit = filter.limit.clamp(1, 500) as i64;
         let offset = filter.offset as i64;
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM platform_audit_events \
              WHERE ($1::TEXT IS NULL OR target_tenant_id = $1 OR actor_tenant_id = $1) \
                AND ($2::TEXT IS NULL OR actor_user_id = $2) \
-               AND ($3::TEXT IS NULL OR action LIKE ('%' || $3 || '%')) \
+               AND ($3::TEXT IS NULL OR action LIKE ('%' || $3 || '%') ESCAPE '\\') \
                AND ($4::TEXT IS NULL OR access_kind = $4) \
                AND ($5::TEXT IS NULL OR outcome = $5)",
         )
         .bind(&filter.target_tenant_id)
         .bind(&filter.actor_user_id)
-        .bind(&filter.action)
+        .bind(&escaped_action)
         .bind(access_str)
         .bind(outcome_str)
         .fetch_one(&self.pool)
@@ -123,14 +141,14 @@ impl PlatformAuditStore for PgPlatformAuditStore {
              FROM platform_audit_events \
              WHERE ($1::TEXT IS NULL OR target_tenant_id = $1 OR actor_tenant_id = $1) \
                AND ($2::TEXT IS NULL OR actor_user_id = $2) \
-               AND ($3::TEXT IS NULL OR action LIKE ('%' || $3 || '%')) \
+               AND ($3::TEXT IS NULL OR action LIKE ('%' || $3 || '%') ESCAPE '\\') \
                AND ($4::TEXT IS NULL OR access_kind = $4) \
                AND ($5::TEXT IS NULL OR outcome = $5) \
              ORDER BY occurred_at_ms DESC LIMIT $6 OFFSET $7",
         )
         .bind(&filter.target_tenant_id)
         .bind(&filter.actor_user_id)
-        .bind(&filter.action)
+        .bind(&escaped_action)
         .bind(access_str)
         .bind(outcome_str)
         .bind(limit)

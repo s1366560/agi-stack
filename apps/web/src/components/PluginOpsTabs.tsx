@@ -5,6 +5,7 @@ import { displayText } from '@/host/notifications/displayText';
 import React, { useEffect, useState } from 'react';
 import { FileSearch, ListChecks, RefreshCw, ShieldAlert, XCircle } from 'lucide-react';
 
+import { PluginTaskClusterSyncPill } from './PluginClusterSyncBanner';
 import { PluginInstallReview, type InstallPlugin } from './PluginInstallReview';
 import { compatibilityLabel, pluginKindLabel } from './pluginLabels';
 import type { PendingRestartItemDto } from '@/generated/PendingRestartItemDto';
@@ -21,10 +22,12 @@ export function PluginCustomInstallTab({
   profile,
   canManageGrants,
   installedPlugins,
+  writesPaused = false,
 }: {
   profile?: string;
   canManageGrants?: boolean;
   installedPlugins?: readonly InstalledPluginDto[];
+  writesPaused?: boolean;
   onInspect: (spec: string) => Promise<PluginInspectDto | null>;
   onInstall: InstallPlugin;
 }): React.JSX.Element {
@@ -34,7 +37,7 @@ export function PluginCustomInstallTab({
   const [busy, setBusy] = useState(false);
 
   const handlePreview = async (): Promise<void> => {
-    if (!spec.trim()) return;
+    if (!spec.trim() || writesPaused) return;
     setPreview(null);
     setBusy(true);
     try {
@@ -59,20 +62,20 @@ export function PluginCustomInstallTab({
             style={{ flex: '1 1 280px', minWidth: 0 }}
             placeholder={t('plugin.ops.specPlaceholder')}
             value={spec}
-            disabled={busy}
+            disabled={busy || writesPaused}
             onChange={(e) => {
               setPreview(null);
               setSpec(e.target.value);
             }}
           />
-          <button type="button" className="btn" disabled={busy} onClick={() => void handlePreview()}>
+          <button type="button" className="btn" disabled={busy || writesPaused} onClick={() => void handlePreview()}>
             <FileSearch size={13} />
             {t('plugin.ops.inspect')}
           </button>
         </div>
       </div>
 
-      {preview && (
+      {preview && !writesPaused && (
         <div className="card" data-testid="custom-inspect-preview">
           <div className="card-title">
             <span>
@@ -121,6 +124,7 @@ export function PluginCustomInstallTab({
             installedPlugins={installedPlugins}
             profile={profile}
             canManageGrants={canManageGrants}
+            writesPaused={writesPaused}
             onInstall={onInstall}
           />
         </div>
@@ -262,7 +266,9 @@ export function PluginTasksTab({
   pageUpdates,
   onReloadPage,
   onRetryTask,
-  onCancelTask, panel,
+  onCancelTask,
+  panel,
+  writesPaused = false,
 }: {
   panel?: ReturnType<PanelIssues['for']>;
   profile?: string;
@@ -270,6 +276,7 @@ export function PluginTasksTab({
   pageUpdates?: readonly string[];
   tasks: PluginTaskDto[];
   pendingRestarts: PendingRestartItemDto[];
+  writesPaused?: boolean;
   onReloadPage?: () => void;
   onRetryTask?: (task: PluginTaskDto) => Promise<void> | void;
   onCancelTask: (taskId: string) => Promise<void>;
@@ -301,7 +308,7 @@ export function PluginTasksTab({
               <span className="mono" style={{ overflowWrap: 'anywhere' }}>
                 {taskLabel(task.kind)} · {safeTaskPlugin(task.plugin_id) ?? t('notice.plugin')}
               </span>
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 <span
                   className={
                     task.status === 'done'
@@ -313,7 +320,8 @@ export function PluginTasksTab({
                 >
                   {t('plugin.ops.progress', { status: taskLabel(task.status), progress: task.progress })}
                 </span>
-                {(task.status === 'pending' || task.status === 'running') && (
+                <PluginTaskClusterSyncPill task={task} />
+                {!writesPaused && (task.status === 'pending' || task.status === 'running') && (
                   <button
                     type="button"
                     className="btn ghost sm"

@@ -94,6 +94,7 @@ members = [
     "apps/plugin-host",
     "apps/guest-adapters",
     "apps/operator",
+    "apps/admin-api",
     "tests/snapshots",
     "tests/bench",
     "tests/bench/guest/backend",

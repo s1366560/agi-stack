@@ -45,6 +45,7 @@ fn sample_backup_destination(bucket: &str, prefix: Option<&str>) -> S3BackupDest
             secret_access_key_key: "secretAccessKey".into(),
             session_token_key: None,
         },
+        ca_bundle_config_map_ref: None,
     }
 }
 
@@ -65,13 +66,13 @@ fn contains_forbidden_openapi_keys(value: &serde_json::Value) -> bool {
 }
 
 #[test]
-fn render_crds_yaml_emits_three_valid_v1alpha1_crds_with_status_subresource() {
+fn render_crds_yaml_emits_five_valid_v1alpha1_crds_with_status_subresource() {
     let yaml = render_crds_yaml().expect("render_crds_yaml should succeed");
     let docs: Vec<CustomResourceDefinition> = serde_yaml::Deserializer::from_str(&yaml)
         .map(|doc| CustomResourceDefinition::deserialize(doc).expect("valid CRD YAML document"))
         .collect();
 
-    assert_eq!(docs.len(), 3, "expected exactly 3 CRD documents");
+    assert_eq!(docs.len(), 5, "expected exactly 5 CRD documents");
 
     let names: Vec<String> = docs
         .iter()
@@ -83,10 +84,12 @@ fn render_crds_yaml_emits_three_valid_v1alpha1_crds_with_status_subresource() {
             "agistackclusters.agistack.io",
             "agistackbackups.agistack.io",
             "agistackrestores.agistack.io",
+            "agistackadminportals.agistack.io",
+            "agistackcubesandboxes.agistack.io",
         ]
     );
 
-    let expected_shortnames = ["agic", "agib", "agir"];
+    let expected_shortnames = ["agic", "agib", "agir", "agiap", "agics"];
     for (crd, shortname) in docs.iter().zip(expected_shortnames) {
         assert_eq!(crd.spec.group, "agistack.io");
         assert_eq!(crd.spec.scope, "Namespaced");
@@ -137,8 +140,10 @@ fn render_crds_yaml_emits_three_valid_v1alpha1_crds_with_status_subresource() {
     assert_eq!(
         keys,
         vec![
+            "agistackadminportals.yaml",
             "agistackbackups.yaml",
             "agistackclusters.yaml",
+            "agistackcubesandboxes.yaml",
             "agistackrestores.yaml",
         ]
     );
@@ -448,6 +453,9 @@ fn cluster_spec_validates_cron_schedule_and_invariants() {
             max_backups: 7,
             max_age_days: Some(30),
         },
+        failed_backups_history_limit: Some(3),
+        active_deadline_seconds: Some(3600),
+        time_zone: None,
     });
     assert!(spec.validate().is_ok());
 
@@ -682,4 +690,83 @@ fn offline_seed_configuration_identifies_both_conflicting_fields() {
             plugins.validate().unwrap();
         }
     }
+}
+
+#[test]
+fn cube_sandbox_volume_spec_validation_and_cel_rules() {
+    // 1. Backward compatibility: omitting volume fields deserializes and validates cleanly.
+    let legacy: SandboxSpec = serde_json::from_value(json!({
+        "mode": "CubeSandbox",
+        "cubeSandbox": {
+            "apiUrl": "https://cube.internal:3000"
+        }
+    }))
+    .expect("legacy cubeSandbox spec must deserialize");
+    assert!(legacy.validate().is_ok());
+    let cube = legacy.cube_sandbox.as_ref().unwrap();
+    assert!(cube.persistence_mode.is_none());
+    assert!(cube.default_volume_driver.is_none());
+    assert!(!cube.require_durable_workspace);
+
+    // 2. Valid durable volume config passes validation.
+    let valid: SandboxSpec = serde_json::from_value(json!({
+        "mode": "CubeSandbox",
+        "cubeSandbox": {
+            "apiUrl": "https://cube.internal:3000",
+            "persistenceMode": "DurableVolume",
+            "defaultVolumeDriver": "juicefs",
+            "requireDurableWorkspace": true
+        }
+    }))
+    .expect("durable cubeSandbox spec must deserialize");
+    assert!(valid.validate().is_ok());
+
+    // 3. Reject invalid defaultVolumeDriver characters / empty / too long.
+    for bad in ["", "JuiceFS", "bad/driver", &"a".repeat(65)] {
+        let invalid_driver: SandboxSpec = serde_json::from_value(json!({
+            "mode": "CubeSandbox",
+            "cubeSandbox": {
+                "apiUrl": "https://cube.internal:3000",
+                "defaultVolumeDriver": bad
+            }
+        }))
+        .unwrap();
+        assert!(
+            invalid_driver.validate().is_err(),
+            "driver '{bad}' must be rejected"
+        );
+    }
+
+    // 4. Reject requireDurableWorkspace=true with persistenceMode=EphemeralLocalDev.
+    let ephemeral_conflict: SandboxSpec = serde_json::from_value(json!({
+        "mode": "CubeSandbox",
+        "cubeSandbox": {
+            "apiUrl": "https://cube.internal:3000",
+            "persistenceMode": "EphemeralLocalDev",
+            "requireDurableWorkspace": true
+        }
+    }))
+    .unwrap();
+    assert!(ephemeral_conflict.validate().is_err());
+
+    // 5. Reject mode=DinD with cubeSandbox.requireDurableWorkspace=true.
+    let dind_conflict: SandboxSpec = serde_json::from_value(json!({
+        "mode": "DinD",
+        "cubeSandbox": {
+            "apiUrl": "https://cube.internal:3000",
+            "requireDurableWorkspace": true
+        }
+    }))
+    .unwrap();
+    assert!(dind_conflict.validate().is_err());
+
+    // 6. Generated CRD schema embeds both CEL validation rules and optional volume fields.
+    let crd_yaml = render_crds_yaml().expect("render cluster CRDs");
+    assert!(crd_yaml.contains("persistenceMode"));
+    assert!(crd_yaml.contains("defaultVolumeDriver"));
+    assert!(crd_yaml.contains("requireDurableWorkspace"));
+    let crd_json = serde_json::to_string(&AgiStackCluster::crd()).expect("serialize CRD JSON");
+    assert!(crd_json.contains("self.persistenceMode == 'EphemeralLocalDev'"));
+    assert!(crd_json.contains("self.mode == 'DinD'"));
+    assert!(crd_json.contains("^[a-z0-9_-]{1,64}$"));
 }

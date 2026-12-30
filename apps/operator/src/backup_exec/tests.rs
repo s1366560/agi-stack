@@ -94,6 +94,7 @@ async fn verify_manifest_rejects_tampered_sha256_and_mismatched_vault_fingerprin
         cluster_image: "ghcr.io/s1366560/agistack-host:v0.3.0".into(),
         include_s3_artifacts: true,
         database_url: "postgres://agi:secretpw@pg.svc:5432/agistack?sslmode=require".into(),
+        pg_project_id: "default".into(),
         vault_master_key: Some(key_a.clone()),
         source_s3: Some(test_s3_config("artifacts", Some("prod-data"))),
         backup_s3: test_s3_config("backups", Some("nightly")),
@@ -125,8 +126,10 @@ async fn verify_manifest_rejects_tampered_sha256_and_mismatched_vault_fingerprin
         restore_s3_artifacts: true,
         purge_s3_prefix_before_restore: false,
         ignore_vault_key_mismatch: false,
+        ignore_s3_prefix_mismatch: false,
         validate_only: false,
         database_url: "postgres://agi:secretpw@pg.svc:5432/agistack?sslmode=require".into(),
+        pg_project_id: "default".into(),
         vault_master_key: Some(key_a.clone()),
         source_s3: Some(test_s3_config("artifacts", Some("prod-data"))),
         backup_s3: test_s3_config("backups", Some("nightly")),
@@ -258,6 +261,7 @@ async fn backup_rejects_recursive_self_backup_before_running_pg_dump() {
         cluster_image: "ghcr.io/s1366560/agistack-host:v0.3.0".into(),
         include_s3_artifacts: true,
         database_url: "postgres://agi:pw@pg.svc:5432/agistack".into(),
+        pg_project_id: "default".into(),
         vault_master_key: None,
         source_s3: Some(test_s3_config("shared-bucket", Some("data"))),
         backup_s3: test_s3_config("shared-bucket", Some("data/backups")),
@@ -332,6 +336,7 @@ fn env_parsing_matches_job_builders_exactly() {
             secret_access_key_key: "sk".into(),
             session_token_key: Some("st".into()),
         },
+        ca_bundle_config_map_ref: None,
     };
     let backup = AgiStackBackup {
         metadata: ObjectMeta {
@@ -364,6 +369,7 @@ fn env_parsing_matches_job_builders_exactly() {
             restore_s3_artifacts: true,
             purge_s3_prefix_before_restore: true,
             ignore_vault_key_mismatch: true,
+            ignore_s3_prefix_mismatch: true,
             suspend_cluster_during_restore: true,
             run_post_restore_migration: true,
             tools_image: None,
@@ -459,6 +465,7 @@ fn env_parsing_matches_job_builders_exactly() {
     assert!(parsed_rs.restore_s3_artifacts);
     assert!(parsed_rs.purge_s3_prefix_before_restore);
     assert!(parsed_rs.ignore_vault_key_mismatch);
+    assert!(parsed_rs.ignore_s3_prefix_mismatch);
     assert!(parsed_rs.validate_only);
     assert_eq!(parsed_rs.backup_s3.operation_timeout_ms, 300_000);
     assert_eq!(
@@ -469,6 +476,22 @@ fn env_parsing_matches_job_builders_exactly() {
     let dbg_rs = format!("{parsed_rs:?}");
     assert!(!dbg_rs.contains("pgpass"));
     assert!(!dbg_rs.contains("1111111111111111"));
+
+    let cleanup_job = crate::builders::build_cleanup_job(
+        None,
+        &backup,
+        &dest,
+        "nightly/daily-001",
+        "img:v1",
+        "cleanup-daily-001",
+    );
+    let cl_map = extract_env(&cleanup_job);
+    let parsed_cl = CleanupExecEnv::from_lookup(|k| cl_map.get(k).cloned())
+        .expect("parse cleanup job env even when cluster is deleted");
+    assert_eq!(parsed_cl.backup_id.as_deref(), Some("daily-001"));
+    assert_eq!(parsed_cl.cleanup_prefix, "nightly/daily-001");
+    assert_eq!(parsed_cl.backup_s3.bucket, "agistack-backups");
+    assert!(!parsed_cl.backup_s3.ensure_bucket);
 }
 
 #[tokio::test]
@@ -492,6 +515,7 @@ async fn cross_bucket_dr_restore_remaps_target_prefix_and_purges_stale_objects()
         cluster_image: "ghcr.io/s1366560/agistack-host:v0.3.0".into(),
         include_s3_artifacts: true,
         database_url: "postgres://agi:pw@pg-a.svc:5432/agistack".into(),
+        pg_project_id: "default".into(),
         vault_master_key: Some(key.clone()),
         source_s3: Some(test_s3_config("bucket-a", Some("prod-a"))),
         backup_s3: test_s3_config("bucket-dr", None),
@@ -508,7 +532,7 @@ async fn cross_bucket_dr_restore_remaps_target_prefix_and_purges_stale_objects()
         Some("dr-20261222/manifest.json")
     );
 
-    let restore_env = RestoreExecEnv {
+    let mut restore_env = RestoreExecEnv {
         restore_name: "dr-restore".into(),
         cluster_name: "cluster-b".into(),
         cluster_namespace: "ns-b".into(),
@@ -516,8 +540,10 @@ async fn cross_bucket_dr_restore_remaps_target_prefix_and_purges_stale_objects()
         restore_s3_artifacts: true,
         purge_s3_prefix_before_restore: true,
         ignore_vault_key_mismatch: false,
+        ignore_s3_prefix_mismatch: false,
         validate_only: false,
         database_url: "postgres://agi:pw@pg-b.svc:5432/agistack".into(),
+        pg_project_id: "default".into(),
         vault_master_key: Some(key),
         source_s3: Some(test_s3_config("bucket-b", Some("prod-b"))),
         backup_s3: test_s3_config("bucket-dr", None),
@@ -526,9 +552,15 @@ async fn cross_bucket_dr_restore_remaps_target_prefix_and_purges_stale_objects()
         scratch_dir: tmp.path().to_path_buf(),
         termination_log_path: term_log,
     };
+    let mismatch_err = run_restore_with_deps(&restore_env, &pg, Some(&target_b), &dr_backup)
+        .await
+        .expect_err("cross-prefix DR restore must fail closed without ignoreS3PrefixMismatch");
+    assert!(mismatch_err.contains("keyPrefix"));
+
+    restore_env.ignore_s3_prefix_mismatch = true;
     let rs_summary = run_restore_with_deps(&restore_env, &pg, Some(&target_b), &dr_backup)
         .await
-        .expect("DR restore succeeds");
+        .expect("DR restore succeeds with ignore_s3_prefix_mismatch=true");
     assert!(rs_summary.ok);
     assert_eq!(rs_summary.s3_object_count, Some(1));
     assert_eq!(rs_summary.s3_purged_count, Some(1));
