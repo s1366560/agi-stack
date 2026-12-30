@@ -127,6 +127,7 @@ contextBridge.exposeInMainWorld('agistackDesktop', {
     ipcRenderer.on('desktop:menu-command', listener);
     return () => ipcRenderer.removeListener('desktop:menu-command', listener);
   },
+  restartHost: (): Promise<boolean> => ipcRenderer.invoke('desktop:restart-host'),
   updater: {
     getState: (): Promise<DesktopUpdateState> =>
       ipcRenderer.invoke('desktop:update-get-state'),
@@ -136,10 +137,11 @@ contextBridge.exposeInMainWorld('agistackDesktop', {
       ipcRenderer.invoke('desktop:update-download'),
     installAndRestart: (version?: string): Promise<boolean> =>
       ipcRenderer.invoke('desktop:update-install',version),
-    onRestartCheck: (inspect:()=>Promise<unknown>): (()=>void) => {
-      const listener = (_event:IpcRendererEvent,id:unknown) => {
+    onRestartCheck: (inspect:(scope?:'host-restart'|'page-reload')=>Promise<unknown>): (()=>void) => {
+      const listener = (_event:IpcRendererEvent,id:unknown,scope?:unknown) => {
         if (typeof id !== 'string') return;
-        void Promise.resolve().then(inspect).catch(()=>undefined)
+        const normalized = scope === 'page-reload' ? 'page-reload' : 'host-restart';
+        void Promise.resolve().then(()=>inspect(normalized)).catch(()=>undefined)
           .then(report=>ipcRenderer.invoke('desktop:restart-report',id,report)).catch(()=>{});
       };
       ipcRenderer.on('desktop:restart-inspect',listener);

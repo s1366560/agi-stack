@@ -405,7 +405,19 @@ async function pickWorkspaceFolders(title = 'Add Folder(s) to AGI Stack Workspac
 }
 
 const menu=applicationMenu(
-  template=>Menu.setApplicationMenu(Menu.buildFromTemplate(template)),()=>mainWindow,pickWorkspaceFolders,
+  template=>Menu.setApplicationMenu(Menu.buildFromTemplate(template)),
+  ()=>mainWindow,
+  pickWorkspaceFolders,
+  () => {
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) return;
+    void restartReview
+      .inspect(win, async (opts) => (await dialog.showMessageBox(win, opts)).response, menu.chinese(), 'page-reload')
+      .then((accepted) => {
+        if (accepted && mainWindow === win && !win.isDestroyed()) win.webContents.reload();
+      })
+      .catch(() => undefined);
+  },
 );
 const restartReview=bindRestartReview(ipcMain,assertTrustedSender);
 function invalidatePage() {
@@ -415,6 +427,26 @@ function invalidatePage() {
 ipcMain.handle('desktop:menu-commands',(event,commands:unknown)=>{
   assertTrustedSender(event);
   return menu.update(commands);
+});
+ipcMain.handle('desktop:restart-host', async (event) => {
+  assertTrustedSender(event);
+  const win = mainWindow;
+  const host = activeHandshake;
+  if (!win || !host || !hostManager.child || !isProcessAlive(hostManager.child) || hostManager.stopping || appQuitting) {
+    return false;
+  }
+  const accepted = await restartReview.inspect(
+    win,
+    async (opts) => (await dialog.showMessageBox(win, opts)).response,
+    menu.chinese(),
+    'host-restart',
+  );
+  if (!accepted || mainWindow !== win || activeHandshake !== host || hostManager.stopping || appQuitting) {
+    return false;
+  }
+  await stopHost();
+  await startAndConnectHost({ disableExternalPlugins: activeSafeMode });
+  return true;
 });
 
 function navigateMainWindow(hash: string): void {

@@ -13,6 +13,7 @@ export function applicationMenu(
   install:(items:MenuItemConstructorOptions[])=>void,
   current:()=>BrowserWindow|null,
   pick:(title:string)=>Promise<string[]>,
+  onReload?:()=>void,
 ) {
   let zh=false;
   let available=new Set<string>();
@@ -53,7 +54,32 @@ export function applicationMenu(
         ...(update ? [item(update,updateLabels[update])] : []),
         {type:'separator'},mac?{role:'close'}:{role:'quit'},
       ]},
-      {role:'editMenu'},{role:'viewMenu'},{role:'windowMenu'},
+      {role:'editMenu'},
+      {
+        id:'view-menu',
+        label:zh?'视图':'View',
+        submenu:[
+          {
+            id:'view-reload',
+            label:zh?'重新加载':'Reload',
+            accelerator:'CmdOrCtrl+R',
+            click:()=>{
+              if (onReload) { onReload(); return; }
+              const win=current();
+              if (win && !win.isDestroyed()) win.webContents.reload();
+            },
+          },
+          {role:'forceReload'},
+          {role:'toggleDevTools'},
+          {type:'separator'},
+          {role:'resetZoom'},
+          {role:'zoomIn'},
+          {role:'zoomOut'},
+          {type:'separator'},
+          {role:'togglefullscreen'},
+        ],
+      },
+      {role:'windowMenu'},
     ]);
   }
   return {

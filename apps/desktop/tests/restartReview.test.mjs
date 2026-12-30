@@ -49,3 +49,26 @@ test('a replacement renderer cannot confirm a stale request or skip trusted-send
   handle({trusted:true},challenge,risk());
   assert.equal(await second,false);
 });
+
+test('page-reload scope sends scope to renderer and displays reload copy', async () => {
+  const { bindRestartReview } = createRequire(import.meta.url)('../dist/restartReview.js');
+  let handle;
+  let sent;
+  const lifecycle = bindRestartReview(
+    { handle: (_, cb) => { handle = cb; } },
+    (event) => { if (!event.trusted) throw Error(); },
+  );
+  const win = {
+    isDestroyed: () => false,
+    webContents: { isDestroyed: () => false, send: (...args) => { sent = args; } },
+  };
+  let asked;
+  const pending = lifecycle.inspect(win, async (opts) => { asked = opts; return 0; }, false, 'page-reload');
+  assert.equal(sent[0], 'desktop:restart-inspect');
+  assert.equal(sent[2], 'page-reload');
+  handle({ trusted: true }, sent[1], { token: 't-reload', items: ['Unsaved · Settings'], blocked: false });
+  assert.equal(await pending, false);
+  assert.match(asked.title, /Reload/i);
+  assert.match(asked.buttons[1], /Reload/i);
+});
+

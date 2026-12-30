@@ -365,10 +365,22 @@ export function PluginTasksTab({
                 }}
               />
             </div>
-            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6 }}>
-              {t('plugin.ops.stage', { stage: taskLabel(task.stage) })}
-              {task.needs_restart && <> · {t('plugin.ops.restart')}</>}
-              {task.status === 'done' && task.needs_reload && <> · {t('plugin.ops.refreshRequested')}</>}
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>
+                {t('plugin.ops.stage', { stage: taskLabel(task.stage) })}
+                {task.needs_restart && <> · {t('plugin.ops.restart')}</>}
+                {task.status === 'done' && task.needs_reload && <> · {t('plugin.ops.refreshRequested')}</>}
+              </span>
+              {task.needs_restart && profile === 'desktop' && typeof window !== 'undefined' && window.agistackDesktop?.restartHost && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  data-testid={`desktop-restart-host-task-${task.id}`}
+                  onClick={() => void window.agistackDesktop?.restartHost?.()}
+                >
+                  <RefreshCw size={12} /> {t('plugin.ops.restartHost')}
+                </button>
+              )}
             </div>
             {canQuickRollback && matchedPlugin?.release && (
               <div className="plugin-summary" style={{ marginBottom: 6 }}>
@@ -430,9 +442,19 @@ export function PluginTasksTab({
         })
       )}
       {extraRestarts.map((item) => (
-        <div key={item.plugin_id} className="host-issue" role="status">
+        <div key={item.plugin_id} className="host-issue" role="status" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <ShieldAlert size={14} aria-hidden />
-          {safeTaskPlugin(item.plugin_id) ?? t('notice.plugin')} · {t('notice.pluginRestart')}
+          <span>{safeTaskPlugin(item.plugin_id) ?? t('notice.plugin')} · {t('notice.pluginRestart')}</span>
+          {profile === 'desktop' && typeof window !== 'undefined' && window.agistackDesktop?.restartHost && (
+            <button
+              type="button"
+              className="btn sm"
+              data-testid={`desktop-restart-host-${item.plugin_id}`}
+              onClick={() => void window.agistackDesktop?.restartHost?.()}
+            >
+              <RefreshCw size={12} /> {t('plugin.ops.restartHost')}
+            </button>
+          )}
         </div>
       ))}
     </div>

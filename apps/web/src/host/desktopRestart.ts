@@ -38,6 +38,7 @@ type Check = DesktopWork & {
   locale:string;
   notices:ReturnType<NotificationStore['read']>['current'];
   risks:readonly {session:string;plugin:string;receipt:boolean;draft:boolean}[];
+  activePluginTasks?: readonly string[];
   read?:(plugin:string,path:string,options:RequestInit)=>Promise<unknown>;
 };
 const clean=(value:unknown)=>displayText(value,75).replace(/[\p{Cc}\p{Cf}]/gu,'');
@@ -54,8 +55,8 @@ export function restartInspection() {
     const isPageReload = scope === 'page-reload';
     const zh=first.locale.startsWith('zh');
     const names=zh
-      ? {settings:'设置',editor:'编辑器',saving:'正在保存',approval:'正在提交审批',session:'会话',job:'任务',terminal:'终端',pending:'等待审批',unsaved:'未保存',unknown:'检查未完成'}
-      : {settings:'Settings',editor:'Editor',saving:'Saving changes',approval:'Submitting approval',session:'Session',job:'Job',terminal:'Terminal',pending:'Approval',unsaved:'Unsaved',unknown:'Check incomplete'};
+      ? {settings:'设置',editor:'编辑器',saving:'正在保存',approval:'正在提交审批',session:'会话',job:'任务',terminal:'终端',pending:'等待审批',unsaved:'未保存',unknown:'检查未完成',pluginTask:'插件任务'}
+      : {settings:'Settings',editor:'Editor',saving:'Saving changes',approval:'Submitting approval',session:'Session',job:'Job',terminal:'Terminal',pending:'Approval',unsaved:'Unsaved',unknown:'Check incomplete',pluginTask:'Plugin task'};
     const work=new Map<string,string>();
     let blocked=false;
     const initial=first.readChat?.();
@@ -122,15 +123,23 @@ export function restartInspection() {
       if (status==='awaiting_approval') work.set('approval:'+sid,names.pending+' · '+title(sid));
     }
     for (const notice of latest.notices) {
-      if (notice.kind!=='action_required' || ![agent,'agistack.plan-todo'].includes(notice.source)) continue;
+      if (notice.kind!=='action_required') continue;
       const sid=notice.sessionId;
-      work.set('approval:'+(sid||notice.key),[names.pending,sid && title(sid)].filter(Boolean).join(' · '));
+      const label=sid ? title(sid) : clean(notice.source);
+      work.set('approval:'+(sid||notice.key),[names.pending,label].filter(Boolean).join(' · '));
+    }
+    for (const pluginId of latest.activePluginTasks ?? []) {
+      const label = clean(pluginId);
+      if (label) work.set('plugin_task:' + label, [names.pluginTask, label].join(' · '));
     }
     if (latest.active.includes(agent)) for (const saved of recoveries.values()) {
       if (saved.owner!==latest.owner) continue;
       const target=ids.includes(saved.session)?title(saved.session):names.editor;
+      const attachCopy = isPageReload
+        ? (zh ? '重新加载后需重新选择的附件' : 'Attachments to reselect after reload')
+        : (zh ? '重启后需重新选择的附件' : 'Attachments to reselect after restart');
       if (saved.attachments) work.set('attachment:'+saved.session,
-        [target,zh?'重启后需重新选择的附件':'Attachments to reselect after restart',saved.attachments].join(' · '));
+        [target,attachCopy,saved.attachments].join(' · '));
       if (saved.approvals) work.set('receipt:'+saved.session,
         [target,zh?'审批结果待核对':'Approval result unconfirmed',saved.approvals].join(' · '));
     }
