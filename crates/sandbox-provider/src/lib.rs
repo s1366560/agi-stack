@@ -24,6 +24,7 @@ mod session_fallback;
 mod session_lifecycle;
 pub mod session_manager;
 mod session_transition;
+mod session_workspace_ops;
 pub mod workspace_reconcile;
 pub mod workspace_store_port;
 
@@ -55,6 +56,10 @@ pub use session_manager::{
     DEFAULT_FALLBACK_COOLDOWN_MS,
 };
 pub use session_transition::{RuntimeManagerSnapshot, RuntimeTransitionGuard};
+pub use session_workspace_ops::{
+    CreateCoordinatedSnapshotOutcome, DeleteCoordinatedWorkspaceOutcome,
+    RecoverReconcilingWorkspaceOutcome,
+};
 pub use workspace_reconcile::{
     apply_workspace_create_metadata, reconcile_readonly_create_intent_stateful,
     reconcile_workspace_attachments, reconcile_workspace_attachments_stateful, PendingCreateIntent,
@@ -65,9 +70,10 @@ pub use workspace_reconcile::{
 pub use workspace_store_port::{
     CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, MarkReconcilingSpec,
     PersistenceStatusUpdate, ReconcilingWorkspaceRecord, SandboxTokenSecretPort,
-    UpdateActiveSandboxStateSpec, WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult,
-    WorkspaceLeaseGrant, WorkspaceRecord, WorkspaceSessionBinding, WorkspaceVmSnapshotRecord,
-    WorkspaceVolumeGcRecord, WorkspaceVolumeVersionRecord, DEFAULT_WORKSPACE_LEASE_TTL_MS,
+    UpdateActiveSandboxStateSpec, WorkspaceActorContext, WorkspaceCoordinationPort,
+    WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord, WorkspaceSessionBinding,
+    WorkspaceVmSnapshotRecord, WorkspaceVolumeGcRecord, WorkspaceVolumeVersionRecord,
+    DEFAULT_WORKSPACE_LEASE_TTL_MS,
 };
 
 #[cfg(test)]

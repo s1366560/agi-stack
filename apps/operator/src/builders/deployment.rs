@@ -500,6 +500,18 @@ fn push_sandbox_env(cluster: &AgiStackCluster, env: &mut Vec<EnvVar>) {
                 if cube.sync_secrets_on_boot {
                     env.push(env_plain("AGISTACK_SANDBOX_SYNC_SECRETS", "1"));
                 }
+                if let Some(mode) = cube.persistence_mode {
+                    env.push(env_plain(
+                        "AGISTACK_SANDBOX_PERSISTENCE_MODE",
+                        mode.env_value(),
+                    ));
+                }
+                if let Some(driver) = trimmed_opt(cube.default_volume_driver.as_deref()) {
+                    env.push(env_plain("AGISTACK_CUBESANDBOX_VOLUME_DRIVER", driver));
+                }
+                if cube.require_durable_workspace {
+                    env.push(env_plain("AGISTACK_REQUIRE_DURABLE_WORKSPACE", "1"));
+                }
             }
         }
         SandboxMode::DinD => {

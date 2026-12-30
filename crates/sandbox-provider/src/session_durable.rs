@@ -44,6 +44,7 @@ pub(crate) fn is_definite_non_creating_error(err: &SandboxProviderError) -> bool
             | SandboxProviderError::Conflict(_)
             | SandboxProviderError::Unsupported(_, _)
             | SandboxProviderError::QuotaExceeded(_)
+            | SandboxProviderError::PermissionDenied(_)
     )
 }
 

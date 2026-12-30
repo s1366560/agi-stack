@@ -40,6 +40,8 @@ pub enum SandboxProviderError {
     DurabilityViolation(String),
     #[error("sandbox quota exceeded: {0}")]
     QuotaExceeded(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
 }
 
 pub type SandboxProviderResult<T> = Result<T, SandboxProviderError>;

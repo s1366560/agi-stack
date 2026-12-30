@@ -177,19 +177,33 @@ impl PgWorkspaceStore {
         project_id: &str,
         workspace_id: &str,
     ) -> CoreResult<Vec<PgVmSnapshotRow>> {
+        self.list_vm_snapshots_limited(tenant_id, project_id, workspace_id, 500)
+            .await
+    }
+
+    pub async fn list_vm_snapshots_limited(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        workspace_id: &str,
+        limit: i64,
+    ) -> CoreResult<Vec<PgVmSnapshotRow>> {
         let tenant_id = normalize_tenant(tenant_id);
         let project_id = normalize_project(project_id);
+        let capped = limit.clamp(1, 500);
         let rows = sqlx::query(
             "SELECT tenant_id, project_id, workspace_id, vm_snapshot_id, mode, backend,
                     remote_status, attached_volume_ids_json, covers_external_volume,
                     expires_at_ms, created_by_user_id, created_at_ms
              FROM workspace_vm_snapshots
              WHERE tenant_id = $1 AND project_id = $2 AND workspace_id = $3
-             ORDER BY created_at_ms DESC",
+             ORDER BY created_at_ms DESC
+             LIMIT $4",
         )
         .bind(&tenant_id)
         .bind(&project_id)
         .bind(workspace_id.trim())
+        .bind(capped)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg list vm snapshots: {e}")))?;
@@ -265,18 +279,32 @@ impl PgWorkspaceStore {
         project_id: &str,
         workspace_id: &str,
     ) -> CoreResult<Vec<PgVolumeVersionRow>> {
+        self.list_volume_versions_limited(tenant_id, project_id, workspace_id, 500)
+            .await
+    }
+
+    pub async fn list_volume_versions_limited(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        workspace_id: &str,
+        limit: i64,
+    ) -> CoreResult<Vec<PgVolumeVersionRow>> {
         let tenant_id = normalize_tenant(tenant_id);
         let project_id = normalize_project(project_id);
+        let capped = limit.clamp(1, 500);
         let rows = sqlx::query(
             "SELECT tenant_id, project_id, workspace_id, version_id, version_kind, ref_value,
                     verified_durable, summary_json, created_by_user_id, created_at_ms
              FROM workspace_volume_versions
              WHERE tenant_id = $1 AND project_id = $2 AND workspace_id = $3
-             ORDER BY created_at_ms DESC",
+             ORDER BY created_at_ms DESC
+             LIMIT $4",
         )
         .bind(&tenant_id)
         .bind(&project_id)
         .bind(workspace_id.trim())
+        .bind(capped)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg list volume versions: {e}")))?;

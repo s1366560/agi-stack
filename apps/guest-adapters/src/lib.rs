@@ -47,6 +47,11 @@ pub mod memory_graph {
     pub use agistack_memory_graph_plugin::{MemoryGraphFactory, MEMORY_PLUGIN_ID};
 }
 
+#[cfg(feature = "cloud-sandbox")]
+pub mod cloud_sandbox {
+    pub use agistack_cloud_sandbox::{CloudSandboxFactory, CLOUD_SANDBOX_PLUGIN_ID};
+}
+
 pub const DUPLEX_ENDPOINT_SOURCES: &[(&str, &str)] = &[
     #[cfg(feature = "bot-acp")]
     (agistack_bot_acp::PLUGIN_ID, "AGISTACK_BOT_ACP_ENDPOINTS"),
@@ -547,13 +552,25 @@ mod bot_contract_tests {
 /// - `0.2.5`: Legacy pre-contract compatibility revision so already-published
 ///   `agistack.cloud-sandbox@0.2.5` packages remain loadable for rollback continuity.
 #[cfg(feature = "cloud-sandbox")]
+fn strip_post_025_cloud_sandbox_surface(manifest: &mut agistack_runtime::PluginManifestV2) {
+    manifest.version = "0.2.5".into();
+    if let Some(defaults) = manifest.settings.defaults.as_object_mut() {
+        defaults.remove("persistence_mode");
+    }
+    manifest
+        .permissions
+        .required
+        .retain(|cap| !cap.starts_with("route:register:/workspaces"));
+    manifest
+        .routes
+        .retain(|route| !route.path.starts_with("/workspaces"));
+}
+
+#[cfg(feature = "cloud-sandbox")]
 fn cloud_sandbox_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
     let current = agistack_cloud_sandbox::manifest();
     let mut legacy_025 = current.clone();
-    legacy_025.version = "0.2.5".into();
-    if let Some(defaults) = legacy_025.settings.defaults.as_object_mut() {
-        defaults.remove("persistence_mode");
-    }
+    strip_post_025_cloud_sandbox_surface(&mut legacy_025);
     vec![
         agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.6", current),
         agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.5", legacy_025)
@@ -600,7 +617,7 @@ mod cloud_sandbox_contract_tests {
         assert_eq!(versions, vec!["0.2.6", "0.2.5"]);
         assert_eq!(summaries["cloud-sandbox"][1].legacy_versions, vec!["0.2.5"]);
 
-        // New Stage 2B plugin declaring cloud-sandbox = "^0.2.6" passes lazily.
+        // New Stage 2B/5 plugin declaring cloud-sandbox = "^0.2.6" passes lazily.
         let current = agistack_cloud_sandbox::manifest();
         let mut req_026 = agistack_runtime::CompatibilityContracts::default();
         req_026
@@ -612,10 +629,7 @@ mod cloud_sandbox_contract_tests {
 
         // Published legacy 0.2.5 plugin without explicit service_contracts still passes lazily.
         let mut legacy_025 = current.clone();
-        legacy_025.version = "0.2.5".into();
-        if let Some(defaults) = legacy_025.settings.defaults.as_object_mut() {
-            defaults.remove("persistence_mode");
-        }
+        strip_post_025_cloud_sandbox_surface(&mut legacy_025);
         kernel.preflight_guest_service(&legacy_025).unwrap();
 
         // Higher contract requirement fails closed; tampered permissions fail closed.

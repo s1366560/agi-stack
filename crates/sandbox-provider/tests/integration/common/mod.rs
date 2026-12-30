@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+pub mod coord_stub;
 pub mod defensive_server;
 pub mod reconcile_server;
 

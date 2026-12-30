@@ -233,6 +233,67 @@ pub trait SandboxTokenSecretPort: Send + Sync {
     async fn delete_token(&self, tenant_id: &str, sandbox_id: &str) -> SandboxProviderResult<()>;
 }
 
+/// Actor identity context used to enforce tenant, project, owner, tenant-admin,
+/// and platform-superadmin ACL boundaries on coordinated workspaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceActorContext {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub user_id: String,
+    pub is_tenant_admin: bool,
+    pub is_platform_superadmin: bool,
+}
+
+impl WorkspaceActorContext {
+    fn norm_tenant(raw: &str) -> &str {
+        let t = raw.trim();
+        if t.is_empty() {
+            "default"
+        } else {
+            t
+        }
+    }
+
+    fn norm_project(raw: &str) -> &str {
+        let p = raw.trim();
+        if p.is_empty() {
+            "default"
+        } else {
+            p
+        }
+    }
+
+    /// Returns `true` when the actor is authorized to inspect `ws` without leaking cross-tenant
+    /// or private-workspace existence.
+    pub fn can_read(&self, ws: &WorkspaceRecord) -> bool {
+        if Self::norm_tenant(&ws.tenant_id) != Self::norm_tenant(&self.tenant_id)
+            || Self::norm_project(&ws.project_id) != Self::norm_project(&self.project_id)
+        {
+            return false;
+        }
+        if self.is_platform_superadmin || self.is_tenant_admin {
+            return true;
+        }
+        match ws.visibility.as_str() {
+            "private" => ws.owner_user_id == self.user_id,
+            "project_shared" => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when the actor is authorized to mutate or delete `ws`
+    /// (`owner_user_id == actor.user_id || is_tenant_admin || is_platform_superadmin` within the
+    /// matching tenant and project scope).
+    pub fn can_manage(&self, ws: &WorkspaceRecord) -> bool {
+        if Self::norm_tenant(&ws.tenant_id) != Self::norm_tenant(&self.tenant_id)
+            || Self::norm_project(&ws.project_id) != Self::norm_project(&self.project_id)
+        {
+            return false;
+        }
+        self.is_platform_superadmin || self.is_tenant_admin || ws.owner_user_id == self.user_id
+    }
+}
+
 /// Authoritative multi-replica workspace coordination port injected by `apps/host`
 /// in Cloud PG+S3 mode.
 #[async_trait]
@@ -433,4 +494,105 @@ pub trait WorkspaceCoordinationPort: Send + Sync {
         workspace_id: &str,
         cube_volume_id: &str,
     ) -> SandboxProviderResult<bool>;
+
+    /// List workspaces visible to `actor` within `(actor.tenant_id, actor.project_id)`.
+    async fn list_workspaces_for_actor(
+        &self,
+        _actor: &WorkspaceActorContext,
+        _limit: i64,
+    ) -> SandboxProviderResult<Vec<WorkspaceRecord>> {
+        Err(crate::provider::SandboxProviderError::Unsupported(
+            "workspace_coordinator".into(),
+            "list_workspaces_for_actor is not implemented by this coordinator".into(),
+        ))
+    }
+
+    /// Fetch one workspace strictly enforcing `actor` tenant/project/owner ACL.
+    async fn get_workspace_for_actor(
+        &self,
+        _actor: &WorkspaceActorContext,
+        _workspace_id: &str,
+    ) -> SandboxProviderResult<Option<WorkspaceRecord>> {
+        Err(crate::provider::SandboxProviderError::Unsupported(
+            "workspace_coordinator".into(),
+            "get_workspace_for_actor is not implemented by this coordinator".into(),
+        ))
+    }
+
+    /// List separated VM snapshots (memory/rootfs only; `covers_external_volume == false`).
+    async fn list_vm_snapshots(
+        &self,
+        _tenant_id: &str,
+        _project_id: &str,
+        _workspace_id: &str,
+        _limit: i64,
+    ) -> SandboxProviderResult<Vec<WorkspaceVmSnapshotRecord>> {
+        Err(crate::provider::SandboxProviderError::Unsupported(
+            "workspace_coordinator".into(),
+            "list_vm_snapshots is not implemented by this coordinator".into(),
+        ))
+    }
+
+    /// Record a VM snapshot reference; implementations MUST reject `covers_external_volume == true`.
+    async fn record_vm_snapshot(
+        &self,
+        _record: &WorkspaceVmSnapshotRecord,
+    ) -> SandboxProviderResult<()> {
+        Err(crate::provider::SandboxProviderError::Unsupported(
+            "workspace_coordinator".into(),
+            "record_vm_snapshot is not implemented by this coordinator".into(),
+        ))
+    }
+
+    /// List separated logical external volume versions (`git_commit`, `storage_native_clone`,
+    /// `backup_checkpoint`).
+    async fn list_volume_versions(
+        &self,
+        _tenant_id: &str,
+        _project_id: &str,
+        _workspace_id: &str,
+        _limit: i64,
+    ) -> SandboxProviderResult<Vec<WorkspaceVolumeVersionRecord>> {
+        Err(crate::provider::SandboxProviderError::Unsupported(
+            "workspace_coordinator".into(),
+            "list_volume_versions is not implemented by this coordinator".into(),
+        ))
+    }
+
+    /// Record an external volume logical version reference decoupled from VM snapshots.
+    async fn record_volume_version(
+        &self,
+        _record: &WorkspaceVolumeVersionRecord,
+    ) -> SandboxProviderResult<()> {
+        Err(crate::provider::SandboxProviderError::Unsupported(
+            "workspace_coordinator".into(),
+            "record_volume_version is not implemented by this coordinator".into(),
+        ))
+    }
+
+    /// Look up any pending 3-phase volume GC entry for a workspace.
+    async fn get_volume_gc_entry(
+        &self,
+        _tenant_id: &str,
+        _project_id: &str,
+        _workspace_id: &str,
+    ) -> SandboxProviderResult<Option<WorkspaceVolumeGcRecord>> {
+        Err(crate::provider::SandboxProviderError::Unsupported(
+            "workspace_coordinator".into(),
+            "get_volume_gc_entry is not implemented by this coordinator".into(),
+        ))
+    }
+
+    /// Mark an ephemeral workspace (`cube_volume_id IS NULL`) deleted without volume GC.
+    async fn mark_workspace_deleted_no_volume(
+        &self,
+        _tenant_id: &str,
+        _project_id: &str,
+        _workspace_id: &str,
+    ) -> SandboxProviderResult<bool> {
+        Err(crate::provider::SandboxProviderError::Unsupported(
+            "workspace_coordinator".into(),
+            "mark_workspace_deleted_no_volume is not implemented by this coordinator".into(),
+        ))
+    }
 }

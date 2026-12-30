@@ -70,6 +70,7 @@ pub struct PgPersistenceStatusUpdate {
 pub(super) struct LockedWorkspaceAndLease {
     pub(super) lifecycle_state: String,
     pub(super) persistence_mode: String,
+    pub(super) cube_volume_id: Option<String>,
     pub(super) writeback_mode: String,
     pub(super) active_sandbox_id: Option<String>,
     pub(super) active_pause_remote_status: Option<String>,
@@ -90,6 +91,7 @@ pub(super) async fn lock_workspace_and_lease(
         "SELECT
             w.lifecycle_state,
             w.persistence_mode,
+            w.cube_volume_id,
             w.writeback_mode,
             w.active_sandbox_id,
             w.active_pause_remote_status,
@@ -116,6 +118,7 @@ pub(super) async fn lock_workspace_and_lease(
     Ok(row.map(|r| LockedWorkspaceAndLease {
         lifecycle_state: r.get("lifecycle_state"),
         persistence_mode: r.get("persistence_mode"),
+        cube_volume_id: r.get("cube_volume_id"),
         writeback_mode: r.get("writeback_mode"),
         active_sandbox_id: r.get("active_sandbox_id"),
         active_pause_remote_status: r.get("active_pause_remote_status"),

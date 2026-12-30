@@ -183,6 +183,29 @@ Keep the signed packages identical across replicas. After rolling out fresh pods
 
 Uninstalling a shared installation retires its ID and invalidates leases that pin it, including dependent panels. A subsequent bootstrap of the same package gets a new ID. PostgreSQL removes plugin KV records and, when enabled, shared vault records only when the last seed for that plugin is retired across all projects in the database. If a database commit is interrupted after local removal, the Host retries that retirement on the next profile update or restart with the same data directory. Replacing an ephemeral volume discards its pending retry.
 
+## CubeSandbox Durable Workspaces (RFC 0002)
+
+When `spec.sandbox.mode` is `CubeSandbox`, optional fields under `spec.sandbox.cubeSandbox` configure multi-replica durable workspace persistence without expanding Operator RBAC or container privileges (`runAsNonRoot: true`, `cap_drop: ["ALL"]`):
+
+- `persistenceMode` (`DurableVolume` | `EphemeralLocalDev`, optional): Emits `AGISTACK_SANDBOX_PERSISTENCE_MODE` (`durable_volume` or `ephemeral_local_dev`). When omitted in Cloud PG+S3 mode, the Host defaults to `durable_volume`.
+- `defaultVolumeDriver` (`string`, optional, 1-64 lowercase ASCII `[a-z0-9_-]`): Emits `AGISTACK_CUBESANDBOX_VOLUME_DRIVER`. When omitted, the Host defaults to `juicefs`.
+- `requireDurableWorkspace` (`bool`, default `false`): Emits `AGISTACK_REQUIRE_DURABLE_WORKSPACE=1` when `true`. The Host fails closed on startup and runtime `POST /api/v1/p/agistack.cloud-sandbox/configure` calls unless durable CubeSandbox workspaces are active and fallback downgrade to Docker/DinD is disabled.
+
+CRD schema validation (both Kubernetes CEL rules and Rust Operator validation) rejects contradictory configurations:
+- `spec.sandbox.cubeSandbox.requireDurableWorkspace == true` with `persistenceMode == EphemeralLocalDev`
+- `spec.sandbox.mode == DinD` with `spec.sandbox.cubeSandbox.requireDurableWorkspace == true`
+
+Tenant-scoped workspace lifecycle, separated VM snapshots (`covers_external_volume = false`) vs external volume versions, safe 3-phase deletion, and audited platform-superadmin `reconciling` recovery are served exclusively by the scoped `agistack.cloud-sandbox` plugin under `/api/v1/p/agistack.cloud-sandbox/workspaces*`.
+
+### Verification Scope & Physical Linux KVM Boundary
+
+Local and CI test suites verify PostgreSQL 16 fencing/leases/GC (`agistack-storage-pg`, `agistack-host`), AES-256-GCM Vault secret storage, CRD/Helm parity (`make test-k8s`), scoped plugin API/UI behavior, and loopback TCP CubeAPI + `envd` wire protocols (`WS-V1` through `WS-V5`).
+
+The following physical data-plane layers are **Unverified-Linux-KVM** in local/CI environments and require verification on a real Linux KVM cluster running CubeSandbox `v0.9.1+` with JuiceFS and Cubestor:
+- Linux KVM / QEMU MicroVM boot and `virtiofs` external volume passthrough
+- `/dev/fuse`, `juicefs mount --subdir`, and `juicefs umount --flush` writeback behavior on host Cubelet nodes
+- Real `cubestorcli sync` remote upload timing and cross-node VM snapshot migration
+
 ## Developer Validation Commands
 
 ```bash

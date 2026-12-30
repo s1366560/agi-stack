@@ -1,228 +1,58 @@
 //! PostgreSQL-backed [`WorkspaceCoordinationPort`] adapter, encrypted `envdAccessToken`
 //! vault adapter, and 30-second background cluster reconciler for Cloud Agent Workspaces
-//! (RFC 0002 Stages 3-4).
+//! (RFC 0002 Stages 3-5).
 
-use agistack_core::ports::CoreError;
+mod token_vault;
+
+use std::sync::Arc;
+
 use agistack_runtime::ScopedSecretPort;
 use agistack_sandbox_provider::workspace_store_port::{
     CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, MarkReconcilingSpec,
     PersistenceStatusUpdate, ReconcilingWorkspaceRecord, SandboxTokenSecretPort,
-    UpdateActiveSandboxStateSpec, WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult,
-    WorkspaceLeaseGrant, WorkspaceRecord, WorkspaceSessionBinding, WorkspaceVolumeGcRecord,
+    UpdateActiveSandboxStateSpec, WorkspaceActorContext, WorkspaceCoordinationPort,
+    WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord, WorkspaceSessionBinding,
+    WorkspaceVmSnapshotRecord, WorkspaceVolumeGcRecord, WorkspaceVolumeVersionRecord,
     DEFAULT_WORKSPACE_LEASE_TTL_MS,
 };
 use agistack_sandbox_provider::{SandboxProviderError, SandboxProviderResult};
 use agistack_storage_pg::{
-    PgAgentWorkspaceRow, PgCommitSandboxAttach, PgCompleteReconcileInput, PgCreateWorkspaceInput,
-    PgMarkReconcilingInput, PgPersistenceStatusUpdate, PgReconcilingWorkspaceRow, PgStore,
-    PgUpdateActiveSandboxState, PgVolumeGcRow, PgWorkspaceLeaseAcquireOutcome,
-    PgWorkspaceSessionBindingRow, PgWorkspaceStore,
+    PgCommitSandboxAttach, PgCompleteReconcileInput, PgCreateWorkspaceInput,
+    PgMarkReconcilingInput, PgPersistenceStatusUpdate, PgRecordVmSnapshot, PgRecordVolumeVersion,
+    PgUpdateActiveSandboxState, PgWorkspaceLeaseAcquireOutcome, PgWorkspaceStore,
 };
-use agistack_vault_auth::{ApplicationCredentialVault, SecretCipher};
 use async_trait::async_trait;
-use std::sync::Arc;
 
-use crate::adapters::{PgScopedSecretAdapter, VaultScopedSecretAdapter};
+#[cfg(test)]
 use crate::cloud_bootstrap::CLOUD_SANDBOX_PLUGIN_ID;
+#[cfg(test)]
+pub(crate) use token_vault::format_sandbox_token_secret_key;
+pub use token_vault::{
+    build_host_secret_port, validate_cubesandbox_volume_driver, PgSandboxTokenVault,
+};
+use token_vault::{
+    map_actor_to_pg, map_binding_row, map_core_err, map_gc_row, map_reconciling_row,
+    map_vm_snapshot_row, map_volume_version_row, map_ws_row,
+};
 
-/// Strict secret key prefix for per-sandbox encrypted `envdAccessToken` records stored in
-/// `plugin_encrypted_secrets` under `(tenant_id, "agistack.cloud-sandbox")`.
-pub const SANDBOX_TOKEN_SECRET_PREFIX: &str = "ws_sbx_token:";
-
-/// Validate a sandbox identifier before forming an encrypted secret vault key.
-pub fn validate_sandbox_secret_id(sandbox_id: &str) -> SandboxProviderResult<&str> {
-    let trimmed = sandbox_id.trim();
-    let valid = !trimmed.is_empty()
-        && trimmed.len() <= 128
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !valid {
-        return Err(SandboxProviderError::InvalidConfig(
-            "invalid sandbox_id for encrypted envdAccessToken vault key".into(),
-        ));
-    }
-    Ok(trimmed)
-}
-
-/// Format the scoped vault key (`ws_sbx_token:<sandbox_id>`) stored under
-/// `(tenant_id, "agistack.cloud-sandbox")`.
-pub fn format_sandbox_token_secret_key(sandbox_id: &str) -> SandboxProviderResult<String> {
-    let clean = validate_sandbox_secret_id(sandbox_id)?;
-    Ok(format!("{SANDBOX_TOKEN_SECRET_PREFIX}{clean}"))
-}
-
-/// Build the Host [`ScopedSecretPort`] (shared PostgreSQL AES-256-GCM vault when configured,
-/// or local `ApplicationCredentialVault` fallback).
-pub fn build_host_secret_port(
-    cloud_pg: Option<&PgStore>,
-    shared_vault_cipher: Option<SecretCipher>,
-    local_vault: Option<Arc<ApplicationCredentialVault>>,
-) -> Option<Arc<dyn ScopedSecretPort>> {
-    if let (Some(pg), Some(cipher)) = (cloud_pg, shared_vault_cipher) {
-        let adapter = Arc::new(PgScopedSecretAdapter::new(pg.secret_store(), cipher));
-        tracing::info!(
-            key_fingerprint = %adapter.key_fingerprint(),
-            "attached multi-replica PostgreSQL encrypted secret vault"
-        );
-        return Some(adapter);
-    }
-    if cloud_pg.is_some() {
-        tracing::warn!(
-            "cloud PostgreSQL mode booting without AGISTACK_VAULT_MASTER_KEY; falling back to pod-local ApplicationCredentialVault (set AGISTACK_VAULT_MASTER_KEY + AGISTACK_REQUIRE_SHARED_VAULT=1 for multi-replica)"
-        );
-    }
-    local_vault.map(|v| Arc::new(VaultScopedSecretAdapter::new(v)) as Arc<dyn ScopedSecretPort>)
-}
-
-/// Encrypted secret vault adapter strictly storing `envdAccessToken` inside
-/// `plugin_encrypted_secrets` / `ApplicationCredentialVault` (never in `agent_workspaces` or logs).
-#[derive(Clone)]
-pub struct PgSandboxTokenVault {
-    secrets: Arc<dyn ScopedSecretPort>,
-}
-
-impl PgSandboxTokenVault {
-    pub fn new(secrets: Arc<dyn ScopedSecretPort>) -> Self {
-        Self { secrets }
-    }
-}
-
-#[async_trait]
-impl SandboxTokenSecretPort for PgSandboxTokenVault {
-    async fn save_token(
-        &self,
-        tenant_id: &str,
-        sandbox_id: &str,
-        token: &str,
-    ) -> SandboxProviderResult<()> {
-        let key = format_sandbox_token_secret_key(sandbox_id)?;
-        if token.trim().is_empty() {
-            return Err(SandboxProviderError::InvalidConfig(
-                "refusing to persist empty envdAccessToken".into(),
-            ));
+fn resolve_default_volume_driver() -> String {
+    for var in [
+        "AGISTACK_CUBESANDBOX_VOLUME_DRIVER",
+        "AGISTACK_WORKSPACE_VOLUME_DRIVER",
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match validate_cubesandbox_volume_driver(trimmed) {
+                    Ok(valid) => return valid,
+                    Err(err) => {
+                        tracing::warn!(env_var = var, error = %err, "ignoring invalid volume driver override; defaulting to juicefs");
+                    }
+                }
+            }
         }
-        self.secrets
-            .set_secret(tenant_id, CLOUD_SANDBOX_PLUGIN_ID, &key, token)
-            .await
-            .map_err(|e| {
-                SandboxProviderError::Execution(format!(
-                    "failed to store encrypted sandbox access token: {e}"
-                ))
-            })
     }
-
-    async fn load_token(
-        &self,
-        tenant_id: &str,
-        sandbox_id: &str,
-    ) -> SandboxProviderResult<Option<String>> {
-        let key = format_sandbox_token_secret_key(sandbox_id)?;
-        self.secrets
-            .get_secret(tenant_id, CLOUD_SANDBOX_PLUGIN_ID, &key)
-            .await
-            .map_err(|e| {
-                SandboxProviderError::Execution(format!(
-                    "failed to load encrypted sandbox access token: {e}"
-                ))
-            })
-    }
-
-    async fn delete_token(&self, tenant_id: &str, sandbox_id: &str) -> SandboxProviderResult<()> {
-        let key = format_sandbox_token_secret_key(sandbox_id)?;
-        self.secrets
-            .delete_secret(tenant_id, CLOUD_SANDBOX_PLUGIN_ID, &key)
-            .await
-            .map(|_| ())
-            .map_err(|e| {
-                SandboxProviderError::Execution(format!(
-                    "failed to delete encrypted sandbox access token: {e}"
-                ))
-            })
-    }
-}
-
-fn map_core_err(err: CoreError) -> SandboxProviderError {
-    let msg = err.to_string();
-    if msg.contains("WORKSPACE_RECONCILING")
-        || msg.contains("WORKSPACE_LEASE_HELD")
-        || msg.contains("WORKSPACE_LEASE_FENCE_REJECTED")
-        || msg.contains("WORKSPACE_LEASE_EXPIRED")
-        || msg.contains("WORKSPACE_INTENT_MISMATCH")
-        || msg.contains("WORKSPACE_DELETING")
-    {
-        return SandboxProviderError::Conflict(msg);
-    }
-    if msg.contains("DURABILITY_VIOLATION") {
-        return SandboxProviderError::DurabilityViolation(msg);
-    }
-    if msg.contains("WORKSPACE_NOT_FOUND") {
-        return SandboxProviderError::NotFound(msg);
-    }
-    SandboxProviderError::Execution(msg)
-}
-
-fn map_ws_row(r: PgAgentWorkspaceRow) -> WorkspaceRecord {
-    WorkspaceRecord {
-        tenant_id: r.tenant_id,
-        project_id: r.project_id,
-        workspace_id: r.workspace_id,
-        owner_user_id: r.owner_user_id,
-        name: r.name,
-        visibility: r.visibility,
-        provider_id: r.provider_id,
-        persistence_mode: r.persistence_mode,
-        cube_volume_id: r.cube_volume_id,
-        volume_driver: r.volume_driver,
-        mount_path: r.mount_path,
-        writeback_mode: r.writeback_mode,
-        active_sandbox_id: r.active_sandbox_id,
-        active_sandbox_state: r.active_sandbox_state,
-        active_sandbox_backend: r.active_sandbox_backend,
-        active_pause_snapshot_id: r.active_pause_snapshot_id,
-        active_pause_remote_status: r.active_pause_remote_status,
-        pending_create_intent_id: r.pending_create_intent_id,
-        pending_create_lease_epoch: r.pending_create_lease_epoch,
-        pending_create_started_at_ms: r.pending_create_started_at_ms,
-        lifecycle_state: r.lifecycle_state,
-        persistence_status: r.persistence_status,
-        quota_max_bytes: r.quota_max_bytes,
-        created_at_ms: r.created_at_ms,
-        updated_at_ms: r.updated_at_ms,
-    }
-}
-
-fn map_reconciling_row(r: PgReconcilingWorkspaceRow) -> ReconcilingWorkspaceRecord {
-    ReconcilingWorkspaceRecord {
-        workspace: map_ws_row(r.workspace),
-        lease_epoch: r.lease_epoch,
-    }
-}
-
-fn map_binding_row(r: PgWorkspaceSessionBindingRow) -> WorkspaceSessionBinding {
-    WorkspaceSessionBinding {
-        tenant_id: r.tenant_id,
-        project_id: r.project_id,
-        session_id: r.session_id,
-        workspace_id: r.workspace_id,
-        access_mode: r.access_mode,
-        task_state: r.task_state,
-        updated_at_ms: r.updated_at_ms,
-    }
-}
-
-fn map_gc_row(r: PgVolumeGcRow) -> WorkspaceVolumeGcRecord {
-    WorkspaceVolumeGcRecord {
-        tenant_id: r.tenant_id,
-        project_id: r.project_id,
-        workspace_id: r.workspace_id,
-        cube_volume_id: r.cube_volume_id,
-        reason: r.reason,
-        enqueued_at_ms: r.enqueued_at_ms,
-        last_attempt_ms: r.last_attempt_ms,
-        attempt_count: r.attempt_count,
-        last_error: r.last_error,
-    }
+    "juicefs".to_string()
 }
 
 /// Authoritative Cloud PostgreSQL + encrypted Vault implementation of [`WorkspaceCoordinationPort`].
@@ -244,11 +74,7 @@ impl PgWorkspaceCoordinator {
         replica_id: impl Into<String>,
         default_project_id: impl Into<String>,
     ) -> Self {
-        let default_volume_driver = std::env::var("AGISTACK_WORKSPACE_VOLUME_DRIVER")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "juicefs".to_string());
+        let default_volume_driver = resolve_default_volume_driver();
         let provider_enforced_fencing = crate::cloud_bootstrap::parse_bool_flag(
             std::env::var("AGISTACK_WORKSPACE_PROVIDER_ENFORCED_FENCING")
                 .ok()
@@ -766,6 +592,142 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
             .await
             .map_err(map_core_err)
     }
+
+    async fn list_workspaces_for_actor(
+        &self,
+        actor: &WorkspaceActorContext,
+        limit: i64,
+    ) -> SandboxProviderResult<Vec<WorkspaceRecord>> {
+        let pg_actor = map_actor_to_pg(actor);
+        self.store
+            .list_workspaces_for_actor(&pg_actor, limit)
+            .await
+            .map(|rows| rows.into_iter().map(map_ws_row).collect())
+            .map_err(map_core_err)
+    }
+
+    async fn get_workspace_for_actor(
+        &self,
+        actor: &WorkspaceActorContext,
+        workspace_id: &str,
+    ) -> SandboxProviderResult<Option<WorkspaceRecord>> {
+        let pg_actor = map_actor_to_pg(actor);
+        self.store
+            .get_workspace_authorized(&pg_actor, workspace_id)
+            .await
+            .map(|opt| opt.map(map_ws_row))
+            .map_err(map_core_err)
+    }
+
+    async fn list_vm_snapshots(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        workspace_id: &str,
+        limit: i64,
+    ) -> SandboxProviderResult<Vec<WorkspaceVmSnapshotRecord>> {
+        self.store
+            .list_vm_snapshots_limited(tenant_id, project_id, workspace_id, limit)
+            .await
+            .map(|rows| rows.into_iter().map(map_vm_snapshot_row).collect())
+            .map_err(map_core_err)
+    }
+
+    async fn record_vm_snapshot(
+        &self,
+        record: &WorkspaceVmSnapshotRecord,
+    ) -> SandboxProviderResult<()> {
+        if record.covers_external_volume {
+            return Err(SandboxProviderError::DurabilityViolation(
+                "VM snapshot invariant violation: covers_external_volume MUST be false".into(),
+            ));
+        }
+        self.store
+            .record_vm_snapshot(PgRecordVmSnapshot {
+                tenant_id: record.tenant_id.clone(),
+                project_id: record.project_id.clone(),
+                workspace_id: record.workspace_id.clone(),
+                vm_snapshot_id: record.vm_snapshot_id.clone(),
+                mode: record.mode.clone(),
+                backend: record.backend.clone(),
+                remote_status: record.remote_status.clone(),
+                attached_volume_ids_json: record.attached_volume_ids_json.clone(),
+                expires_at_ms: record.expires_at_ms,
+                created_by_user_id: record.created_by_user_id.clone(),
+            })
+            .await
+            .map(|_| ())
+            .map_err(map_core_err)
+    }
+
+    async fn list_volume_versions(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        workspace_id: &str,
+        limit: i64,
+    ) -> SandboxProviderResult<Vec<WorkspaceVolumeVersionRecord>> {
+        self.store
+            .list_volume_versions_limited(tenant_id, project_id, workspace_id, limit)
+            .await
+            .map(|rows| rows.into_iter().map(map_volume_version_row).collect())
+            .map_err(map_core_err)
+    }
+
+    async fn record_volume_version(
+        &self,
+        record: &WorkspaceVolumeVersionRecord,
+    ) -> SandboxProviderResult<()> {
+        if !matches!(
+            record.version_kind.as_str(),
+            "git_commit" | "storage_native_clone" | "backup_checkpoint"
+        ) {
+            return Err(SandboxProviderError::InvalidConfig(format!(
+                "unsupported volume version_kind '{}' (expected git_commit, storage_native_clone, or backup_checkpoint)",
+                record.version_kind
+            )));
+        }
+        self.store
+            .record_volume_version(PgRecordVolumeVersion {
+                tenant_id: record.tenant_id.clone(),
+                project_id: record.project_id.clone(),
+                workspace_id: record.workspace_id.clone(),
+                version_id: record.version_id.clone(),
+                version_kind: record.version_kind.clone(),
+                ref_value: record.ref_value.clone(),
+                verified_durable: record.verified_durable,
+                summary_json: record.summary_json.clone(),
+                created_by_user_id: record.created_by_user_id.clone(),
+            })
+            .await
+            .map(|_| ())
+            .map_err(map_core_err)
+    }
+
+    async fn get_volume_gc_entry(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        workspace_id: &str,
+    ) -> SandboxProviderResult<Option<WorkspaceVolumeGcRecord>> {
+        self.store
+            .get_volume_gc_entry(tenant_id, project_id, workspace_id)
+            .await
+            .map(|opt| opt.map(map_gc_row))
+            .map_err(map_core_err)
+    }
+
+    async fn mark_workspace_deleted_no_volume(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        workspace_id: &str,
+    ) -> SandboxProviderResult<bool> {
+        self.store
+            .mark_workspace_deleted_no_volume(tenant_id, project_id, workspace_id)
+            .await
+            .map_err(map_core_err)
+    }
 }
 
 mod reconciler;
@@ -779,3 +741,5 @@ mod pg16_tests;
 mod review_regression_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ws_v1_v5_tests;

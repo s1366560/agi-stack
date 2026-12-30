@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 mod probe;
+mod workspaces;
 
 use agistack_cloud_sandbox_contracts::{
     CloudSandboxInstanceDto, CloudSandboxStatusDto, ConfigureCloudSandboxRequest,
@@ -24,8 +25,15 @@ use crate::config::{
 };
 use crate::plugin::{CloudSandboxPlugin, CloudSandboxState};
 
-fn json_err(status: u16, msg: impl Into<String>) -> PluginHttpResponse {
+pub(super) fn json_err(status: u16, msg: impl Into<String>) -> PluginHttpResponse {
     PluginHttpResponse::json(status, &json!({ "error": msg.into() }))
+}
+
+fn require_durable_workspace_env() -> bool {
+    std::env::var("AGISTACK_REQUIRE_DURABLE_WORKSPACE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
 }
 
 async fn restore_secret(h: &ScopedHostApi, prev_key: Option<&str>) {
@@ -56,7 +64,7 @@ async fn restore_stored_config(h: &ScopedHostApi, prev_stored: Option<serde_json
     }
 }
 
-fn provider_err_response(err: SandboxProviderError) -> PluginHttpResponse {
+pub(super) fn provider_err_response(err: SandboxProviderError) -> PluginHttpResponse {
     if let SandboxProviderError::QuotaExceeded(msg) = err {
         return PluginHttpResponse::json(
             429,
@@ -65,6 +73,7 @@ fn provider_err_response(err: SandboxProviderError) -> PluginHttpResponse {
         .with_header("Cache-Control", "no-store");
     }
     let status = match &err {
+        SandboxProviderError::PermissionDenied(_) => 403,
         SandboxProviderError::NotFound(_) | SandboxProviderError::VolumeNotFound(_) => 404,
         SandboxProviderError::Conflict(_) | SandboxProviderError::VolumeInUse(_) => 409,
         SandboxProviderError::InvalidConfig(_) | SandboxProviderError::DurabilityViolation(_) => {
@@ -247,6 +256,16 @@ pub(crate) fn register_routes(
                                 "fallback_provider cannot target local host execution ('os_local'/'local')",
                             );
                         }
+                    }
+
+                    // Enforce cluster-level requireDurableWorkspace policy fail-closed.
+                    if require_durable_workspace_env()
+                        && target_mode != WorkspacePersistenceMode::DurableVolume
+                    {
+                        return json_err(
+                            400,
+                            "AGISTACK_REQUIRE_DURABLE_WORKSPACE=1 forbids switching persistence_mode away from 'durable_volume'",
+                        );
                     }
 
                     // Enforce DurableVolume mode invariants fail-closed before mutating state or KV.
@@ -576,6 +595,8 @@ pub(crate) fn register_routes(
             }),
         )?;
     }
+
+    workspaces::register_workspace_routes(host, shared)?;
 
     Ok(())
 }

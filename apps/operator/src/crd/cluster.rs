@@ -484,9 +484,26 @@ pub enum SandboxMode {
     DinD,
 }
 
+/// Declarative workspace persistence mode for CubeSandbox clusters (RFC 0002 Stage 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum CubeSandboxPersistenceMode {
+    DurableVolume,
+    EphemeralLocalDev,
+}
+
+impl CubeSandboxPersistenceMode {
+    pub const fn env_value(self) -> &'static str {
+        match self {
+            Self::DurableVolume => "durable_volume",
+            Self::EphemeralLocalDev => "ephemeral_local_dev",
+        }
+    }
+}
+
 /// Cloud sandbox configuration.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
+#[x_kube(validation = Rule::new("!(self.mode == 'DinD' && has(self.cubeSandbox) && self.cubeSandbox.requireDurableWorkspace)").message("spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when spec.sandbox.mode is DinD"))]
 pub struct SandboxSpec {
     #[serde(default)]
     pub mode: SandboxMode,
@@ -500,6 +517,12 @@ impl SandboxSpec {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref cube) = self.cube_sandbox {
             cube.validate()?;
+            if self.mode == SandboxMode::DinD && cube.require_durable_workspace {
+                return Err(
+                    "spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when spec.sandbox.mode is DinD"
+                        .into(),
+                );
+            }
         }
         if let Some(ref dind) = self.dind {
             dind.validate()?;
@@ -509,8 +532,9 @@ impl SandboxSpec {
 }
 
 /// Declarative CubeSandbox defaults seeded into `agistack.cloud-sandbox` on pod boot.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
+#[x_kube(validation = Rule::new("!(self.requireDurableWorkspace && has(self.persistenceMode) && self.persistenceMode == 'EphemeralLocalDev')").message("spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when persistenceMode is EphemeralLocalDev"))]
 pub struct CubeSandboxSpec {
     pub api_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -525,6 +549,16 @@ pub struct CubeSandboxSpec {
     pub api_key_secret_ref: Option<SecretKeyRef>,
     #[serde(default)]
     pub sync_secrets_on_boot: bool,
+    /// Optional workspace persistence policy seeded as `AGISTACK_SANDBOX_PERSISTENCE_MODE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_mode: Option<CubeSandboxPersistenceMode>,
+    /// Optional default external volume driver (Host defaults to `juicefs` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 64))]
+    pub default_volume_driver: Option<String>,
+    /// When true, fails closed on startup and runtime config changes unless durable CubeSandbox workspaces are active.
+    #[serde(default)]
+    pub require_durable_workspace: bool,
 }
 
 impl CubeSandboxSpec {
@@ -540,6 +574,27 @@ impl CubeSandboxSpec {
         }
         if let Some(ref key_ref) = self.api_key_secret_ref {
             key_ref.validate("spec.sandbox.cubeSandbox.apiKeySecretRef")?;
+        }
+        if let Some(ref raw_driver) = self.default_volume_driver {
+            let driver = raw_driver.trim();
+            let valid = !driver.is_empty()
+                && driver.len() <= 64
+                && driver.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                });
+            if !valid {
+                return Err(format!(
+                    "spec.sandbox.cubeSandbox.defaultVolumeDriver '{raw_driver}' must be 1..=64 ASCII lowercase alphanumeric, '-', or '_' characters"
+                ));
+            }
+        }
+        if self.require_durable_workspace
+            && self.persistence_mode == Some(CubeSandboxPersistenceMode::EphemeralLocalDev)
+        {
+            return Err(
+                "spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when persistenceMode is EphemeralLocalDev"
+                    .into(),
+            );
         }
         Ok(())
     }

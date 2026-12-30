@@ -357,14 +357,13 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(secret_port) = host_secret_port {
         kernel.attach_secret_port(secret_port);
     }
-    cloud_bootstrap::apply_cubesandbox_env_seeding(
+    cloud_bootstrap::seed_validated_cubesandbox_env(
         &kernel,
-        &cloud_bootstrap::CubeSandboxEnvConfig::from_process_env().with_d5_cloud_defaults(
-            cli.profile == HostProfile::Cloud,
-            resolved_sandbox.durable_cubesandbox,
-        ),
+        cli.profile == HostProfile::Cloud,
+        resolved_sandbox.durable_cubesandbox,
     )
-    .await;
+    .await
+    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     let (desktop_port, desktop_arbiter) =
         desktop_control::attach(&cli, &kernel, desktop_surface_bridge);
 

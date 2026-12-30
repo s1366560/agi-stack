@@ -132,6 +132,8 @@ pub struct CubeSandboxEnvConfig {
     pub cubesandbox_proxy_node_ip: Option<String>,
     pub cubesandbox_proxy_port: Option<u16>,
     pub cubesandbox_api_key: Option<String>,
+    pub cubesandbox_volume_driver: Option<String>,
+    pub require_durable_workspace: bool,
     pub sync_secrets: bool,
 }
 
@@ -150,6 +152,8 @@ impl std::fmt::Debug for CubeSandboxEnvConfig {
                 "cubesandbox_api_key",
                 &self.cubesandbox_api_key.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("cubesandbox_volume_driver", &self.cubesandbox_volume_driver)
+            .field("require_durable_workspace", &self.require_durable_workspace)
             .field("sync_secrets", &self.sync_secrets)
             .finish()
     }
@@ -190,6 +194,13 @@ impl CubeSandboxEnvConfig {
                 .and_then(|raw| raw.parse::<u16>().ok())
                 .filter(|&port| port >= 1),
             cubesandbox_api_key: non_empty("AGISTACK_CUBESANDBOX_API_KEY"),
+            cubesandbox_volume_driver: non_empty("AGISTACK_CUBESANDBOX_VOLUME_DRIVER"),
+            require_durable_workspace: parse_bool_flag(
+                std::env::var("AGISTACK_REQUIRE_DURABLE_WORKSPACE")
+                    .ok()
+                    .as_deref(),
+            )
+            .unwrap_or(false),
             sync_secrets: parse_bool_flag(
                 std::env::var("AGISTACK_SANDBOX_SYNC_SECRETS")
                     .ok()
@@ -197,6 +208,39 @@ impl CubeSandboxEnvConfig {
             )
             .unwrap_or(false),
         }
+    }
+
+    /// Fail-closed validation for declarative volume driver and `require_durable_workspace` invariants.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref driver) = self.cubesandbox_volume_driver {
+            crate::workspace_coordinator::validate_cubesandbox_volume_driver(driver)?;
+        }
+        if self.require_durable_workspace {
+            if let Some(ref mode) = self.persistence_mode {
+                let parsed = agistack_sandbox_provider::WorkspacePersistenceMode::parse(mode);
+                if parsed
+                    != Some(agistack_sandbox_provider::WorkspacePersistenceMode::DurableVolume)
+                {
+                    return Err(format!(
+                        "AGISTACK_REQUIRE_DURABLE_WORKSPACE=1 forbids AGISTACK_SANDBOX_PERSISTENCE_MODE='{mode}' (must be 'durable_volume')"
+                    ));
+                }
+            }
+            if let Some(ref provider) = self.active_provider {
+                if canonicalize_active_sandbox_provider(provider) != "cubesandbox" {
+                    return Err(format!(
+                        "AGISTACK_REQUIRE_DURABLE_WORKSPACE=1 forbids non-durable provider '{provider}' (must be 'cubesandbox')"
+                    ));
+                }
+            }
+            if self.fallback_enabled == Some(true) {
+                return Err(
+                    "AGISTACK_REQUIRE_DURABLE_WORKSPACE=1 forbids AGISTACK_SANDBOX_FALLBACK_ENABLED=true"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Apply Decision D-5 Cloud defaults without overriding explicit operator environment settings:
@@ -212,7 +256,7 @@ impl CubeSandboxEnvConfig {
         if !is_cloud_profile {
             return self;
         }
-        if durable_cubesandbox {
+        if durable_cubesandbox || self.require_durable_workspace {
             if self.active_provider.is_none() {
                 self.active_provider = Some("cubesandbox".into());
             }
@@ -368,6 +412,25 @@ pub async fn apply_cubesandbox_env_seeding(kernel: &HostKernel, env: &CubeSandbo
             );
         }
     }
+}
+
+/// Read, validate, and apply CubeSandbox environment overrides, failing closed whenever
+/// `AGISTACK_REQUIRE_DURABLE_WORKSPACE=1` conflicts with the resolved sandbox topology.
+pub async fn seed_validated_cubesandbox_env(
+    kernel: &HostKernel,
+    is_cloud_profile: bool,
+    durable_cubesandbox: bool,
+) -> Result<(), String> {
+    let env = CubeSandboxEnvConfig::from_process_env()
+        .with_d5_cloud_defaults(is_cloud_profile, durable_cubesandbox);
+    env.validate()?;
+    if env.require_durable_workspace && !durable_cubesandbox {
+        return Err(
+            "AGISTACK_REQUIRE_DURABLE_WORKSPACE=1 requires Cloud PostgreSQL+S3 mode with CubeSandbox durable_volume active (refusing ephemeral or DinD startup)".into(),
+        );
+    }
+    apply_cubesandbox_env_seeding(kernel, &env).await;
+    Ok(())
 }
 
 /// Resolved Decision 2A graceful shutdown timings.

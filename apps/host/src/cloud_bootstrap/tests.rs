@@ -76,6 +76,7 @@ fn cubesandbox_env_seeding_disables_docker_fallback_when_requested() {
         cubesandbox_proxy_port: Some(8080),
         cubesandbox_api_key: Some("super-secret-cube-key".into()),
         sync_secrets: false,
+        ..Default::default()
     };
     let overlay = build_cubesandbox_settings_overlay(&env)
         .expect("non-empty cubesandbox env must produce settings overlay");
@@ -107,6 +108,46 @@ fn cubesandbox_env_seeding_disables_docker_fallback_when_requested() {
     let docker_overlay = build_cubesandbox_settings_overlay(&d5_docker).unwrap();
     assert_eq!(docker_overlay["active_provider"], "docker");
     assert_eq!(docker_overlay["persistence_mode"], "ephemeral_local_dev");
+}
+
+#[test]
+fn cubesandbox_env_validates_volume_driver_and_require_durable_workspace_fail_closed() {
+    let valid = CubeSandboxEnvConfig {
+        cubesandbox_volume_driver: Some("juicefs".into()),
+        require_durable_workspace: true,
+        persistence_mode: Some("durable_volume".into()),
+        active_provider: Some("cubesandbox".into()),
+        fallback_enabled: Some(false),
+        ..Default::default()
+    };
+    assert!(valid.validate().is_ok());
+
+    let bad_driver = CubeSandboxEnvConfig {
+        cubesandbox_volume_driver: Some("JuiceFS/bad!".into()),
+        ..Default::default()
+    };
+    assert!(bad_driver.validate().is_err());
+
+    let ephemeral_conflict = CubeSandboxEnvConfig {
+        require_durable_workspace: true,
+        persistence_mode: Some("ephemeral_local_dev".into()),
+        ..Default::default()
+    };
+    assert!(ephemeral_conflict.validate().is_err());
+
+    let docker_conflict = CubeSandboxEnvConfig {
+        require_durable_workspace: true,
+        active_provider: Some("docker".into()),
+        ..Default::default()
+    };
+    assert!(docker_conflict.validate().is_err());
+
+    let fallback_conflict = CubeSandboxEnvConfig {
+        require_durable_workspace: true,
+        fallback_enabled: Some(true),
+        ..Default::default()
+    };
+    assert!(fallback_conflict.validate().is_err());
 }
 
 #[tokio::test]

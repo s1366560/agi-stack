@@ -687,3 +687,81 @@ fn offline_seed_configuration_identifies_both_conflicting_fields() {
         }
     }
 }
+
+#[test]
+fn cube_sandbox_volume_spec_validation_and_cel_rules() {
+    // 1. Backward compatibility: omitting volume fields deserializes and validates cleanly.
+    let legacy: SandboxSpec = serde_json::from_value(json!({
+        "mode": "CubeSandbox",
+        "cubeSandbox": {
+            "apiUrl": "https://cube.internal:3000"
+        }
+    }))
+    .expect("legacy cubeSandbox spec must deserialize");
+    assert!(legacy.validate().is_ok());
+    let cube = legacy.cube_sandbox.as_ref().unwrap();
+    assert!(cube.persistence_mode.is_none());
+    assert!(cube.default_volume_driver.is_none());
+    assert!(!cube.require_durable_workspace);
+
+    // 2. Valid durable volume config passes validation.
+    let valid: SandboxSpec = serde_json::from_value(json!({
+        "mode": "CubeSandbox",
+        "cubeSandbox": {
+            "apiUrl": "https://cube.internal:3000",
+            "persistenceMode": "DurableVolume",
+            "defaultVolumeDriver": "juicefs",
+            "requireDurableWorkspace": true
+        }
+    }))
+    .expect("durable cubeSandbox spec must deserialize");
+    assert!(valid.validate().is_ok());
+
+    // 3. Reject invalid defaultVolumeDriver characters / empty / too long.
+    for bad in ["", "JuiceFS", "bad/driver", &"a".repeat(65)] {
+        let invalid_driver: SandboxSpec = serde_json::from_value(json!({
+            "mode": "CubeSandbox",
+            "cubeSandbox": {
+                "apiUrl": "https://cube.internal:3000",
+                "defaultVolumeDriver": bad
+            }
+        }))
+        .unwrap();
+        assert!(
+            invalid_driver.validate().is_err(),
+            "driver '{bad}' must be rejected"
+        );
+    }
+
+    // 4. Reject requireDurableWorkspace=true with persistenceMode=EphemeralLocalDev.
+    let ephemeral_conflict: SandboxSpec = serde_json::from_value(json!({
+        "mode": "CubeSandbox",
+        "cubeSandbox": {
+            "apiUrl": "https://cube.internal:3000",
+            "persistenceMode": "EphemeralLocalDev",
+            "requireDurableWorkspace": true
+        }
+    }))
+    .unwrap();
+    assert!(ephemeral_conflict.validate().is_err());
+
+    // 5. Reject mode=DinD with cubeSandbox.requireDurableWorkspace=true.
+    let dind_conflict: SandboxSpec = serde_json::from_value(json!({
+        "mode": "DinD",
+        "cubeSandbox": {
+            "apiUrl": "https://cube.internal:3000",
+            "requireDurableWorkspace": true
+        }
+    }))
+    .unwrap();
+    assert!(dind_conflict.validate().is_err());
+
+    // 6. Generated CRD schema embeds both CEL validation rules and optional volume fields.
+    let crd_yaml = render_crds_yaml().expect("render cluster CRDs");
+    assert!(crd_yaml.contains("persistenceMode"));
+    assert!(crd_yaml.contains("defaultVolumeDriver"));
+    assert!(crd_yaml.contains("requireDurableWorkspace"));
+    let crd_json = serde_json::to_string(&AgiStackCluster::crd()).expect("serialize CRD JSON");
+    assert!(crd_json.contains("self.persistenceMode == 'EphemeralLocalDev'"));
+    assert!(crd_json.contains("self.mode == 'DinD'"));
+}

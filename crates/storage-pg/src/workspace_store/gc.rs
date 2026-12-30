@@ -318,4 +318,96 @@ impl PgWorkspaceStore {
             .map_err(|e| CoreError::Storage(format!("pg confirm volume deleted commit: {e}")))?;
         Ok(true)
     }
+
+    /// Look up any pending external volume GC queue row for a specific workspace.
+    pub async fn get_volume_gc_entry(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        workspace_id: &str,
+    ) -> CoreResult<Option<PgVolumeGcRow>> {
+        let tenant_id = normalize_tenant(tenant_id);
+        let project_id = normalize_project(project_id);
+        let row = sqlx::query(
+            "SELECT tenant_id, project_id, workspace_id, cube_volume_id, reason,
+                    enqueued_at_ms, last_attempt_ms, attempt_count, last_error
+             FROM workspace_volume_gc_queue
+             WHERE tenant_id = $1 AND project_id = $2 AND workspace_id = $3
+             ORDER BY enqueued_at_ms ASC
+             LIMIT 1",
+        )
+        .bind(&tenant_id)
+        .bind(&project_id)
+        .bind(workspace_id.trim())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg get volume gc entry: {e}")))?;
+        Ok(row.as_ref().map(map_gc_row))
+    }
+
+    /// Mark an ephemeral workspace (`cube_volume_id IS NULL`) as `'deleted'` atomically under
+    /// `(agent_workspaces, workspace_leases)` row locks. Fails closed with `DURABILITY_VIOLATION`
+    /// if the workspace still owns a `cube_volume_id` so durable volumes can never bypass GC.
+    pub async fn mark_workspace_deleted_no_volume(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        workspace_id: &str,
+    ) -> CoreResult<bool> {
+        let tenant_id = normalize_tenant(tenant_id);
+        let project_id = normalize_project(project_id);
+        let workspace_id = workspace_id.trim();
+
+        let mut tx =
+            self.lease_pool.begin().await.map_err(|e| {
+                CoreError::Storage(format!("pg delete no-volume workspace begin: {e}"))
+            })?;
+        let Some(locked) =
+            lock_workspace_and_lease(&mut tx, &tenant_id, &project_id, workspace_id).await?
+        else {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg delete no-volume workspace noop commit: {e}"))
+            })?;
+            return Ok(false);
+        };
+        if locked.cube_volume_id.is_some() {
+            return Err(CoreError::Storage(format!(
+                "DURABILITY_VIOLATION: workspace '{workspace_id}' owns a persistent cube_volume_id and must delete via 3-phase volume GC"
+            )));
+        }
+        if locked.lifecycle_state == "deleted" {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg delete no-volume workspace noop commit: {e}"))
+            })?;
+            return Ok(false);
+        }
+        let now_ms = pg_clock_ms(&mut tx).await?;
+        sqlx::query(
+            "UPDATE agent_workspaces
+             SET lifecycle_state = 'deleted',
+                 active_sandbox_id = NULL,
+                 active_sandbox_state = NULL,
+                 active_sandbox_backend = NULL,
+                 active_pause_snapshot_id = NULL,
+                 active_pause_remote_status = NULL,
+                 pending_create_intent_id = NULL,
+                 pending_create_lease_epoch = NULL,
+                 pending_create_started_at_ms = NULL,
+                 updated_at_ms = $4
+             WHERE tenant_id = $1 AND project_id = $2 AND workspace_id = $3
+               AND cube_volume_id IS NULL",
+        )
+        .bind(&tenant_id)
+        .bind(&project_id)
+        .bind(workspace_id)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg mark no-volume workspace deleted: {e}")))?;
+
+        tx.commit().await.map_err(|e| {
+            CoreError::Storage(format!("pg delete no-volume workspace commit: {e}"))
+        })?;
+        Ok(true)
+    }
 }

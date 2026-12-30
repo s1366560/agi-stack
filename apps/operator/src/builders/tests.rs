@@ -184,6 +184,9 @@ fn deployment_builder_omits_replicas_when_hpa_active_and_forces_zero_when_quiesc
             key: "apiKey".into(),
         }),
         sync_secrets_on_boot: true,
+        persistence_mode: Some(crate::crd::CubeSandboxPersistenceMode::DurableVolume),
+        default_volume_driver: Some("juicefs".into()),
+        require_durable_workspace: true,
     });
     cluster.spec.llm = Some(LlmSpec {
         env_from_secret_refs: vec!["llm-provider-keys".into()],
@@ -448,6 +451,9 @@ fn deployment_builder_omits_replicas_when_hpa_active_and_forces_zero_when_quiesc
         "apiKey",
     );
     assert_env_value(host, "AGISTACK_SANDBOX_SYNC_SECRETS", "1");
+    assert_env_value(host, "AGISTACK_SANDBOX_PERSISTENCE_MODE", "durable_volume");
+    assert_env_value(host, "AGISTACK_CUBESANDBOX_VOLUME_DRIVER", "juicefs");
+    assert_env_value(host, "AGISTACK_REQUIRE_DURABLE_WORKSPACE", "1");
     assert_env_value(host, "AGISTACK_MAX_TURN_TOKENS", "64000");
 
     let env_from = host.env_from.as_deref().unwrap_or_default();

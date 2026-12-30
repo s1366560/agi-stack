@@ -1500,7 +1500,21 @@ spec:
                         type: object
                       apiUrl:
                         type: string
+                      defaultVolumeDriver:
+                        description: Optional default external volume driver (Host defaults to `juicefs` when omitted).
+                        maxLength: 64
+                        minLength: 1
+                        nullable: true
+                        type: string
                       domain:
+                        nullable: true
+                        type: string
+                      persistenceMode:
+                        description: Optional workspace persistence policy seeded as `AGISTACK_SANDBOX_PERSISTENCE_MODE`.
+                        enum:
+                        - DurableVolume
+                        - EphemeralLocalDev
+                        - null
                         nullable: true
                         type: string
                       proxyNodeIp:
@@ -1512,6 +1526,10 @@ spec:
                         minimum: 0.0
                         nullable: true
                         type: integer
+                      requireDurableWorkspace:
+                        default: false
+                        description: When true, fails closed on startup and runtime config changes unless durable CubeSandbox workspaces are active.
+                        type: boolean
                       syncSecretsOnBoot:
                         default: false
                         type: boolean
@@ -1521,6 +1539,9 @@ spec:
                     required:
                     - apiUrl
                     type: object
+                    x-kubernetes-validations:
+                    - message: spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when persistenceMode is EphemeralLocalDev
+                      rule: '!(self.requireDurableWorkspace && has(self.persistenceMode) && self.persistenceMode == ''EphemeralLocalDev'')'
                   dind:
                     description: Opt-in Docker-in-Docker sidecar settings when `sandbox.mode == DinD`.
                     nullable: true
@@ -1574,6 +1595,9 @@ spec:
                     - DinD
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when spec.sandbox.mode is DinD
+                  rule: '!(self.mode == ''DinD'' && has(self.cubeSandbox) && self.cubeSandbox.requireDurableWorkspace)'
               storage:
                 description: External PostgreSQL, S3-compatible object storage, and optional Neo4j bindings.
                 properties:

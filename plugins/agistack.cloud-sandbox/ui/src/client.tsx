@@ -21,6 +21,7 @@ import { en, translateCloudSandbox, zhCN } from './locale';
 import { configurationBase, draftLabels, ordinary, readDraft } from './configurationDraft';
 import type { Draft, DraftField } from './configurationDraft';
 import type { CloudSandboxI18nKey } from './locale';
+import { WorkspacesSection } from './WorkspacesSection';
 
 export function CloudSandboxSettingsView(props: PluginSettingsViewProps) {
   const principal = props.sdk.auth?.getPrincipal?.();
@@ -725,6 +726,18 @@ function CloudSandboxEditor({
           </div>
         )}
       </div>
+
+      <WorkspacesSection
+        sdk={sdk}
+        tr={tr}
+        locked={locked}
+        refreshToken={capabilityGeneration ?? 0}
+        isPlatformSuperadmin={
+          sdk.auth?.getPrincipal?.()?.role === 'superadmin' ||
+          sdk.auth?.getPrincipal?.()?.auth_method === 'local_ipc' ||
+          sdk.auth?.getPrincipal?.()?.auth_method === 'system'
+        }
+      />
 
       <ConfirmDialog
         open={pendingDestroy !== null}
