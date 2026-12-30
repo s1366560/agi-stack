@@ -166,14 +166,16 @@ pub fn extract_version_contracts_from_manifest(
             .ok()
             .flatten()
             .is_none();
-    if is_parallel_standalone_wasm && has_req(agistack_runtime::journal::JOURNAL_CAPABILITY) {
-        push_cap("wasm_abi:journal:v1");
-    }
-    if has_req("event:request:host.ptc.eval") {
-        push_cap(agistack_runtime::CAP_HOST_PORT_PTC_EVAL);
-    }
-    if has_req("event:request:host.memory") || has_req("event:request:host.graph") {
-        push_cap(agistack_runtime::CAP_HOST_PORT_MEMORY_GRAPH);
+    if is_parallel_standalone_wasm {
+        if has_req(agistack_runtime::journal::JOURNAL_CAPABILITY) {
+            push_cap("wasm_abi:journal:v1");
+        }
+        if has_req("event:request:host.ptc.eval") {
+            push_cap(agistack_runtime::CAP_HOST_PORT_PTC_EVAL);
+        }
+        if has_req("event:request:host.memory") || has_req("event:request:host.graph") {
+            push_cap(agistack_runtime::CAP_HOST_PORT_MEMORY_GRAPH);
+        }
     }
 
     let mut program_targets = BTreeSet::new();

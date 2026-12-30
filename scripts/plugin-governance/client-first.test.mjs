@@ -694,14 +694,15 @@ test('graduating off host.service.* onto standalone host_port:* passes only with
   assert.equal(blockedDrop.blocked, true);
   assert.equal(blockedDrop.code, 'BLOCK_UNDECLARED_CONTRACT_CHANGE');
 
-  // Legacy non-parallel 0.2.0 Wasm manifests with storage:journal:self must NOT infer wasm_abi:journal:v1,
-  // whereas parallel standalone Wasm manifests using storage:journal:self must still require it.
+  // Legacy non-parallel 0.2.0 Wasm manifests with storage:journal:self or host.ptc.eval must NOT
+  // retroactively infer wasm_abi:journal:v1 / host_port:ptc_eval, whereas parallel standalone Wasm
+  // manifests must still require explicit capability declarations.
   const legacyNonParallel = auditPluginContractChange({
     manifest: {
       schema_version: '2.1', id: 'agistack.agent-runtime', version: '0.2.0',
       compatibility: { host_api: '^0.2.0' },
       runtime: { kind: 'wasm_module', parallel: false },
-      permissions: { required: ['storage:journal:self'] },
+      permissions: { required: ['storage:journal:self', 'event:request:host.ptc.eval'] },
     },
   });
   assert.equal(legacyNonParallel.blocked, false);
