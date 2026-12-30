@@ -11,13 +11,13 @@
     },
     {
       "plugin_id": "agistack.orchestration",
-      "bump": "patch",
-      "reason": "Share navigation with workflows, keep standalone access and update execution guidance after retiring tool reviews."
+      "bump": "minor",
+      "reason": "Share navigation with workflows, keep standalone access and update execution guidance after retiring tool reviews. Remove schedule guidance requests while retaining delivery records."
     },
     {
       "plugin_id": "agistack.workflows",
-      "bump": "patch",
-      "reason": "Declare the workflows service contract, restore the selected run on return and update execution guidance after retiring tool reviews."
+      "bump": "minor",
+      "reason": "Declare the workflows service contract, restore the selected run on return and update execution guidance after retiring tool reviews. Retire workflow step intervention requests and retain approval gates and recovery."
     }
   ]
 }

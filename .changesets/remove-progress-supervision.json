@@ -40,18 +40,6 @@
       "reason": "Remove the dedicated progress verdict view while retaining ordinary audit records."
     },
     {
-      "plugin_id": "agistack.orchestration",
-      "bump": "minor",
-      "prerelease_tag": null,
-      "reason": "Remove schedule guidance requests while retaining delivery records."
-    },
-    {
-      "plugin_id": "agistack.workflows",
-      "bump": "minor",
-      "prerelease_tag": null,
-      "reason": "Retire workflow step intervention requests and retain approval gates and recovery."
-    },
-    {
       "plugin_id": "agistack.subagent-team",
       "bump": "patch",
       "prerelease_tag": null,

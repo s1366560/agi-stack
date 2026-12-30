@@ -5,25 +5,25 @@
   "changes": [
     {
       "plugin_id": "agistack-plugin-json-tools",
-      "bump": "patch",
+      "bump": "none",
       "prerelease_tag": null,
       "reason": "The shared QuickJS host bridge now records native tool denials for Agent error reporting. Verify the curated payload and reuse the existing release when identical."
     },
     {
       "plugin_id": "agistack-plugin-nextgen-preview",
-      "bump": "patch",
+      "bump": "none",
       "prerelease_tag": null,
       "reason": "The shared QuickJS host bridge now records native tool denials for Agent error reporting. Verify the curated payload and reuse the existing release when identical."
     },
     {
       "plugin_id": "agistack-plugin-release-pack",
-      "bump": "patch",
+      "bump": "none",
       "prerelease_tag": null,
       "reason": "The shared QuickJS host bridge now records native tool denials for Agent error reporting. Verify the curated payload and reuse the existing release when identical."
     },
     {
       "plugin_id": "agistack-plugin-text-metrics",
-      "bump": "patch",
+      "bump": "none",
       "prerelease_tag": null,
       "reason": "The shared QuickJS host bridge now records native tool denials for Agent error reporting. Verify the curated payload and reuse the existing release when identical."
     }
