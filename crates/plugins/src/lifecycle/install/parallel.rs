@@ -304,12 +304,17 @@ impl PluginManager {
                         && !stream_service(before)
                         && !agistack_runtime::session_module(before)
                         && (!same_ui_contract(&before.ui, &manifest.ui)
-                            || before.routes != manifest.routes
+                            || (before.routes != manifest.routes
+                                && !parallel_routes::compatible(
+                                    before, &manifest, approved, restoring,
+                                ))
                             || before.runtime.kind != manifest.runtime.kind))
                     || ((stream_service(before) || stream_service(&manifest))
                         && (service_name(before).ok() != service_name(&manifest).ok()
                             || (!same_ui_contract(&before.ui, &manifest.ui)
-                                && !settings_transition(before, &manifest, approved, restoring))))
+                                && !parallel_ui::compatible(
+                                    before, &manifest, approved, restoring,
+                                ))))
             })
         {
             return Err(
@@ -578,57 +583,10 @@ fn check_dependencies<'a>(
     Ok(())
 }
 
-// A parallel service can expose its existing client module in Settings
-// after explicit consent. Only rollback to the retained build can remove it.
-// All prior entry points stay identical for pages with outstanding leases.
-fn settings_transition(
-    before: &PluginManifestV2,
-    next: &PluginManifestV2,
-    approved: &[&str],
-    restoring: bool,
-) -> bool {
-    use agistack_runtime::{PluginRuntimeKind, PluginUiRenderer};
-    let (base, extended) = match (&before.ui.settings_view, &next.ui.settings_view) {
-        (None, Some(_)) if approved.contains(&"ui:view") => (before, next),
-        (Some(_), None) if restoring => (next, before),
-        _ => return false,
-    };
-    if base.id != extended.id
-        || !stream_service(base)
-        || !stream_service(extended)
-        || service_name(base).ok() != service_name(extended).ok()
-        || base.runtime.kind != PluginRuntimeKind::WasmModule
-        || base.runtime.kind != extended.runtime.kind
-        || base.assets.ui_dir.is_none()
-        || base.assets.ui_dir != extended.assets.ui_dir
-        || !base.ui.views.is_empty()
-    {
-        return false;
-    }
-    let mut ui = extended.ui.clone();
-    let Some(settings) = ui.settings_view.take() else {
-        return false;
-    };
-    let [slot] = base.ui.slots.as_slice() else {
-        return false;
-    };
-    // Reuse the client module and settings entry checks from UI migration.
-    let declared = |m: &PluginManifestV2| {
-        session_approval::ui_grants(m).is_some_and(|required| {
-            required
-                .iter()
-                .all(|cap| m.permissions.required.iter().any(|p| p == cap))
-        })
-    };
-    ui.same_entries(&base.ui)
-        && slot.renderer == PluginUiRenderer::ClientModule
-        && slot.entry.as_deref().is_some_and(|entry| !entry.is_empty())
-        && settings.id == slot.id
-        && settings.nav_group == "settings"
-        && settings.declarative_spec.is_none()
-        && declared(base)
-        && declared(extended)
-}
+#[path = "parallel_routes.rs"]
+mod parallel_routes;
+#[path = "parallel_ui.rs"]
+mod parallel_ui;
 
 #[cfg(test)]
 #[path = "parallel_settings_tests.rs"]

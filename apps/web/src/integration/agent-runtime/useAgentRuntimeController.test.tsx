@@ -790,6 +790,10 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
     expect(useSessionStore.getState().activeSessionId).toBe(id);
     expect(useSessionStore.getState().sessionSummaries[id].workspace_binding?.folders).toHaveLength(count);
     expect(screen.getByTestId('plan-mode').textContent).toBe('execute');
+    // The unopened socket schedules a recovery read after send resolves.
+    // Let IndexedDB and the receipt check finish before tearing down the DOM.
+    await waitFor(() => expect(useSessionStore.getState().pendingInputsBySession[id])
+      .toMatchObject([{ text: 'hello', deferred: true }]));
     unmount();
   });
 });

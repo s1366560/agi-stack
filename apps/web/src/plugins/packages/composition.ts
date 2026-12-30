@@ -8,6 +8,7 @@ import type { PackageMessages } from './translations';
 import { useViewPages } from './viewPages';
 import { settingsModuleUrl } from '@/host/settings/catalog';
 import { useSessionLease } from '@/host/sessionLease';
+import { isStandalone } from '@/host/isStandalone';
 import { IncompatibleUi, pageNeedsReload } from '@/host/clientBootGraph';
 import { useClientModule } from '@/host/useClientModule';
 import type { UiAssemblyDto } from '@/generated/UiAssemblyDto';
@@ -58,7 +59,7 @@ function useEntry(assembly: UiAssemblyDto, session:string|null, authority:string
   const standalone = options?.providerPort === 'StandaloneProvider';
   const active = options?.enabled !== false && !onDemand && assembly.active_plugins.includes(id) && (!viewOnly || name === 'agent-runtime' || standalone || !!assembly.parallel_plugins?.includes(id));
   const unsupported = active && standalone && !!view && (scoped || !assembly.parallel_plugins?.includes(id) ||
-    view.view.nav_group !== 'standalone' || view.view.renderer !== 'client_module');
+    !isStandalone(view));
   const current = entry && active && !unsupported ? url : undefined;
   const page = !scoped && !!options?.page && active && !!assembly.parallel_plugins?.includes(id);
   // Skills and workflows shipped without UI before their first slot. Keep
@@ -216,7 +217,10 @@ export function usePackageComposition(
   });
   // A session module can load, fail or change without rebuilding the shell's
   // provider tree. Its ports remain empty until the module is authorized.
-  const blocked = unbound.filter(item => !item.scoped).map(item => item.id).join(',');
+  // A separate view can be pending or denied while its pinned provider is
+  // still usable. Only the destination view is blocked in that case.
+  const blocked = unbound.filter(item => !item.scoped &&
+    !('fullViewId' in item && pageOwners.has(item.id) && pages.has(item.id))).map(item => item.id).join(',');
   const visible = useMemo(() => {
     const hidden = new Set(blocked.split(','));
     return assembly.active_plugins.filter(id => !hidden.has(id));
