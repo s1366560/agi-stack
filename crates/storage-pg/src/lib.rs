@@ -59,12 +59,13 @@ pub use tunnel_broker::{
     MAX_PG_NOTIFY_PAYLOAD_BYTES, MAX_TUNNEL_HINT_PAYLOAD_BYTES,
 };
 pub use workspace_store::{
-    generate_cube_volume_id, validate_cube_volume_id, PgAgentWorkspaceRow, PgCommitSandboxAttach,
-    PgCompleteReconcileInput, PgCreateWorkspaceInput, PgMarkReconcilingInput,
-    PgPersistenceStatusUpdate, PgReconcilingWorkspaceRow, PgRecordVmSnapshot,
-    PgRecordVolumeVersion, PgUpdateActiveSandboxState, PgVmSnapshotRow, PgVolumeGcRow,
-    PgVolumeVersionRow, PgWorkspaceActor, PgWorkspaceLeaseAcquireOutcome, PgWorkspaceLeaseRow,
-    PgWorkspaceSessionBindingRow, PgWorkspaceStore,
+    generate_cube_volume_id, validate_cube_volume_id, volume_gc_backoff_ms, volume_gc_next_due_ms,
+    PgAgentWorkspaceRow, PgCommitSandboxAttach, PgCompleteReconcileInput, PgCreateWorkspaceInput,
+    PgMarkReconcilingInput, PgPersistenceStatusUpdate, PgReconcilingWorkspaceRow,
+    PgRecordVmSnapshot, PgRecordVolumeVersion, PgUpdateActiveSandboxState, PgVmSnapshotRow,
+    PgVolumeGcRow, PgVolumeVersionRow, PgWorkspaceActor, PgWorkspaceLeaseAcquireOutcome,
+    PgWorkspaceLeaseRow, PgWorkspaceSessionBindingRow, PgWorkspaceStore, VOLUME_GC_BACKOFF_BASE_MS,
+    VOLUME_GC_BACKOFF_MAX_MS,
 };
 
 /// Default bounded connect / pool acquisition timeout for [`PgStore::connect`].
@@ -389,6 +390,68 @@ impl PgStore {
     pub fn workspace_store(&self) -> PgWorkspaceStore {
         PgWorkspaceStore::new(self.pool.clone(), self.lease_pool.clone())
     }
+
+    /// Create an isolated disposable schema and return a [`PgStore`] whose connections set
+    /// `search_path` exclusively to that schema (for integration tests sharing a PG server).
+    pub async fn connect_isolated_schema(
+        database_url: &str,
+        schema_name: &str,
+        max_connections: u32,
+    ) -> CoreResult<Self> {
+        validate_pg_schema_ident(schema_name)?;
+        let admin = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .connect(database_url)
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg isolated schema admin connect: {e}")))?;
+        sqlx::query(&format!("CREATE SCHEMA \"{schema_name}\""))
+            .execute(&admin)
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg create isolated schema: {e}")))?;
+        drop(admin);
+
+        let schema_owned = schema_name.to_string();
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections.max(2))
+            .acquire_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .after_connect(move |conn, _meta| {
+                let s = schema_owned.clone();
+                Box::pin(async move {
+                    sqlx::Executor::execute(conn, format!("SET search_path TO \"{s}\"").as_str())
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(database_url)
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg isolated schema pool connect: {e}")))?;
+        Ok(Self::from_pool(pool))
+    }
+
+    /// Drop a previously created disposable test schema (`DROP SCHEMA IF EXISTS ... CASCADE`).
+    pub async fn drop_schema(&self, schema_name: &str) -> CoreResult<()> {
+        validate_pg_schema_ident(schema_name)?;
+        sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema_name}\" CASCADE"))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg drop isolated schema: {e}")))?;
+        Ok(())
+    }
+}
+
+fn validate_pg_schema_ident(schema_name: &str) -> CoreResult<()> {
+    if schema_name.is_empty()
+        || schema_name.len() > 63
+        || !schema_name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(CoreError::Storage(format!(
+            "invalid isolated PostgreSQL schema identifier '{schema_name}'"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

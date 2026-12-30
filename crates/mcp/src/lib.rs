@@ -9,7 +9,10 @@ pub mod protocol;
 pub mod secret_store;
 pub mod stdio;
 
-pub use config_store::{decode_config_store_value, encode_config_store_value, McpConfigStore};
+pub use config_store::{
+    decode_config_store_snapshot, decode_config_store_value, encode_config_store_value,
+    encode_versioned_config_store_value, McpConfigCasOutcome, McpConfigSnapshot, McpConfigStore,
+};
 pub use http_ws::{StreamableHttpMcpClient, WebSocketMcpClient};
 pub use manager::McpManager;
 pub use protocol::{

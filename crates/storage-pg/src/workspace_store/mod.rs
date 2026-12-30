@@ -8,6 +8,8 @@
 
 mod fencing;
 mod gc;
+#[cfg(test)]
+mod gc_tests;
 mod leases;
 #[cfg(test)]
 mod review_r2_pg16_tests;
@@ -24,7 +26,10 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use crate::sql_util::{normalize_project, normalize_tenant};
 
 pub use fencing::{PgCompleteReconcileInput, PgMarkReconcilingInput, PgUpdateActiveSandboxState};
-pub use gc::{PgReconcilingWorkspaceRow, PgVolumeGcRow};
+pub use gc::{
+    volume_gc_backoff_ms, volume_gc_next_due_ms, PgReconcilingWorkspaceRow, PgVolumeGcRow,
+    VOLUME_GC_BACKOFF_BASE_MS, VOLUME_GC_BACKOFF_MAX_MS,
+};
 pub use leases::{
     PgCommitSandboxAttach, PgPersistenceStatusUpdate, PgWorkspaceLeaseAcquireOutcome,
     PgWorkspaceLeaseRow,

@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use super::*;
 
 #[derive(Default)]
-struct InMemorySecretPort {
+pub(super) struct InMemorySecretPort {
     map: Mutex<HashMap<(String, String, String), String>>,
 }
 
@@ -116,18 +116,18 @@ async fn sandbox_token_secret_key_validates_sandbox_id_and_uses_vault_isolation(
 }
 
 #[derive(Default)]
-struct InMemoryCoordState {
-    workspaces: HashMap<(String, String, String), WorkspaceRecord>,
-    gc_queue: HashMap<(String, String, String, String), WorkspaceVolumeGcRecord>,
+pub(super) struct InMemoryCoordState {
+    pub(super) workspaces: HashMap<(String, String, String), WorkspaceRecord>,
+    pub(super) gc_queue: HashMap<(String, String, String, String), WorkspaceVolumeGcRecord>,
 }
 
-struct InMemoryCoordinator {
-    state: Mutex<InMemoryCoordState>,
+pub(super) struct InMemoryCoordinator {
+    pub(super) state: Mutex<InMemoryCoordState>,
     vault: PgSandboxTokenVault,
 }
 
 impl InMemoryCoordinator {
-    fn new(secrets: Arc<dyn ScopedSecretPort>) -> Self {
+    pub(super) fn new(secrets: Arc<dyn ScopedSecretPort>) -> Self {
         Self {
             state: Mutex::new(InMemoryCoordState::default()),
             vault: PgSandboxTokenVault::new(secrets),
@@ -399,16 +399,29 @@ impl WorkspaceCoordinationPort for InMemoryCoordinator {
     }
     async fn list_pending_volume_gc(
         &self,
-        _limit: i64,
+        limit: i64,
     ) -> SandboxProviderResult<Vec<WorkspaceVolumeGcRecord>> {
-        Ok(self
+        let mut rows: Vec<_> = self
             .state
             .lock()
             .unwrap()
             .gc_queue
             .values()
             .cloned()
-            .collect())
+            .collect();
+        rows.sort_by_key(|r| {
+            (
+                agistack_storage_pg::volume_gc_next_due_ms(r.last_attempt_ms, r.attempt_count),
+                r.attempt_count,
+                r.enqueued_at_ms,
+                r.tenant_id.clone(),
+                r.project_id.clone(),
+                r.workspace_id.clone(),
+                r.cube_volume_id.clone(),
+            )
+        });
+        rows.truncate(usize::try_from(limit.clamp(1, 500)).unwrap_or(64));
+        Ok(rows)
     }
     async fn record_volume_gc_attempt(
         &self,
@@ -426,6 +439,12 @@ impl WorkspaceCoordinationPort for InMemoryCoordinator {
             cube_volume_id.into(),
         )) {
             entry.attempt_count += 1;
+            entry.last_attempt_ms = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0),
+            );
             entry.last_error = last_error.map(str::to_string);
             return Ok(true);
         }
@@ -456,9 +475,11 @@ impl WorkspaceCoordinationPort for InMemoryCoordinator {
 }
 
 #[derive(Default)]
-struct ReconcileMockProvider {
+pub(super) struct ReconcileMockProvider {
     sandboxes: Mutex<HashMap<String, SandboxInstance>>,
     volumes: Mutex<HashMap<String, VolumeInfo>>,
+    pub(super) failing_volumes: Mutex<std::collections::HashSet<String>>,
+    pub(super) delete_volume_calls: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -528,6 +549,15 @@ impl CloudSandboxProvider for ReconcileMockProvider {
         Ok(self.volumes.lock().unwrap().get(volume_id).cloned())
     }
     async fn delete_volume(&self, volume_id: &str) -> SandboxProviderResult<()> {
+        self.delete_volume_calls
+            .lock()
+            .unwrap()
+            .push(volume_id.to_string());
+        if self.failing_volumes.lock().unwrap().contains(volume_id) {
+            return Err(SandboxProviderError::Execution(format!(
+                "simulated persistent failure deleting volume '{volume_id}'"
+            )));
+        }
         let in_use = self
             .sandboxes
             .lock()
@@ -544,7 +574,7 @@ impl CloudSandboxProvider for ReconcileMockProvider {
     }
 }
 
-fn sample_ws(id: &str, vol: &str, state: &str, intent: Option<&str>) -> WorkspaceRecord {
+pub(super) fn sample_ws(id: &str, vol: &str, state: &str, intent: Option<&str>) -> WorkspaceRecord {
     WorkspaceRecord {
         tenant_id: "t1".into(),
         project_id: "proj-1".into(),

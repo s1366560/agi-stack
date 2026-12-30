@@ -666,6 +666,7 @@ dependencies = [
  "agistack-harness",
  "agistack-llm",
  "agistack-llm-router",
+ "agistack-mcp",
  "agistack-mcp-plugin",
  "agistack-memory-graph-contracts",
  "agistack-memory-graph-plugin",

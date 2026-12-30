@@ -2,6 +2,9 @@
 //! across the durable change and replacement of the in-memory connection.
 use super::*;
 
+/// Maximum compare-and-swap retry attempts when concurrent replicas update shared MCP config.
+pub(super) const MAX_CONFIG_STORE_CAS_ATTEMPTS: usize = 16;
+
 impl McpManager {
     /// Replacement preparation cannot migrate secrets or write the shared file.
     /// A credential from one endpoint must never be used to probe another.
@@ -284,7 +287,7 @@ impl McpManager {
         let _persist_guard = self.persist_lock.lock().await;
         let cfg_store = self.current_config_store();
         enum PersistTarget {
-            SharedKv(Arc<dyn McpConfigStore>, Vec<PersistedMcpServerConfig>),
+            SharedKv(Arc<dyn McpConfigStore>),
             Disk(PathBuf, Vec<u8>),
         }
 
@@ -294,22 +297,7 @@ impl McpManager {
                     "cannot replace unmigrated MCP settings".into(),
                 ));
             }
-            // Start from the latest shared KV snapshot so peer replica additions aren't clobbered.
-            let mut settings = BTreeMap::new();
-            let secret_store = self.current_secret_store();
-            for item in kv.load_entries().await?.unwrap_or_default() {
-                if let Ok((persisted, _)) = migrate_disk_entry(item, secret_store.as_deref()).await
-                {
-                    settings.insert(persisted.name.clone(), persisted);
-                }
-            }
-            if let Some(selection) = selection {
-                settings.insert(name.into(), selection.clone());
-            } else {
-                settings.remove(name);
-            }
-            let values: Vec<_> = settings.into_values().collect();
-            Some(PersistTarget::SharedKv(kv, values))
+            Some(PersistTarget::SharedKv(kv))
         } else if let Some(path) = self.current_config_path() {
             if self.has_unmigrated_legacy.load(Ordering::SeqCst) {
                 return Err(McpError::SecretStore(
@@ -346,8 +334,9 @@ impl McpManager {
                 }
             }
             match target {
-                Some(PersistTarget::SharedKv(kv, values)) => {
-                    kv.save_entries(&values).await?;
+                Some(PersistTarget::SharedKv(kv)) => {
+                    self.commit_shared_kv_cas(kv.as_ref(), store.as_deref(), name, selection)
+                        .await?;
                 }
                 Some(PersistTarget::Disk(path, bytes)) => {
                     write_private_atomic(&path, &bytes)?;
@@ -370,6 +359,50 @@ impl McpManager {
             }
         }
         commit
+    }
+
+    async fn commit_shared_kv_cas(
+        &self,
+        kv: &dyn McpConfigStore,
+        secret_store: Option<&dyn McpSecretStore>,
+        name: &str,
+        selection: Option<&PersistedMcpServerConfig>,
+    ) -> Result<(), McpError> {
+        for attempt in 0..MAX_CONFIG_STORE_CAS_ATTEMPTS {
+            let snapshot = kv.load_snapshot().await?.unwrap_or_default();
+            let mut settings = BTreeMap::new();
+            for item in snapshot.entries {
+                if item.name == name {
+                    continue;
+                }
+                let (persisted, _) = migrate_disk_entry(item, secret_store).await?;
+                settings.insert(persisted.name.clone(), persisted);
+            }
+            if let Some(selection) = selection {
+                settings.insert(name.into(), selection.clone());
+            }
+            let values: Vec<_> = settings.into_values().collect();
+            let next_revision = snapshot.revision.checked_add(1).unwrap_or(1);
+            match kv
+                .compare_and_swap_entries(snapshot.revision, next_revision, &values)
+                .await?
+            {
+                McpConfigCasOutcome::Committed => return Ok(()),
+                McpConfigCasOutcome::Conflict { .. }
+                    if attempt + 1 < MAX_CONFIG_STORE_CAS_ATTEMPTS =>
+                {
+                    continue;
+                }
+                McpConfigCasOutcome::Conflict { current_revision } => {
+                    return Err(McpError::SecretStore(format!(
+                        "concurrent MCP configuration update conflict after {MAX_CONFIG_STORE_CAS_ATTEMPTS} attempts (current revision {current_revision})"
+                    )));
+                }
+            }
+        }
+        Err(McpError::SecretStore(
+            "concurrent MCP configuration update exhausted CAS retries".into(),
+        ))
     }
 
     pub async fn disconnect_server(&self, name: &str) -> bool {

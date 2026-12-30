@@ -313,7 +313,6 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         identity: Arc::clone(&identity),
     });
     kernel.attach_identity_port(current_identity.clone());
-    let cloud_kv_storage = storage.scoped_storage.clone();
     kernel.attach_storage_port(
         storage
             .scoped_storage
@@ -576,7 +575,10 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         tunnel_relay: storage.tunnel_relay,
         sandbox_quota: storage.sandbox_quota,
         workspace_coordinator: storage.workspace_coordinator,
-        mcp_kv_storage: cloud_kv_storage,
+        mcp_config_store: cloud_pg.as_ref().map(|pg| {
+            Arc::new(cloud_bootstrap::PgMcpConfigStore::new(pg.scoped_storage()))
+                as Arc<dyn agistack_mcp::McpConfigStore>
+        }),
         default_provider: provider_name,
         default_model: model_name,
         default_base_url: initial_base_url,

@@ -50,7 +50,7 @@ pub(super) async fn teardown(store: &PgStore, schema: &str) {
         .await;
 }
 
-fn durable_input(
+pub(super) fn durable_input(
     tenant: &str,
     project: &str,
     ws_id: &str,
