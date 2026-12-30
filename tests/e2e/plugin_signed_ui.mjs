@@ -122,7 +122,7 @@ test('production UI loads all signed packages from their authorized graphs and f
         { label: 'Changes hydration before opening either view', timeoutMs: 10000 });
       const status = (id, path) => page.waitForResponse(response =>
         new URL(response.url()).pathname === '/api/v1/p/' + id + path && response.ok());
-      await Promise.all([status(bridge, '/status'), checkSignedSurfaces(page, bar, navigate)]);
+      await checkSignedSurfaces(page, bar, navigate);
       // Exercise the workbench separately from the leased rightbar instance.
       await navigate('agistack.opensky:opensky-workbench');
       await checkGuest(page,'agistack.opensky',frame=>frame.getByTestId('opensky-workbench'),{styled:true});

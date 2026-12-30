@@ -314,6 +314,14 @@ function useOutages({ store, status, session, runtime, stale }: Props) {
 
 const getRecoveryState = () => leaseCoordinator.isRecovering();
 
+// Keep Escape reachable when a retry disables or removes the focused button
+// in the non-modal notification panel. Never pull focus back from the chat.
+function preservePanelFocus(button: HTMLButtonElement | null) {
+  if (button && document.activeElement === button) {
+    button.closest('dialog')?.querySelector<HTMLButtonElement>('header button')?.focus({ preventScroll: true });
+  }
+}
+
 function PluginOutages({
   rows,
   refresh,
@@ -331,8 +339,9 @@ function PluginOutages({
   const actionable = rows.filter(
     (row) => !(row.loaded?.error instanceof IncompatibleUi) && (row.loaded || row.denied),
   );
-  const retry = async (selected: PackageState[]) => {
+  const retry = async (selected: PackageState[], button: HTMLButtonElement) => {
     if (busy || !selected.length) return;
+    preservePanelFocus(button);
     setBusy(selected.length === 1 ? outageKey(selected[0]) : '*');
     setFailed(false);
     try {
@@ -373,7 +382,7 @@ function PluginOutages({
                 className="btn sm"
                 aria-label={t('notice.retry', { name: name(row.id) })}
                 disabled={!!busy}
-                onClick={() => void retry([row])}
+                onClick={e => void retry([row], e.currentTarget)}
               >
                 {t(busy === key ? 'common.loading' : 'auth.retry')}
               </button>
@@ -384,7 +393,7 @@ function PluginOutages({
         );
       })}
       {actionable.length > 1 && (
-        <button type="button" className="btn sm" disabled={!!busy} onClick={() => void retry(actionable)}>
+        <button type="button" className="btn sm" disabled={!!busy} onClick={e => void retry(actionable, e.currentTarget)}>
           {t(busy === '*' ? 'common.loading' : 'shell.retryAll')}
         </button>
       )}
@@ -400,11 +409,7 @@ function PendingCheck({ check, name }: { check: Check; name: string }) {
   const button = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     const node = button.current;
-    return () => {
-      if (node && document.activeElement === node) {
-        node.closest('dialog')?.querySelector<HTMLButtonElement>('header button')?.focus({ preventScroll: true });
-      }
-    };
+    return () => preservePanelFocus(node);
   }, [check.showRetry]);
   const busy = check.state === 'checking';
   return (

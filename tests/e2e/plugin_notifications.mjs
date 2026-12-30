@@ -560,6 +560,9 @@ test('Chrome reviews signed program steps by keyboard across layouts without res
     const browser=await chromium.launch({headless:true,args:['--force-device-scale-factor='+scale],
       ...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{channel:'chrome'})});
     const page=await browser.newPage({locale,deviceScaleFactor:scale,viewport:{width:1440,height:940}});
+    // Exercise local font fallbacks without depending on the public font CDN.
+    await page.route('https://fonts.googleapis.com/css2**', route =>
+      route.fulfill({contentType:'text/css', body:''}));
     const errors=[];
     let signedIn=false;
     page.on('pageerror',e=>errors.push(e.name));
