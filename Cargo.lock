@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-orchestration-plugin"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-workflows-plugin"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
