@@ -380,6 +380,7 @@ export function affectedE2eSuitesForPlugins(pluginIds) {
 export const PG_INTEGRATION_PATTERNS = Object.freeze([
   /^crates\/storage-pg\//,
   /^crates\/saas-governance\//,
+  /^apps\/admin-api\//,
   /^apps\/host\/src\/governance/,
   /^apps\/host\/src\/cloud_bootstrap/,
   /^apps\/host\/src\/sandbox_quota/,

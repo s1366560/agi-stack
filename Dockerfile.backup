@@ -13,6 +13,7 @@ COPY apps/lsp-mcp apps/lsp-mcp
 COPY apps/opensky-ui apps/opensky-ui
 COPY apps/guest-adapters apps/guest-adapters
 COPY apps/operator apps/operator
+COPY apps/admin-api apps/admin-api
 COPY tests tests
 COPY plugins plugins
 COPY schemas schemas

@@ -104,6 +104,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "agistack-admin-api"
+version = "0.2.0"
+dependencies = [
+ "agistack-admin-contracts",
+ "agistack-net-guard",
+ "agistack-saas-governance",
+ "agistack-storage-pg",
+ "agistack-vault-auth",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "hmac 0.12.1",
+ "k8s-openapi",
+ "kube",
+ "rustls 0.23.48",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-http 0.6.11",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "agistack-admin-contracts"
 version = "0.2.0"
 dependencies = [

@@ -241,7 +241,11 @@ test('planCiImpact scopes low-blast Rust crates, K8s operator, and single plugin
   assert.equal(saas.mode, 'incremental');
   assert.equal(saas.run_rust, true);
   assert.equal(saas.rust_scope, 'scoped');
-  assert.deepEqual(saas.rust_packages, ['agistack-host', 'agistack-saas-governance']);
+  assert.deepEqual(saas.rust_packages, [
+    'agistack-admin-api',
+    'agistack-host',
+    'agistack-saas-governance',
+  ]);
   assert.equal(saas.wasm_plan.mode, 'none');
   assert.equal(saas.run_export_ts, false);
   assert.equal(saas.run_k8s, false);
@@ -726,6 +730,7 @@ test('planCiImpact triggers run_pg_integration and run_containers incrementally 
   for (const file of [
     'crates/storage-pg/src/tunnel_broker.rs',
     'crates/saas-governance/src/lib.rs',
+    'apps/admin-api/src/main.rs',
     'apps/host/src/governance_wiring.rs',
     'apps/host/src/cloud_bootstrap/network_policy_sync.rs',
     'apps/host/src/sandbox_quota_wiring.rs',
