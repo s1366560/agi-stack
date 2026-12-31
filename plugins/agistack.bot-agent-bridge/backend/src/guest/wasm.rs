@@ -27,29 +27,28 @@ impl BridgeHost for GuestHostApi {
     async fn now(&self) -> Result<i64, PluginError> {
         self.clock_now_ms().await
     }
-    async fn authorized(&self) -> Result<bool, PluginError> {
-        self.check_principal_permission(WRITE).await
+    async fn authorized_revision(&self) -> Result<i64, PluginError> {
+        Ok(self.journal_load(WRITE).await?.map_or(0, |v| v.revision))
     }
-    async fn load(&self, key: &str) -> Result<(i64, Option<AbiJournalEntry>), PluginError> {
-        let revision = self.journal_load(WRITE).await?.map_or(0, |v| v.revision);
-        let latest = if revision == 0 {
-            None
-        } else {
-            self.journal_page(
+    async fn latest(
+        &self,
+        key: &str,
+        through: i64,
+    ) -> Result<Option<AbiJournalEntry>, PluginError> {
+        Ok(self
+            .journal_page(
                 WRITE,
                 AbiJournalPageQuery {
                     category: "delegation".into(),
                     item: key.into(),
-                    through: revision,
+                    through,
                     reverse: true,
                     limit: 1,
                     ..Default::default()
                 },
             )
             .await?
-            .pop()
-        };
-        Ok((revision, latest))
+            .pop())
     }
     async fn append(&self, expected: i64, row: AbiJournalEntry) -> Result<bool, PluginError> {
         let result = self

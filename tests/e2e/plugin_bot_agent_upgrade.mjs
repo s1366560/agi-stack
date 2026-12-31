@@ -1,6 +1,7 @@
 // Exercise the signed Bot protocol and a real private Agent using a disposable model.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
+import {dirname} from 'node:path';
 import test from 'node:test';
 import {reportDelivered} from './lib/agent_delivery.mjs';
 import {waitUntil} from './lib/env.mjs';
@@ -33,7 +34,7 @@ test('agent bridge keeps private turns and typed approvals separate during publi
       ['backend/src/policy.rs','let system = instruction(observe, direct || report);','$& let system = format!("[core 2] {system}");'],
     ],false);
     const coreControl = '/api/v1/plugins/agistack.bot';
-    host = await startHost({...kit.options,skipDefaultPlugins:true});
+    host = await startHost({...kit.options,skipDefaultPlugins:true,extraArgs:['--local-market-dir',dirname(v1)]});
     const pid = host.child.pid;
     const get = url => host.json('GET',url);
     const post = (url,json) => host.json('POST',url,{json});
@@ -144,10 +145,37 @@ test('agent bridge keeps private turns and typed approvals separate during publi
     };
 
     const prior=await delegate('initial');
+    // The new transport needs an additional permission. A normal install
+    // must refuse the change and leave the old pending approval usable.
+    const denied=await installLocalPluginAndWait(host,v1,{acceptRisk:false});
+    assert.equal(denied.status,'failed');
+    assert.equal(denied.error,'parallel release requires additional permissions');
     // Switching the transport drains the legacy service first. Once the
     // process guest owns the protocol, active approvals survive publication.
     await approve(prior);
-    const release1=await publish(v1);
+    const index='agistack-local';
+    await post('/api/v1/plugins/market/indexes/refresh',{index_id:index});
+    const {items}=await get('/api/v1/plugins/market/search?index_id='+index);
+    const spec=items.find(row=>row.id===bridge)?.install_spec;
+    assert.ok(spec,'expected the signed bridge in the local market');
+    const {update_review:review}=await post('/api/v1/plugins/inspect',{spec});
+    assert.equal(review.plugin_id,bridge);
+    assert.deepEqual(review.missing_permissions,['event:request:host.task']);
+    const upgrade=await post(control+'/update',{
+      local_spec:spec,approved_review:review,target_version:review.target_version,
+      expected_sha256:review.expected_sha256,
+    });
+    const applied=await host.pollPluginTask(upgrade.id);
+    assert.equal(applied.status,'done',applied.error);
+    assert.equal(applied.needs_restart,false);
+    assert.equal(host.child.pid,pid);
+    const release1=await get(control+'/release');
+    const migrated=(await get('/api/v1/plugins')).plugins.find(p=>p.id===bridge);
+    assert.equal(migrated.state,'active',migrated.last_error);
+    assert.deepEqual(migrated.permissions_granted.filter(p=>p.startsWith('event:request:host.')),[
+      'event:request:host.task',
+    ]);
+    assert.equal(await ready(),true,'the reviewed bridge must discover the same private Agent');
     const original=await delegate('original');
     const release2=await publish(v2);
     assert.equal(release2.previous_artifact,release1.artifact);

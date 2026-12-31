@@ -5,6 +5,7 @@ const RUN: &str = "0194ff28-ea98-47e5-8274-77c31d98f4a0";
 #[derive(Default)]
 struct Mock {
     denied: std::cell::Cell<bool>,
+    journal_reads: std::cell::Cell<usize>,
     time: std::cell::Cell<i64>,
     ledger: RefCell<Vec<AbiJournalEntry>>,
     calls: RefCell<Vec<(String, Value)>>,
@@ -54,15 +55,24 @@ impl BridgeHost for Mock {
     async fn now(&self) -> Result<i64, PluginError> {
         Ok(100 + self.time.get())
     }
-    async fn authorized(&self) -> Result<bool, PluginError> {
-        Ok(!self.denied.get())
+    async fn authorized_revision(&self) -> Result<i64, PluginError> {
+        self.journal_reads.set(self.journal_reads.get() + 1);
+        if self.denied.get() {
+            return Err(error("journal delegation revoked"));
+        }
+        Ok(self.ledger.borrow().len() as i64)
     }
-    async fn load(&self, key: &str) -> Result<(i64, Option<AbiJournalEntry>), PluginError> {
+    async fn latest(
+        &self,
+        key: &str,
+        through: i64,
+    ) -> Result<Option<AbiJournalEntry>, PluginError> {
         let rows = self.ledger.borrow();
-        Ok((
-            rows.len() as i64,
-            rows.iter().rev().find(|r| r.item == key).cloned(),
-        ))
+        Ok(rows
+            .iter()
+            .rev()
+            .find(|r| r.item == key && r.seq <= through)
+            .cloned())
     }
     async fn append(&self, expected: i64, row: AbiJournalEntry) -> Result<bool, PluginError> {
         let mut rows = self.ledger.borrow_mut();
@@ -398,6 +408,20 @@ async fn an_untyped_pending_call_does_not_leave_the_agent_waiting() {
         .borrow()
         .iter()
         .any(|(_, v)| v["topic"] == APPROVE));
+}
+
+#[tokio::test]
+async fn discovery_and_poll_each_authenticate_with_one_scoped_journal_read() {
+    let host = Mock::default();
+    let reply = handle(&host, event(json!({"action": "list"})))
+        .await
+        .unwrap();
+    assert_eq!(reply["targets"], json!(["agent:default"]));
+    assert_eq!(host.journal_reads.get(), 1);
+    host.start().await;
+    let reads = host.journal_reads.get();
+    host.send("poll", json!({})).await.unwrap();
+    assert_eq!(host.journal_reads.get(), reads + 1);
 }
 
 #[tokio::test]

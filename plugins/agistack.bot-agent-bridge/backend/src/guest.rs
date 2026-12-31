@@ -39,9 +39,21 @@ fn identifier(value: Value) -> String {
 }
 
 trait BridgeHost {
-    async fn authorized(&self) -> Result<bool, PluginError>;
+    // A journal read checks the source, provider, live permission and the
+    // execution's authenticated principal. Reuse that exact revision for CAS.
+    async fn authorized_revision(&self) -> Result<i64, PluginError>;
     async fn now(&self) -> Result<i64, PluginError>;
-    async fn load(&self, key: &str) -> Result<(i64, Option<AbiJournalEntry>), PluginError>;
+    async fn latest(&self, key: &str, through: i64)
+        -> Result<Option<AbiJournalEntry>, PluginError>;
+    async fn load(&self, key: &str) -> Result<(i64, Option<AbiJournalEntry>), PluginError> {
+        let revision = self.authorized_revision().await?;
+        let row = if revision == 0 {
+            None
+        } else {
+            self.latest(key, revision).await?
+        };
+        Ok((revision, row))
+    }
     async fn append(&self, expected: i64, row: AbiJournalEntry) -> Result<bool, PluginError>;
     async fn request(&self, topic: &str, value: Value) -> Reply;
     async fn publish(&self, body: Value);
@@ -72,7 +84,6 @@ async fn handle(host: &impl BridgeHost, env: EventEnvelope) -> Reply {
         || env.tenant_id.trim().is_empty()
         || env.user_id.trim().is_empty()
         || env.payload.get("principal").is_some()
-        || !host.authorized().await?
     {
         return Err(error("authenticated Bot delegation required"));
     }
@@ -80,6 +91,7 @@ async fn handle(host: &impl BridgeHost, env: EventEnvelope) -> Reply {
     let req: Request =
         serde_json::from_value(payload.clone()).map_err(|_| error("invalid delegation"))?;
     if req.action == "list" {
+        host.authorized_revision().await?;
         let targets = host
             .request(TARGETS, json!({}))
             .await
