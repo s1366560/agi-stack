@@ -118,7 +118,7 @@ test('Cloud first boot and starter packs in Chrome', { timeout: Math.max(480000,
   mkdirSync(seeds);
   const seed = id => join(seeds, 'agistack.' + id + '.agipkg');
   // Seed the entire Cloud profile. Only tools-workspace is intentionally invalid.
-  const validSeeds = ['llm-router', 'agent-runtime', 'cloud-sandbox', 'cloud-edge', 'rightbar', 'skills-rules', 'deliverables'];
+  const validSeeds = ['llm-router', 'agent-runtime', 'cloud-sandbox', 'cloud-edge', 'evals', 'rightbar', 'skills-rules', 'deliverables'];
   for (const id of validSeeds) {
     copyFileSync(kit.pack(id), seed(id));
   }

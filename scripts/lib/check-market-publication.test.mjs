@@ -19,12 +19,14 @@ import { buildProducts, planProducts, readProductFamilies } from '../plugin-gove
 import { marketProducts, publishProducts, stageMembers } from '../plugin-governance/market-products.mjs';
 import { candidates } from '../../tests/e2e/lib/public_upgrade_catalog.mjs';
 
-test('public upgrades cover both cloud plugins and retain all prior targets', () => {
+test('public upgrades cover published cloud plugins and retain all prior targets', () => {
   const { sources, targets, cloud } = candidates();
   const hasPublishedOpensky = sources.some(row => row.id === 'agistack.opensky');
   assert.equal(targets.length, hasPublishedOpensky ? 21 : 20);
   assert.equal(targets.some(row => row.id === 'agistack.opensky'), hasPublishedOpensky);
-  assert.deepEqual(cloud.map(row => row.id).sort(), ['agistack.cloud-edge', 'agistack.cloud-sandbox']);
+  const expected = ['agistack.cloud-edge', 'agistack.cloud-sandbox'];
+  if (sources.some(row => row.id === 'agistack.evals')) expected.push('agistack.evals');
+  assert.deepEqual(cloud.map(row => row.id).sort(), expected);
   assert.equal(sources.length, targets.length + cloud.length + 2);
 });
 
@@ -394,7 +396,7 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   assert.throws(() => verifyDualIndexPublication(dualOpts), /Dual-index signer mismatch/);
 });
 
-test('real signer builds 21 products and reuses the five signed module releases for Pages', (t) => {
+test('real signer builds 22 products and reuses the five signed module releases for Pages', (t) => {
   const stage = mkdtempSync(join(tmpdir(), 'official-products-'));
   t.after(() => rmSync(stage, { recursive: true, force: true }));
   const host = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-host');
@@ -444,7 +446,7 @@ test('real signer builds 21 products and reuses the five signed module releases 
   });
   const products = planProducts(releases, families);
   buildProducts({ products, input, output, key, trustedKeys, cli });
-  assert.equal(readdirSync(output).length, 21);
+  assert.equal(readdirSync(output).length, 22);
   for (const p of products.filter(p => p.format === 'agipkg')) {
     assert.deepEqual(readFileSync(join(output, p.archive)), readFileSync(join(input, p.archive)));
   }
@@ -466,7 +468,7 @@ test('real signer builds 21 products and reuses the five signed module releases 
   publish();
   assert.equal(readdirSync(site).filter(name => name.endsWith('.agibundle')).length, 2);
   const page = readFileSync(join(site, 'index.html'), 'utf8');
-  assert.equal(page.match(/<a href=/g).length, 21);
+  assert.equal(page.match(/<a href=/g).length, 22);
   for (const group of families) {
     const link = group[0] === automation ? plan.assets.get(automation).download_url : group[0] + '.agibundle';
     assert(page.includes('href="' + link + '"'));

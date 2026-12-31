@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [features]
 default = []
-current = ["cua", "opensky", "cloud-edge", "cloud-sandbox", "agent-runtime", "dev-workspace", "llm-router", "mcp", "tools-workspace", "bot", "bot-acp", "bot-agent-bridge"]
+current = ["cua", "opensky", "cloud-edge", "cloud-sandbox", "evals", "agent-runtime", "dev-workspace", "llm-router", "mcp", "tools-workspace", "bot", "bot-acp", "bot-agent-bridge"]
 agent-runtime = ["dep:agistack-agent-runtime"]
 dev-workspace = ["dep:agistack-dev-workspace"]
 llm-router = ["dep:agistack-llm-router"]
@@ -21,6 +21,7 @@ bot-agent-bridge = ["dep:agistack-bot-agent-bridge"]
 
 cua = ["dep:agistack-cua-plugin", "dep:agistack-automation-control"]
 cloud-edge = ["dep:agistack-cloud-edge"]
+evals = ["dep:agistack-evals"]
 cloud-sandbox = ["dep:agistack-cloud-sandbox"]
 
 [dependencies]
@@ -28,6 +29,7 @@ agistack-automation-control = { path = "../../crates/automation-control", option
 agistack-cua-plugin = { path = "../../plugins/agistack.cua/backend", features = ["in-host"], optional = true }
 agistack-opensky-plugin = { path = "../../plugins/agistack.opensky/backend", features = ["in-host"], optional = true }
 agistack-cloud-edge = { path = "../../plugins/agistack.cloud-edge/backend", features = ["in-host"], optional = true }
+agistack-evals = { path = "../../plugins/agistack.evals/backend", features = ["in-host"], optional = true }
 agistack-cloud-sandbox = { path = "../../plugins/agistack.cloud-sandbox/backend", features = ["in-host"], optional = true }
 agistack-agent-runtime = { path = "../../plugins/agistack.agent-runtime/backend", features = ["in-host"], optional = true }
 agistack-dev-workspace = { path = "../../plugins/agistack.dev-workspace/backend", features = ["in-host"], optional = true }

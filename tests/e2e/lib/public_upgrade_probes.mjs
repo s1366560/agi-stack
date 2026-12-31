@@ -126,6 +126,13 @@ export async function businessProbe(options) {
     return results[0].content[0].text;
   };
   switch (id) {
+    case 'agistack.evals':
+      // No evaluation service or provider credentials in the upgrade matrix.
+      return async () => {
+        const reply = await host.request('GET', plugin + '/catalog', { auth });
+        assert.equal(reply.status, options.profile === 'cloud' ? 503 : 403);
+        assert.equal(reply.json.error, options.profile === 'cloud' ? 'evals_unavailable' : 'forbidden');
+      };
     case 'agistack.cloud-edge': {
       let desktop;
       return async stage => {

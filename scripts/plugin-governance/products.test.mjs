@@ -11,8 +11,9 @@ const root = resolve(import.meta.dirname, '../..');
 
 test('each official module belongs to one product while retaining its own audit identity', () => {
   const inv = loadWorkspaceInventory(root);
-  assert.equal(inv.products.length, 21);
-  assert.equal(inv.officialPlugins.length, 26);
+  assert.equal(inv.products.length, 22);
+  assert.equal(inv.officialPlugins.length, 27);
+  assert.deepEqual(inv.products.find(p => p.id === 'agistack.evals').modules, ['agistack.evals']);
   assert.deepEqual(inv.products.flatMap(p => p.modules).sort(), inv.officialPlugins.map(p => p.id).sort());
   assert.deepEqual(inv.products.filter(p => p.format === 'agibundle').map(p => p.modules), [
     ['agistack.agent-runtime', 'agistack.deliverables', 'agistack.bot-agent-bridge'],

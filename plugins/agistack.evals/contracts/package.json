@@ -1,0 +1,14 @@
+{
+  "name": "@agistack/evals-contracts",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "exports": {
+    "./*": {
+      "types": "./src/generated/*.ts"
+    },
+    "./generated/*": {
+      "types": "./src/generated/*.ts"
+    }
+  }
+}

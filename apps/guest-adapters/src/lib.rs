@@ -79,6 +79,21 @@ impl Resources {
                 }))
             }
         };
+        #[cfg(feature = "evals")]
+        {
+            // An explicitly installed package can be inspected on other
+            // profiles, but only Cloud may load a control-plane credential.
+            let cloud = self.runtime_profile == "cloud";
+            let project = self.harness.session_project_id().to_owned();
+            kernel.register_guest_adapter(agistack_evals::manifest(), move || {
+                let setting = |name: &str| cloud.then(|| std::env::var(name).ok()).flatten();
+                Arc::new(agistack_evals::EvalsFactory::new(
+                    project,
+                    setting("AGISTACK_EVALS_CONTROL_URL"),
+                    setting("AGISTACK_EVALS_CONTROL_TOKEN"),
+                ))
+            })?;
+        }
         #[cfg(feature = "cloud-edge")]
         {
             let profile = self.runtime_profile.clone();

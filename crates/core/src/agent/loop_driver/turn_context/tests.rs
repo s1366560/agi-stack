@@ -51,6 +51,89 @@ fn finish(log: &mut SessionLog) -> serde_json::Value {
 }
 
 #[test]
+fn uncertain_effect_is_not_treated_as_an_acknowledgement_or_a_safe_retry() {
+    let mut log = SessionLog::new("uncertain");
+    append(&mut log, Event::TurnStart { turn: 1 });
+    error(&mut log, 1, "private-code", true);
+    let result = log.derive_messages().pop().unwrap();
+    let mut earlier = result.clone();
+    earlier.role = DerivedRole::Assistant;
+    let messages = vec![earlier, result];
+    let note = receipt_note(&log, &messages, 1);
+    assert!(note.contains("uncertain"));
+    assert!(!note.contains("private"));
+    assert!(!note.contains("submission receipt"));
+    assert!(receipt_note(&log, &messages, 2).is_empty());
+}
+
+#[test]
+fn delivery_reminder_depends_on_visibility_and_successful_provider_dispatch() {
+    use crate::agent::{delivery::TOOL, session::EpochHeader};
+    let mut log = SessionLog::new("receipt");
+    append(&mut log, Event::TurnStart { turn: 1 });
+    let note = |log: &SessionLog, tools: Vec<String>| {
+        let header = EpochHeader {
+            provider: "stub".into(),
+            model: "model".into(),
+            reasoning_effort: None,
+            max_tokens: None,
+            tool_names: tools,
+        };
+        let mut messages = vec![];
+        include(log, &mut messages, &header, None, 1, std::iter::empty());
+        serde_json::to_string(&messages).unwrap()
+    };
+    assert!(!note(&log, vec![]).contains(TOOL));
+    assert!(note(&log, vec![TOOL.into()]).contains("use report_delivery"));
+    append(&mut log, Event::StepStart { turn: 1, step: 2 });
+    append(
+        &mut log,
+        Event::ToolCall {
+            turn: 1,
+            step: 2,
+            call_id: "private-id".into(),
+            name: TOOL.into(),
+            raw_arguments: "{}".into(),
+        },
+    );
+    append(
+        &mut log,
+        Event::PluginCustom {
+            plugin_id: "agistack.agent-runtime".into(),
+            event_type: "tool.dispatch.v1".into(),
+            payload: json!({"turn":1,"step":2,"call_id":"private-id","tool":TOOL,"provider":"agistack.agent-runtime:report_delivery"}),
+        },
+    );
+    append(
+        &mut log,
+        Event::ToolResult {
+            turn: 1,
+            step: 2,
+            call_id: "private-id".into(),
+            is_error: false,
+            error: None,
+            meta: None,
+            content: vec![ContentBlock::Text {
+                text: json!({"outcome":"partial","evidence":[1],"remaining":"private-data"})
+                    .to_string(),
+            }],
+        },
+    );
+    let recorded = note(&log, vec![TOOL.into()]);
+    assert!(!recorded.contains("use report_delivery"));
+    assert!(!recorded.contains("private"));
+    append(
+        &mut log,
+        Event::UserMessage {
+            message_id: "u2".into(),
+            content: vec![],
+            source: crate::agent::session::MessageSource::injected("test"),
+        },
+    );
+    assert!(note(&log, vec![TOOL.into()]).contains("use report_delivery"));
+}
+
+#[test]
 fn failed_tool_batches_preserve_primary_error_prior_probe_and_all_seven_skips() {
     let mut total = 0;
     for (case, step, prior, skips) in [
