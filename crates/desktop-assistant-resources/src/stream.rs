@@ -90,7 +90,8 @@ mod tests {
         assert_eq!(cursor, 1);
         assert!(rows.unwrap().is_empty());
         for n in 1..=MAX_ROWS + 1 {
-            frames.push(note(if n % 2 == 0 { "mine" } else { "other" }, n as u64));
+            let tenant = if n.is_multiple_of(2) { "mine" } else { "other" };
+            frames.push(note(tenant, n as u64));
         }
         assert!(frames.page("mine", Some(0)).1.is_none());
         assert!(frames.page("mine", Some(u64::MAX)).1.is_none());
