@@ -1,8 +1,8 @@
 // Exercise both signed publishers against a single running host. Gate actual
 // network packets and tool calls so publication cannot race the assertion.
 import assert from 'node:assert/strict';
-import {existsSync,writeFileSync} from 'node:fs';
-import {dirname,join} from 'node:path';
+import {copyFileSync,existsSync,writeFileSync} from 'node:fs';
+import {basename,dirname,join} from 'node:path';
 import test from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {waitUntil} from './lib/env.mjs';
@@ -38,6 +38,7 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
     kit.cleanup();
   });
   const {model1,model2,agent1,agent2,oldModel,oldAgent}=await streamPackages(kit,{legacy:true});
+  copyFileSync(model1,join(dirname(agent1),basename(model1)));
   host=await startHost({...kit.options,extraArgs:['--local-market-dir',dirname(agent1)]});
   const pid=host.child.pid;
   const get=url=>host.json('GET',url);
@@ -70,7 +71,6 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   await host.configureMockLlm(mock,{model:'first'});
   const legacy=await pause('legacy');
   check('legacy');
-  await publish(model1,router);
   // An unreviewed replacement must leave the legacy stream and grants intact.
   const denied=await installLocalPluginAndWait(host,agent1,{acceptRisk:false});
   assert.equal(denied.status,'failed');
@@ -78,26 +78,46 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   const index='agistack-local';
   await post('/api/v1/plugins/market/indexes/refresh',{index_id:index});
   const {items}=await get('/api/v1/plugins/market/search?index_id='+index);
-  const spec=items.find(row=>row.id===agent)?.install_spec;
-  assert.ok(spec,'expected signed agent package in the isolated local market');
-  const {update_review:review}=await post('/api/v1/plugins/inspect',{spec});
-  assert.equal(review.plugin_id,agent);
-  assert.deepEqual(review.missing_permissions.toSorted(),[
-    'event:request:cua.permission.check','event:request:opensky.sharing.check',
-  ]);
-  const update=await post('/api/v1/plugins/'+agent+'/update',{
-    local_spec:spec,approved_review:review,target_version:review.target_version,
-    expected_sha256:review.expected_sha256,
-  });
-  const applied=await host.pollPluginTask(update.id);
-  assert.equal(applied.status,'done',applied.error);
-  assert.equal(applied.needs_restart,false);
-  const initial=await get(release(agent));
+  async function migrate(id,grants) {
+    const spec=items.find(row=>row.id===id)?.install_spec;
+    assert.ok(spec,'expected signed '+id+' in the isolated local market');
+    const {update_review:review}=await post('/api/v1/plugins/inspect',{spec});
+    assert.equal(review.plugin_id,id);
+    assert.deepEqual(review.missing_permissions.toSorted(),grants.toSorted());
+    const update=await post('/api/v1/plugins/'+id+'/update',{
+      local_spec:spec,approved_review:review,target_version:review.target_version,
+      expected_sha256:review.expected_sha256,
+    });
+    const applied=await host.pollPluginTask(update.id);
+    assert.equal(applied.status,'done',applied.error);
+    assert.equal(applied.needs_restart,false);
+    assert.equal(host.child.pid,pid);
+  }
+  // Both first-time transitions replace native authority. Finish the old
+  // model stream before swapping the two providers one at a time.
   legacy.finish();
   await delta(legacy.ws,'legacy-b');
   await ended(legacy.ws);
   await waitUntil(async()=> (await get(api+'/operations/op-legacy?session_id=legacy')).status==='completed',
     {label:'legacy receipt',timeoutMs:5000});
+  await migrate(router,['event:request:host.model_provider']);
+  await migrate(agent,['event:request:host.harness','event:request:cua.permission.check','event:request:opensky.sharing.check']);
+  // Vec<u8> expands each 0xff byte to four bytes in a JSON guest frame.
+  // The upload and the response must stay with the authenticated host request.
+  const attachment=Buffer.alloc(1200*1024,0xff);
+  const meta=await post(path('legacy')+'/attachments',{
+    filename:'large.bin',mime_type:'application/octet-stream',data_base64:attachment.toString('base64'),
+  });
+  assert.equal(meta.byte_size,attachment.length);
+  async function checkAttachment(){
+    const response=await host.request('GET',api+'/attachments/'+encodeURIComponent(meta.id));
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get('content-type'),'application/octet-stream');
+    assert.equal(response.headers.has('x-agistack-resource-body'),false);
+    assert.ok(response.buffer.equals(attachment),'attachment bytes changed across generation');
+  }
+  await checkAttachment();
+  const initial=await get(release(agent));
   assert.deepEqual(initial.unavailable_optional,['capability:dev-workspace','capability:workspace-tools']);
   const noWorkspace=await host.request('POST',api+'/sessions',{json:{
     title:'missing provider',workspace_binding:{
@@ -166,6 +186,7 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   await ended(middle.ws);
   await host.configureMockLlm(mock,{model:'second'});
   await publish(agent2,agent);
+  await checkAttachment();
   const newer=await pause('new');
   check('new',true,true,'second');
   // Both continuations must use the original transport and original model.
@@ -202,6 +223,7 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   const cancelling=await pause('cancel');
   check('cancel',true,true,'second');
   await rollback(agent);
+  await checkAttachment();
   const restoredAgent=await pause('agent-restored');
   check('agent-restored',true,false,'second');
   restoredAgent.finish();

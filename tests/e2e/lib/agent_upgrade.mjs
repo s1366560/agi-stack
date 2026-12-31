@@ -2,9 +2,10 @@
 // version from its own manifest, so editing an already packaged archive cannot
 // accidentally make this a signature-only test.
 import assert from 'node:assert/strict';
-import { cpSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
-import { REPO_ROOT, waitUntil } from './env.mjs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { waitUntil } from './env.mjs';
+import { fixtureSource, legacyServiceManifest, writeFixtureManifest } from './packaged_fixture.mjs';
 import { startHost } from './host_process.mjs';
 import { startMockLlm } from './mock_llm.mjs';
 import { findEventsByType, findToolResults, installLocalPluginAndWait } from './scenario_helpers.mjs';
@@ -13,21 +14,29 @@ const plugin = 'agistack.agent-runtime';
 const api = '/api/v1/p/' + plugin;
 
 export function agentRevision(kit, version, { broken = false, parallel = false } = {}) {
-  const source = join(REPO_ROOT, 'plugins', plugin);
-  const copy = join(kit.stage, 'agent-' + version);
-  cpSync(source, copy, {
-    recursive: true,
-    filter: file => !['node_modules', 'target', 'dist'].includes(basename(file)),
-  });
-  symlinkSync(join(source, 'ui/node_modules'), join(copy, 'ui/node_modules'), 'junction');
-  const cargo = join(copy, 'backend/Cargo.toml');
-  cpSync(join(REPO_ROOT, 'Cargo.lock'), join(copy, 'backend/Cargo.lock'));
-  writeFileSync(cargo, readFileSync(cargo, 'utf8').replace(/path = "([^"]+)"/g,
-    (_, path) => 'path = ' + JSON.stringify(resolve(source, 'backend', path))));
-  const file = join(copy, 'agistack-plugin.toml');
-  const toml = readFileSync(file, 'utf8')
+  const {dir:copy, manifest, read} = fixtureSource(kit.stage, 'agent-runtime', 'agent-' + version);
+  let toml = read(manifest)
     .replace(/^version = ".*"$/m, 'version = "' + version + '"')
     .replace(/^parallel = true$/m, 'parallel = ' + parallel);
+  if (!parallel) {
+    // Only the previous service ABI supports serial checkpoint replacement.
+    toml = legacyServiceManifest(toml, 'agent-runtime', '2.2');
+    const guest = join(copy, 'backend/src/guest.rs');
+    const source = readFileSync(guest, 'utf8');
+    const boundary = source.indexOf('    async fn handle_event(');
+    assert.ok(boundary > 0);
+    writeFileSync(guest, source.slice(0, boundary) + `
+    fn service(&self, operation: &str) -> Option<&'static str> {
+        let permissions = Self::build_manifest().permissions;
+        permissions.required.iter().chain(&permissions.optional)
+            .any(|grant| grant == operation).then_some("agent-runtime")
+    }
+}
+
+#[unsafe(export_name = "__agistack_service_v1_agent-runtime")]
+pub extern "C" fn service_marker() {}
+`);
+  }
   if (broken) {
     // Preserve the real service ABI and manifest. Inject only an activation fault.
     const guest = join(copy, 'backend/src/guest.rs');
@@ -36,7 +45,7 @@ export function agentRevision(kit, version, { broken = false, parallel = false }
     assert.notEqual(original, failing);
     writeFileSync(guest, failing);
   }
-  writeFileSync(file, toml);
+  writeFixtureManifest(copy, toml);
   return kit.pack(plugin, copy);
 }
 

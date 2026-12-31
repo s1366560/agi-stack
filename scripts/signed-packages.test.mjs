@@ -194,3 +194,36 @@ test('a CUA fixture binary is isolated from the unsigned checkout cache and othe
     assert.deepEqual(readdirSync(cache), []);
   }
 });
+
+test('stream and checkpoint fixtures keep v2 services isolated from v3 signed builds', async t => {
+  const {streamPackages} = await import('../tests/e2e/lib/stream_upgrade.mjs');
+  const {serialReleases} = await import('../tests/e2e/lib/agent_upgrade.mjs');
+  const {kit, cli, cache} = fixture(t);
+  const built = [];
+  const publisher = kit({cli(command, file, ...args) {
+    if (command === 'pack') {
+      const source = name => readFileSync(join(file, name), 'utf8');
+      const manifest = source('agistack-plugin.toml');
+      const version = text => text.match(/^version = "([^"]+)"$/m)?.[1];
+      assert.equal(version(source('backend/Cargo.toml')), version(manifest));
+      built.push({manifest, guest:source('backend/src/guest.rs')});
+    }
+    cli(command, file, ...args);
+  }});
+  await streamPackages(publisher, {legacy:true});
+  serialReleases(publisher);
+  assert.deepEqual(readdirSync(cache).sort(), ['agent-runtime', 'llm-router']);
+  assert.equal(built.length, 9);
+  const services = built.filter(row => row.manifest.includes('event:request:host.service.'));
+  assert.equal(services.length, 5);
+  for (const {manifest, guest} of services) {
+    assert.doesNotMatch(manifest, /\[delivery\]|host_port:|parallel = true/);
+    assert.match(manifest, /\[compatibility.service_contracts\]/);
+    assert.match(guest, /delegate_service!|__agistack_service_v1_agent-runtime/);
+  }
+  assert.equal(services.filter(row => row.guest.includes('injected activation fault')).length, 1);
+  for (const {manifest} of built.filter(row => !services.includes(row))) {
+    assert.match(manifest, /schema_version = "3.0"/);
+    assert.match(manifest, /host_port:(harness|model_provider):v1/);
+  }
+});
