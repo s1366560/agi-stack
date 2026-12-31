@@ -14,6 +14,7 @@ impl PluginManager {
         if self.runtime().plugin_registry().is_active(id) {
             return Ok(());
         }
+        self.recover_seed_before_provisioning().await?;
         if self.parallel_entry(id).is_some()
             || self
                 .installed_dir

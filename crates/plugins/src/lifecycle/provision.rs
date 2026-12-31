@@ -19,6 +19,22 @@ impl PluginManager {
         self.ensure_not_retired(id)
     }
 
+    /// A shared Cloud seed can leave a local cleanup marker after a lost
+    /// commit reply. Recover it through the normal exclusive profile lock
+    /// before consulting the installation-only guard or scanning stale files.
+    pub(super) async fn recover_seed_before_provisioning(&self) -> Result<(), String> {
+        let pending = self
+            .ledger
+            .read()
+            .map_err(|_| "package ledger unavailable")?
+            .pending_seed_retirement
+            .is_some();
+        if pending {
+            drop(self.lock_profile().await?);
+        }
+        Ok(())
+    }
+
     /// A bundle or transitive dependency cannot silently restore a plugin
     /// after uninstall. Check before planning and again under the commit lock.
     pub(super) fn ensure_not_retired(&self, id: &str) -> Result<(), String> {
@@ -67,6 +83,9 @@ impl PluginManager {
         files: &[PathBuf],
         selected: Option<&BTreeSet<String>>,
     ) -> Result<(), String> {
+        if !files.is_empty() {
+            self.recover_seed_before_provisioning().await?;
+        }
         let mut pending = Vec::new();
         let mut seen = BTreeSet::new();
         let mut inputs = Vec::new();
