@@ -146,6 +146,7 @@ export function orchestrateReleasePr({
   clientReleases = null,
   trustedClientKeys = null,
   hostCompatibilityPolicy = null,
+  expectedPlanSha256 = null,
 }) {
   const root = path.resolve(repoRoot);
   const gitAvailable = isGitRepo(root);
@@ -196,6 +197,10 @@ export function orchestrateReleasePr({
 
   if (!['READY', 'NO_CHANGES'].includes(plan.status)) {
     return { action: plan.status, plan, closed_prs: [] };
+  }
+
+  if (expectedPlanSha256 && expectedPlanSha256 !== plan.plan_sha256) {
+    return { action: 'BLOCKED', reason: 'BLOCK_RELEASE_PLAN_CHANGED', plan, closed_prs: [] };
   }
 
   if (hasPendingPlan(root, scope, liveBaseline)) {

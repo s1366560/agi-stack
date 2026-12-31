@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -29,7 +30,8 @@ function fixture(t) {
     entry.signer_key_id = keyId;
     entry.release_tag = id + '@' + entry.latest_stable_version;
     const version = entry.latest_stable_version;
-    return { id, version, versions: [{ version, sha256: entry.archive_sha256, signer_key_id: keyId }] };
+    const contracts = { host_api: entry.host_api, schema_version: entry.schema_version, runtime_execution: 'in_process' };
+    return { id, version, versions: [{ version, sha256: entry.archive_sha256, signer_key_id: keyId, contracts }] };
   });
   function signed() {
     const index = Buffer.from(JSON.stringify({ version: 2, packages }));
@@ -85,7 +87,7 @@ function fixture(t) {
     [cli, 'release-pr', '--root', ws.root, ...args, ...options], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   const write = (override = {}, fetchCatalog = signed) => runReleasePr(ws.root,
     { ...opts, write: true, plugin: bot, ...override }, {
-      fetchCatalog, createClient: () => createGithubPrClient(ws.root, { api, checkOrigin: () => {} }),
+      fetchCatalog, fetchClients: () => assert.fail('unexpected Desktop feed fetch'), createClient: () => createGithubPrClient(ws.root, { api, checkOrigin: () => {} }),
     });
   return { ws, git, rows, execute, write, packages, signed };
 }
@@ -156,6 +158,39 @@ test('release-pr waits for a signed supporting Desktop before creating a compati
   const result = await write({ 'client-releases': 'target/no-clients.json' });
   assert.equal(result.action, 'DEFERRED_WAITING_FOR_CLIENT');
   assert.equal(result.plan.items.find(p => p.plugin_id === bot).requires_client_first, true);
+  assert.equal(rows.length, 0);
+  assert.equal(git('branch', '--list', 'release/plugins/*'), '');
+});
+
+test('release-pr checks the actual publisher gate on the proposed versions before pushing', async t => {
+  const { ws, git, write, rows } = fixture(t);
+  ws.write('market/host-compatibility.json', JSON.stringify({
+    schema_version: 1, host_releases: [{ id: 'desktop-0.2.0', channel: 'stable', host_version: '0.2.0',
+      client_version: '0.2.0', host_api: '0.2.0', max_schema_version: '2.0', service_contracts: {} },
+    { id: 'desktop-0.3.0', channel: 'stable', host_version: '0.3.0', client_version: '0.3.0',
+      host_api: '0.2.0', max_schema_version: '2.2', service_contracts: {} }],
+    legacy_v1_caps: { [bot]: '0.3.6' },
+  }));
+  git('commit', '-am', 'test(plugins): require a supporting Desktop receipt');
+  git('push', 'origin', 'main');
+  ws.write('target/no-clients.json', '[]');
+  const result = await write({ 'client-releases': 'target/no-clients.json' });
+  assert.equal(result.action, 'BLOCKED');
+  assert.equal(result.reason, 'BLOCK_PUBLISHER_GATE');
+  assert.ok(result.blockers.some(b => b.code === 'BLOCK_CLIENT_NOT_RELEASED' && b.plugin_id === bot));
+  assert.equal(rows.length, 0);
+  assert.equal(git('branch', '--list', 'release/plugins/*'), '');
+});
+
+test('release-pr aborts if a candidate changes during the live preflight', async t => {
+  const { ws, git, write, rows, signed } = fixture(t);
+  const result = await write({}, () => {
+    const file = 'target/candidates/' + bot + '-0.3.6.agipkg';
+    const candidate = JSON.parse(readFileSync(join(ws.root, file), 'utf8'));
+    ws.write(file, JSON.stringify({ ...candidate, checksums_sha256: 'c'.repeat(64) }));
+    return signed();
+  });
+  assert.equal(result.reason, 'BLOCK_RELEASE_PLAN_CHANGED');
   assert.equal(rows.length, 0);
   assert.equal(git('branch', '--list', 'release/plugins/*'), '');
 });

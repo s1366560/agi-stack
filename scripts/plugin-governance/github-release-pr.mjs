@@ -8,7 +8,7 @@ import { fetchLiveIndex } from './fetch-live-index.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { createPayloadProbe } from './payload-probe.mjs';
 import { evaluatePublishDispatch } from './publish-dispatch.mjs';
-import { fetchGithubDesktopReleases } from './publisher-gate.mjs';
+import { evaluatePublisherGate, fetchGithubDesktopReleases } from './publisher-gate.mjs';
 import { orchestrateReleasePr } from './release-pr.mjs';
 import { compareSemver, isPrerelease } from './semver.mjs';
 
@@ -111,7 +111,8 @@ function assertReconciled(root, baseline, { index, sig }) {
   if (dispatch.status !== 'READY' || dispatch.publish_targets.length || dispatch.index_repair_targets.length) {
     throw new Error('Finish pending market publication and release-state refresh first: ' + JSON.stringify(dispatch.blockers));
   }
-  for (const pkg of JSON.parse(index.toString('utf8')).packages) {
+  const catalog = JSON.parse(index.toString('utf8'));
+  for (const pkg of catalog.packages) {
     const entry = baseline.packages[pkg.id];
     for (const { version } of pkg.versions) {
       const latest = isPrerelease(version) ? entry?.latest_prerelease_version : entry?.latest_stable_version;
@@ -120,10 +121,27 @@ function assertReconciled(root, baseline, { index, sig }) {
       }
     }
   }
+  return catalog;
+}
+
+// Apply the version projection in memory. The publisher must see the new
+// versions, otherwise its existing-archive path skips Desktop proof checks.
+function publisherGate(options, inventory, index, state, plan) {
+  const targets = new Map(plan.items.filter(item => item.action === 'publish')
+    .map(item => [item.plugin_id, item.to_version]));
+  const officialPlugins = inventory.officialPlugins.map(plugin => {
+    const version = targets.get(plugin.id);
+    return version ? { ...plugin, version, manifest: { ...plugin.manifest, version } } : plugin;
+  });
+  return evaluatePublisherGate({
+    inventory: { ...inventory, officialPlugins }, v2Index: index, releaseState: state, releasePlan: plan,
+    policy: options.hostCompatibilityPolicy, clientReleases: options.clientReleases,
+    trustedClientKeys: options.trustedClientKeys,
+  });
 }
 
 export async function runReleasePr(root, opts, {
-  fetchCatalog = fetchLiveIndex, createClient = createGithubPrClient,
+  fetchCatalog = fetchLiveIndex, fetchClients = fetchGithubDesktopReleases, createClient = createGithubPrClient,
 } = {}) {
   const inputs = ['root', 'plugin', 'release-group', 'candidate-dir', 'published-dir', 'plugin-cli', 'client-releases'];
   for (const [key, value] of Object.entries(opts)) {
@@ -158,11 +176,24 @@ export async function runReleasePr(root, opts, {
     hostCompatibilityPolicy: read('market/host-compatibility.json'),
   };
   if (!Array.isArray(options.clientReleases)) throw new Error('--client-releases must contain a JSON array');
-  const preview = orchestrateReleasePr({ ...options, dryRun: true });
-  if (!opts.write || preview.action === 'BLOCKED') return preview;
-  if (!opts['client-releases'] && preview.plan.summary.deferred_waiting_for_client) {
-    options.clientReleases = await fetchGithubDesktopReleases();
+  const preview = () => orchestrateReleasePr({ ...options, dryRun: true });
+  let result = preview();
+  if (!opts.write || result.action === 'BLOCKED') return result;
+  const index = assertReconciled(root, liveBaseline, await fetchCatalog());
+  const state = read('market/release-state.json');
+  const check = () => publisherGate(options, inventory, index, state, result.plan);
+  let gate = check();
+  if (!opts['client-releases'] && (result.plan.summary.deferred_waiting_for_client
+    || gate.blockers.some(b => b.code === 'BLOCK_CLIENT_NOT_RELEASED'))) {
+    options.clientReleases = await fetchClients();
+    result = preview();
+    gate = check();
   }
-  assertReconciled(root, liveBaseline, await fetchCatalog());
-  return orchestrateReleasePr({ ...options, remote: 'origin', prClient });
+  if (['BLOCKED', 'DEFERRED_WAITING_FOR_CLIENT'].includes(result.action)) return result;
+  if (gate.status !== 'READY') {
+    return { action: 'BLOCKED', reason: 'BLOCK_PUBLISHER_GATE', blockers: gate.blockers, plan: result.plan };
+  }
+  return orchestrateReleasePr({
+    ...options, remote: 'origin', prClient, expectedPlanSha256: result.plan.plan_sha256,
+  });
 }
