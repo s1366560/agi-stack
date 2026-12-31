@@ -1,5 +1,5 @@
 //! No schedule is created or executed by this endpoint. Probing never contacts the model.
-use super::{HarnessResources, Arc, RuntimeError, RuntimeResult, ScopedHostApi};
+use super::{Arc, HarnessResources, RuntimeError, RuntimeResult, ScopedHostApi};
 use serde_json::json;
 
 const TITLE_TOPIC: &str = "agent.command.suggest_schedule_title";
