@@ -1,0 +1,918 @@
+{
+  "schema_version": 1,
+  "mode": "plan",
+  "status": "READY",
+  "plan_id": "plan-5af2a10d4651",
+  "plan_sha256": "5af2a10d46518011c835918138b4771a0a3487fd030996c8b67fa87e394b59f7",
+  "base_source_sha": "5ac5dc4c84468c537be1b29f3e17ec404c8af1b4",
+  "consumed_changesets": [
+    {
+      "file": ".changesets/20261229-cloud-sandbox-status-redaction.json",
+      "id": "20261229-cloud-sandbox-status-redaction",
+      "sha256": "210fbe3f0611d89734427b51bb2d874ec53a388e4731c3eb5263bda6a709d189",
+      "summary": "Redact cloud-sandbox infrastructure topology fields in GET /status for non-superadmin callers"
+    },
+    {
+      "file": ".changesets/20261229-plugin-hot-upgrade-optimization.json",
+      "id": "20261229-plugin-hot-upgrade-optimization",
+      "sha256": "b31cbc9c6069198b8aaba494c6fbf726453659a292e5da6196816485c5943caf",
+      "summary": "Decouple first-party plugins from host internals, extract ptc-wasm and memory-graph to standalone Wasm guests, and declare explicit service contracts for hot-upgrade compatibility"
+    },
+    {
+      "file": ".changesets/20261229-pr2a-quota-enforcement.json",
+      "id": "20261229-pr2a-quota-enforcement",
+      "sha256": "22b961330a0cb20c6c5907e017cae77da342bf899692962eaced35465ae59b1c",
+      "summary": "Wire data-plane quota admission and HTTP 429 quota_exceeded responses in agent-runtime and cloud-sandbox"
+    },
+    {
+      "file": ".changesets/20261229-pr2b-agent-runtime-tenant-attachments.json",
+      "id": "20261229-pr2b-agent-runtime-tenant-attachments",
+      "sha256": "da5f00b14b2bf44d9bbbae4795c05daf9e226dc57607339d6ad41fe42a0de3c9",
+      "summary": "Enforce tenant-scoped attachment listing and downloading in agistack.agent-runtime HTTP routes"
+    },
+    {
+      "file": ".changesets/20261229-pr2b-memory-graph-tenant-resolver.json",
+      "id": "20261229-pr2b-memory-graph-tenant-resolver",
+      "sha256": "70331d606fc9b31511d10371477566de8c26b3b48b7830bb68f136e98add77b2",
+      "summary": "Resolve tenant-isolated GraphStore instances per request via TenantGraphResolver in agistack.memory-graph"
+    },
+    {
+      "file": ".changesets/20261229-pr3b-multi-replica-sync.json",
+      "id": "20261229-pr3b-multi-replica-sync",
+      "sha256": "9d61b4a862b279fd74783cdce9a1e4e81f65cfd69906f09b673552a9fe17d20b",
+      "summary": "Persist MCP configs in Cloud KV, expose dropped tunnel frame diagnostics, and populate CubeSandbox envd readiness timeout defaults"
+    },
+    {
+      "file": ".changesets/20261229-pr5a-cloud-agent-workspaces.json",
+      "id": "20261229-pr5a-cloud-agent-workspaces",
+      "sha256": "acfdc8a4dbb1c893ad7383aa8c85c294168128df7ebe3ae4365a95d59f569e1e",
+      "summary": "Wire Cloud PG workspace coordination, encrypted envdAccessToken vaulting, D-5 CubeSandbox backend support, and remote /workspace tool convergence"
+    },
+    {
+      "file": ".changesets/20261229-pr5b-cloud-sandbox-workspaces.json",
+      "id": "20261229-pr5b-cloud-sandbox-workspaces",
+      "sha256": "86e4028eaa8246a1c2a78f4718cd57eb756a7559122da8a5fcd39498bee4fb8c",
+      "summary": "Add scoped /workspaces* routes, ts-rs DTOs, and WorkspacesSection UI to agistack.cloud-sandbox (RFC 0002 Stage 5)"
+    },
+    {
+      "file": ".changesets/20261230-execution-scope.json",
+      "id": "20261230-execution-scope",
+      "sha256": "f7e5218575641f4b0f3a92681c5c5e59f1973abbd9154ddc4b5f86bf247f8223",
+      "summary": "Verify cloud and memory destinations, narrow Bot stop actions, preserve routine edits and clarify unavailable Opensky workflows."
+    },
+    {
+      "file": ".changesets/20261230-task-flow.json",
+      "id": "20261230-task-flow",
+      "sha256": "63d064fe00b49835e25e0e962dc2cbc77cda5ce71b339afc65f63d0008bf8593",
+      "summary": "Streamline model setup and the first task."
+    },
+    {
+      "file": ".changesets/20261230-track-c-b-decoupling-and-ux.json",
+      "id": "20261230-track-c-b-decoupling-and-ux",
+      "sha256": "6459180457dab344acd8e4fda563ad262e2a36182873b3ed1bb5a4bebce28491",
+      "summary": "Migrate memory-graph, ptc-wasm, subagent-team, deliverables, and orchestration to Schema 2.2 process-v2 isolation, extract skills-rules, orchestration, and workflows to standalone Wasm guests, and expose session_generation on agent-runtime authorization"
+    },
+    {
+      "file": ".changesets/20261230-workspace-review.json",
+      "id": "20261230-workspace-review",
+      "sha256": "3c44f87546f360bec33ce7d1e5d5de08a322f8269034dbcb9f7e416818616ee8",
+      "summary": "Keep file reviews and deliveries consistent across conversation, panel and page, and verify file access before offering a revert."
+    },
+    {
+      "file": ".changesets/20261231-cloud-llm-binding.json",
+      "id": "20261231-cloud-llm-binding",
+      "sha256": "f74c26d2bdbd14585a4681b903e9c38be03c3ba65aef19a268fc7ba6eb12228b",
+      "summary": "Keep running cloud replicas on the same active model after a model switch."
+    },
+    {
+      "file": ".changesets/remove-progress-supervision.json",
+      "id": "remove-progress-supervision",
+      "sha256": "2dcc8bc2e789a0f6b2eca942260dce64a41788dff43bb7957fbf60f707e1171a",
+      "summary": "Remove progress reviews and manual guidance from Agent and Bot while preserving permissions and hard limits."
+    },
+    {
+      "file": ".changesets/retire-tool-outcome-reviews.json",
+      "id": "retire-tool-outcome-reviews",
+      "sha256": "13fd253e06f1ce7b9698a0498d85698e26926ad9bedb15e41722388532a39ad5",
+      "summary": "Return failed tool calls to the model and remove manual outcome tracking from Agent and Bot."
+    }
+  ],
+  "summary": {
+    "total": 30,
+    "publish": 26,
+    "reuse": 4,
+    "pending_matrix_verify": 0,
+    "blocked": 0,
+    "warnings": 0
+  },
+  "items": [
+    {
+      "plugin_id": "agistack-plugin-json-tools",
+      "origin": "curated",
+      "action": "reuse",
+      "verdict": "REUSE_NOOP_DIFF",
+      "from_version": "2.0.1",
+      "to_version": "2.0.1",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "de45daca5176d19fa191da2207e93b481ed8bfcaf212496bf280b2dda003db83",
+      "content_digest": "a399cbf8612ac2d96ea570c2497f4d9eb0bc95db7b55d3b5cbcc006b8da6e8e3",
+      "expected_checksums_sha256": "2e3d2dfd0c501065c4b993038f2b0ea5b700af88ad4c55c38acd52bc453addab",
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Layer-1 inputs touched, but all target payloads match published baseline"
+      ]
+    },
+    {
+      "plugin_id": "agistack-plugin-nextgen-preview",
+      "origin": "curated",
+      "action": "reuse",
+      "verdict": "REUSE_NOOP_DIFF",
+      "from_version": "9.0.0-alpha.1",
+      "to_version": "9.0.0-alpha.1",
+      "bump_source": "none",
+      "prerelease": true,
+      "input_digest": "de45daca5176d19fa191da2207e93b481ed8bfcaf212496bf280b2dda003db83",
+      "content_digest": "a399cbf8612ac2d96ea570c2497f4d9eb0bc95db7b55d3b5cbcc006b8da6e8e3",
+      "expected_checksums_sha256": "f8745246bb3f2e8dca7dafc9f4d31ccae5dfc17ca3f7b3b8f578a10e035331c4",
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Layer-1 inputs touched, but all target payloads match published baseline"
+      ]
+    },
+    {
+      "plugin_id": "agistack-plugin-release-pack",
+      "origin": "curated",
+      "action": "reuse",
+      "verdict": "REUSE_NOOP_DIFF",
+      "from_version": "2.0.1",
+      "to_version": "2.0.1",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "de45daca5176d19fa191da2207e93b481ed8bfcaf212496bf280b2dda003db83",
+      "content_digest": "a399cbf8612ac2d96ea570c2497f4d9eb0bc95db7b55d3b5cbcc006b8da6e8e3",
+      "expected_checksums_sha256": "4eef9d2356e17d77c4d09049a25ad8d421cd62ffeb7e3db22f6c97a94fe85b3d",
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Layer-1 inputs touched, but all target payloads match published baseline"
+      ]
+    },
+    {
+      "plugin_id": "agistack-plugin-text-metrics",
+      "origin": "curated",
+      "action": "reuse",
+      "verdict": "REUSE_NOOP_DIFF",
+      "from_version": "2.0.1",
+      "to_version": "2.0.1",
+      "bump_source": "none",
+      "prerelease": false,
+      "input_digest": "de45daca5176d19fa191da2207e93b481ed8bfcaf212496bf280b2dda003db83",
+      "content_digest": "a399cbf8612ac2d96ea570c2497f4d9eb0bc95db7b55d3b5cbcc006b8da6e8e3",
+      "expected_checksums_sha256": "9469f2562988cfd17497f54ab07d31438c6d5fa917446874e568a3b870f2e956",
+      "missing_variants": [],
+      "trigger_reasons": [
+        "Layer-1 inputs touched, but all target payloads match published baseline"
+      ]
+    },
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.5.0",
+      "to_version": "0.6.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "e5a7bdc79053eca1204b10357a837125c0bd288fdc2e6282d8603627279dda9a",
+      "content_digest": "3fed63c9ea9d13fa2e109e85a66ff69a3fb4cc6ef14d580bc91460354625be68",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-pr2a-quota-enforcement(patch)",
+        "changeset:20261229-pr2b-agent-runtime-tenant-attachments(patch)",
+        "changeset:20261230-task-flow(patch)",
+        "changeset:20261230-track-c-b-decoupling-and-ux(patch)",
+        "changeset:20261230-workspace-review(patch)",
+        "changeset:remove-progress-supervision(minor)",
+        "changeset:retire-tool-outcome-reviews(minor)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:ba397d2cfb1325db0a666d7d2e3dde7cff084a1ef8979e98675c1f6853755dcc",
+      "required_service_contracts": {
+        "agent-runtime": "^1.1.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.automations",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.1.0",
+      "to_version": "0.1.1",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "68ec97aa79c863df880f808ddc1573a53b9a216f2bce9b688c4e11856cd3b632",
+      "content_digest": "36694fbf17d23d11d1f8da8600e2f54c1008dafc76344bf9d9fd03561c130af3",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:e2437bfeab0e9a6502192b5008abb8899d3a530bb06d8bafb10b14ce562d0783",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "package:automations-v1"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_client_version": "0.5.0",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.bot",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.5.1",
+      "to_version": "0.6.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "d66fc140b4a84993124ff9ad04b6497546ab873c513092d0fb7f6db5b971081a",
+      "content_digest": "a4c16be5c4374449258301c1d4a4eab4049c53b230f74ce5d5b8a7afd8415e2f",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261230-execution-scope(patch)",
+        "changeset:remove-progress-supervision(minor)",
+        "changeset:retire-tool-outcome-reviews(minor)"
+      ],
+      "requires_client_first": false,
+      "contract_fingerprint": "sha256:025c24b77af9a7f68e61c48f6b886041294a8822a9454648fd9601119ce924e9",
+      "required_service_contracts": {
+        "bot": "^2.1.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_host_version": "0.3.0",
+      "min_client_version": "0.3.0"
+    },
+    {
+      "plugin_id": "agistack.bot-acp",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.8",
+      "to_version": "0.3.9",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "811d9db88344230283a38e86d734b4cbccbc4cab56e930c46059528326acdfe9",
+      "content_digest": "8282d533922a2ce90e10f100ec06d4b2f6bc1afcd982b33f216851d0c95f5b58",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-plugin-hot-upgrade-optimization(patch)",
+        "changeset:remove-progress-supervision(patch)",
+        "changeset:retire-tool-outcome-reviews(patch)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:a4bdc8c431cdf0fb7aa92f56a4d978aa428a2f96e052fe15b65cd412df126c7c",
+      "required_service_contracts": {
+        "bot-acp": "^1.0.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.bot-agent-bridge",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.9",
+      "to_version": "0.3.10",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "884023b83933424df1562c599280fd0098e699d0357493ec731ca21fe9c229f8",
+      "content_digest": "3d992cb6f966d78bfdcb2800437118ae53997a1a4375c288b7aa60db3d4d7769",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-plugin-hot-upgrade-optimization(patch)",
+        "changeset:remove-progress-supervision(patch)",
+        "changeset:retire-tool-outcome-reviews(patch)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:18f1a8261468bcd1ee12caf58bccb40a2e92d3f87d53d9dd82899121469cecf8",
+      "required_service_contracts": {
+        "bot-agent-bridge": "^1.0.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.browser",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.4.2",
+      "to_version": "0.4.3",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "b5e7f19b62464b3c0bb997aa3c2a2d91c12449fc6d4dc3b1ac64bdc0c9127caf",
+      "content_digest": "cf95e8cacd15c0677d610a84c9d85e1dd282dc330342d4bcbe1b10f248fceb5e",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "transitive_payload_diff:linux-aarch64,linux-x86_64,macos-aarch64,macos-x86_64,windows-aarch64,windows-x86_64"
+      ],
+      "requires_client_first": false,
+      "contract_fingerprint": "sha256:5c8056d1bcb65de7f39488e5eed410713349b8cc5f5f7926a3162e11948cde6e",
+      "required_service_contracts": {},
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_host_version": "0.2.0",
+      "min_client_version": "0.2.0"
+    },
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.2.14",
+      "to_version": "0.3.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "ed5214290667f522d9cb1f1de453fd5682aff84de3415750c65b9c7e73f8b67a",
+      "content_digest": "9ff97cb175278c5cef808c6ffbaff8398388ede692213799f715db268c0d9742",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-plugin-hot-upgrade-optimization(patch)",
+        "changeset:20261229-pr3b-multi-replica-sync(patch)",
+        "changeset:20261230-execution-scope(minor)",
+        "changeset:remove-progress-supervision(patch)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:b81238896506456a0af4c3136fed509e45c85c787ae1da7b755fe69c293fdb26",
+      "required_service_contracts": {
+        "cloud-edge": "^1.0.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.2",
+      "to_version": "0.4.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "601ab7e8d0ae3a3f4dc698c61480ac53979e7c1c39c4c03e6f379dbbb6467fa8",
+      "content_digest": "5eb67091792bdbecea5e210592fd3776ed5405a6186d7b419c1bef7f1c42d887",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-cloud-sandbox-status-redaction(patch)",
+        "changeset:20261229-pr2a-quota-enforcement(patch)",
+        "changeset:20261229-pr3b-multi-replica-sync(patch)",
+        "changeset:20261229-pr5a-cloud-agent-workspaces(patch)",
+        "changeset:20261229-pr5b-cloud-sandbox-workspaces(minor)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:a81dc006f9e1e4101f3952b23682d7ce91c9ee4b07aa0235acf6527c069957e0",
+      "required_service_contracts": {
+        "cloud-sandbox": "^0.2.7"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.cua",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.5.0",
+      "to_version": "0.5.1",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "d447aa51b6b4360e5518cafc7a5afc947a8331c63dd48a2062187d8ecdd6d0a8",
+      "content_digest": "930b0cbbf04c891be4b00384382cc1366e96287f9813071e0d6714de947a38da",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "transitive_payload_diff:macos-aarch64,macos-x86_64"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:dc0e66798585fd231ed5f5f35876a9cbf1922889ac20bf6a34d2686318c4e9dc",
+      "required_service_contracts": {
+        "cua": "^1.1.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.deliverables",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.9",
+      "to_version": "0.4.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "28c4ad76c117ea0ce16fa3cdafa04a60b3a0ecfe0cecc8cba5a865b92f863d96",
+      "content_digest": "d18df8b949edb828395dc0c3b1e350f498c31dc94c73df78b5369bec54fbafa1",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-pr5a-cloud-agent-workspaces(patch)",
+        "changeset:20261230-track-c-b-decoupling-and-ux(minor)",
+        "changeset:20261230-workspace-review(minor)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:11e70e8f01172d6cf7b96145b26a763a67611a1db6edaed5960a6469a25e694b",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "execution:process",
+        "execution:process:v2"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.2",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.dev-workspace",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.9",
+      "to_version": "0.4.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "40158c5abe14c0028840ac68f443d3accf93e9c1ebefd2554d74a75173d1f7da",
+      "content_digest": "0df26d464f24544ecfc073df2fe382dd4fedc854145c87a34ca5b6f1708d2aa3",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-plugin-hot-upgrade-optimization(patch)",
+        "changeset:20261230-workspace-review(minor)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:087ef1df780663f4b37f2d9c355d24d759acb2a7659994420a318a899a9a277a",
+      "required_service_contracts": {
+        "dev-workspace": "^1.0.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.llm-router",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.4.2",
+      "to_version": "0.4.3",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "4bf58523913457800c75b3e2f00b47adf97fac0241cd0b51b01e13cfd04f73d5",
+      "content_digest": "3705db32ccfa8da1eaaec9d4f67116bbb980cdab7161054d71b526e4d0c74b2d",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261230-task-flow(patch)",
+        "changeset:20261231-cloud-llm-binding(patch)"
+      ],
+      "requires_client_first": false,
+      "contract_fingerprint": "sha256:42031f8b2b1db860c52fa7f88145bc8057e456ed1563a78c3bef3be784005edc",
+      "required_service_contracts": {
+        "llm-router": "^0.3.8"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_host_version": "0.4.0",
+      "min_client_version": "0.4.0"
+    },
+    {
+      "plugin_id": "agistack.lsp",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.4.2",
+      "to_version": "0.4.3",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "4aeb15fbb0921d627440cd93b3a57deb8705c9e5b00095d61194ff443026656c",
+      "content_digest": "273a3ea8677e15436f323185ab08e3f38c8f758a0d88e421cf16feb608b96be3",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "transitive_payload_diff:macos-aarch64,macos-x86_64"
+      ],
+      "requires_client_first": false,
+      "contract_fingerprint": "sha256:9389c45efeff32a8b1a3583cdb3fc86f4ea44deee78966b3170792d4ca1bb3b0",
+      "required_service_contracts": {},
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_host_version": "0.2.0",
+      "min_client_version": "0.2.0"
+    },
+    {
+      "plugin_id": "agistack.mcp",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.4.2",
+      "to_version": "0.4.3",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "65835b9c142267711e5994ac70179d51121a5cae48472766f44e87000ce13084",
+      "content_digest": "c3708b1b3cd8ed4988666ff5c90d5efc789728f56e95c12ec3596cd3cb4ff3af",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-pr3b-multi-replica-sync(patch)",
+        "changeset:retire-tool-outcome-reviews(patch)"
+      ],
+      "requires_client_first": false,
+      "contract_fingerprint": "sha256:59cd5f5972a98ffb21e9890ef4d6d54a93b9471ebbc601f297bddffbf7f215e1",
+      "required_service_contracts": {
+        "mcp": "^1.0.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_host_version": "0.4.0",
+      "min_client_version": "0.4.0"
+    },
+    {
+      "plugin_id": "agistack.memory-graph",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.5.0",
+      "to_version": "0.6.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "455bb0d42173c28f9c45fab8c9f040da1f37e238ea7f17e90dbbc27e72932207",
+      "content_digest": "a2d38693dae734f37a0370eb8c1871ac3efcfcf3a3e7eeaef742f07412bdd722",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-plugin-hot-upgrade-optimization(minor)",
+        "changeset:20261229-pr2b-memory-graph-tenant-resolver(patch)",
+        "changeset:20261230-execution-scope(patch)",
+        "changeset:20261230-track-c-b-decoupling-and-ux(minor)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:34c13d0df6e47d9047bfa4a1749e746196c2569705574ef20a8bead0a83e1b32",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "execution:process",
+        "execution:process:v2",
+        "host_port:memory_graph"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.2",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.observability",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.9",
+      "to_version": "0.3.10",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "800e5a03410f467d1c747c91969da74e8492ec8d3895d1772ccddaa355467b2a",
+      "content_digest": "36190291db8fa4c9f5b8d8ce7096ffa996c8fa0a41774e62a0904b3bef6797ca",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:remove-progress-supervision(patch)"
+      ],
+      "requires_client_first": false,
+      "contract_fingerprint": "sha256:2f8f90a6fdfe4795bbc59be913774aa7bf4abe3ecff3aed87d11bf1acb061043",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "execution:process"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.2",
+      "min_host_version": "0.2.0",
+      "min_client_version": "0.2.0"
+    },
+    {
+      "plugin_id": "agistack.opensky",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.2.0",
+      "to_version": "0.2.1",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "4fe5c7efe85d5196ce88aba71b9dec2961632e62ce24bcb9c357295cd8bfc273",
+      "content_digest": "cccbf89096e2de5112b20c89414c39d69b7ec92f6428cd0b8c6d8cbc8c54e982",
+      "expected_checksums_sha256": null,
+      "missing_variants": [
+        "linux-x86_64",
+        "linux-aarch64",
+        "macos-x86_64",
+        "macos-aarch64",
+        "windows-x86_64",
+        "windows-aarch64"
+      ],
+      "trigger_reasons": [
+        "changeset:20261229-plugin-hot-upgrade-optimization(patch)",
+        "changeset:20261230-execution-scope(patch)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:278c5e029185b39a404d27318f591dcca5a49e47a3efe7ab1a4093bad0551dc6",
+      "required_service_contracts": {
+        "opensky": "^1.0.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.orchestration",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.5.0",
+      "to_version": "0.6.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "178e934f5f686f67682af137f0b1e180c98ec4c7e7a3e736734b787d1e32a163",
+      "content_digest": "f1ea5977f9c1ffd1c6c107f2f601e808601997391b3ec15af6ca27246170bc25",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261230-track-c-b-decoupling-and-ux(minor)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:a0fefb8ef22aa8b84abfb57cb7ce357be3fbd4653a221b08a0de296975addbb1",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "execution:process",
+        "execution:process:v2",
+        "wasm_abi:journal:v1",
+        "wasm_abi:timer:v1"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.2",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.plan-todo",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.3.10",
+      "to_version": "0.3.11",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "bbb529efa3150db9690eb9b5966eff4a0f7eaa3d3e218391f9f9e735d5681119",
+      "content_digest": "a43e2d60a98b0e206a8ff2d5afbec221b4e581470326ae9b5911d410121ecce1",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ],
+      "requires_client_first": false,
+      "contract_fingerprint": "sha256:351cfeaf3755944e87c45d4ee7f4cb50e8c32a8b620f683eeb93e3e907aa2f8f",
+      "required_service_contracts": {},
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_host_version": "0.2.0",
+      "min_client_version": "0.2.0"
+    },
+    {
+      "plugin_id": "agistack.plugin-tools",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.3.2",
+      "to_version": "0.3.3",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "00c5df1d4ae9ae3d6d83b80ae027a2c640fa948f0056c7d644349eeb771a1186",
+      "content_digest": "2ff91e3099f628cfdc64d7a02af536063d2d2c8d8334a8a8edd0c5889bc24eb9",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ],
+      "requires_client_first": false,
+      "contract_fingerprint": "sha256:e3f88d4cc75525921f1532151e9107828d372fe3fa9ecf195a70ae51920a1c69",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "activation:on_tool"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.2",
+      "min_host_version": "0.4.0",
+      "min_client_version": "0.4.0"
+    },
+    {
+      "plugin_id": "agistack.ptc-wasm",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.9",
+      "to_version": "0.4.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "94b43be598ebc8d6ed87c67c17626751621ac134a13dff7d8784106308615c34",
+      "content_digest": "aa36690eb1339d5846917f10c47d884277ff268cb445a2f9744f3a464c2ad15f",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-plugin-hot-upgrade-optimization(minor)",
+        "changeset:20261230-track-c-b-decoupling-and-ux(minor)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:9df752b5417ac1c56ef306c7ee3a4c494c5b35ea05173126b4d7c5f7219be4f6",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "execution:process",
+        "execution:process:v2",
+        "host_port:ptc_eval"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.2",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.rightbar",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.3.8",
+      "to_version": "0.3.9",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "d99ae1bfce4e414ccb52dbf7e4b93dd3135768f0d3c60da7c4d04657e80e95fe",
+      "content_digest": "fdebfbde2e7cd24246ac4282428bb0c1dc4931ff1c07e32b5cf9702a9ac890cc",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ],
+      "requires_client_first": false,
+      "contract_fingerprint": "sha256:ec30348c17e2eac6eeb06ad8e03dd43290716063b7a8a418a98b04ddf2654ec4",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "execution:process"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.2",
+      "min_host_version": "0.2.0",
+      "min_client_version": "0.2.0"
+    },
+    {
+      "plugin_id": "agistack.skills-rules",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.5.0",
+      "to_version": "0.6.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "c856bd422895c95b057aff85eb6f1f5470f3b28201a1d03d23840beba9f49999",
+      "content_digest": "9f16f80aecee0cc8ceb70e9bcbab25517dc7eb2e51cf628ce4a3879841b55b72",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-plugin-hot-upgrade-optimization(patch)",
+        "changeset:20261229-pr5a-cloud-agent-workspaces(patch)",
+        "changeset:20261230-track-c-b-decoupling-and-ux(minor)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:fca4922810c5035fd162f7f13d2b7b4670998d7ba4a660e7e77744e80b11922d",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "host_port:plugin_assets",
+        "host_port:workspace_fs",
+        "wasm_abi:interval:v1"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.subagent-team",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.5.1",
+      "to_version": "0.6.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "e9461a696582fccc77542fa2755add33602ca0b0e82a146175ed76f171b8352e",
+      "content_digest": "378187387d78ea3c69c415b4ab2c5287de88ce24490c5866e5683b70147ecfeb",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261230-track-c-b-decoupling-and-ux(minor)",
+        "changeset:remove-progress-supervision(patch)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:d43de84da93e2b426efad13b28c47479a5e00b19996b39382b5f479eef49a944",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "execution:process",
+        "execution:process:v2"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.2",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.tools-workspace",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.8",
+      "to_version": "0.3.9",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "e4e45942aad2502463565535fb93e49b59c4f7d1edcea90d61736f55243a2fe0",
+      "content_digest": "7c6d667509580c133a3b2e3bedf3f0316987694d38a0eaeec411ebabd40f3557",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261229-plugin-hot-upgrade-optimization(patch)",
+        "changeset:20261229-pr5a-cloud-agent-workspaces(patch)",
+        "changeset:retire-tool-outcome-reviews(patch)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:87837afec473238ee69a91296110ff500e3a1cfbf3b91b82f61b2326d77d8981",
+      "required_service_contracts": {
+        "tools-workspace": "^1.0.0"
+      },
+      "required_capabilities": [],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "satisfied_by_client_version": "0.5.0"
+    },
+    {
+      "plugin_id": "agistack.workflows",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.6.0",
+      "to_version": "0.7.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "74db3b1fdc109ac8589ab8fefedfab1e35c27c30024b7607caa30a1b536dad24",
+      "content_digest": "1cd9aba4b2b1ea52887477ce3a9e3e48fdd9ce0effec3d08712cb1b9be8e97a3",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261230-track-c-b-decoupling-and-ux(minor)"
+      ],
+      "requires_client_first": true,
+      "contract_fingerprint": "sha256:f4017bb35c843cdb4da817059e44f4ce610f58b5f9e72bdd7ee5ceb92eaade15",
+      "required_service_contracts": {},
+      "required_capabilities": [
+        "host_port:plugin_assets",
+        "host_port:task",
+        "host_port:workspace_fs",
+        "wasm_abi:journal:v1",
+        "wasm_abi:policy_retention:v1",
+        "wasm_abi:shared_catalog:v1"
+      ],
+      "host_api_range": "^0.2.0",
+      "schema_version": "2.1",
+      "min_client_version": "0.5.0",
+      "satisfied_by_client_version": "0.5.0"
+    }
+  ],
+  "blockers": [],
+  "warnings": []
+}
