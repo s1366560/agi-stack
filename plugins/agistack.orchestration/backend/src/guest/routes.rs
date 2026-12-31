@@ -21,10 +21,7 @@ use super::state::{
     authorize_session, error_response, is_tenant_schedule_scope, json_response, load_journal,
     map_auth_err_to_http, tenant_schedule_scope, validate_schedule_scope, PERM_READ,
 };
-use super::timer::{
-    cancel_schedule_entry, create_schedule_entry, handle_supervision, project_receipt,
-    send_agent_command,
-};
+use super::timer::{cancel_schedule_entry, create_schedule_entry};
 
 async fn is_superadmin(host: &GuestHostApi, req: &PluginHttpRequest) -> bool {
     req.principal.role.eq_ignore_ascii_case("superadmin")
@@ -63,11 +60,13 @@ pub(super) async fn handle_route(
 }
 
 async fn get_schedules(req: PluginHttpRequest, host: &GuestHostApi) -> PluginHttpResponse {
-    let unconfirmed = req.query.get("unconfirmed").map(String::as_str) == Some("1");
-    let attention = unconfirmed && req.query.get("view").map(String::as_str) == Some("attention");
-    let review = !unconfirmed && req.query.get("review").map(String::as_str) == Some("1");
-    if unconfirmed || review {
-        return list_unconfirmed(host, attention, review).await;
+    if req.query.get("unconfirmed").map(String::as_str) == Some("1") {
+        let attention = req.query.get("view").map(String::as_str) == Some("attention");
+        return list_unconfirmed(host, &req, attention).await;
+    }
+    // Older clients would interpret ordinary schedules as pending decisions.
+    if req.query.get("review").map(String::as_str) == Some("1") {
+        return json_response(200, json!([]));
     }
 
     let caller_tenant = normalize_tenant_id(&req.principal.tenant_id);
@@ -124,9 +123,13 @@ async fn get_schedules(req: PluginHttpRequest, host: &GuestHostApi) -> PluginHtt
 
 async fn list_unconfirmed(
     host: &GuestHostApi,
+    req: &PluginHttpRequest,
     attention: bool,
-    review: bool,
 ) -> PluginHttpResponse {
+    let admin = is_superadmin(host, req).await;
+    if !attention && !admin {
+        return error_response(403, "schedule recovery requires platform administrator");
+    }
     let (_, state) = match load_journal(host, PERM_READ).await {
         Ok(v) => v,
         Err(err) => return map_auth_err_to_http(&err),
@@ -141,19 +144,12 @@ async fn list_unconfirmed(
             continue;
         }
         pending_sched_ids.insert(delivery.schedule_id.clone());
-        let mut row = json!(ScheduleDeliveryNoticeDto {
+        rows.push(json!(ScheduleDeliveryNoticeDto {
             schedule_id: delivery.schedule_id.clone(),
             session_id: delivery.session_id.clone(),
             due_ms: delivery.due_ms,
             failed: None,
-        });
-        if review {
-            row["operation_id"] = json!(delivery.operation_id);
-            if let Ok(reply) = send_agent_command(host, delivery, None, None).await {
-                project_receipt(&mut row, &reply);
-            }
-        }
-        rows.push(row);
+        }));
     }
     if attention {
         for fail in state.failures.values() {
@@ -174,15 +170,27 @@ async fn list_unconfirmed(
             }));
         }
     }
+    if admin {
+        let Ok(keys) = host.storage_list("schedule_unconfirmed:").await else {
+            return error_response(503, "schedule recovery data unavailable");
+        };
+        for key in keys {
+            match host.storage_get(&key).await {
+                Ok(Some(raw)) => match serde_json::from_value::<ScheduleDeliveryNoticeDto>(raw) {
+                    Ok(notice) => rows.push(json!(notice)),
+                    Err(_) => return error_response(503, "schedule recovery data unavailable"),
+                },
+                Ok(None) => continue,
+                Err(_) => return error_response(503, "schedule recovery data unavailable"),
+            }
+        }
+    }
     json_response(200, json!(rows))
 }
 
 async fn post_schedules(req: PluginHttpRequest, host: &GuestHostApi) -> PluginHttpResponse {
     if req.query.get("action").map(String::as_str) == Some("suggest_title") {
         return handle_suggest_title(host, &req).await;
-    }
-    if req.query.get("action").map(String::as_str) == Some("supervision") {
-        return handle_supervision(host, &req).await;
     }
     let now_ms = match host.clock_now_ms().await {
         Ok(now) => now,

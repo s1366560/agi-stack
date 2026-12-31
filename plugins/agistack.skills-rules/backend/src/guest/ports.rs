@@ -66,6 +66,8 @@ pub(super) struct ReadTextReply {
     #[serde(default)]
     pub file_too_large: bool,
     #[serde(default)]
+    pub read_error: bool,
+    #[serde(default)]
     pub content: String,
     #[serde(default)]
     pub truncated: bool,
@@ -254,29 +256,87 @@ pub(super) async fn fs_list_tree(
         .map_err(|e| PluginError::new("invalid_reply", format!("invalid list_tree reply: {e}")))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ReadBatchOpts<'a> {
+    pub max_bytes: usize,
+    pub truncate: bool,
+    pub include_file_version: bool,
+    pub symlink_policy: &'a str,
+}
+
 pub(super) async fn fs_read_text(
     host: &GuestHostApi,
     target: &FsTarget,
     root_index: usize,
     rel_path: &str,
-    max_bytes: usize,
-    truncate: bool,
-    include_file_version: bool,
-    symlink_policy: &str,
+    opts: ReadBatchOpts<'_>,
 ) -> Result<ReadTextReply, PluginError> {
     let mut body = json!({
         "op": "read_text",
         "root_index": root_index,
         "rel_path": rel_path,
-        "max_bytes": max_bytes,
-        "truncate": truncate,
-        "include_file_version": include_file_version,
-        "symlink_policy": symlink_policy,
+        "max_bytes": opts.max_bytes,
+        "truncate": opts.truncate,
+        "include_file_version": opts.include_file_version,
+        "symlink_policy": opts.symlink_policy,
     });
     target.apply(&mut body);
     let reply = host.events_request(HOST_WORKSPACE_FS, body).await?;
     serde_json::from_value(reply)
         .map_err(|e| PluginError::new("invalid_reply", format!("invalid read_text reply: {e}")))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ReadTextBatchReply {
+    #[serde(default)]
+    results: Vec<ReadTextReply>,
+    #[serde(default)]
+    next_index: usize,
+}
+
+pub(super) async fn fs_read_text_batch(
+    host: &GuestHostApi,
+    target: &FsTarget,
+    root_index: usize,
+    rel_paths: &[String],
+    opts: ReadBatchOpts<'_>,
+) -> Result<Vec<ReadTextReply>, PluginError> {
+    const CHUNK_SIZE: usize = 256;
+    let mut out = Vec::with_capacity(rel_paths.len());
+    let mut offset = 0usize;
+    while offset < rel_paths.len() {
+        let end = (offset + CHUNK_SIZE).min(rel_paths.len());
+        let chunk = &rel_paths[offset..end];
+        let mut body = json!({
+            "op": "read_text_batch",
+            "root_index": root_index,
+            "rel_paths": chunk,
+            "max_bytes": opts.max_bytes,
+            "truncate": opts.truncate,
+            "include_file_version": opts.include_file_version,
+            "symlink_policy": opts.symlink_policy,
+        });
+        target.apply(&mut body);
+        let reply = host.events_request(HOST_WORKSPACE_FS, body).await?;
+        let parsed: ReadTextBatchReply = serde_json::from_value(reply).map_err(|e| {
+            PluginError::new(
+                "invalid_reply",
+                format!("invalid read_text_batch reply: {e}"),
+            )
+        })?;
+        if parsed.next_index == 0
+            || parsed.next_index > chunk.len()
+            || parsed.results.len() != parsed.next_index
+        {
+            return Err(PluginError::new(
+                "invalid_reply",
+                "read_text_batch returned invalid progress",
+            ));
+        }
+        out.extend(parsed.results);
+        offset += parsed.next_index;
+    }
+    Ok(out)
 }
 
 pub(super) async fn assets_list_mounts(host: &GuestHostApi, kind: &str) -> Vec<AssetMount> {

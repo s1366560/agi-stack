@@ -1,20 +1,18 @@
 //! Durable Host timer orchestration, schedule creation/cancellation, misfire
-//! handling, exponential delivery retry with dead-lettering, and supervision
-//! intervention for standalone `agistack.orchestration`.
+//! handling, and exponential delivery retry with dead-lettering for standalone
+//! `agistack.orchestration`.
 use agistack_agent_runtime_contracts::{AGENT_RUNTIME_PLUGIN_ID, TOPIC_AGENT_CMD_SEND};
 use agistack_orchestration_contracts::{ScheduleDto, TOPIC_SCHEDULE_FIRED};
 use agistack_plugin_sdk::{
     AbiTimerArmRequest, AbiTimerCallbackAction, EventEnvelope, GuestHostApi, PluginError,
-    PluginHttpRequest, PluginHttpResponse,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::planning::PlannedSchedule;
 use super::state::{
-    authorize_session, error_response, json_response, load_journal, mutate_journal,
-    next_after_occurrence, probe_schedule_route, PendingDelivery, ScheduleEntry, PERM_READ,
-    PERM_WRITE,
+    authorize_session, load_journal, mutate_journal, next_after_occurrence, probe_schedule_route,
+    PendingDelivery, ScheduleEntry, PERM_WRITE,
 };
 
 pub(super) const TOPIC_TIMER_FIRED: &str = "orchestration.timer.fired";
@@ -99,13 +97,20 @@ pub(super) async fn create_schedule_entry(
         legacy_id: legacy_id.clone(),
     };
     let dto = entry.to_dto();
+    let mut existing_same: Option<ScheduleDto> = None;
     let inserted = mutate_journal(host, PERM_WRITE, |state| {
+        existing_same = None;
         if let Some(source) = legacy_id.as_deref() {
-            if state
+            if let Some(existing) = state
                 .entries
                 .values()
-                .any(|existing| existing.legacy_id.as_deref() == Some(source))
+                .find(|existing| existing.legacy_id.as_deref() == Some(source))
             {
+                if existing.session_id == session_id
+                    && existing.session_identity == entry.session_identity
+                {
+                    existing_same = Some(existing.to_dto());
+                }
                 return None;
             }
         }
@@ -114,6 +119,9 @@ pub(super) async fn create_schedule_entry(
     })
     .await?;
     let Some(saved) = inserted else {
+        if let Some(existing_dto) = existing_same {
+            return Ok(existing_dto);
+        }
         return Err(PluginError::new(
             "conflict",
             "legacy schedule already assigned",
@@ -450,7 +458,7 @@ pub(super) async fn deliver_operation(
 
     let backoff = delivery_backoff_ms(delivery.attempts);
     let next_retry = now.saturating_add(backoff);
-    let query_reply = send_agent_command(host, &delivery, None, None).await;
+    let query_reply = send_agent_command(host, &delivery, None).await;
     let Ok(mut reply) = query_reply else {
         bump_retry_attempt(host, operation_id, next_retry).await;
         return Ok(AbiTimerCallbackAction::Reschedule {
@@ -470,7 +478,7 @@ pub(super) async fn deliver_operation(
             let local_ok =
                 !delivery.prompt_only || probe_schedule_route(host, &delivery.session_id).await;
             reply = if local_ok {
-                match send_agent_command(host, &delivery, Some(&delivery.message), None).await {
+                match send_agent_command(host, &delivery, Some(&delivery.message)).await {
                     Ok(r) => r,
                     Err(_) => {
                         bump_retry_attempt(host, operation_id, next_retry).await;
@@ -503,17 +511,14 @@ pub(super) async fn send_agent_command(
     host: &GuestHostApi,
     d: &PendingDelivery,
     message: Option<&str>,
-    intervention: Option<&InterventionInput>,
 ) -> Result<Value, PluginError> {
     let mut payload = json!({
         "session_id": d.session_id,
         "operation_id": d.operation_id,
-        "current_operation_id": intervention.and_then(|r| r.current_operation_id.as_deref()),
         "expected_session_identity": d.session_identity,
         "require_existing": true,
         "query_only": message.is_none(),
         "message": message,
-        "supervision": intervention.map(|r| &r.supervision),
     });
     if d.prompt_only && message.is_some() {
         payload["local_only"] = json!(true);
@@ -642,78 +647,4 @@ async fn settle_delivery(
         next_fire_at_ms: next_retry,
         payload: None,
     })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct InterventionInput {
-    pub schedule_id: String,
-    pub due_ms: i64,
-    pub operation_id: String,
-    pub current_operation_id: Option<String>,
-    pub supervision: Value,
-}
-
-pub(super) fn project_receipt(row: &mut Value, reply: &Value) {
-    if row["operation_id"] != reply["operation_id"] || row["session_id"] != reply["session_id"] {
-        return;
-    }
-    row["status"] = reply["status"].clone();
-    row["revision"] = reply["revision"].clone();
-    row["code"] = reply["failure"]["code"].clone();
-    row["actions"] = reply["failure"]["actions"].clone();
-    row["supervision_target"] = reply["supervision_target"].clone();
-    row["supervision_restriction"] = reply["supervision_restriction"].clone();
-    row["reserved_supervision_action"] = reply["reserved_supervision_action"].clone();
-    row["current_operation_id"] = reply["current_operation_id"].clone();
-}
-
-pub(super) async fn handle_supervision(
-    host: &GuestHostApi,
-    req: &PluginHttpRequest,
-) -> PluginHttpResponse {
-    let Ok(input) = serde_json::from_slice::<InterventionInput>(&req.body) else {
-        return error_response(400, "invalid intervention");
-    };
-    if req.body.len() > 32 * 1024
-        || !input.supervision.is_object()
-        || !host
-            .check_principal_permission("agistack.agent-runtime:write")
-            .await
-            .unwrap_or(false)
-    {
-        return error_response(403, "schedule review denied");
-    }
-    let stale = || error_response(409, "check the original schedule occurrence");
-    let Ok((_, state)) = load_journal(host, PERM_READ).await else {
-        return error_response(503, "schedule journal unavailable");
-    };
-    let Some(delivery) = state.pending.get(&input.operation_id) else {
-        return stale();
-    };
-    if delivery.schedule_id != input.schedule_id
-        || delivery.due_ms != input.due_ms
-        || input.supervision["session_id"] != delivery.session_id
-    {
-        return stale();
-    }
-    let valid = authorize_session(host, &delivery.session_id, false)
-        .await
-        .is_ok_and(|auth| auth.session_identity == delivery.session_identity);
-    if !valid {
-        return stale();
-    }
-    let Ok(reply) = send_agent_command(host, delivery, None, Some(&input)).await else {
-        return stale();
-    };
-    let now = host.clock_now_ms().await.unwrap_or(0);
-    let _ = settle_delivery(host, delivery, &reply, now.saturating_add(3_000)).await;
-    let mut row = json!({
-        "schedule_id": input.schedule_id,
-        "session_id": reply["session_id"],
-        "due_ms": input.due_ms,
-        "operation_id": input.operation_id,
-    });
-    project_receipt(&mut row, &reply);
-    json_response(200, row)
 }

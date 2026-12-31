@@ -9,7 +9,8 @@ use serde_json::json;
 
 use super::ports::{
     assets_list_dir, assets_list_mounts, assets_read_text, error_response, fs_list_dir,
-    fs_read_text, json_response, FsTarget, ReadTextReply, RootDescriptor, MAX_RULE_BYTES,
+    fs_read_text_batch, json_response, FsTarget, ReadBatchOpts, ReadTextReply, RootDescriptor,
+    MAX_RULE_BYTES,
 };
 use super::scanner::{is_md_file, ScanReport};
 
@@ -44,29 +45,10 @@ pub(super) async fn scan_rules(
                 rel.to_owned()
             }
         };
-        for rel in ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] {
-            if let Ok(read) = fs_read_text(
-                host,
-                target,
-                root.root_index,
-                rel,
-                MAX_RULE_BYTES,
-                true,
-                false,
-                "canonical_dedup_within_root",
-            )
-            .await
-            {
-                push_rule_read(
-                    read,
-                    rel,
-                    &label_for(rel),
-                    &mut seen_canon,
-                    &mut loaded,
-                    &mut report,
-                );
-            }
-        }
+        let mut items: Vec<(String, String, String)> = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]
+            .into_iter()
+            .map(|rel| (rel.to_owned(), rel.to_owned(), label_for(rel)))
+            .collect();
         if let Ok(dir) = fs_list_dir(
             host,
             target,
@@ -77,30 +59,40 @@ pub(super) async fn scan_rules(
         .await
         {
             for entry in dir.entries {
-                if !entry.is_file || !is_md_file(&entry.name) {
+                if entry.is_file && is_md_file(&entry.name) {
+                    let label = label_for(&entry.rel_path);
+                    items.push((entry.rel_path, entry.name, label));
+                }
+            }
+        }
+        let rel_paths: Vec<String> = items.iter().map(|(rel, _, _)| rel.clone()).collect();
+        if let Ok(reads) = fs_read_text_batch(
+            host,
+            target,
+            root.root_index,
+            &rel_paths,
+            ReadBatchOpts {
+                max_bytes: MAX_RULE_BYTES,
+                truncate: true,
+                include_file_version: false,
+                symlink_policy: "canonical_dedup_within_root",
+            },
+        )
+        .await
+        {
+            for ((_, name, label), read) in items.into_iter().zip(reads) {
+                if read.read_error {
+                    report.read_errors += 1;
                     continue;
                 }
-                if let Ok(read) = fs_read_text(
-                    host,
-                    target,
-                    root.root_index,
-                    &entry.rel_path,
-                    MAX_RULE_BYTES,
-                    true,
-                    false,
-                    "canonical_dedup_within_root",
-                )
-                .await
-                {
-                    push_rule_read(
-                        read,
-                        &entry.name,
-                        &label_for(&entry.rel_path),
-                        &mut seen_canon,
-                        &mut loaded,
-                        &mut report,
-                    );
-                }
+                push_rule_read(
+                    read,
+                    &name,
+                    &label,
+                    &mut seen_canon,
+                    &mut loaded,
+                    &mut report,
+                );
             }
         }
     }

@@ -594,3 +594,82 @@ async fn session_call_scope_requires_host_attested_turn_context() {
         ws_canon.to_string_lossy()
     );
 }
+
+#[tokio::test]
+async fn read_text_batch_handles_utf8_errors_budget_pagination_and_rejects_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let rules = ws.join(".agistack/rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("ok.md"), "Rule OK").unwrap();
+    std::fs::write(rules.join("broken.md"), [0xffu8, 0xfe]).unwrap();
+    std::fs::write(rules.join("big1.md"), "a".repeat(220 * 1024)).unwrap();
+    std::fs::write(rules.join("big2.md"), "b".repeat(220 * 1024)).unwrap();
+
+    let kernel = HostKernel::new("desktop");
+    register(&kernel, ws.canonicalize().unwrap(), None).unwrap();
+    let api = mount_fs_plugin(&kernel).await;
+    let owner = PrincipalContext::local_desktop();
+
+    // Traversal in any entry fails closed.
+    let err = api
+        .events_request(
+            &owner,
+            HOST_WORKSPACE_FS,
+            json!({
+                "op": "read_text_batch",
+                "scope": "active_workspace",
+                "rel_paths": [".agistack/rules/ok.md", "../escape.md"],
+            }),
+        )
+        .await;
+    assert!(err.is_err());
+
+    // Batch returns ok, missing, and read_error entries cleanly in one round-trip.
+    let reply = api
+        .events_request(
+            &owner,
+            HOST_WORKSPACE_FS,
+            json!({
+                "op": "read_text_batch",
+                "scope": "active_workspace",
+                "rel_paths": [
+                    ".agistack/rules/ok.md",
+                    ".agistack/rules/missing.md",
+                    ".agistack/rules/broken.md"
+                ],
+                "max_bytes": 32768,
+                "truncate": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["next_index"], 3);
+    let results = reply["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["exists"], true);
+    assert_eq!(results[0]["content"], "Rule OK");
+    assert_eq!(results[1]["exists"], false);
+    assert_eq!(results[2]["exists"], true);
+    assert_eq!(results[2]["read_error"], true);
+
+    // Cumulative response budget splits large batches via next_index without exceeding 1 MiB.
+    let paged = api
+        .events_request(
+            &owner,
+            HOST_WORKSPACE_FS,
+            json!({
+                "op": "read_text_batch",
+                "scope": "active_workspace",
+                "rel_paths": [".agistack/rules/big1.md", ".agistack/rules/big2.md"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paged["next_index"], 1);
+    assert_eq!(paged["results"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        paged["results"][0]["content"].as_str().unwrap().len(),
+        220 * 1024
+    );
+}

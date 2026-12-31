@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::ports::{
-    assets_list_dir, assets_list_mounts, assets_read_text, fs_list_dir, fs_read_text,
+    assets_list_dir, assets_list_mounts, assets_read_text, fs_list_dir, fs_read_text_batch,
     load_overrides, FsTarget, ProviderMeta, RootDescriptor, HOST_PLUGIN_ASSETS, MAX_SKILL_BYTES,
     NS_RUNTIME_SKILLS, NS_SKILL_PROVIDERS,
 };
@@ -374,55 +374,28 @@ async fn scan_fs_dir(
     if !dir.exists {
         return;
     }
+    struct PendingSkill {
+        local_order: usize,
+        rel_path: String,
+        fallback_name: String,
+        bundle_dir_path: Option<String>,
+        bundle_rel_dir: Option<String>,
+        editable: bool,
+    }
+    let mut pending = Vec::new();
     for (local_order, entry) in dir.entries.into_iter().enumerate() {
         if entry.is_dir {
             if cfg.skip_system && entry.name == ".system" {
                 continue;
             }
-            let skill_rel = format!("{}/SKILL.md", entry.rel_path);
-            let Ok(read) = fs_read_text(
-                host,
-                target,
-                root_index,
-                &skill_rel,
-                MAX_SKILL_BYTES,
-                false,
-                false,
-                "reject",
-            )
-            .await
-            else {
-                continue;
-            };
-            if !read.exists {
-                continue;
-            }
-            if read.file_too_large {
-                scan.oversized += 1;
-                continue;
-            }
-            push_parsed_skill(
-                ParsedSkillInput {
-                    raw: &read.content,
-                    fallback_name: &entry.name,
-                    scope: cfg.scope,
-                    rank: cfg.rank,
-                    provider_order: cfg.provider_order,
-                    local_order,
-                    bundle_dir_path: Some(entry.canonical_path),
-                    source_path: read.canonical_path,
-                    source: SkillSource::WorkspaceFile {
-                        target: target.clone(),
-                        root_index,
-                        rel_path: skill_rel,
-                        bundle_rel_dir: Some(entry.rel_path),
-                        fallback_name: entry.name.clone(),
-                        editable: cfg.editable_dir,
-                    },
-                },
-                out,
-                scan,
-            );
+            pending.push(PendingSkill {
+                local_order,
+                rel_path: format!("{}/SKILL.md", entry.rel_path),
+                fallback_name: entry.name,
+                bundle_dir_path: Some(entry.canonical_path),
+                bundle_rel_dir: Some(entry.rel_path),
+                editable: cfg.editable_dir,
+            });
         } else if entry.is_file && is_md_file(&entry.name) {
             let stem = md_stem(&entry.name);
             if stem.eq_ignore_ascii_case("readme")
@@ -431,51 +404,70 @@ async fn scan_fs_dir(
             {
                 continue;
             }
-            let Ok(read) = fs_read_text(
-                host,
-                target,
-                root_index,
-                &entry.rel_path,
-                MAX_SKILL_BYTES,
-                false,
-                false,
-                "reject",
-            )
-            .await
-            else {
-                scan.read_errors += 1;
-                continue;
-            };
-            if !read.exists {
-                continue;
-            }
-            if read.file_too_large {
-                scan.oversized += 1;
-                continue;
-            }
-            push_parsed_skill(
-                ParsedSkillInput {
-                    raw: &read.content,
-                    fallback_name: stem,
-                    scope: cfg.scope,
-                    rank: cfg.rank,
-                    provider_order: cfg.provider_order,
-                    local_order,
-                    bundle_dir_path: None,
-                    source_path: read.canonical_path,
-                    source: SkillSource::WorkspaceFile {
-                        target: target.clone(),
-                        root_index,
-                        rel_path: entry.rel_path,
-                        bundle_rel_dir: None,
-                        fallback_name: stem.to_owned(),
-                        editable: false,
-                    },
-                },
-                out,
-                scan,
-            );
+            pending.push(PendingSkill {
+                local_order,
+                rel_path: entry.rel_path,
+                fallback_name: stem.to_owned(),
+                bundle_dir_path: None,
+                bundle_rel_dir: None,
+                editable: false,
+            });
         }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let rel_paths: Vec<String> = pending.iter().map(|p| p.rel_path.clone()).collect();
+    let Ok(reads) = fs_read_text_batch(
+        host,
+        target,
+        root_index,
+        &rel_paths,
+        super::ports::ReadBatchOpts {
+            max_bytes: MAX_SKILL_BYTES,
+            truncate: false,
+            include_file_version: false,
+            symlink_policy: "reject",
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    for (item, read) in pending.into_iter().zip(reads) {
+        if read.read_error {
+            scan.read_errors += 1;
+            continue;
+        }
+        if !read.exists {
+            continue;
+        }
+        if read.file_too_large {
+            scan.oversized += 1;
+            continue;
+        }
+        push_parsed_skill(
+            ParsedSkillInput {
+                raw: &read.content,
+                fallback_name: &item.fallback_name,
+                scope: cfg.scope,
+                rank: cfg.rank,
+                provider_order: cfg.provider_order,
+                local_order: item.local_order,
+                bundle_dir_path: item.bundle_dir_path,
+                source_path: read.canonical_path,
+                source: SkillSource::WorkspaceFile {
+                    target: target.clone(),
+                    root_index,
+                    rel_path: item.rel_path,
+                    bundle_rel_dir: item.bundle_rel_dir,
+                    fallback_name: item.fallback_name.clone(),
+                    editable: item.editable,
+                },
+            },
+            out,
+            scan,
+        );
     }
 }
 

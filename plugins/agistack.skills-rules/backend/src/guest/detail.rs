@@ -105,10 +105,12 @@ pub(super) async fn load_fresh_definition(
                 target,
                 *root_index,
                 rel_path,
-                MAX_SKILL_BYTES,
-                false,
-                false,
-                "reject",
+                super::ports::ReadBatchOpts {
+                    max_bytes: MAX_SKILL_BYTES,
+                    truncate: false,
+                    include_file_version: false,
+                    symlink_policy: "reject",
+                },
             )
             .await
             .map_err(|e| {
@@ -248,10 +250,12 @@ pub(super) async fn load_skill_detail(
                 target,
                 *root_index,
                 rel_path,
-                MAX_SKILL_BYTES,
-                false,
-                true,
-                "reject",
+                super::ports::ReadBatchOpts {
+                    max_bytes: MAX_SKILL_BYTES,
+                    truncate: false,
+                    include_file_version: true,
+                    symlink_policy: "reject",
+                },
             )
             .await
             .ok()

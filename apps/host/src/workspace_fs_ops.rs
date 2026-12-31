@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub(crate) const MAX_READ_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_BATCH_READ_FILES: usize = 256;
+pub(crate) const MAX_BATCH_RESPONSE_BYTES: usize = 384 * 1024;
 pub(crate) const MAX_TREE_DEPTH: usize = 8;
 pub(crate) const MAX_TREE_ENTRIES: usize = 2048;
 
@@ -333,6 +335,60 @@ pub(crate) fn read_text_file(
         "canonical_path": canon.to_string_lossy(),
         "canonical_key": canon.to_string_lossy(),
         "file_version": ver,
+    }))
+}
+
+pub(crate) fn read_text_batch(
+    canonical_root: &Path,
+    rel_paths: &[String],
+    max_bytes: usize,
+    truncate: bool,
+    include_file_version: bool,
+    policy: SymlinkPolicy,
+) -> Result<Value, (u16, String)> {
+    if rel_paths.len() > MAX_BATCH_READ_FILES {
+        return Err((400, "too many files in read_text_batch".into()));
+    }
+    for rel in rel_paths {
+        parse_safe_rel_segments(rel)?;
+    }
+    let mut results = Vec::with_capacity(rel_paths.len());
+    let mut used_bytes = 0usize;
+    let mut next_index = rel_paths.len();
+    for (idx, rel) in rel_paths.iter().enumerate() {
+        let item = match read_text_file(
+            canonical_root,
+            rel,
+            max_bytes,
+            truncate,
+            include_file_version,
+            policy,
+        ) {
+            Ok(val) => val,
+            Err((400, msg)) if msg == "file is not valid UTF-8" => {
+                json!({ "exists": true, "read_error": true })
+            }
+            Err((500, _)) => json!({ "exists": true, "read_error": true }),
+            Err((403, msg)) if matches!(msg.as_str(), "cannot stat file" | "cannot open file") => {
+                json!({ "exists": true, "read_error": true })
+            }
+            Err((403, _)) => json!({ "exists": false }),
+            Err(other) => return Err(other),
+        };
+        let item_bytes = item["content"]
+            .as_str()
+            .map_or(0, str::len)
+            .saturating_add(256);
+        if !results.is_empty() && used_bytes.saturating_add(item_bytes) > MAX_BATCH_RESPONSE_BYTES {
+            next_index = idx;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(item_bytes);
+        results.push(item);
+    }
+    Ok(json!({
+        "results": results,
+        "next_index": next_index,
     }))
 }
 

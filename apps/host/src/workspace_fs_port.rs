@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 
 use crate::workspace_fs_ops::{
     compute_dirs_fingerprint, list_dir_entries, list_tree_entries, parse_safe_rel_segments,
-    read_text_file, workspace_token, write_atomic_file, SymlinkPolicy, MAX_READ_BYTES,
-    MAX_TREE_DEPTH, MAX_TREE_ENTRIES,
+    read_text_batch, read_text_file, workspace_token, write_atomic_file, SymlinkPolicy,
+    MAX_BATCH_READ_FILES, MAX_READ_BYTES, MAX_TREE_DEPTH, MAX_TREE_ENTRIES,
 };
 
 #[path = "workspace_fs_roots.rs"]
@@ -83,6 +83,24 @@ enum WorkspaceFsRequest {
         #[serde(default)]
         root_index: usize,
         rel_path: String,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        selection: Option<Value>,
+        #[serde(default = "default_max_bytes")]
+        max_bytes: usize,
+        #[serde(default)]
+        truncate: bool,
+        #[serde(default)]
+        include_file_version: bool,
+        #[serde(default)]
+        symlink_policy: SymlinkPolicy,
+    },
+    ReadTextBatch {
+        scope: FsScope,
+        #[serde(default)]
+        root_index: usize,
+        rel_paths: Vec<String>,
         #[serde(default)]
         session_id: Option<String>,
         #[serde(default)]
@@ -468,6 +486,64 @@ impl WorkspaceFsAuthority {
                     read_text_file(
                         &root,
                         &rel_path,
+                        max_bytes,
+                        truncate,
+                        include_file_version,
+                        symlink_policy,
+                    )
+                })
+                .await
+                .map_err(|e| RuntimeError::Other(e.to_string()))?
+                .map_err(|(code, msg)| map_fs_err(&plugin, code, msg))
+            }
+            WorkspaceFsRequest::ReadTextBatch {
+                scope,
+                root_index,
+                rel_paths,
+                session_id,
+                selection,
+                max_bytes,
+                truncate,
+                include_file_version,
+                symlink_policy,
+            } => {
+                if rel_paths.len() > MAX_BATCH_READ_FILES {
+                    return Err(RuntimeError::Other(
+                        "too many files in read_text_batch".into(),
+                    ));
+                }
+                if scope == FsScope::UserHome {
+                    if self.is_cloud() {
+                        let results = vec![json!({ "exists": false }); rel_paths.len()];
+                        return Ok(json!({ "results": results, "next_index": rel_paths.len() }));
+                    }
+                    for rel in &rel_paths {
+                        check_user_home_rel(rel)
+                            .map_err(|(code, msg)| map_fs_err(&plugin, code, msg))?;
+                    }
+                }
+                let (roots, _) = self
+                    .resolve_roots_for_scope(
+                        &plugin,
+                        scope,
+                        &principal,
+                        session_id.as_deref(),
+                        false,
+                        selection.as_ref(),
+                    )
+                    .await?;
+                let Some(root) = roots.get(root_index).cloned() else {
+                    for rel in &rel_paths {
+                        parse_safe_rel_segments(rel)
+                            .map_err(|(code, msg)| map_fs_err(&plugin, code, msg))?;
+                    }
+                    let results = vec![json!({ "exists": false }); rel_paths.len()];
+                    return Ok(json!({ "results": results, "next_index": rel_paths.len() }));
+                };
+                tokio::task::spawn_blocking(move || {
+                    read_text_batch(
+                        &root,
+                        &rel_paths,
                         max_bytes,
                         truncate,
                         include_file_version,
