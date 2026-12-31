@@ -5,7 +5,11 @@ use super::*;
 
 const MAX_SEEN_EVENT_KEYS: usize = 256;
 const MAX_INBOX_EVENTS: usize = 64;
-const HEARTBEAT_RECONCILE_BACKOFF_MS: i64 = 5_000;
+// Wasm bridges advance their Agent task or drain an ACP channel on poll.
+// Receiving progress confirms liveness, not an independent completion path.
+// Leave time for the read, durable receipt and the coordinator's Review.
+pub(super) const ACTIVE_RECEIPT_POLL_MS: i64 = 1_000;
+const APPROVAL_RECONCILE_MS: i64 = 5_000;
 
 #[cfg(test)]
 mod milestone_tests;
@@ -156,8 +160,11 @@ impl Account {
                 }
                 if matches!(&child.phase, Phase::Bridge(a) if a == "poll")
                     && child.task.state == BotState::Running
+                    && child.fence.is_empty()
                 {
-                    child.due = now() + HEARTBEAT_RECONCILE_BACKOFF_MS;
+                    // An earlier poll remains due. While leased, due is the
+                    // fencing deadline and must not change beneath the reader.
+                    child.due = child.due.min(now() + ACTIVE_RECEIPT_POLL_MS);
                 }
             }
             BotEventPayload::TaskProgress { text, announce, .. } => {
@@ -178,7 +185,7 @@ impl Account {
                     child.task.approval = approval.clone();
                     child.task.approval_text = text.clone();
                     child.set(BotState::WaitingApproval, Phase::Bridge("poll".into()));
-                    child.due = now() + HEARTBEAT_RECONCILE_BACKOFF_MS;
+                    child.due = now() + APPROVAL_RECONCILE_MS;
                     if !repeated {
                         self.emit(&mut child, BotKind::Approval, text);
                         self.wake_owner(&child, text);
