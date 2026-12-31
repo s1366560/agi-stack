@@ -82,6 +82,10 @@ impl Drop for Invocation {
 }
 
 impl PluginDrain {
+    pub(crate) fn holds(&self, activation: &Admissions) -> bool {
+        Arc::ptr_eq(&self.admissions.0, &activation.0)
+    }
+
     /// Permanently close the outgoing activation, including delayed requests
     /// that had already selected a handler before publication.
     pub fn commit(mut self) {
@@ -174,6 +178,37 @@ mod tests {
                 }),
             )
         }
+    }
+
+    #[test]
+    fn a_drained_provider_can_be_replaced_only_with_its_own_guard() {
+        futures::executor::block_on(async {
+            let kernel = HostKernel::new("test");
+            for row in ["demo.one", "demo.two"] {
+                kernel
+                    .mount_plugin(Arc::new(Probe(row)), None, None)
+                    .await
+                    .unwrap();
+            }
+            let mut next = Probe("demo.one").manifest();
+            next.runtime.parallel = true;
+            let other = kernel.drain_plugin("demo.two").await.unwrap();
+            let own = kernel.drain_plugin("demo.one").await.unwrap();
+            let batch = kernel.defer_lifecycle(std::iter::once("demo.one")).unwrap();
+            batch
+                .view()
+                .run(async {
+                    assert!(batch.retire_provider(&next).is_err());
+                    assert!(batch.retire_provider_with_drains(&next, &[other]).is_err());
+                    batch
+                        .retire_provider_with_drains(&next, std::slice::from_ref(&own))
+                        .unwrap();
+                })
+                .await;
+            drop(batch);
+            drop(own);
+            assert!(kernel.drain_plugin("demo.one").await.is_ok());
+        });
     }
 
     #[test]

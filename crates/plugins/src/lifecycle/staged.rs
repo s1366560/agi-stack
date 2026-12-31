@@ -62,9 +62,10 @@ impl StagedLifecycle<'_> {
     pub(super) fn retire_provider(
         &self,
         next: &agistack_runtime::PluginManifestV2,
+        drains: &[agistack_runtime::upgrade::PluginDrain],
     ) -> Result<(), String> {
         self.notifications
-            .retire_provider(next)
+            .retire_provider_with_drains(next, drains)
             .map_err(|e| e.to_string())
     }
 

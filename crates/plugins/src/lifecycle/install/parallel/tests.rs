@@ -52,3 +52,97 @@ fn replacement_must_still_satisfy_enabled_consumers() {
     next.provides.clear();
     assert!(validate_consumers(&provider, &next, &active).is_err());
 }
+
+#[test]
+fn signed_serial_services_take_the_drain_path_on_first_v3_release() {
+    use super::parallel_checks::adapter_cutover;
+    let mut old = PluginManifestV2::new(
+        "test.notes",
+        "Notes",
+        "1.0.0",
+        agistack_runtime::PluginRuntimeKind::WasmModule,
+    );
+    old.permissions.required = vec!["event:request:host.service.notes".into()];
+    let mut new = old.clone();
+    new.runtime.parallel = true;
+    new.schema_version = "3.0".into();
+    new.delivery = Some(
+        serde_json::from_value(json!({
+            "abi_major":3, "data_read_min":1, "data_read_max":1, "data_write":1
+        }))
+        .unwrap(),
+    );
+    let grant = "event:request:host.task";
+    new.permissions.required = vec![grant.into()];
+    assert!(adapter_cutover(&old, &new));
+    assert!(!can_drain_legacy(&old, &new, &[]));
+    assert!(can_drain_legacy(&old, &new, &[grant]));
+    assert_eq!(
+        classify_replacement(&old, &new, &[grant], false),
+        Ok(ReplacementMode::StreamToStandalone)
+    );
+    assert!(!adapter_cutover(&new, &new));
+}
+
+#[test]
+fn every_migrated_package_preserves_the_frozen_service_surface_and_can_restore_it() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for relative in [
+        "crates/harness-resources/src/legacy_agent.json",
+        "crates/desktop-input/src/legacy.json",
+        "crates/model-provider/src/legacy.json",
+        "crates/mcp-connections/src/legacy.json",
+        "crates/device-transport/src/legacy/manifest-v03.json",
+        "crates/desktop-assistant-resources/src/legacy-v02.json",
+        "plugins/agistack.cloud-sandbox/backend/src/legacy/manifest-v04.json",
+        "plugins/agistack.tools-workspace/backend/src/legacy_tools.json",
+        "plugins/agistack.dev-workspace/backend/src/legacy_v04.json",
+        "plugins/agistack.bot/backend/src/legacy_v06.json",
+        "plugins/agistack.bot-acp/backend/src/legacy_service_v03.json",
+        "plugins/agistack.bot-agent-bridge/backend/src/legacy_service_v03.json",
+        "plugins/agistack.ptc-wasm/backend/src/legacy_service_v03.json",
+    ] {
+        let old: PluginManifestV2 =
+            serde_json::from_slice(&std::fs::read(root.join(relative)).unwrap()).unwrap();
+        let path = root
+            .join("plugins")
+            .join(&old.id)
+            .join("agistack-plugin.toml");
+        let current: PluginManifestV2 =
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        current
+            .validate()
+            .unwrap_or_else(|e| panic!("{}: {e}", current.id));
+        assert!(current.delivery.is_some());
+        for (a, b, expected, rollback) in [
+            (&old, &current, ReplacementMode::StreamToStandalone, false),
+            (
+                &current,
+                &old,
+                ReplacementMode::StandaloneToStreamRollback,
+                true,
+            ),
+        ] {
+            validate_data_transition(a, b).unwrap();
+            assert!(parallel_checks::adapter_cutover(a, b));
+            let grants: Vec<_> = b
+                .permissions
+                .required
+                .iter()
+                .filter(|p| !a.permissions.required.contains(p))
+                .map(String::as_str)
+                .collect();
+            assert!(
+                classify_replacement(a, b, &[], rollback).is_err(),
+                "{}",
+                old.id
+            );
+            assert_eq!(
+                classify_replacement(a, b, &grants, rollback),
+                Ok(expected),
+                "{} {grants:?}",
+                old.id
+            );
+        }
+    }
+}

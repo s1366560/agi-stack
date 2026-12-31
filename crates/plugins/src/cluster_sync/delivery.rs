@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use agistack_runtime::{
-    permission_matches, scoped_api::service::stream_service, upgrade::PluginDrain, PluginManifestV2,
-};
+use agistack_runtime::{permission_matches, upgrade::PluginDrain, PluginManifestV2};
 
 use super::reconciler::build_patch_from_snapshot;
 use crate::agipkg::PackageTrust;
@@ -16,7 +14,7 @@ use crate::fiber_bridge::{InstalledPackageState, PluginUpdateReviewDto};
 use crate::lifecycle::install::{
     delivery::validate_data_transition,
     intent::replacement_grants,
-    parallel::parallel_checks::{classify_replacement, validate_consumers},
+    parallel::parallel_checks::{adapter_cutover, classify_replacement, validate_consumers},
 };
 use crate::manager::PluginManager;
 use crate::manifest::CompatibilityState;
@@ -115,7 +113,7 @@ impl PluginManager {
             approved.extend(review.missing_permissions.iter().map(String::as_str));
             notifications = review.allow_notifications;
         }
-        let cutover = stream_service(&before) != stream_service(manifest);
+        let cutover = adapter_cutover(&before, manifest);
         if cutover {
             if art.signer_key_id.is_none()
                 || art.signer_key_id != trust.signer_key_id
@@ -171,7 +169,7 @@ impl PluginManager {
                 continue;
             };
             validate_data_transition(&before, &pkg.manifest)?;
-            if stream_service(&before) == stream_service(&pkg.manifest) {
+            if !adapter_cutover(&before, &pkg.manifest) {
                 continue;
             }
             if self.has_instances(id) || self.kernel.has_retired_executions(id) {

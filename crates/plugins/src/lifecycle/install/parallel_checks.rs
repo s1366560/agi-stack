@@ -100,6 +100,20 @@ fn requests_generic_host_port(manifest: &PluginManifestV2) -> bool {
     })
 }
 
+// Pre-parallel service releases do not have a rollback slot but must
+// still relinquish their authority before the first standalone mount.
+fn serial_service_cutover(before: &PluginManifestV2, next: &PluginManifestV2) -> bool {
+    !before.runtime.parallel
+        && next.delivery.is_some()
+        && next.runtime.parallel
+        && matches!(service_name(before), Ok(Some(_)))
+        && matches!(service_name(next), Ok(None))
+}
+
+pub(crate) fn adapter_cutover(before: &PluginManifestV2, next: &PluginManifestV2) -> bool {
+    stream_service(before) != stream_service(next) || serial_service_cutover(before, next)
+}
+
 /// Allow upgrading a `stream_service` Wasm plugin into a standalone `WasmModule`
 /// backed by generic Host ports when routes/UI/events are preserved (or additively
 /// extended) and all newly required permissions were explicitly approved.
@@ -111,7 +125,7 @@ pub(super) fn stream_to_standalone_transition(
     before.id == next.id
         && before.runtime.kind == PluginRuntimeKind::WasmModule
         && next.runtime.kind == PluginRuntimeKind::WasmModule
-        && stream_service(before)
+        && (stream_service(before) || serial_service_cutover(before, next))
         && !stream_service(next)
         && !agistack_runtime::session_module(before)
         && !agistack_runtime::session_module(next)
@@ -177,7 +191,7 @@ pub(crate) fn classify_replacement(
     if agistack_runtime::session_module(before) != agistack_runtime::session_module(next) {
         return Err(CONTRACT_CHANGED);
     }
-    if stream_service(before) && !stream_service(next) {
+    if adapter_cutover(before, next) && !stream_service(next) {
         return if stream_to_standalone_transition(before, next, approved) {
             Ok(ReplacementMode::StreamToStandalone)
         } else {

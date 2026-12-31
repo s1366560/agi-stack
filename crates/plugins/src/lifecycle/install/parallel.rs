@@ -533,7 +533,7 @@ impl PluginManager {
                         && row.intent.enabled
                         && !registry.direct_dependents(id).is_empty()
                     {
-                        change.retire_provider(manifest)?;
+                        change.retire_provider(manifest, &drains)?;
                     } else if was_active {
                         self.kernel
                             .unload_plugin(id, false)

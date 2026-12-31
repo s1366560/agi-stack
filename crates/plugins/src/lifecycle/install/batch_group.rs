@@ -547,7 +547,7 @@ impl PluginManager {
                         .direct_dependents(&member.id)
                         .is_empty();
                     if member.retain && member.intent.enabled && has_remaining_dependents {
-                        change.retire_provider(&member.manifest)?;
+                        change.retire_provider(&member.manifest, &drains)?;
                     } else {
                         self.kernel
                             .unload_plugin(&member.id, false)

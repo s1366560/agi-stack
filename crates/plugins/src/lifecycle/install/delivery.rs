@@ -1,8 +1,6 @@
 //! Publication checks shared by individual, composite and linked upgrades.
 use super::*;
-use agistack_runtime::{
-    scoped_api::service::stream_service, upgrade::PluginDrain, PluginManifestV2,
-};
+use agistack_runtime::{upgrade::PluginDrain, PluginManifestV2};
 
 pub(crate) fn validate_data_transition(
     before: &PluginManifestV2,
@@ -39,7 +37,7 @@ impl PluginManager {
             };
         };
         validate_data_transition(before, candidate)?;
-        if stream_service(before) == stream_service(candidate) {
+        if !super::parallel::parallel_checks::adapter_cutover(before, candidate) {
             return Ok(false);
         }
         fn publisher(t: &agipkg::PackageTrust) -> Option<&str> {

@@ -185,24 +185,39 @@ impl LifecycleBatch {
     /// Replace one validated provider without tearing down its consumers.
     /// This deliberately cannot be used for a disable or public unload.
     pub fn retire_provider(&self, next: &crate::PluginManifestV2) -> RuntimeResult<()> {
+        self.retire_provider_with_drains(next, &[])
+    }
+
+    /// A first migration closes admission before staging. Only the guard
+    /// for this activation can retire it without preserving its old grants.
+    pub fn retire_provider_with_drains(
+        &self,
+        next: &crate::PluginManifestV2,
+        drains: &[crate::upgrade::PluginDrain],
+    ) -> RuntimeResult<()> {
         let id = &next.id;
-        if !next.runtime.parallel
-            || !self.branch.selected()
-            || !self
-                .preserve
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(id)
-        {
-            return Err(RuntimeError::Other(
-                "provider replacement requires a draining draft".into(),
-            ));
-        }
         let host = self
             .host
             .as_ref()
             .ok_or_else(|| RuntimeError::Other("closed draft".into()))?;
         let registry = host.context.plugin_registry();
+        let draining = self
+            .preserve
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id);
+        if !next.runtime.parallel
+            || !self.branch.selected()
+            || !self.branch.rows.contains(id)
+            || !(draining
+                || registry.activation(id).is_some_and(|(_, stack)| {
+                    drains.iter().any(|guard| guard.holds(&stack.admissions))
+                }))
+        {
+            return Err(RuntimeError::Other(
+                "provider replacement requires a draining draft".into(),
+            ));
+        }
         let effects = registry
             .mark_unloading(id, None)
             .ok_or_else(|| RuntimeError::PluginNotFound { plugin: id.clone() })?;
