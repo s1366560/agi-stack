@@ -3,7 +3,7 @@
 use super::*;
 use agistack_core::agent::{
     loop_driver::ModelStepRequest,
-    session::{CompactStreamFrame, EpochHeader},
+    session::{CompactStreamFrame, ContentBlock, DerivedModelMessage, DerivedRole, EpochHeader},
 };
 use agistack_llm::{build_surface_model, LlmProviderConfig};
 use agistack_llm_router::llm_secrets::ProviderKeys;
@@ -23,6 +23,7 @@ fn compile_guest() -> WasmModuleHost {
             "-j2",
             "--locked",
             "--offline",
+            "--release",
             "--no-default-features",
             "-p",
             "agistack-llm-router",
@@ -31,14 +32,13 @@ fn compile_guest() -> WasmModuleHost {
             "--target-dir",
         ])
         .arg(target.path())
-        .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .status()
         .unwrap();
     assert!(status.success());
     let bytes = std::fs::read(
         target
             .path()
-            .join("wasm32-unknown-unknown/debug/agistack_llm_router.wasm"),
+            .join("wasm32-unknown-unknown/release/agistack_llm_router.wasm"),
     )
     .unwrap();
     WasmModuleHost::compile(&bytes, agistack_llm_router::manifest()).unwrap()
@@ -79,7 +79,11 @@ impl ZeroPrivilegePlugin for ShortDeadline {
     }
 }
 
-async fn send(listener: &TcpListener, payload: &str) -> TcpStream {
+async fn send(
+    listener: &TcpListener,
+    payload: &str,
+    expected: &[DerivedModelMessage],
+) -> TcpStream {
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut buffer = [0; 4096];
     let mut received = Vec::new();
@@ -88,11 +92,77 @@ async fn send(listener: &TcpListener, payload: &str) -> TcpStream {
         assert!(n > 0 && received.len() < 16384);
         received.extend_from_slice(&buffer[..n]);
     }
+    let start = received.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
+    let len = std::str::from_utf8(&received[..start])
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .unwrap()
+        .1
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+    assert!((received.len() - start..=2 * 1024 * 1024).contains(&len));
+    let offset = received.len();
+    received.resize(start + len, 0);
+    stream.read_exact(&mut received[offset..]).await.unwrap();
+    let body: Value = serde_json::from_slice(&received[start..]).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), expected.len());
+    for (actual, original) in messages.iter().zip(expected) {
+        let ContentBlock::Text { text } = &original.content[0] else {
+            panic!("expected text fixture");
+        };
+        assert_eq!(actual["content"].as_str(), Some(text.as_str()));
+    }
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{payload}"
     );
     stream.write_all(response.as_bytes()).await.unwrap();
     stream
+}
+
+const COMPLETE: &str =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+// Exercise the packaged policy's model.request budget, before any idle timeout
+// checks. Roughly 250k estimated tokens of escaped text across many messages.
+async fn long_context(listener: &TcpListener, handle: &BoundModelHandle, header: &EpochHeader) {
+    let block = "{\"active\":true}\n".repeat(60);
+    let messages = (0..1025)
+        .map(|seq| DerivedModelMessage {
+            seq,
+            role: if seq % 2 == 0 {
+                DerivedRole::User
+            } else {
+                DerivedRole::Assistant
+            },
+            content: vec![ContentBlock::Text {
+                text: format!("{seq}: {block}"),
+            }],
+            tool_calls: vec![],
+            call_id: None,
+            is_error: false,
+        })
+        .collect::<Vec<_>>();
+    let client = async {
+        let out = handle
+            .0
+            .generate_step(header, &messages)
+            .await
+            .expect("router policy must encode a long model.request");
+        assert!(
+            matches!(&out.stream[..], [CompactStreamFrame::TextDelta{text}] if text == "complete")
+        );
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(client, async {
+            drop(send(listener, COMPLETE, &messages).await)
+        });
+    })
+    .await
+    .expect("long model request did not terminate");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -119,6 +189,7 @@ async fn guest_idle_timeout_does_not_stall_a_second_call_or_fall_back() {
         reasoning_effort: None,
         tool_names: vec![],
     };
+    long_context(&listener, &handle, &header).await;
     let request = ModelStepRequest {
         header: &header,
         messages: &[],
@@ -138,9 +209,10 @@ async fn guest_idle_timeout_does_not_stall_a_second_call_or_fall_back() {
         let _stalled = send(
             &listener,
             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            &[],
         )
         .await;
-        drop(send(&listener, "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").await);
+        drop(send(&listener, COMPLETE, &[]).await);
         std::future::pending::<()>().await;
     });
     let mut first = Box::pin(handle.0.stream_step(&request, &progress, None));
