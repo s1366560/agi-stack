@@ -1,83 +1,18 @@
-//! Pure Wasm32-clean Opensky policy engine: closed desktop batch validation,
-//! strict explicit `/` protocol parsing, deterministic structural risk floors
-//! with bidi/hidden-character escaping, workflow placeholder compilation/binding,
-//! and non-overlapping numbered badge layout.
-
-use std::fmt;
-
+//! Versioned policy implementation for the desktop assistant guest.
+pub use agistack_opensky_contracts::driver_policy::{
+    badges, bind_workflow_placeholders, classify_risk, commands, compile_workflow_step,
+    escape_hidden_chars, higher_risk_cost, layout_numbered_badges, normalize_shortcut,
+    parse_protocol_command, risk, structural_risk_floor, validate_desktop_batch, workflows,
+    BrowserCommand, ControlRect, LearningCommand, LocalCommand, NumberedBadge, PolicyError,
+    RiskContext, RiskCost, RiskVerdict, StructuralRiskFloor, ValidatedBatch, MAX_BATCH_SIZE,
+    MAX_NUMBERED_BADGES,
+};
 use agistack_opensky_contracts::{DesktopActionDto, OpenskyWorkflowStepDto};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-
-pub mod badges;
-pub mod commands;
-pub mod risk;
-pub mod workflows;
-
 #[cfg(test)]
 mod tests;
 
-pub use badges::{layout_numbered_badges, ControlRect, NumberedBadge, MAX_NUMBERED_BADGES};
-pub use commands::{
-    normalize_shortcut, parse_protocol_command, validate_desktop_batch, BrowserCommand,
-    LearningCommand, LocalCommand, ValidatedBatch, MAX_BATCH_SIZE,
-};
-pub use risk::{
-    classify_risk, escape_hidden_chars, higher_risk_cost, structural_risk_floor, RiskContext,
-    RiskCost, RiskVerdict, StructuralRiskFloor,
-};
-pub use workflows::{bind_workflow_placeholders, compile_workflow_step};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum PolicyError {
-    InvalidBatchSize { count: usize, max: usize },
-    UnsupportedAction { index: usize, action: String },
-    MissingEffect { index: usize },
-    CoordinateOutOfBounds { index: usize, field: String },
-    InvalidArgument { index: usize, reason: String },
-    InvalidWorkflowStep { reason: String },
-    MissingWorkflowVariable { name: String },
-    InvalidWorkflowVariable { name: String, reason: String },
-}
-
-impl fmt::Display for PolicyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidBatchSize { count, max } => {
-                write!(f, "batch size {count} out of bounds (expected 1..={max})")
-            }
-            Self::UnsupportedAction { index, action } => {
-                write!(f, "step {index} uses unsupported action '{action}'")
-            }
-            Self::MissingEffect { index } => {
-                write!(f, "step {index} requires a non-empty effect")
-            }
-            Self::CoordinateOutOfBounds { index, field } => {
-                write!(
-                    f,
-                    "step {index} coordinate '{field}' must be finite and within 0..=1000"
-                )
-            }
-            Self::InvalidArgument { index, reason } => {
-                write!(f, "step {index} has invalid argument: {reason}")
-            }
-            Self::InvalidWorkflowStep { reason } => {
-                write!(f, "invalid workflow step: {reason}")
-            }
-            Self::MissingWorkflowVariable { name } => {
-                write!(f, "missing required workflow variable '{name}'")
-            }
-            Self::InvalidWorkflowVariable { name, reason } => {
-                write!(f, "invalid workflow variable '{name}': {reason}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for PolicyError {}
-
-/// Import-free guest policy dispatcher wired to `service_adapter!`.
+/// Import-free guest policy dispatcher for the current desktop generation.
 pub fn dispatch(operation: &str, input: Value) -> Option<Value> {
     match operation {
         "opensky.validate_batch" => {
@@ -93,7 +28,31 @@ pub fn dispatch(operation: &str, input: Value) -> Option<Value> {
             let text = input.get("text")?.as_str()?;
             serde_json::to_value(parse_protocol_command(text)).ok()
         }
-        "opensky.classify_risk" => {
+        "opensky.schedule_step" => {
+            let index = input["index"].as_u64()?;
+            if index >= input["total"].as_u64()? {
+                return None;
+            }
+            let action = input["action"].as_str()?;
+            let wait_ms = match action {
+                "wait" => input["duration_ms"].as_u64().unwrap_or(400),
+                "wait_for" => input["duration_ms"].as_u64().unwrap_or(5_000),
+                _ => 0,
+            }
+            .min(15_000);
+            serde_json::to_value(agistack_opensky_contracts::resource::StepSchedule {
+                index: index.try_into().ok()?,
+                input: matches!(
+                    action,
+                    "click" | "press" | "type" | "scroll" | "expect" | "wait_for"
+                ),
+                screen: matches!(action, "click" | "scroll"),
+                wait_ms,
+                poll_ms: 40,
+            })
+            .ok()
+        }
+        "opensky.structural_risk" | "opensky.classify_risk" => {
             let action: DesktopActionDto =
                 serde_json::from_value(input.get("action")?.clone()).ok()?;
             let ctx: RiskContext = input
@@ -103,7 +62,11 @@ pub fn dispatch(operation: &str, input: Value) -> Option<Value> {
                 .transpose()
                 .ok()?
                 .unwrap_or_default();
-            serde_json::to_value(classify_risk(&action, &ctx)).ok()
+            if operation == "opensky.structural_risk" {
+                serde_json::to_value(structural_risk_floor(&action, &ctx)).ok()
+            } else {
+                serde_json::to_value(classify_risk(&action, &ctx)).ok()
+            }
         }
         "opensky.compile_workflow_step" => {
             let line = input.get("line")?.as_str()?;

@@ -44,7 +44,7 @@ async fn local_commands_run_offline_without_llm_or_agent_runtime() {
     let registered_routes = h.kernel.routes().list_for_plugin(OPENSKY_PLUGIN_ID);
     assert_eq!(
         registered_routes.len(),
-        agistack_opensky_plugin::manifest().routes.len(),
+        agistack_opensky_plugin::legacy_manifest().routes.len(),
         "all routes declared in agistack-plugin.toml must be registered 1:1"
     );
 

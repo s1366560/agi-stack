@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.cloud-sandbox"
 name = "Cloud Sandbox Infrastructure"
 version = "0.4.0"
@@ -10,12 +10,17 @@ dependencies = []
 provides = ["capability:cloud-sandbox"]
 projections = []
 
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:cloud-sandbox" = 1 }
+
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
-
-[compatibility.service_contracts]
-cloud-sandbox = "^0.2.7"
+required_capabilities = ["host_port:sandbox:v1"]
 
 [runtime]
 kind = "wasm_module"
@@ -29,7 +34,7 @@ mcp_servers = []
 
 [permissions]
 required = [
-    "event:request:host.service.cloud-sandbox",
+    "event:request:host.sandbox",
     "event:publish:sandbox.provider.rebound",
     "event:publish:sandbox.provider.degraded",
     "sandbox:provider:bind",

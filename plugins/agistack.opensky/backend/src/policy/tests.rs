@@ -456,7 +456,7 @@ fn manifest_validates_against_abi_and_json_schema() {
     manifest
         .validate()
         .expect("PluginManifestV2::validate must pass");
-    assert_eq!(manifest.schema_version, "2.1");
+    assert_eq!(manifest.schema_version, "3.0");
     assert_eq!(manifest.id, "agistack.opensky");
     assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest.compatibility.platforms, vec!["desktop"]);
@@ -567,4 +567,28 @@ fn guest_policy_dispatch_routes_pure_operations() {
     assert_eq!(batch["ok"], true);
 
     assert!(dispatch("opensky.unknown_op", Value::Null).is_none());
+}
+
+#[test]
+fn workflow_scheduler_retains_checkpoints_and_bounded_waits() {
+    let choose = |action: &str, duration_ms: u64| {
+        dispatch(
+            "opensky.schedule_step",
+            json!({
+                "index":3,"total":6,"action":action,"duration_ms":duration_ms
+            }),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        choose("click", 0),
+        json!({"index":3,"input":true,"screen":true,"wait_ms":0,"poll_ms":40})
+    );
+    assert_eq!(choose("wait", 999_999)["wait_ms"], 15_000);
+    assert_eq!(choose("wait_for", 500)["wait_ms"], 500);
+    assert!(dispatch(
+        "opensky.schedule_step",
+        json!({"index":4,"total":4,"action":"wait"})
+    )
+    .is_none());
 }

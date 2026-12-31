@@ -522,7 +522,7 @@ test('T2-PSEC-06: F1.4c-F1.4d agistack.cloud-edge SSRF net-guard block and cross
   const u2Devices = await host.json('GET', '/api/v1/p/agistack.cloud-edge/devices', { auth: user2Auth });
   assert.equal(u2Devices.devices.some((d) => d.device_id === 'web-user1-only'), false, 'User 2 must not see User 1 devices');
 
-  const tunnelSrc = readRustNonTestDir(path.join(REPO_ROOT, 'plugins/agistack.cloud-edge/backend/src')).combined;
+  const tunnelSrc = ['plugins/agistack.cloud-edge/backend/src', 'crates/device-transport/src'].map(dir => readRustNonTestDir(path.join(REPO_ROOT, dir)).combined).join('\n');
   assert.match(
     tunnelSrc,
     /inbound_execution_principal\s*\(/,

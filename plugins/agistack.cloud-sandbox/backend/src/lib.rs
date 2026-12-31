@@ -7,17 +7,36 @@ pub fn manifest() -> agistack_plugin_sdk::PluginManifestV2 {
 }
 
 #[cfg(feature = "in-host")]
-mod config;
+mod legacy;
 #[cfg(feature = "in-host")]
-mod plugin;
-#[cfg(feature = "in-host")]
-mod routes;
+pub use legacy::{legacy_service_manifest, CloudSandboxFactory, CloudSandboxPlugin};
 
-#[cfg(feature = "in-host")]
-pub use plugin::{CloudSandboxFactory, CloudSandboxPlugin};
-
-#[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod guest;
+
+#[test]
+fn v3_does_not_depend_on_the_native_service() {
+    let m = manifest();
+    assert_eq!(m.schema_version, "3.0");
+    assert!(m.runtime.parallel);
+    assert_eq!(m.routes.len(), 16);
+    assert!(m
+        .permissions
+        .required
+        .iter()
+        .any(|g| g == "event:request:host.sandbox"));
+    assert!(!m
+        .permissions
+        .required
+        .iter()
+        .any(|g| g.starts_with("event:request:host.service.")));
+    #[cfg(feature = "in-host")]
+    {
+        let legacy = legacy_service_manifest();
+        assert_eq!(legacy.schema_version, "2.1");
+        assert_eq!(legacy.routes, m.routes);
+    }
+}
 
 #[test]
 fn manifest_matches_package_directory() {

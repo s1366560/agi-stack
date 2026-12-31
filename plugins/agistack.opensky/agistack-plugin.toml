@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.opensky"
 name = "Opensky Desktop Assistant"
 version = "0.2.1"
@@ -12,12 +12,18 @@ provides = [
 ]
 projections = []
 
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:desktop-assistant" = 1 }
+requires = { "capability:llm" = 1, "capability:agent-runtime" = 1, "capability:skills" = 1 }
+
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["desktop"]
-
-[compatibility.service_contracts]
-opensky = "^1.0.0"
+required_capabilities = ["host_port:desktop_assistant:v1", "wasm_abi:journal:v1"]
 
 [runtime]
 kind = "wasm_module"
@@ -43,7 +49,7 @@ optional = true
 
 [permissions]
 required = [
-    "event:request:host.service.opensky",
+    "event:request:host.desktop_assistant",
     "desktop:surface",
     "desktop:consent",
     "desktop:input",

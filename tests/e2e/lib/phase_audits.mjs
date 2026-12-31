@@ -484,7 +484,7 @@ export function auditCloudPgAndSandboxContracts(repoRoot) {
   if (!/plugin_scoped_kv/.test(pgAll) || !/consumed_ws_tickets/.test(pgAll)) failures.push('F3.1a/c: PG migrations missing plugin_scoped_kv or consumed_ws_tickets');
   if (!/S3AttachmentStore/.test(readRustNonTestDir(path.join(repoRoot, 'crates/storage-s3/src')).combined)) failures.push('F3.1b: S3AttachmentStore missing in crates/storage-s3');
   if (!/hnsw/i.test(pgAll)) failures.push('F3.1d: pgvector HNSW index missing in crates/storage-pg');
-  const cloudEdgeBackend = readRustNonTestDir(path.join(repoRoot, 'plugins/agistack.cloud-edge/backend/src')).combined;
+  const cloudEdgeBackend = ['plugins/agistack.cloud-edge/backend/src', 'crates/device-transport/src'].map(dir => readRustNonTestDir(path.join(repoRoot, dir)).combined).join('\n');
   if (!/LISTEN\b|NOTIFY\b|PgDeviceTunnelBroker/.test(`${pgAll}\n${cloudEdgeBackend}`)) failures.push('F3.2a: PG LISTEN/NOTIFY cross-replica DeviceTunnelBroker missing');
 
   const sandboxLocal = readRustNonTestDir(path.join(repoRoot, 'crates/sandbox-local/src'));

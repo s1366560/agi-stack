@@ -93,7 +93,7 @@ async fn opensky_open_settings_route_delegates_to_driver_and_returns_opened_true
         Arc::new(FakeSurfaceBridge::new()) as Arc<dyn SurfaceBridgeTransport>,
     ));
     kernel_no_inspect.attach_desktop_port(port_no_inspect as Arc<dyn ScopedDesktopPort>);
-    let grants: Vec<String> = agistack_opensky_plugin::manifest()
+    let grants: Vec<String> = agistack_opensky_plugin::legacy_manifest()
         .permissions
         .required
         .into_iter()
@@ -361,7 +361,7 @@ async fn legacy_opensky_without_sharing_controls_stays_off_until_upgraded() {
         .clone();
     kernel
         .register_guest_adapter_with_contracts(
-            agistack_opensky_plugin::manifest(),
+            agistack_opensky_plugin::legacy_manifest(),
             contracts,
             || Arc::new(OpenskyFactory::new()),
         )

@@ -1,0 +1,282 @@
+{
+  "schema_version": "2.1",
+  "id": "agistack.cloud-sandbox",
+  "name": "Cloud Sandbox Infrastructure",
+  "version": "0.4.0",
+  "description": "Pluggable per-session isolated cloud sandbox infrastructure (CubeSandbox MicroVM / E2B, Docker, and extensible providers) with live switching.",
+  "category": "sandbox",
+  "keywords": [
+    "sandbox",
+    "cubesandbox",
+    "microvm",
+    "e2b",
+    "docker",
+    "cloud"
+  ],
+  "listed_by_default": true,
+  "dependencies": [],
+  "provides": [
+    "capability:cloud-sandbox"
+  ],
+  "projections": [],
+  "compatibility": {
+    "host_api": "^0.2.0",
+    "platforms": [
+      "*"
+    ],
+    "service_contracts": {
+      "cloud-sandbox": "^0.2.7"
+    }
+  },
+  "runtime": {
+    "kind": "wasm_module",
+    "entry": "backend/plugin.wasm",
+    "parallel": true,
+    "tools": [],
+    "allowed_host_tools": [],
+    "mcp_servers": [],
+    "limits": {}
+  },
+  "permissions": {
+    "required": [
+      "event:request:host.service.cloud-sandbox",
+      "event:publish:sandbox.provider.rebound",
+      "event:publish:sandbox.provider.degraded",
+      "sandbox:provider:bind",
+      "secret:self",
+      "storage:kv:self",
+      "route:register:/status",
+      "route:register:/providers",
+      "route:register:/configure",
+      "route:register:/test",
+      "route:register:/sandboxes",
+      "route:register:/sandboxes/{sandbox_id}/pause",
+      "route:register:/sandboxes/{sandbox_id}/resume",
+      "route:register:/sandboxes/{sandbox_id}",
+      "route:register:/workspaces",
+      "route:register:/workspaces/{workspace_id}",
+      "route:register:/workspaces/{workspace_id}/snapshots",
+      "route:register:/workspaces/{workspace_id}/versions",
+      "route:register:/workspaces/{workspace_id}/recover",
+      "ui:view",
+      "ui:client_module"
+    ],
+    "optional": [],
+    "declares": [
+      {
+        "id": "agistack.cloud-sandbox:read",
+        "description": "Inspect active cloud sandbox provider, health, and tenant sandboxes",
+        "default_roles": [
+          "owner",
+          "admin",
+          "member",
+          "viewer"
+        ]
+      },
+      {
+        "id": "agistack.cloud-sandbox:configure",
+        "description": "Switch active cloud sandbox infrastructure, update credentials, and manage sandboxes",
+        "default_roles": [
+          "owner",
+          "admin"
+        ]
+      }
+    ]
+  },
+  "events": {
+    "metadata_only_topics": [
+      "sandbox.*"
+    ],
+    "subscribes": [],
+    "intercepts": [],
+    "handles": [],
+    "publishes": [
+      {
+        "client_visible": false,
+        "mode": "serial",
+        "topic": "sandbox.provider.rebound",
+        "description": "Published whenever the active cloud sandbox provider is hot-switched"
+      },
+      {
+        "client_visible": false,
+        "mode": "serial",
+        "topic": "sandbox.provider.degraded",
+        "description": "Published whenever the primary cloud sandbox provider degrades to its fallback provider"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/status",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:read",
+      "description": "Inspect active cloud sandbox provider, lifecycle mode, and capabilities"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/providers",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:read",
+      "description": "List available cloud sandbox infrastructure providers"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/configure",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:configure",
+      "description": "Hot-switch active sandbox infrastructure provider and update configuration"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/test",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:configure",
+      "description": "Test active cloud sandbox provider connectivity and latency"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/sandboxes",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:read",
+      "description": "List active per-session cloud sandboxes for the current tenant"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/sandboxes/{sandbox_id}/pause",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:configure",
+      "description": "Pause a running cloud sandbox"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/sandboxes/{sandbox_id}/resume",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:configure",
+      "description": "Resume a paused cloud sandbox"
+    },
+    {
+      "response_mode": "unary",
+      "method": "DELETE",
+      "path": "/sandboxes/{sandbox_id}",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:configure",
+      "description": "Destroy a cloud sandbox"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/workspaces",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:read",
+      "description": "List coordinated cloud agent workspaces visible to the authenticated actor"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/workspaces/{workspace_id}",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:read",
+      "description": "Inspect one coordinated workspace alongside separated VM snapshots and external volume versions"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/workspaces/{workspace_id}/snapshots",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:read",
+      "description": "List VM snapshots (memory and rootfs only; excludes external volume) for a workspace"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/workspaces/{workspace_id}/snapshots",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:configure",
+      "description": "Create a VM snapshot for the active sandbox attached to a workspace"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/workspaces/{workspace_id}/versions",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:read",
+      "description": "List logical external volume versions decoupled from VM snapshots"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/workspaces/{workspace_id}/versions",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:configure",
+      "description": "Record a logical external volume version reference (git_commit, storage_native_clone, backup_checkpoint)"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/workspaces/{workspace_id}/recover",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:configure",
+      "description": "Audited platform-superadmin recovery for a reconciling workspace after verifying empty remote sandboxes"
+    },
+    {
+      "response_mode": "unary",
+      "method": "DELETE",
+      "path": "/workspaces/{workspace_id}",
+      "auth": "required",
+      "permission": "agistack.cloud-sandbox:configure",
+      "description": "Execute 3-phase safe deletion for a coordinated workspace and its external volume"
+    }
+  ],
+  "settings": {
+    "scope": "global",
+    "placement": "settings",
+    "category": "sandbox",
+    "secret_fields": [
+      "cubesandbox_api_key"
+    ],
+    "defaults": {
+      "active_provider": "cubesandbox",
+      "fallback_provider": "docker",
+      "fallback_enabled": true,
+      "lifecycle": "per_session",
+      "persistence_mode": "ephemeral_local_dev",
+      "idle_timeout_secs": 600,
+      "allow_internet_access": false,
+      "cubesandbox_api_url": "http://127.0.0.1:3000",
+      "cubesandbox_domain": "cube.app",
+      "cubesandbox_proxy_node_ip": "",
+      "cubesandbox_proxy_port": 80,
+      "cubesandbox_template_id": "base",
+      "docker_image": "agistack/execd:latest"
+    }
+  },
+  "ui": {
+    "isolation": "sandbox",
+    "views": [],
+    "slots": [],
+    "commands": [],
+    "external_imports": [],
+    "settings_view": {
+      "id": "cloud-sandbox-settings",
+      "title": "Cloud Sandbox",
+      "description": "Select and configure isolated cloud sandbox infrastructure (CubeSandbox MicroVM / E2B or Docker).",
+      "icon": "box",
+      "nav_group": "settings",
+      "order": 45,
+      "chrome": "standard",
+      "renderer": "client_module",
+      "entry": "ui/client.mjs"
+    }
+  },
+  "assets": {
+    "ui_dir": "ui"
+  }
+}

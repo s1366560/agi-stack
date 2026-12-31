@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20270101-opensky-resource",
+  "summary": "Move desktop assistant policies and event streaming to the independently signed Opensky guest.",
+  "changes": [
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Introduce the v3 desktop assistant resource port with tenant-scoped activity frames, guest command selection and hardware permission checks."
+    }
+  ]
+}

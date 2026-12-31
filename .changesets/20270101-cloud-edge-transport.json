@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20270101-cloud-edge-transport",
+  "summary": "Publish cloud-edge execution routing and device management independently.",
+  "changes": [
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Use a schema 3.0 Wasm guest with scoped device transport, durable receipts, authenticated WebSocket tunnelling and fail-closed execution routing."
+    }
+  ]
+}

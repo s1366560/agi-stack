@@ -344,7 +344,7 @@ test('T3-PCOMB-04: Decision #3 F1.4a-F1.4d + F3.1a-F3.2d multi-replica PG+S3, si
   assert.equal(canary.getHitCount(), 0);
   const deskSsrf = await deskHost.request('POST', `${EDGE}/cloud/connect`, { json: { cloud_url: 'http://169.254.169.254/latest/meta-data/', token: 'tok' } });
   assert.ok(deskSsrf.status === 400 || deskSsrf.status === 403);
-  assert.equal(/PrincipalContext::local_desktop\s*\(/.test(readRustNonTestDir(path.join(REPO_ROOT, 'plugins/agistack.cloud-edge/backend/src')).combined), false);
+  assert.equal(/PrincipalContext::local_desktop\s*\(/.test(['plugins/agistack.cloud-edge/backend/src', 'crates/device-transport/src'].map(dir => readRustNonTestDir(path.join(REPO_ROOT, dir)).combined).join('\n')), false);
 
   // 3. Decoupled Desktop <-> Cloud tunnel + canonical WS turn proxy + restart auto-reconnect
   await deskHost.json('POST', `${EDGE}/cloud/connect`, { json: { cloud_url: cloudHost.url, token: cloudAdminAuth.bearer, device_name: 'Comb04 Laptop' } });
