@@ -1,0 +1,19 @@
+{
+  "invalid_credentials": "邮箱或密码不正确。",
+  "session_revoked": "会话已失效或被吊销，请重新登录。",
+  "unauthorized": "需要完成身份认证后才能访问该资源。",
+  "forbidden": "您没有权限执行此操作。",
+  "bad_request": "请求参数校验失败。",
+  "not_found": "未找到请求的资源。",
+  "conflict": "当前资源状态已变更导致操作冲突，请刷新后重试。",
+  "confirm_replay": "该二次确认挑战已被使用，请重新申请挑战。",
+  "quota_exceeded": "已超出租户配额，请稍后再试或申请扩容。",
+  "rate_limited": "请求过于频繁，请在 {retry_after_secs} 秒后重试。",
+  "service_unavailable": "服务暂时不可用，请稍后重试。",
+  "bad_gateway": "上游集群或服务提供方请求失败。",
+  "internal_error": "平台内部服务发生错误。",
+  "invalid_locale": "无效的 BCP-47 语言标签。",
+  "invalid_timezone": "无效的 IANA 时区标识。",
+  "tenant_suspended": "当前租户已被停用或正在注销中。",
+  "unknown": "发生未知错误。"
+}

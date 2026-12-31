@@ -270,8 +270,55 @@ fn progress_update_carries_code_only_within_limits() {
 
 /// A paused peer without a typed approval cannot be resumed on this transport.
 pub fn missing_approval() -> Value {
-    json!({"status":"failed","text":"The delegated task ended without a valid approval request.",
-        "side_effects_possible":true,"retryable":false})
+    missing_approval_for_locale(agistack_i18n::SupportedLocale::En)
+}
+
+/// Locale-aware variant of [`missing_approval`] using the shared server i18n catalog.
+pub fn missing_approval_for_locale(locale: agistack_i18n::SupportedLocale) -> Value {
+    let key = agistack_i18n::ServerMessageKey::BotMissingApproval;
+    json!({
+        "status": "failed",
+        "code": key.code(),
+        "text": agistack_i18n::render_message(locale, key, &[]),
+        "side_effects_possible": true,
+        "retryable": false
+    })
+}
+
+/// Render a structured localized bot system notice with a stable machine-readable `code`.
+pub fn localized_bot_notice(
+    locale: agistack_i18n::SupportedLocale,
+    key: agistack_i18n::ServerMessageKey,
+) -> Value {
+    json!({
+        "code": key.code(),
+        "text": agistack_i18n::render_message(locale, key, &[])
+    })
+}
+
+#[test]
+fn missing_approval_localizes_for_en_and_zh_cn() {
+    let en = missing_approval();
+    assert_eq!(en["status"], "failed");
+    assert_eq!(en["code"], "bot_missing_approval");
+    assert_eq!(
+        en["text"],
+        "The delegated task ended without a valid approval request."
+    );
+    assert_eq!(en["side_effects_possible"], true);
+    assert_eq!(en["retryable"], false);
+
+    let zh = missing_approval_for_locale(agistack_i18n::SupportedLocale::ZhCn);
+    assert_eq!(zh["status"], "failed");
+    assert_eq!(zh["code"], "bot_missing_approval");
+    assert!(zh["text"].as_str().unwrap().contains("审批请求"));
+
+    let notice = localized_bot_notice(
+        agistack_i18n::SupportedLocale::ZhCn,
+        agistack_i18n::ServerMessageKey::BotStaleApprovalId,
+    );
+    assert_eq!(notice["code"], "bot_stale_approval_id");
+    assert!(notice["text"].as_str().unwrap().contains("审批请求"));
 }
 
 /// The harness has distinct typed question and permission records. A bare

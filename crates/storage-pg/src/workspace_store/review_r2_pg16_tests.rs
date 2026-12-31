@@ -48,7 +48,7 @@ fn generate_cube_volume_id_is_scoped_unguessable_and_valid_cube_ident() {
 
 #[test]
 fn migration_0019_is_strictly_expand_only_and_defines_all_six_tables() {
-    assert_eq!(MIN_REQUIRED_MIGRATION_VERSION, 19);
+    const { assert!(MIN_REQUIRED_MIGRATION_VERSION >= 19) };
     for forbidden in ["DROP TABLE", "DROP COLUMN", "ALTER TABLE", "TRUNCATE"] {
         assert!(
             !MIGRATION_0019_SQL.to_ascii_uppercase().contains(forbidden),

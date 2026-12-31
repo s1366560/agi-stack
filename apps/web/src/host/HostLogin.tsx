@@ -5,7 +5,14 @@ import { useI18n } from '@/i18n/localeRuntime';
 import { hostApiClient } from '@/services/hostApiClient';
 import { HttpError } from '@/services/httpBase';
 
-type Issue = 'failed' | 'network' | 'online' | 'service' | 'sessionRejected';
+type Issue =
+  | 'failed'
+  | 'network'
+  | 'online'
+  | 'service'
+  | 'sessionRejected'
+  | 'rateLimited'
+  | 'tenantSuspended';
 
 function organizationChoice(error: unknown): AuthOrganizationChoice | undefined {
   if (!(error instanceof HttpError) || error.status !== 409) return;
@@ -22,7 +29,11 @@ function organizationChoice(error: unknown): AuthOrganizationChoice | undefined 
 }
 
 function issueFor(error: unknown): Issue {
-  if (error instanceof HttpError) return [400, 401, 403].includes(error.status) ? 'failed' : 'service';
+  if (error instanceof HttpError) {
+    if (error.status === 429 || error.code === 'rate_limited') return 'rateLimited';
+    if (error.code === 'tenant_suspended') return 'tenantSuspended';
+    return [400, 401, 403].includes(error.status) ? 'failed' : 'service';
+  }
   if (error instanceof TypeError || (error instanceof DOMException &&
       ['TimeoutError','NetworkError','AbortError'].includes(error.name))) return 'network';
   return 'service';
@@ -32,7 +43,7 @@ export function HostLogin({sessionRejected, onSignedIn}: {
   sessionRejected: boolean;
   onSignedIn: (token: string) => void;
 }) {
-  const {t, locale, setLocale} = useI18n();
+  const {t, locale, locales, setLocale} = useI18n();
   const [manual, setManual] = useState(false);
   const [typedId, setTypedId] = useState('');
   const [choice, setChoice] = useState<AuthOrganizationChoice>();
@@ -45,7 +56,11 @@ export function HostLogin({sessionRejected, onSignedIn}: {
   const password = useRef<HTMLInputElement>(null);
   const selector = useRef<HTMLSelectElement>(null);
   const manualId = useRef<HTMLInputElement>(null);
-  const retry = issue === 'network' || issue === 'online' || issue === 'service';
+  const retry = issue === 'network' || issue === 'online' || issue === 'service' || issue === 'rateLimited';
+  const currentLocaleIndex = locales.findIndex((item) => item.id === locale);
+  const nextLocale = locales.length > 0
+    ? locales[(currentLocaleIndex + 1 + locales.length) % locales.length]
+    : undefined;
 
   useEffect(() => {
     const online = () => setIssue(previous => previous === 'network' ? 'online' : previous);
@@ -115,10 +130,11 @@ export function HostLogin({sessionRejected, onSignedIn}: {
       autoComplete="off" aria-busy={busy}>
       <header>
         <Layers size={18} aria-hidden/> AGI Stack
-        <button type="button" className="btn ghost sm"
-          onClick={() => setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN')}>
-          {locale === 'zh-CN' ? 'English' : '简体中文'}
-        </button>
+        {nextLocale && <button type="button" className="btn ghost sm"
+          title={t('auth.languageSwitch')}
+          onClick={() => setLocale(nextLocale.id)}>
+          {nextLocale.nativeLabel ?? nextLocale.label}
+        </button>}
       </header>
       <h1>{t('auth.title')}</h1>
       <label>

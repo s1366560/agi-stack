@@ -4,4 +4,4 @@ import type { AdminTenantStatus } from "./AdminTenantStatus";
 /**
  * Request to update tenant metadata or lifecycle state (suspending requires double-confirm).
  */
-export type UpdateAdminTenantRequest = { name: string | null, tier: string | null, status: AdminTenantStatus | null, confirm_token: string | null, confirm_phrase: string | null, idempotency_key: string | null, };
+export type UpdateAdminTenantRequest = { name: string | null, tier: string | null, status: AdminTenantStatus | null, default_locale?: string | null, default_timezone?: string | null, confirm_token: string | null, confirm_phrase: string | null, idempotency_key: string | null, };

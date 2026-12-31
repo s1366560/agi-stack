@@ -2,6 +2,53 @@ import { createElement, useEffect, useMemo, useState, type ReactNode } from 'rea
 import type { SessionSearchHitDto } from '@agistack/plugin-contracts/generated/SessionSearchHitDto';
 import type { SessionSummaryDto } from '@agistack/plugin-contracts/generated/SessionSummaryDto';
 
+// Keep this bundled subpath completely self-contained (zero relative SDK imports)
+// so `agistack-host plugin pack` source-map normalization maps cleanly to
+// `node_modules/@agistack/plugin-ui-sdk/src/sessionNames.ts`.
+type SessionUiKey =
+  | 'newChat'
+  | 'searching'
+  | 'searchFailed'
+  | 'retry'
+  | 'awaitingApproval'
+  | 'running'
+  | 'error'
+  | 'draft';
+
+const SESSION_UI_MESSAGES: Readonly<Record<string, Readonly<Record<SessionUiKey, string>>>> = {
+  en: {
+    newChat: 'New chat',
+    searching: 'Searching sessions…',
+    searchFailed: 'Could not search session contents.',
+    retry: 'Retry',
+    awaitingApproval: 'Awaiting approval',
+    running: 'Running',
+    error: 'Error',
+    draft: 'Draft',
+  },
+  'zh-cn': {
+    newChat: '新对话',
+    searching: '正在搜索会话…',
+    searchFailed: '未能搜索会话内容。',
+    retry: '重试',
+    awaitingApproval: '等待审批',
+    running: '运行中',
+    error: '异常',
+    draft: '草稿',
+  },
+};
+
+function translateSessionUi(locale: string, key: SessionUiKey): string {
+  const normalized = (locale || 'en').trim().replace(/_/g, '-').toLowerCase();
+  const primary = normalized.split('-')[0] || 'en';
+  const exact = SESSION_UI_MESSAGES[normalized];
+  if (exact) return exact[key];
+  if (primary === 'zh') return SESSION_UI_MESSAGES['zh-cn'][key];
+  const byPrimary = SESSION_UI_MESSAGES[primary];
+  if (byPrimary) return byPrimary[key];
+  return SESSION_UI_MESSAGES.en[key];
+}
+
 // Public SDK subpath so independently updated plugins can bundle this formatter
 // without requiring new runtime exports from the host.
 type Summary = Pick<SessionSummaryDto,'title' | 'created_at_ms'>;
@@ -19,7 +66,7 @@ export function sessionTitle(id:string, summary?: Summary) {
 export function sessionNames(
   sessions:readonly string[], summaries:Readonly<Record<string,Summary>>, locale:string,
 ) {
-  const base = locale.startsWith('zh') ? '新对话' : 'New chat';
+  const base = translateSessionUi(locale, 'newChat');
   const clock = (id:string) => {
     const ms = summaries[id]?.created_at_ms;
     if (!(ms > 0)) return '';
@@ -96,11 +143,10 @@ export function useSessionList(catalog:Catalog, locale:string) {
         s?.workspace_binding?.folders.some(f => (f.path + ' ' + (f.branch ?? '')).toLowerCase().includes(q)));
     });
   },[sessions,sessionSummaries,names,hits,term,archived]);
-  const zh = locale.startsWith('zh');
   const feedback = busy
-    ? createElement('small',{role:'status'},zh ? '正在搜索会话…' : 'Searching sessions…')
-    : failed ? createElement('div',{role:'alert'},zh ? '未能搜索会话内容。' : 'Could not search session contents.',
-        createElement('button',{type:'button',className:'btn sm',onClick:()=>retry(n=>n+1)},zh ? '重试' : 'Retry'))
+    ? createElement('small',{role:'status'},translateSessionUi(locale, 'searching'))
+    : failed ? createElement('div',{role:'alert'},translateSessionUi(locale, 'searchFailed'),
+        createElement('button',{type:'button',className:'btn sm',onClick:()=>retry(n=>n+1)},translateSessionUi(locale, 'retry')))
     : null;
   return {query,setQuery,archived,setArchived,hits,visible,names,feedback};
 }
@@ -112,13 +158,12 @@ export function SessionRow({catalog,id,label,locale,menu,pin,metadata,snippet,on
 }) {
   const active = id === catalog.activeSessionId;
   const status = catalog.sessionStatusById?.[id];
-  const zh = locale.startsWith('zh');
-  const text = status === 'awaiting_approval' ? (zh ? '等待审批' : 'Awaiting approval')
-    : status === 'running' ? (zh ? '运行中' : 'Running')
-    : status === 'error' ? (zh ? '异常' : 'Error') : null;
+  const text = status === 'awaiting_approval' ? translateSessionUi(locale, 'awaitingApproval')
+    : status === 'running' ? translateSessionUi(locale, 'running')
+    : status === 'error' ? translateSessionUi(locale, 'error') : null;
   const title = createElement('span',{className:tree ? 'ws-session-title-row':'session-row-title'},
     pin,createElement('span',{className:tree ? 'ws-session-title':'session-title'},label),
-    catalog.draftSessions?.includes(id) && createElement('small',{className:'pill'},zh ? '草稿':'Draft'),
+    catalog.draftSessions?.includes(id) && createElement('small',{className:'pill'},translateSessionUi(locale, 'draft')),
     text && createElement('span',{'data-session-status':status,title:text,'aria-label':text,
       className:'status-dot '+(status==='error'?'err':status==='awaiting_approval'?'warn':'ok')}));
   const button = createElement('button',{

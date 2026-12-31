@@ -1,4 +1,4 @@
-.PHONY: help init build build-operator build-admin generate-crds dev dev-web dev-admin dev-desktop headless plugin-seeds plugin-local test test-rust test-scripts-node test-k8s test-web test-admin test-admin-e2e test-desktop test-quickjs test-plugin-cli test-plugin-process-native test-plugin-packages test-plugin-clients test-plugin-desktop-dual test-plugin-desktop-public test-plugin-cloud-public test-plugin-standalone test-plugin-history test-plugin-soak test-plugin-delivery lint fmt wasm export-ts check-export-ts check-workspace check-plugins check-arch bench ci ci-plan clean disk-usage
+.PHONY: help init build build-operator build-admin generate-crds dev dev-web dev-admin dev-desktop headless plugin-seeds plugin-local test test-rust test-scripts-node test-k8s test-web test-admin test-admin-e2e test-desktop test-quickjs test-plugin-cli test-plugin-process-native test-plugin-packages test-plugin-clients test-plugin-desktop-dual test-plugin-desktop-public test-plugin-cloud-public test-plugin-standalone test-plugin-history test-plugin-soak test-plugin-delivery lint fmt wasm export-ts check-export-ts check-workspace check-plugins check-arch check-i18n bench ci ci-plan clean disk-usage
 
 # The Host resolves the worker alongside its own executable, including CLI checks.
 HOST_PACKAGES := -p agistack-host -p agistack-plugin-host
@@ -140,6 +140,9 @@ check-plugins: check-workspace
 check-arch:
 	node scripts/check-arch-constraints.mjs
 
+check-i18n:
+	node scripts/check-i18n-parity.mjs
+
 ci-plan:
 	node scripts/ci-impact.mjs --base main
 
@@ -279,6 +282,7 @@ lint:
 	pnpm -r typecheck
 	node scripts/check-toolchains.mjs
 	$(MAKE) check-arch
+	$(MAKE) check-i18n
 
 bench:
 	cargo build -p agistack-plugin-host --release

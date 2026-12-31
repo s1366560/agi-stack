@@ -78,6 +78,8 @@ impl InMemoryPlatformAuthStore {
             display_name: display_name.trim().to_string(),
             password_hash: hash,
             is_active: true,
+            preferred_locale: None,
+            preferred_timezone: None,
             created_at_ms: now,
         };
         guard.users.insert(uid.clone(), u.clone());

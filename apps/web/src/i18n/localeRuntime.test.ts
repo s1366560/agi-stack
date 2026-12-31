@@ -1,13 +1,17 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { createPluginI18n } from '@agistack/plugin-ui-sdk';
 import { EN_DICTIONARY } from '@/i18n/dictionaries/en';
 import { ZH_CN_DICTIONARY } from '@/i18n/dictionaries/zh-CN';
 import { agistackUi } from '@agistack/agent-runtime-ui';
 import { localeRuntime } from '@/i18n/localeRuntime';
+import { lookupMessage } from '@/plugins/packages/translations';
 
 describe('LocaleRuntime & i18n Dictionary Parity', () => {
   afterEach(() => {
-    localeRuntime.setLocale('en');
+    localeRuntime.resetExplicitSelection();
+    localeRuntime.setLocale('en', { persist: false, explicit: false });
+    localeRuntime.setTimezone('local', { persist: false, explicit: false });
     localStorage.clear();
   });
 
@@ -40,7 +44,8 @@ describe('LocaleRuntime & i18n Dictionary Parity', () => {
     expect(document.documentElement.lang).toBe('zh-CN');
     expect(document.title).toBe('AGI Stack — 统一智能体运行时');
     expect(localeRuntime.translate('settings.title')).toBe('设置');
-    expect(localeRuntime.formatDuration(75_000)).toBe('1 分 15 秒');
+    expect(localeRuntime.formatDuration(75_000)).toBe('1分钟 15秒');
+    expect(localeRuntime.getAcceptLanguageHeader()).toContain('zh-CN');
   });
 
   it('supports dynamically registering additional language packs with deterministic fallback', () => {
@@ -61,5 +66,46 @@ describe('LocaleRuntime & i18n Dictionary Parity', () => {
     removeMsgs();
     removeLang();
     expect(localeRuntime.getSnapshot().active).toBe('en');
+  });
+
+  it('hydrates server locale/timezone preferences and formats timestamps in the active timezone', () => {
+    localeRuntime.resetExplicitSelection();
+    localeRuntime.hydrateServerPreferences({
+      preferred_locale: 'zh-CN',
+      preferred_timezone: 'Asia/Tokyo',
+      tenant_default_locale: 'en',
+      tenant_default_timezone: 'UTC',
+      effective_locale: 'zh-CN',
+      effective_timezone: 'Asia/Tokyo',
+    });
+    expect(localeRuntime.getSnapshot().active).toBe('zh-CN');
+    expect(localeRuntime.getSnapshot().timezone).toBe('Asia/Tokyo');
+    expect(localeRuntime.getSnapshot().resolvedTimezone).toBe('Asia/Tokyo');
+    const utcMidnight = Date.UTC(2026, 0, 1, 0, 0, 0);
+    expect(localeRuntime.formatTimestamp(utcMidnight, 'time')).toContain('09:00');
+  });
+
+  it('supports BCP-47 fallback in translateForLocale, lookupMessage, and createPluginI18n', () => {
+    expect(localeRuntime.translateForLocale('zh', 'restart.settings')).toBe('设置');
+    expect(localeRuntime.translateForLocale('zh-Hans-CN', 'restart.settings')).toBe('设置');
+    expect(localeRuntime.translateForLocale('en-GB', 'restart.settings')).toBe('Settings');
+
+    const bundle = {
+      en: { hello: 'Hello' },
+      'zh-CN': { hello: '你好' },
+      ja: { hello: 'こんにちは' },
+    };
+    expect(lookupMessage(bundle, 'ja-JP', 'hello')).toBe('こんにちは');
+    expect(lookupMessage(bundle, 'zh-Hans-CN', 'hello')).toBe('你好');
+    expect(lookupMessage(bundle, 'fr-FR', 'hello')).toBe('Hello');
+
+    const pluginT = createPluginI18n({
+      en: { greet: 'Hi {name}' },
+      zhCN: { greet: '你好 {name}' },
+      locales: { ja: { greet: 'こんにちは {name}' } },
+    });
+    expect(pluginT('ja-JP', 'greet', { name: 'AGI' })).toBe('こんにちは AGI');
+    expect(pluginT('zh_cn', 'greet', { name: 'AGI' })).toBe('你好 AGI');
+    expect(pluginT('de-DE', 'greet', { name: 'AGI' })).toBe('Hi AGI');
   });
 });

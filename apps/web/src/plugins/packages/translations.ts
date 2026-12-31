@@ -25,9 +25,34 @@ export async function packageTranslations(id: string, version: string | undefine
   }
 }
 
+function resolveLocaleMessages(
+  messages: Messages | undefined,
+  locale: string,
+  key: string,
+): string | undefined {
+  if (!messages) return undefined;
+  const direct = messages[locale]?.[key];
+  if (typeof direct === 'string') return direct;
+  const normalized = locale.trim().replace(/_/g, '-').toLowerCase();
+  const primary = normalized.split('-')[0] ?? normalized;
+  for (const [tag, table] of Object.entries(messages)) {
+    if (tag.trim().replace(/_/g, '-').toLowerCase() === normalized) {
+      const hit = table?.[key];
+      if (typeof hit === 'string') return hit;
+    }
+  }
+  for (const [tag, table] of Object.entries(messages)) {
+    if (tag.trim().replace(/_/g, '-').toLowerCase().split('-')[0] === primary) {
+      const hit = table?.[key];
+      if (typeof hit === 'string') return hit;
+    }
+  }
+  return messages.en?.[key];
+}
+
 export function lookupMessage(messages: Messages | undefined, locale: string, key: string,
   params?: Record<string, string | number>) {
-  const translated = messages?.[locale]?.[key] ?? messages?.en?.[key];
+  const translated = resolveLocaleMessages(messages, locale, key);
   if (typeof translated !== 'string') return undefined;
   return translated.replace(/\{(\w+)\}/g, (match, token) =>
     params && Object.hasOwn(params, token) ? String(params[token]) : match);

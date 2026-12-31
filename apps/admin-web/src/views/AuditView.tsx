@@ -7,6 +7,7 @@ import { Badge, Button, Card, EmptyState, Select, StatusBanner } from '@agistack
 
 import { adminApi } from '@/api/adminApi';
 import { AuditOutcomeBadge } from '@/components/StatusIndicators';
+import { useAdminI18n } from '@/i18n';
 import { errorMessage, formatTimestamp } from '@/utils/format';
 
 const PAGE_SIZE = 50;
@@ -28,6 +29,7 @@ const EMPTY_FILTERS: AuditFilters = {
 };
 
 export function AuditView() {
+  const { t } = useAdminI18n();
   const [events, setEvents] = useState<PlatformAuditEventDto[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -85,71 +87,102 @@ export function AuditView() {
     <div className="admin-section-stack">
       <header className="admin-page-header">
         <div>
-          <h1 className="admin-page-title">Immutable Platform Audit Trail</h1>
-          <p className="admin-page-subtitle">
-            Trace-correlated, recursively redacted governance events across Admin API and Host data plane.
-          </p>
+          <h1 className="admin-page-title">{t('audit:title')}</h1>
+          <p className="admin-page-subtitle">{t('audit:subtitle')}</p>
         </div>
-        <Button type="button" size="sm" onClick={() => void load(offset, appliedFilters)} disabled={loading}>
+        <Button
+          type="button"
+          size="sm"
+          onClick={() => void load(offset, appliedFilters)}
+          disabled={loading}
+        >
           <RefreshCw size={14} aria-hidden="true" />
-          <span>Refresh</span>
+          <span>{t('common:actions.refresh')}</span>
         </Button>
       </header>
 
       {error ? (
-        <StatusBanner tone="danger" title="Audit query failed" role="alert">
+        <StatusBanner tone="danger" title={t('audit:queryFailedTitle')} role="alert">
           {error}
         </StatusBanner>
       ) : null}
 
-      <Card title="Filter Audit Events">
+      <Card title={t('audit:filterCardTitle')}>
         <div role="search">
           <form onSubmit={handleFilterSubmit} className="admin-filter-bar">
             <div className="form-row admin-filter-field">
-              <label htmlFor="audit-tenant" className="form-label">Target Tenant</label>
-              <input id="audit-tenant" type="text" className="text-input admin-mono" value={tenantFilter} onChange={(e) => setTenantFilter(e.target.value)} placeholder="tenant-alpha" />
+              <label htmlFor="audit-tenant" className="form-label">
+                {t('audit:targetTenantLabel')}
+              </label>
+              <input
+                id="audit-tenant"
+                type="text"
+                className="text-input admin-mono"
+                value={tenantFilter}
+                onChange={(e) => setTenantFilter(e.target.value)}
+                placeholder="tenant-alpha"
+              />
             </div>
             <div className="form-row admin-filter-field">
-              <label htmlFor="audit-actor" className="form-label">Actor User ID</label>
-              <input id="audit-actor" type="text" className="text-input admin-mono" value={actorFilter} onChange={(e) => setActorFilter(e.target.value)} />
+              <label htmlFor="audit-actor" className="form-label">
+                {t('audit:actorUserLabel')}
+              </label>
+              <input
+                id="audit-actor"
+                type="text"
+                className="text-input admin-mono"
+                value={actorFilter}
+                onChange={(e) => setActorFilter(e.target.value)}
+              />
             </div>
             <div className="form-row admin-filter-field">
-              <label htmlFor="audit-action" className="form-label">Action</label>
-              <input id="audit-action" type="text" className="text-input admin-mono" value={actionFilter} onChange={(e) => setActionFilter(e.target.value)} placeholder="tenant.suspend" />
+              <label htmlFor="audit-action" className="form-label">
+                {t('audit:actionLabel')}
+              </label>
+              <input
+                id="audit-action"
+                type="text"
+                className="text-input admin-mono"
+                value={actionFilter}
+                onChange={(e) => setActionFilter(e.target.value)}
+                placeholder="tenant.suspend"
+              />
             </div>
             <div className="admin-filter-field">
               <Select
-                label="Access Kind"
+                label={t('audit:accessKindLabel')}
                 value={accessKind}
                 onChange={(e) => setAccessKind(e.target.value as '' | PlatformAuditAccessKind)}
                 options={[
-                  { value: '', label: 'All' },
-                  { value: 'read', label: 'read' },
-                  { value: 'write', label: 'write' },
+                  { value: '', label: t('common:actions.all') },
+                  { value: 'read', label: t('common:accessKind.read') },
+                  { value: 'write', label: t('common:accessKind.write') },
                 ]}
               />
             </div>
             <div className="admin-filter-field">
               <Select
-                label="Outcome"
+                label={t('audit:outcomeLabel')}
                 value={outcome}
                 onChange={(e) => setOutcome(e.target.value as '' | PlatformAuditOutcome)}
                 options={[
-                  { value: '', label: 'All' },
-                  { value: 'allowed', label: 'allowed' },
-                  { value: 'denied', label: 'denied' },
-                  { value: 'failed', label: 'failed' },
+                  { value: '', label: t('common:actions.all') },
+                  { value: 'allowed', label: t('common:auditOutcome.allowed') },
+                  { value: 'denied', label: t('common:auditOutcome.denied') },
+                  { value: 'failed', label: t('common:auditOutcome.failed') },
                 ]}
               />
             </div>
-            <Button type="submit" variant="primary">Apply Filters</Button>
+            <Button type="submit" variant="primary">
+              {t('audit:applyFilters')}
+            </Button>
           </form>
         </div>
       </Card>
 
       <Card
-        title="Audit Events"
-        description={`Showing ${events.length} of ${total} matching event(s)`}
+        title={t('audit:eventsTitle')}
+        description={t('audit:showingCount', { shown: events.length, total })}
         headerAction={
           <div className="admin-actions-row">
             <Button
@@ -158,7 +191,7 @@ export function AuditView() {
               disabled={offset === 0 || loading}
               onClick={() => void load(Math.max(0, offset - PAGE_SIZE), appliedFilters)}
             >
-              Previous
+              {t('common:actions.previous')}
             </Button>
             <Button
               type="button"
@@ -166,24 +199,29 @@ export function AuditView() {
               disabled={offset + PAGE_SIZE >= total || loading}
               onClick={() => void load(offset + PAGE_SIZE, appliedFilters)}
             >
-              Next
+              {t('common:actions.next')}
             </Button>
           </div>
         }
       >
         {events.length === 0 ? (
-          <EmptyState title="No matching audit events" />
+          <EmptyState title={t('audit:noEvents')} />
         ) : (
-          <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Audit trail table">
+          <div
+            className="admin-table-wrap"
+            tabIndex={0}
+            role="region"
+            aria-label={t('audit:tableAria')}
+          >
             <table className="admin-table">
               <thead>
                 <tr>
-                  <th>Time</th>
-                  <th>Actor</th>
-                  <th>Target Tenant</th>
-                  <th>Action & Resource</th>
-                  <th>Kind / Outcome</th>
-                  <th>Summary</th>
+                  <th>{t('audit:colTime')}</th>
+                  <th>{t('audit:colActor')}</th>
+                  <th>{t('audit:colTargetTenant')}</th>
+                  <th>{t('audit:colActionResource')}</th>
+                  <th>{t('audit:colKindOutcome')}</th>
+                  <th>{t('audit:colSummary')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -202,15 +240,24 @@ export function AuditView() {
                         <div className="admin-muted">
                           {ev.resource_type}:{ev.resource_id}
                         </div>
-                        {ev.reason ? <div className="admin-muted">reason: {ev.reason}</div> : null}
+                        {ev.reason ? (
+                          <div className="admin-muted">
+                            {t('audit:reasonPrefix', { reason: ev.reason })}
+                          </div>
+                        ) : null}
                       </td>
                       <td>
                         <div className="admin-badge-group">
-                          <Badge tone="neutral" caps>{ev.access_kind}</Badge>
+                          <Badge tone="neutral" caps>
+                            {t(`common:accessKind.${ev.access_kind}`)}
+                          </Badge>
                           <AuditOutcomeBadge outcome={ev.outcome} />
                         </div>
                       </td>
                       <td>
+                        {ev.localized_summary ? (
+                          <div className="admin-muted">{ev.localized_summary}</div>
+                        ) : null}
                         <Button
                           type="button"
                           size="sm"
@@ -218,7 +265,7 @@ export function AuditView() {
                           aria-expanded={isOpen}
                           onClick={() => setExpandedId(isOpen ? null : ev.event_id)}
                         >
-                          {isOpen ? 'Hide JSON' : 'Inspect JSON'}
+                          {isOpen ? t('audit:hideJson') : t('audit:inspectJson')}
                         </Button>
                         {isOpen ? (
                           <pre className="admin-code-block">{JSON.stringify(ev.summary, null, 2)}</pre>

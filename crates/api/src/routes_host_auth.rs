@@ -37,6 +37,11 @@ pub fn host_auth_routes() -> Router<ApiState> {
         .route("/auth/logout", post(auth_logout))
         .route("/auth/me", get(auth_me))
         .route(
+            "/auth/preferences",
+            get(crate::routes_host_preferences::get_auth_preferences)
+                .patch(crate::routes_host_preferences::update_auth_preferences),
+        )
+        .route(
             "/auth/me/notification-preferences",
             get(crate::notification_preferences::read).put(crate::notification_preferences::update),
         )
@@ -60,8 +65,10 @@ async fn auth_login(
     State(state): State<ApiState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     trace: Option<Extension<RequestTraceId>>,
+    headers: HeaderMap,
     Json(req): Json<AuthLoginRequest>,
 ) -> Response {
+    let req_locale = crate::routes_host_preferences::resolve_request_locale(&headers);
     let no_store = || [(header::CACHE_CONTROL, "no-store")];
     let trace_id = resolve_trace_id(trace.as_ref().map(|Extension(t)| t.0.as_str()));
     let client_ip = connect_info
@@ -97,12 +104,23 @@ async fn auth_login(
     }
 
     let unavailable = || {
-        (
+        let msg = agistack_i18n::render_message(
+            req_locale,
+            agistack_i18n::ServerMessageKey::GovernanceServiceUnavailable,
+            &[],
+        );
+        let mut resp = (
             StatusCode::SERVICE_UNAVAILABLE,
             no_store(),
-            Json(json!({"error":"login unavailable"})),
+            Json(json!({
+                "error": "login unavailable",
+                "code": "service_unavailable",
+                "message": msg,
+            })),
         )
-            .into_response()
+            .into_response();
+        crate::routes_host_preferences::attach_locale_headers(&mut resp, req_locale);
+        resp
     };
 
     // Enforce sliding-window per-email & per-IP limits plus per-IP concurrency cap
@@ -122,19 +140,29 @@ async fn auth_login(
                 Some("too many login attempts".into()),
             )
             .await;
-            let retry_val = retry_after_secs.max(1).to_string();
+            let retry_secs = retry_after_secs.max(1);
+            let retry_val = retry_secs.to_string();
+            let msg = agistack_i18n::render_message(
+                req_locale,
+                agistack_i18n::ServerMessageKey::AuthRateLimited,
+                &[("retry_after_secs", &retry_val)],
+            );
             let mut resp = (
                 StatusCode::TOO_MANY_REQUESTS,
                 no_store(),
                 Json(json!({
                     "error": "too many login attempts",
-                    "retry_after_secs": retry_after_secs.max(1),
+                    "code": "rate_limited",
+                    "params": { "retry_after_secs": retry_secs },
+                    "message": msg,
+                    "retry_after_secs": retry_secs,
                 })),
             )
                 .into_response();
             if let Ok(hdr) = HeaderValue::from_str(&retry_val) {
                 resp.headers_mut().insert(header::RETRY_AFTER, hdr);
             }
+            crate::routes_host_preferences::attach_locale_headers(&mut resp, req_locale);
             return resp;
         }
         Err(LoginLimitError::GlobalConcurrencyExhausted) => {
@@ -190,12 +218,23 @@ async fn auth_login(
                 Some("invalid credentials".into()),
             )
             .await;
-            return (
+            let msg = agistack_i18n::render_message(
+                req_locale,
+                agistack_i18n::ServerMessageKey::AuthInvalidCredentials,
+                &[],
+            );
+            let mut resp = (
                 StatusCode::UNAUTHORIZED,
                 no_store(),
-                Json(json!({"error":"invalid credentials"})),
+                Json(json!({
+                    "error": "invalid credentials",
+                    "code": "invalid_credentials",
+                    "message": msg,
+                })),
             )
                 .into_response();
+            crate::routes_host_preferences::attach_locale_headers(&mut resp, req_locale);
+            return resp;
         }
         Err(LoginError::Unavailable) => {
             record_login_audit(
@@ -409,10 +448,25 @@ async fn auth_logout(
 async fn auth_me(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
-) -> Json<PrincipalDto> {
+    headers: HeaderMap,
+) -> Response {
+    let accept_lang = crate::routes_host_preferences::extract_accept_language(&headers);
+    let (prefs, effective_locale) = crate::routes_host_preferences::resolve_principal_preferences(
+        &state,
+        &principal,
+        accept_lang,
+    );
     let mut user = PrincipalDto::from(principal);
     user.project_id = Some(state.project_id);
-    Json(user)
+    user.preferred_locale = prefs.preferred_locale;
+    user.preferred_timezone = prefs.preferred_timezone;
+    user.tenant_default_locale = prefs.tenant_default_locale;
+    user.tenant_default_timezone = prefs.tenant_default_timezone;
+    user.effective_locale = Some(prefs.effective_locale);
+    user.effective_timezone = Some(prefs.effective_timezone);
+    let mut resp = Json(user).into_response();
+    crate::routes_host_preferences::attach_locale_headers(&mut resp, effective_locale);
+    resp
 }
 
 async fn list_api_keys(

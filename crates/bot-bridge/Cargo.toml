@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 agistack-bot-protocol = { path = "../bot-protocol" }
+agistack-i18n = { path = "../i18n" }
 agistack-plugin-sdk = { path = "../plugin-sdk", features = ["in-host"] }
 async-trait.workspace = true
 serde.workspace = true

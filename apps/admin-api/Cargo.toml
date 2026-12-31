@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 agistack-admin-contracts = { path = "../../crates/admin-contracts" }
+agistack-i18n = { path = "../../crates/i18n" }
 agistack-net-guard = { path = "../../crates/net-guard" }
 agistack-saas-governance = { path = "../../crates/saas-governance" }
 agistack-storage-pg = { path = "../../crates/storage-pg" }

@@ -216,7 +216,8 @@ impl PlatformAuthStore for PgPlatformAuthStore {
     ) -> GovernanceResult<VerifiedIdentity> {
         let email_norm = email.trim().to_ascii_lowercase();
         let Some(user_row) = sqlx::query(
-            "SELECT id, email, display_name, password_hash, is_active FROM users WHERE LOWER(email) = $1",
+            "SELECT id, email, display_name, password_hash, is_active, preferred_locale, preferred_timezone \
+             FROM users WHERE LOWER(email) = $1",
         )
         .bind(&email_norm)
         .fetch_optional(&self.pool)
@@ -239,7 +240,7 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         let user_id: String = user_row.get("id");
         let membership_row = if let Some(tid) = requested_tenant_id {
             sqlx::query(
-                "SELECT m.tenant_id, m.role, t.status \
+                "SELECT m.tenant_id, m.role, t.status, t.default_locale, t.default_timezone \
                  FROM memberships m JOIN tenants t ON t.id = m.tenant_id \
                  WHERE m.user_id = $1 AND m.tenant_id = $2",
             )
@@ -250,7 +251,7 @@ impl PlatformAuthStore for PgPlatformAuthStore {
             .map_err(|e| pg_err("query requested membership", e))?
         } else {
             sqlx::query(
-                "SELECT m.tenant_id, m.role, t.status \
+                "SELECT m.tenant_id, m.role, t.status, t.default_locale, t.default_timezone \
                  FROM memberships m JOIN tenants t ON t.id = m.tenant_id \
                  WHERE m.user_id = $1 ORDER BY m.created_at_ms ASC LIMIT 1",
             )
@@ -286,6 +287,10 @@ impl PlatformAuthStore for PgPlatformAuthStore {
             tenant_status,
             tenant_role,
             platform_role,
+            preferred_locale: user_row.get("preferred_locale"),
+            preferred_timezone: user_row.get("preferred_timezone"),
+            tenant_default_locale: membership_row.get("default_locale"),
+            tenant_default_timezone: membership_row.get("default_timezone"),
         })
     }
 
@@ -297,7 +302,8 @@ impl PlatformAuthStore for PgPlatformAuthStore {
     ) -> GovernanceResult<Option<VerifiedIdentity>> {
         let now = now_ms();
         let row = sqlx::query(
-            "SELECT u.email, u.display_name, u.is_active, m.role, t.status \
+            "SELECT u.email, u.display_name, u.is_active, u.preferred_locale, u.preferred_timezone, \
+                    m.role, t.status, t.default_locale, t.default_timezone \
              FROM user_sessions s \
              JOIN users u ON u.id = s.user_id \
              JOIN memberships m ON m.user_id = s.user_id AND m.tenant_id = s.tenant_id \
@@ -337,6 +343,10 @@ impl PlatformAuthStore for PgPlatformAuthStore {
             tenant_status,
             tenant_role,
             platform_role,
+            preferred_locale: row.get("preferred_locale"),
+            preferred_timezone: row.get("preferred_timezone"),
+            tenant_default_locale: row.get("default_locale"),
+            tenant_default_timezone: row.get("default_timezone"),
         }))
     }
 
@@ -423,7 +433,8 @@ impl PlatformAuthStore for PgPlatformAuthStore {
     async fn list_tenants(&self) -> GovernanceResult<Vec<AdminTenantDto>> {
         let now = now_ms();
         let rows = sqlx::query(
-            "SELECT t.id, t.name, t.plan, t.status, t.created_at_ms, t.updated_at_ms, t.suspended_at_ms, \
+            "SELECT t.id, t.name, t.plan, t.status, t.default_locale, t.default_timezone, \
+                    t.created_at_ms, t.updated_at_ms, t.suspended_at_ms, \
                     (SELECT COUNT(*) FROM memberships m WHERE m.tenant_id = t.id) AS member_count, \
                     (SELECT COUNT(*) FROM api_keys k WHERE k.tenant_id = t.id AND k.revoked_at_ms IS NULL AND (k.expires_at_ms IS NULL OR k.expires_at_ms > $1)) AS active_api_key_count, \
                     (SELECT COUNT(*) FROM session_headers sh WHERE sh.tenant_id = t.id) AS session_count, \
@@ -441,7 +452,8 @@ impl PlatformAuthStore for PgPlatformAuthStore {
     async fn get_tenant(&self, tenant_id: &str) -> GovernanceResult<Option<AdminTenantDto>> {
         let now = now_ms();
         let row = sqlx::query(
-            "SELECT t.id, t.name, t.plan, t.status, t.created_at_ms, t.updated_at_ms, t.suspended_at_ms, \
+            "SELECT t.id, t.name, t.plan, t.status, t.default_locale, t.default_timezone, \
+                    t.created_at_ms, t.updated_at_ms, t.suspended_at_ms, \
                     (SELECT COUNT(*) FROM memberships m WHERE m.tenant_id = t.id) AS member_count, \
                     (SELECT COUNT(*) FROM api_keys k WHERE k.tenant_id = t.id AND k.revoked_at_ms IS NULL AND (k.expires_at_ms IS NULL OR k.expires_at_ms > $2)) AS active_api_key_count, \
                     (SELECT COUNT(*) FROM session_headers sh WHERE sh.tenant_id = t.id) AS session_count, \
@@ -463,33 +475,20 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         name: &str,
         tier: &str,
     ) -> GovernanceResult<AdminTenantDto> {
-        let id = id.trim();
-        let name = name.trim();
-        if id.is_empty() || name.is_empty() {
-            return Err(GovernanceError::Validation(
-                "tenant id and name must be non-empty".into(),
-            ));
-        }
-        let tier = if tier.trim().is_empty() {
-            "standard"
-        } else {
-            tier.trim()
-        };
-        let now = now_ms();
-        sqlx::query(
-            "INSERT INTO tenants (id, name, slug, plan, status, created_at_ms, updated_at_ms) \
-             VALUES ($1, $2, $1, $3, 'active', $4, $4)",
-        )
-        .bind(id)
-        .bind(name)
-        .bind(tier)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| pg_err("create tenant", e))?;
-        self.get_tenant(id)
-            .await?
-            .ok_or_else(|| GovernanceError::NotFound(format!("tenant '{id}'")))
+        self.pg_create_tenant_with_preferences(id, name, tier, None, None)
+            .await
+    }
+
+    async fn create_tenant_with_preferences(
+        &self,
+        id: &str,
+        name: &str,
+        tier: &str,
+        default_locale: Option<&str>,
+        default_timezone: Option<&str>,
+    ) -> GovernanceResult<AdminTenantDto> {
+        self.pg_create_tenant_with_preferences(id, name, tier, default_locale, default_timezone)
+            .await
     }
 
     async fn update_tenant(
@@ -499,63 +498,28 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         tier: Option<&str>,
         status: Option<AdminTenantStatus>,
     ) -> GovernanceResult<AdminTenantDto> {
-        let now = now_ms();
-        let existing = self
-            .get_tenant(tenant_id)
-            .await?
-            .ok_or_else(|| GovernanceError::NotFound(format!("tenant '{tenant_id}'")))?;
-        let next_name = name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&existing.name);
-        let next_tier = tier
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&existing.tier);
-        let next_status = status.unwrap_or(existing.status);
-        let next_suspended = match next_status {
-            AdminTenantStatus::Active => None,
-            AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning => {
-                Some(existing.suspended_at_ms.unwrap_or(now))
-            }
-        };
-        let mut tx = self
-            .pool
-            .begin()
+        self.pg_update_tenant_with_preferences(tenant_id, name, tier, status, None, None)
             .await
-            .map_err(|e| pg_err("begin update tenant tx", e))?;
-        sqlx::query(
-            "UPDATE tenants SET name = $2, plan = $3, status = $4, suspended_at_ms = $5, updated_at_ms = $6 WHERE id = $1",
-        )
-        .bind(tenant_id)
-        .bind(next_name)
-        .bind(next_tier)
-        .bind(next_status.as_str())
-        .bind(next_suspended)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| pg_err("update tenant", e))?;
-        if matches!(
+    }
+
+    async fn update_tenant_with_preferences(
+        &self,
+        tenant_id: &str,
+        name: Option<&str>,
+        tier: Option<&str>,
+        status: Option<AdminTenantStatus>,
+        default_locale: Option<Option<&str>>,
+        default_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<AdminTenantDto> {
+        self.pg_update_tenant_with_preferences(
+            tenant_id,
+            name,
+            tier,
             status,
-            Some(AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning)
-        ) {
-            sqlx::query(
-                "UPDATE user_sessions SET revoked_at_ms = $2 \
-                 WHERE tenant_id = $1 AND revoked_at_ms IS NULL",
-            )
-            .bind(tenant_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| pg_err("revoke tenant sessions on suspend", e))?;
-        }
-        tx.commit()
-            .await
-            .map_err(|e| pg_err("commit update tenant tx", e))?;
-        self.get_tenant(tenant_id)
-            .await?
-            .ok_or_else(|| GovernanceError::NotFound(format!("tenant '{tenant_id}'")))
+            default_locale,
+            default_timezone,
+        )
+        .await
     }
 
     async fn get_cluster_binding(
@@ -715,6 +679,26 @@ impl PlatformAuthStore for PgPlatformAuthStore {
     async fn revoke_platform_role(&self, user_id: &str) -> GovernanceResult<bool> {
         self.pg_revoke_platform_role(user_id).await
     }
+
+    async fn update_user_preferences(
+        &self,
+        user_id: &str,
+        preferred_locale: Option<Option<&str>>,
+        preferred_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<(Option<String>, Option<String>)> {
+        self.pg_update_user_preferences(user_id, preferred_locale, preferred_timezone)
+            .await
+    }
+
+    async fn update_tenant_preferences(
+        &self,
+        tenant_id: &str,
+        default_locale: Option<Option<&str>>,
+        default_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<AdminTenantDto> {
+        self.pg_update_tenant_preferences(tenant_id, default_locale, default_timezone)
+            .await
+    }
 }
 
 fn row_to_tenant_dto(r: sqlx::postgres::PgRow) -> GovernanceResult<AdminTenantDto> {
@@ -745,6 +729,8 @@ fn row_to_tenant_dto(r: sqlx::postgres::PgRow) -> GovernanceResult<AdminTenantDt
         name: r.get("name"),
         status,
         tier: r.get("plan"),
+        default_locale: r.get("default_locale"),
+        default_timezone: r.get("default_timezone"),
         created_at_ms: r.get("created_at_ms"),
         updated_at_ms: r.get("updated_at_ms"),
         suspended_at_ms: r.get("suspended_at_ms"),

@@ -1,0 +1,11 @@
+[package]
+name = "agistack-i18n"
+description = "Wasm32-clean BCP-47 locale negotiation, IANA timezone validation, and server message catalog for AGI Stack SaaS"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono-tz = "0.10.4"
+serde.workspace = true

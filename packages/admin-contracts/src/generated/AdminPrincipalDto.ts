@@ -4,4 +4,4 @@ import type { PlatformRoleDto } from "./PlatformRoleDto";
 /**
  * Authenticated principal snapshot returned by `/admin/api/v1/auth/me` and login.
  */
-export type AdminPrincipalDto = { user_id: string, email: string, display_name: string, tenant_id: string, tenant_role: string, platform_role: PlatformRoleDto | null, session_id: string, permissions: Array<string>, is_platform_scope: boolean, };
+export type AdminPrincipalDto = { user_id: string, email: string, display_name: string, tenant_id: string, tenant_role: string, platform_role: PlatformRoleDto | null, session_id: string, permissions: Array<string>, is_platform_scope: boolean, preferred_locale?: string, preferred_timezone?: string, tenant_default_locale?: string, tenant_default_timezone?: string, effective_locale?: string, effective_timezone?: string, };

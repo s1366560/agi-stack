@@ -11,6 +11,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { adminApi } from '@/api/adminApi';
 import { ConfirmActionModal, type ConfirmActionSpec } from '@/components/ConfirmActionModal';
 import { FreshnessBadge } from '@/components/StatusIndicators';
+import { useAdminI18n } from '@/i18n';
 import { canOperateInfra, useAdminStore } from '@/store/adminStore';
 import { errorMessage, formatBytes, formatNumber, generateIdempotencyKey } from '@/utils/format';
 
@@ -20,6 +21,7 @@ type PendingClusterConfirm =
   | { kind: 'restore'; ns: string; name: string; backupRef: string; restoreS3: boolean; suspend: boolean; migrate: boolean };
 
 export function ClustersView() {
+  const { t } = useAdminI18n();
   const { principal, selectedClusterKey, setSelectedClusterKey } = useAdminStore(
     useShallow((s) => ({
       principal: s.principal,
@@ -117,7 +119,7 @@ export function ClustersView() {
     setError(null);
     const parsedReplicas = replicas.trim() === '' ? null : Number(replicas.trim());
     if (parsedReplicas !== null && (!Number.isInteger(parsedReplicas) || parsedReplicas < 0)) {
-      setError('Replicas must be a non-negative integer');
+      setError(t('clusters:invalidReplicasError'));
       return;
     }
     const cleanTag = imageTag.trim() || null;
@@ -140,7 +142,10 @@ export function ClustersView() {
         req: baseReq,
       });
       setConfirmSpec({
-        title: `Update spec for ${activeCluster.namespace}/${activeCluster.name}`,
+        title: t('clusters:confirmSpecTitle', {
+          namespace: activeCluster.namespace,
+          name: activeCluster.name,
+        }),
         action: 'cluster.spec_update',
         targetRef: `${activeCluster.namespace}/${activeCluster.name}`,
         payload: {
@@ -151,7 +156,7 @@ export function ClustersView() {
           image_tag: baseReq.image_tag,
           image_digest: baseReq.image_digest,
         },
-        confirmButtonLabel: 'Apply High-Risk Spec Update',
+        confirmButtonLabel: t('clusters:confirmSpecBtn'),
       });
       return;
     }
@@ -161,7 +166,11 @@ export function ClustersView() {
         ...baseReq,
         confirm: null,
       });
-      pushToast({ tone: 'success', title: 'Spec patch accepted', message: `Request ${receipt.request_id}` });
+      pushToast({
+        tone: 'success',
+        title: t('clusters:toastSpecAcceptedTitle'),
+        message: t('clusters:toastSpecAcceptedMsg', { requestId: receipt.request_id }),
+      });
       await loadDetail(`${activeCluster.namespace}/${activeCluster.name}`);
     } catch (err) {
       setError(errorMessage(err));
@@ -180,12 +189,18 @@ export function ClustersView() {
     });
     setConfirmSpec({
       title: paused
-        ? `Pause cluster ${activeCluster.namespace}/${activeCluster.name}`
-        : `Resume cluster ${activeCluster.namespace}/${activeCluster.name}`,
+        ? t('clusters:confirmPauseTitle', {
+            namespace: activeCluster.namespace,
+            name: activeCluster.name,
+          })
+        : t('clusters:confirmResumeTitle', {
+            namespace: activeCluster.namespace,
+            name: activeCluster.name,
+          }),
       action: 'cluster.maintenance',
       targetRef: `${activeCluster.namespace}/${activeCluster.name}`,
       payload: { paused, force_resume_token: forceToken },
-      confirmButtonLabel: paused ? 'Pause Cluster' : 'Resume Cluster',
+      confirmButtonLabel: paused ? t('clusters:confirmPauseBtn') : t('clusters:confirmResumeBtn'),
     });
   };
 
@@ -201,7 +216,7 @@ export function ClustersView() {
       });
       pushToast({
         tone: 'success',
-        title: 'Backup CR submitted',
+        title: t('clusters:toastBackupTitle'),
         message: `${receipt.name} (${receipt.status})`,
       });
       await loadDetail(`${activeCluster.namespace}/${activeCluster.name}`);
@@ -224,7 +239,11 @@ export function ClustersView() {
       migrate: postRestoreMigrate,
     });
     setConfirmSpec({
-      title: `Restore ${activeCluster.namespace}/${activeCluster.name} from ${refName}`,
+      title: t('clusters:confirmRestoreTitle', {
+        namespace: activeCluster.namespace,
+        name: activeCluster.name,
+        backupRef: refName,
+      }),
       action: 'cluster.restore',
       targetRef: `${activeCluster.namespace}/${activeCluster.name}`,
       payload: {
@@ -233,7 +252,7 @@ export function ClustersView() {
         suspend_cluster_during_restore: suspendDuringRestore,
         run_post_restore_migration: postRestoreMigrate,
       },
-      confirmButtonLabel: 'Trigger Cluster Restore',
+      confirmButtonLabel: t('clusters:confirmRestoreBtn'),
     });
   };
 
@@ -244,7 +263,11 @@ export function ClustersView() {
         ...pendingConfirm.req,
         confirm: submission,
       });
-      pushToast({ tone: 'success', title: 'Cluster spec updated', message: receipt.request_id });
+      pushToast({
+        tone: 'success',
+        title: t('clusters:toastSpecUpdatedTitle'),
+        message: receipt.request_id,
+      });
     } else if (pendingConfirm.kind === 'maintenance') {
       const receipt = await adminApi.clusterMaintenance(pendingConfirm.ns, pendingConfirm.name, {
         paused: pendingConfirm.paused,
@@ -253,7 +276,9 @@ export function ClustersView() {
       });
       pushToast({
         tone: 'warning',
-        title: pendingConfirm.paused ? 'Maintenance pause applied' : 'Maintenance resumed',
+        title: pendingConfirm.paused
+          ? t('clusters:toastMaintPausedTitle')
+          : t('clusters:toastMaintResumedTitle'),
         message: receipt.request_id,
       });
     } else if (pendingConfirm.kind === 'restore') {
@@ -265,7 +290,11 @@ export function ClustersView() {
         run_post_restore_migration: pendingConfirm.migrate,
         confirm: submission,
       });
-      pushToast({ tone: 'warning', title: 'Restore CR submitted', message: receipt.name });
+      pushToast({
+        tone: 'warning',
+        title: t('clusters:toastRestoreTitle'),
+        message: receipt.name,
+      });
     }
     await loadDetail(`${pendingConfirm.ns}/${pendingConfirm.name}`);
   };
@@ -274,38 +303,38 @@ export function ClustersView() {
     <div className="admin-section-stack">
       <header className="admin-page-header">
         <div>
-          <h1 className="admin-page-title">Kubernetes Clusters & Disaster Recovery</h1>
-          <p className="admin-page-subtitle">
-            Declarative AgiStackCluster scaling, image upgrades, maintenance locks, backups, and restores via Operator CRs.
-          </p>
+          <h1 className="admin-page-title">{t('clusters:title')}</h1>
+          <p className="admin-page-subtitle">{t('clusters:subtitle')}</p>
         </div>
         <div className="admin-actions-row">
-          {opStatus ? <FreshnessBadge state={opStatus.freshness} label="Operator" /> : null}
+          {opStatus ? (
+            <FreshnessBadge state={opStatus.freshness} label={t('clusters:operatorLabel')} />
+          ) : null}
           <Button type="button" size="sm" onClick={loadList} disabled={loading}>
             <RefreshCw size={14} aria-hidden="true" />
-            <span>Refresh</span>
+            <span>{t('common:actions.refresh')}</span>
           </Button>
         </div>
       </header>
 
       {error ? (
-        <StatusBanner tone="danger" title="Cluster operation error" role="alert">
+        <StatusBanner tone="danger" title={t('clusters:operationErrorTitle')} role="alert">
           {error}
         </StatusBanner>
       ) : null}
 
       {opStatus && !opStatus.reachable ? (
-        <StatusBanner tone="warning" title="Operator control unavailable">
-          {opStatus.error_detail ?? 'Operator metrics/API endpoint is not reachable.'}
+        <StatusBanner tone="warning" title={t('clusters:operatorUnavailableTitle')}>
+          {opStatus.error_detail ?? t('clusters:operatorUnavailableFallback')}
         </StatusBanner>
       ) : null}
 
       <Card
-        title="Managed AgiStackClusters"
+        title={t('clusters:managedTitle')}
         headerAction={
           clusters.length > 0 ? (
             <Select
-              aria-label="Inspect cluster"
+              aria-label={t('clusters:inspectClusterAria')}
               value={selectedClusterKey ?? ''}
               onChange={(e) => setSelectedClusterKey(e.target.value || null)}
               options={clusters.map((c) => ({
@@ -317,18 +346,26 @@ export function ClustersView() {
         }
       >
         {clusters.length === 0 ? (
-          <EmptyState title="No clusters available" description="No AgiStackCluster CRs found in authorized namespaces." />
+          <EmptyState
+            title={t('clusters:noClustersTitle')}
+            description={t('clusters:noClustersDesc')}
+          />
         ) : (
-          <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Cluster fleet table">
+          <div
+            className="admin-table-wrap"
+            tabIndex={0}
+            role="region"
+            aria-label={t('clusters:fleetTableAria')}
+          >
             <table className="admin-table">
               <thead>
                 <tr>
-                  <th>Cluster</th>
-                  <th>Phase / Upgrade</th>
-                  <th>Desired vs Actual Image</th>
-                  <th>Replicas</th>
-                  <th>Maintenance</th>
-                  <th>Freshness</th>
+                  <th>{t('clusters:colCluster')}</th>
+                  <th>{t('clusters:colPhaseUpgrade')}</th>
+                  <th>{t('clusters:colImages')}</th>
+                  <th>{t('clusters:colReplicas')}</th>
+                  <th>{t('clusters:colMaintenance')}</th>
+                  <th>{t('clusters:colFreshness')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -342,20 +379,32 @@ export function ClustersView() {
                       <Badge tone="neutral">{c.upgrade_phase}</Badge>
                     </td>
                     <td className="admin-mono">
-                      <div>desired: {c.desired_image}</div>
-                      <div className="admin-muted">actual: {c.actual_image ?? 'pending'}</div>
+                      <div>{t('clusters:desiredPrefix', { image: c.desired_image })}</div>
+                      <div className="admin-muted">
+                        {t('clusters:actualPrefix', {
+                          image: c.actual_image ?? t('clusters:pending'),
+                        })}
+                      </div>
                     </td>
                     <td className="admin-mono">
                       {c.ready_replicas}/{c.desired_replicas}
                     </td>
                     <td>
                       {c.maintenance_paused ? (
-                        <Badge tone="warn" caps>paused ({c.maintenance_owner ?? 'manual'})</Badge>
+                        <Badge tone="warn" caps>
+                          {t('clusters:pausedBadge', {
+                            owner: c.maintenance_owner ?? t('clusters:manual'),
+                          })}
+                        </Badge>
                       ) : (
-                        <Badge tone="ok" caps>serving</Badge>
+                        <Badge tone="ok" caps>
+                          {t('clusters:serving')}
+                        </Badge>
                       )}
                       {c.active_restore_owner ? (
-                        <div className="admin-muted admin-mono">restore: {c.active_restore_owner}</div>
+                        <div className="admin-muted admin-mono">
+                          {t('clusters:restorePrefix', { owner: c.active_restore_owner })}
+                        </div>
                       ) : null}
                     </td>
                     <td>
@@ -373,34 +422,52 @@ export function ClustersView() {
         <>
           <div className="admin-grid-2">
             <Card
-              title={`Host Telemetry: ${activeCluster.namespace}/${activeCluster.name}`}
-              headerAction={<FreshnessBadge state={detail.host_metrics_freshness} label="Host Metrics" />}
+              title={t('clusters:telemetryTitle', {
+                namespace: activeCluster.namespace,
+                name: activeCluster.name,
+              })}
+              headerAction={
+                <FreshnessBadge
+                  state={detail.host_metrics_freshness}
+                  label={t('clusters:hostMetricsLabel')}
+                />
+              }
             >
               <div className="admin-badge-group">
-                <Badge tone="neutral">WS: {formatNumber(detail.active_ws_connections)}</Badge>
-                <Badge tone="neutral">SSE: {formatNumber(detail.active_sse_connections)}</Badge>
-                <Badge tone="neutral">Active Plugins: {formatNumber(detail.active_plugins)}</Badge>
-                <Badge tone="violet">Bound Tenants: {detail.bound_tenant_ids.length}</Badge>
+                <Badge tone="neutral">
+                  {t('clusters:badgeWs', { count: formatNumber(detail.active_ws_connections) })}
+                </Badge>
+                <Badge tone="neutral">
+                  {t('clusters:badgeSse', { count: formatNumber(detail.active_sse_connections) })}
+                </Badge>
+                <Badge tone="neutral">
+                  {t('clusters:badgeActivePlugins', { count: formatNumber(detail.active_plugins) })}
+                </Badge>
+                <Badge tone="violet">
+                  {t('clusters:badgeBoundTenants', { count: detail.bound_tenant_ids.length })}
+                </Badge>
               </div>
               {detail.host_metrics_error ? (
-                <StatusBanner tone="warning" title="Metrics scrape notice">
+                <StatusBanner tone="warning" title={t('clusters:metricsScrapeNotice')}>
                   {detail.host_metrics_error}
                 </StatusBanner>
               ) : null}
               <div className="admin-muted">
-                Generation {activeCluster.generation} / Observed {activeCluster.observed_generation ?? 'none'} |
-                Restore owner: {activeCluster.active_restore_owner ?? 'none'}
+                {t('clusters:generationLine', {
+                  generation: activeCluster.generation,
+                  observed: activeCluster.observed_generation ?? t('common:values.none'),
+                  restoreOwner: activeCluster.active_restore_owner ?? t('common:values.none'),
+                })}
               </div>
             </Card>
 
-            <Card
-              title="Allowlisted Spec Update & Maintenance Lock"
-              description="Image upgrades, scale-to-zero, and maintenance pauses require Double-Confirmation"
-            >
+            <Card title={t('clusters:specCardTitle')} description={t('clusters:specCardDesc')}>
               <div className="admin-section-stack">
                 <form onSubmit={handlePatchSpec} className="admin-form-grid">
                   <div className="form-row">
-                    <label htmlFor="cluster-replicas" className="form-label">Replicas (0-100)</label>
+                    <label htmlFor="cluster-replicas" className="form-label">
+                      {t('clusters:replicasLabel')}
+                    </label>
                     <input
                       id="cluster-replicas"
                       type="text"
@@ -412,7 +479,9 @@ export function ClustersView() {
                     />
                   </div>
                   <div className="form-row">
-                    <label htmlFor="cluster-tag" className="form-label">Image Tag (Optional)</label>
+                    <label htmlFor="cluster-tag" className="form-label">
+                      {t('clusters:imageTagLabel')}
+                    </label>
                     <input
                       id="cluster-tag"
                       type="text"
@@ -424,7 +493,9 @@ export function ClustersView() {
                     />
                   </div>
                   <div className="form-row">
-                    <label htmlFor="cluster-digest" className="form-label">Image Digest (Optional)</label>
+                    <label htmlFor="cluster-digest" className="form-label">
+                      {t('clusters:imageDigestLabel')}
+                    </label>
                     <input
                       id="cluster-digest"
                       type="text"
@@ -436,14 +507,14 @@ export function ClustersView() {
                     />
                   </div>
                   <Button type="submit" variant="primary" disabled={!canOperate}>
-                    Patch Cluster Spec
+                    {t('clusters:patchSpecBtn')}
                   </Button>
                 </form>
 
                 <div className="admin-form-grid">
                   <div className="form-row">
                     <label htmlFor="force-resume-token" className="form-label">
-                      Force Resume Token (Restore Lock Override)
+                      {t('clusters:forceResumeLabel')}
                     </label>
                     <input
                       id="force-resume-token"
@@ -452,7 +523,7 @@ export function ClustersView() {
                       value={forceResumeToken}
                       onChange={(e) => setForceResumeToken(e.target.value)}
                       disabled={!canOperate}
-                      placeholder="Optional override token"
+                      placeholder={t('clusters:forceResumePlaceholder')}
                     />
                   </div>
                   <div className="admin-actions-row">
@@ -463,7 +534,7 @@ export function ClustersView() {
                       disabled={!canOperate}
                       onClick={() => openMaintenanceConfirm(true)}
                     >
-                      Pause Maintenance
+                      {t('clusters:pauseMaintBtn')}
                     </Button>
                     <Button
                       type="button"
@@ -472,7 +543,7 @@ export function ClustersView() {
                       disabled={!canOperate}
                       onClick={() => openMaintenanceConfirm(false)}
                     >
-                      Resume Serving
+                      {t('clusters:resumeServingBtn')}
                     </Button>
                   </div>
                 </div>
@@ -481,7 +552,7 @@ export function ClustersView() {
           </div>
 
           <div className="admin-grid-2">
-            <Card title="Ad-hoc Backup & Restore (DR)" description="Declarative AgiStackBackup / AgiStackRestore CR submission">
+            <Card title={t('clusters:drCardTitle')} description={t('clusters:drCardDesc')}>
               <div className="admin-section-stack">
                 <div className="admin-actions-row">
                   <label className="admin-checkbox-row">
@@ -491,16 +562,24 @@ export function ClustersView() {
                       onChange={(e) => setBackupIncludeS3(e.target.checked)}
                       disabled={!canOperate}
                     />
-                    <span>Include S3 artifacts</span>
+                    <span>{t('clusters:includeS3')}</span>
                   </label>
-                  <Button type="button" variant="primary" size="sm" disabled={!canOperate} onClick={() => void handleBackup()}>
-                    Trigger Ad-Hoc Backup
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={!canOperate}
+                    onClick={() => void handleBackup()}
+                  >
+                    {t('clusters:triggerBackupBtn')}
                   </Button>
                 </div>
 
                 <form onSubmit={handleOpenRestore} className="admin-section-stack">
                   <div className="form-row">
-                    <label htmlFor="restore-backup-ref" className="form-label">Backup CR Name to Restore</label>
+                    <label htmlFor="restore-backup-ref" className="form-label">
+                      {t('clusters:restoreBackupRefLabel')}
+                    </label>
                     <input
                       id="restore-backup-ref"
                       type="text"
@@ -514,37 +593,62 @@ export function ClustersView() {
                   </div>
                   <div className="admin-actions-row">
                     <label className="admin-checkbox-row">
-                      <input type="checkbox" checked={restoreS3} onChange={(e) => setRestoreS3(e.target.checked)} disabled={!canOperate} />
-                      <span>Restore S3</span>
+                      <input
+                        type="checkbox"
+                        checked={restoreS3}
+                        onChange={(e) => setRestoreS3(e.target.checked)}
+                        disabled={!canOperate}
+                      />
+                      <span>{t('clusters:restoreS3')}</span>
                     </label>
                     <label className="admin-checkbox-row">
-                      <input type="checkbox" checked={suspendDuringRestore} onChange={(e) => setSuspendDuringRestore(e.target.checked)} disabled={!canOperate} />
-                      <span>Suspend cluster</span>
+                      <input
+                        type="checkbox"
+                        checked={suspendDuringRestore}
+                        onChange={(e) => setSuspendDuringRestore(e.target.checked)}
+                        disabled={!canOperate}
+                      />
+                      <span>{t('clusters:suspendCluster')}</span>
                     </label>
                     <label className="admin-checkbox-row">
-                      <input type="checkbox" checked={postRestoreMigrate} onChange={(e) => setPostRestoreMigrate(e.target.checked)} disabled={!canOperate} />
-                      <span>Post-restore migration</span>
+                      <input
+                        type="checkbox"
+                        checked={postRestoreMigrate}
+                        onChange={(e) => setPostRestoreMigrate(e.target.checked)}
+                        disabled={!canOperate}
+                      />
+                      <span>{t('clusters:postRestoreMigrate')}</span>
                     </label>
                   </div>
                   <div>
-                    <Button type="submit" variant="danger" size="sm" disabled={!canOperate || !restoreBackupRef.trim()}>
-                      Trigger Restore (Double-Confirm)
+                    <Button
+                      type="submit"
+                      variant="danger"
+                      size="sm"
+                      disabled={!canOperate || !restoreBackupRef.trim()}
+                    >
+                      {t('clusters:triggerRestoreBtn')}
                     </Button>
                   </div>
                 </form>
               </div>
             </Card>
 
-            <Card title="Pods & Recent Backups / Restores">
+            <Card title={t('clusters:podsBackupsTitle')}>
               <div className="admin-section-stack">
-                <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Cluster pods">
+                <div
+                  className="admin-table-wrap"
+                  tabIndex={0}
+                  role="region"
+                  aria-label={t('clusters:podsTableAria')}
+                >
                   <table className="admin-table">
                     <thead>
                       <tr>
-                        <th>Pod</th>
-                        <th>Phase</th>
-                        <th>Ready</th>
-                        <th>Restarts</th>
+                        <th>{t('clusters:colPod')}</th>
+                        <th>{t('clusters:colPhase')}</th>
+                        <th>{t('clusters:colReady')}</th>
+                        <th>{t('clusters:colRestarts')}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -553,7 +657,9 @@ export function ClustersView() {
                           <td className="admin-mono">{p.name}</td>
                           <td>{p.phase}</td>
                           <td>
-                            <Badge tone={p.ready ? 'ok' : 'warn'}>{p.ready ? 'ready' : 'not ready'}</Badge>
+                            <Badge tone={p.ready ? 'ok' : 'warn'}>
+                              {p.ready ? t('clusters:podReady') : t('clusters:podNotReady')}
+                            </Badge>
                           </td>
                           <td className="admin-mono">{p.restart_count}</td>
                         </tr>
@@ -563,13 +669,18 @@ export function ClustersView() {
                 </div>
 
                 {detail.backups.length > 0 ? (
-                  <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Cluster backups">
+                  <div
+                    className="admin-table-wrap"
+                    tabIndex={0}
+                    role="region"
+                    aria-label={t('clusters:backupsTableAria')}
+                  >
                     <table className="admin-table">
                       <thead>
                         <tr>
-                          <th>Backup</th>
-                          <th>Phase</th>
-                          <th>PG Dump</th>
+                          <th>{t('clusters:colBackup')}</th>
+                          <th>{t('clusters:colPhase')}</th>
+                          <th>{t('clusters:colPgDump')}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -588,14 +699,19 @@ export function ClustersView() {
                 ) : null}
 
                 {detail.restores.length > 0 ? (
-                  <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Cluster restores">
+                  <div
+                    className="admin-table-wrap"
+                    tabIndex={0}
+                    role="region"
+                    aria-label={t('clusters:restoresTableAria')}
+                  >
                     <table className="admin-table">
                       <thead>
                         <tr>
-                          <th>Restore</th>
-                          <th>Backup Ref</th>
-                          <th>Phase</th>
-                          <th>Detail</th>
+                          <th>{t('clusters:colRestore')}</th>
+                          <th>{t('clusters:colBackupRef')}</th>
+                          <th>{t('clusters:colPhase')}</th>
+                          <th>{t('clusters:colDetail')}</th>
                         </tr>
                       </thead>
                       <tbody>

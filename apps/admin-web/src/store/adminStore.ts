@@ -1,6 +1,8 @@
 import type { AdminPrincipalDto } from '@agistack/admin-contracts/generated/AdminPrincipalDto';
 import { create } from 'zustand';
 
+import { adminI18n } from '@/i18n';
+
 export type AdminNavSection =
   | 'overview'
   | 'tenants'
@@ -79,6 +81,7 @@ export const useAdminStore = create<AdminStoreState>((set) => ({
 
   clearSession: () => {
     writeStorage(typeof sessionStorage !== 'undefined' ? sessionStorage : undefined, TOKEN_STORAGE_KEY, null);
+    adminI18n.resetExplicitSelection();
     set({
       token: null,
       principal: null,
