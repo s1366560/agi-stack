@@ -24,9 +24,11 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
-use crate::auth::{auth_middleware, RequestTraceId};
+use crate::auth::{auth_middleware, EffectiveResponseLocale, RequestLocale, RequestTraceId};
+use crate::error::localize_error_response;
 use crate::metrics::{healthz_handler, readyz_handler};
 use crate::state::AppState;
+use agistack_i18n::{render_message, resolve_effective_locale, ServerMessageKey, SupportedLocale};
 
 const HEADER_X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const HEADER_X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
@@ -49,11 +51,30 @@ async fn trace_and_security_headers(
         .map(str::to_string)
         .unwrap_or_else(|| format!("adm_{}", Uuid::new_v4().simple()));
 
+    let accept_language = req
+        .headers()
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_locale = resolve_effective_locale(None, None, accept_language);
+
     let is_api_path = req.uri().path().starts_with("/admin/api/");
     req.extensions_mut()
         .insert(RequestTraceId(trace_id.clone()));
+    req.extensions_mut().insert(RequestLocale(req_locale));
 
-    let mut resp = next.run(req).await;
+    let resp = next.run(req).await;
+    let effective_locale = resp
+        .extensions()
+        .get::<EffectiveResponseLocale>()
+        .map(|l| l.0)
+        .unwrap_or(req_locale);
+    let mut resp = if is_api_path {
+        localize_error_response(resp, effective_locale)
+    } else {
+        resp
+    };
     let headers = resp.headers_mut();
     if let Ok(val) = HeaderValue::from_str(&trace_id) {
         headers.insert(HEADER_X_REQUEST_ID, val);
@@ -75,18 +96,37 @@ async fn trace_and_security_headers(
     );
     if is_api_path {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::CONTENT_LANGUAGE,
+            HeaderValue::from_static(effective_locale.as_str()),
+        );
+        let has_accept_lang_vary = headers
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|s| {
+                s.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("accept-language"))
+            });
+        if !has_accept_lang_vary {
+            headers.append(header::VARY, HeaderValue::from_static("Accept-Language"));
+        }
     }
     resp
 }
 
-async fn api_not_found() -> impl IntoResponse {
+async fn api_not_found(
+    locale_ext: Option<axum::extract::Extension<RequestLocale>>,
+) -> impl IntoResponse {
+    let locale = locale_ext.map(|e| e.0 .0).unwrap_or(SupportedLocale::En);
+    let msg = render_message(locale, ServerMessageKey::GovernanceUnknownEndpoint, &[]);
     (
         StatusCode::NOT_FOUND,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(json!({
             "error": {
                 "code": "not_found",
-                "message": "unknown admin API endpoint",
+                "message": msg,
             }
         })),
     )
@@ -110,6 +150,10 @@ pub fn build_api_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/auth/logout", post(auth::logout))
         .route("/auth/me", get(auth::me))
+        .route(
+            "/auth/preferences",
+            get(auth::get_preferences).patch(auth::update_preferences),
+        )
         .route("/overview", get(tenants::overview))
         .route("/confirm-challenges", post(auth::issue_confirm_challenge))
         .route(
@@ -280,9 +324,11 @@ pub fn build_api_router(state: AppState) -> Router {
             .allow_headers([
                 header::AUTHORIZATION,
                 header::CONTENT_TYPE,
+                header::ACCEPT_LANGUAGE,
                 HEADER_X_REQUEST_ID,
                 HeaderName::from_static("idempotency-key"),
             ])
+            .expose_headers([header::CONTENT_LANGUAGE])
             .allow_credentials(true);
         router.layer(cors)
     }

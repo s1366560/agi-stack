@@ -7,30 +7,21 @@ import type { QuotaMeteringSupport } from '@agistack/admin-contracts/generated/Q
 import type { SandboxAttributionStatus } from '@agistack/admin-contracts/generated/SandboxAttributionStatus';
 import type { BadgeTone } from '@agistack/ui-primitives';
 
+import { adminI18n, localizeAdminError } from '@/i18n';
+
 export function formatTimestamp(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms <= 0) {
-    return '-';
-  }
-  return new Date(ms).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
+  return adminI18n.formatTimestamp(ms, 'datetime');
 }
 
 export function formatNumber(value: number | bigint | null | undefined): string {
-  if (value === null || value === undefined) return 'Unbounded';
-  if (typeof value === 'bigint') return value.toString();
-  return value.toLocaleString('en-US');
+  if (value === null || value === undefined) {
+    return adminI18n.translate('common:values.unbounded');
+  }
+  return adminI18n.formatNumber(value);
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined) return '-';
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let n = bytes / 1024;
-  let idx = 0;
-  while (n >= 1024 && idx < units.length - 1) {
-    n /= 1024;
-    idx += 1;
-  }
-  return `${n.toFixed(1)} ${units[idx]}`;
+  return adminI18n.formatBytes(bytes);
 }
 
 export function generateIdempotencyKey(prefix: string): string {
@@ -110,13 +101,13 @@ export function auditOutcomeTone(outcome: PlatformAuditOutcome): BadgeTone {
 export function roleLabel(role: PlatformRoleDto | null | undefined): string {
   switch (role) {
     case 'platform_superadmin':
-      return 'PlatformSuperadmin';
+      return adminI18n.translate('common:role.platform_superadmin');
     case 'platform_operator':
-      return 'PlatformOperator';
+      return adminI18n.translate('common:role.platform_operator');
     case 'platform_auditor':
-      return 'PlatformAuditor';
+      return adminI18n.translate('common:role.platform_auditor');
     default:
-      return 'No Platform Role';
+      return adminI18n.translate('common:role.none');
   }
 }
 
@@ -134,6 +125,5 @@ export function roleTone(role: PlatformRoleDto | null | undefined): BadgeTone {
 }
 
 export function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return String(err);
+  return localizeAdminError(err);
 }

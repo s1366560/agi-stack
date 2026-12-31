@@ -246,3 +246,19 @@ fn malformed_team_action_bot_id_and_members_fail_closed() {
         assert_eq!(a.rooms["team"].members, vec!["admin", "worker"]);
     }
 }
+
+#[test]
+fn restricted_settings_notice_localizes_for_en_and_zh_cn() {
+    let en = check_no_forbidden_fields(&json!({ "workspace": "/tmp" })).unwrap_err();
+    assert_eq!(
+        en,
+        "Models cannot modify workspace, approval_mode, autonomous, preapproved, allow_network, acp_grants, tools, is_main, or private settings. Ask the user to configure these in Bot or Group settings."
+    );
+    let zh = check_no_forbidden_fields(&json!({
+        "workspace": "/tmp",
+        "locale": "zh-CN"
+    }))
+    .unwrap_err();
+    assert!(zh.contains("工作区"));
+    assert!(zh.contains("Bot 或群组设置"));
+}

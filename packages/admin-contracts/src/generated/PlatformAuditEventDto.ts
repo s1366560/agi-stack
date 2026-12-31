@@ -5,4 +5,9 @@ import type { PlatformAuditOutcome } from "./PlatformAuditOutcome";
 /**
  * Durable append-only audit record stored in PostgreSQL `platform_audit_events`.
  */
-export type PlatformAuditEventDto = { event_id: string, occurred_at_ms: number, trace_id: string, actor_user_id: string, actor_role: string, actor_tenant_id: string, target_tenant_id: string | null, action: string, resource_type: string, resource_id: string, access_kind: PlatformAuditAccessKind, outcome: PlatformAuditOutcome, reason: string | null, summary: Record<string, unknown>, };
+export type PlatformAuditEventDto = { event_id: string, occurred_at_ms: number, trace_id: string, actor_user_id: string, actor_role: string, actor_tenant_id: string, target_tenant_id: string | null, action: string, resource_type: string, resource_id: string, access_kind: PlatformAuditAccessKind, outcome: PlatformAuditOutcome, reason: string | null, summary: Record<string, unknown>, 
+/**
+ * Presentation-only localized summary rendered on read from canonical `action`/`outcome`;
+ * never persisted to the immutable audit log.
+ */
+localized_summary?: string, };

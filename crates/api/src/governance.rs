@@ -190,9 +190,25 @@ pub(crate) async fn enforce_principal_governance(
     principal: &mut PrincipalContext,
     session_id: Option<&str>,
 ) -> Option<axum::response::Response> {
+    enforce_principal_governance_for_locale(
+        state,
+        principal,
+        session_id,
+        agistack_i18n::SupportedLocale::En,
+    )
+    .await
+}
+
+/// Locale-aware variant of [`enforce_principal_governance`].
+pub(crate) async fn enforce_principal_governance_for_locale(
+    state: &crate::state::ApiState,
+    principal: &mut PrincipalContext,
+    session_id: Option<&str>,
+    locale: agistack_i18n::SupportedLocale,
+) -> Option<axum::response::Response> {
     match check_principal_governance(state, principal, session_id).await {
         Ok(()) => None,
-        Err(denial) => Some(denial_to_response(denial)),
+        Err(denial) => Some(denial_to_response_for_locale(denial, locale)),
     }
 }
 
@@ -200,17 +216,56 @@ pub(crate) async fn enforce_principal_governance(
 pub(crate) fn denial_to_json_err(
     denial: GovernanceDenial,
 ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-    let (code, err_name, msg) = denial_parts(denial);
+    denial_to_json_err_for_locale(denial, agistack_i18n::SupportedLocale::En)
+}
+
+/// Locale-aware conversion of [`GovernanceDenial`] into `(StatusCode, Json)`.
+pub(crate) fn denial_to_json_err_for_locale(
+    denial: GovernanceDenial,
+    locale: agistack_i18n::SupportedLocale,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let key = denial_message_key(&denial);
+    let (code, err_name, detail) = denial_parts(denial);
+    let message = match locale {
+        agistack_i18n::SupportedLocale::En => detail,
+        other => agistack_i18n::render_message(other, key, &[]),
+    };
     (
         code,
-        axum::Json(serde_json::json!({ "error": err_name, "message": msg })),
+        axum::Json(serde_json::json!({
+            "error": err_name,
+            "code": err_name,
+            "message": message,
+        })),
     )
 }
 
 /// Convert a [`GovernanceDenial`] into a structured Axum HTTP response.
 pub(crate) fn denial_to_response(denial: GovernanceDenial) -> axum::response::Response {
+    denial_to_response_for_locale(denial, agistack_i18n::SupportedLocale::En)
+}
+
+/// Locale-aware conversion of [`GovernanceDenial`] into an HTTP response with
+/// `Content-Language` and `Vary: Accept-Language`.
+pub(crate) fn denial_to_response_for_locale(
+    denial: GovernanceDenial,
+    locale: agistack_i18n::SupportedLocale,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
-    denial_to_json_err(denial).into_response()
+    let mut resp = denial_to_json_err_for_locale(denial, locale).into_response();
+    crate::routes_host_preferences::attach_locale_headers(&mut resp, locale);
+    resp
+}
+
+fn denial_message_key(denial: &GovernanceDenial) -> agistack_i18n::ServerMessageKey {
+    use agistack_i18n::ServerMessageKey;
+    match denial {
+        GovernanceDenial::TenantSuspended(_) => ServerMessageKey::GovernanceTenantSuspended,
+        GovernanceDenial::SessionRevoked(_) => ServerMessageKey::AuthSessionRevoked,
+        GovernanceDenial::UserInactive(_) => ServerMessageKey::AuthUserInactive,
+        GovernanceDenial::QuotaExceeded(_) => ServerMessageKey::GovernanceQuotaExceeded,
+        GovernanceDenial::Unavailable(_) => ServerMessageKey::GovernanceUnavailable,
+    }
 }
 
 /// Decompose a [`GovernanceDenial`] into `(StatusCode, error_code, message)`.

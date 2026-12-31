@@ -5,32 +5,58 @@ use agistack_admin_contracts::{
     CreateAdminTenantRequest, FreshnessState, PlatformAuditAccessKind, TenantClusterBindingDto,
     UpdateAdminTenantRequest, UpsertTenantClusterBindingRequest,
 };
+use agistack_i18n::{normalize_locale_tag, validate_iana_timezone};
 use agistack_saas_governance::{now_ms, AuditQueryFilter};
 use axum::extract::{Extension, Path, State};
 use axum::Json;
 use serde_json::json;
 
-use crate::auth::{require_superadmin, AdminPrincipal, AuditTarget, RequestTraceId};
+use crate::auth::{require_superadmin, AdminPrincipal, AuditTarget, RequestLocale, RequestTraceId};
 use crate::error::{AdminError, AdminResult};
+use crate::routes::audit::localize_audit_events;
 use crate::state::{AppState, AuditDetails, ConfirmRedeemRequest};
+
+fn validate_optional_tenant_preferences(
+    default_locale: Option<Option<&str>>,
+    default_timezone: Option<Option<&str>>,
+) -> AdminResult<()> {
+    if let Some(Some(raw)) = default_locale {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && normalize_locale_tag(trimmed).is_none() {
+            return Err(AdminError::BadRequest(format!(
+                "invalid_locale: invalid BCP-47 locale '{trimmed}'"
+            )));
+        }
+    }
+    if let Some(Some(raw)) = default_timezone {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            validate_iana_timezone(trimmed)
+                .map_err(|e| AdminError::BadRequest(format!("invalid_timezone: {e}")))?;
+        }
+    }
+    Ok(())
+}
 
 /// `GET /admin/api/v1/overview`
 pub async fn overview(
     State(state): State<AppState>,
     Extension(principal): Extension<AdminPrincipal>,
+    Extension(locale): Extension<RequestLocale>,
 ) -> AdminResult<Json<AdminOverviewDto>> {
     let tenants = state.auth_store.list_tenants().await?;
     let users = state.auth_store.list_users(None).await?;
     let active_reservations = state.quota_ledger.count_active_reservations_all().await?;
     let active_sandboxes = state.external_store.count_active_sandboxes_all().await?;
     let providers = state.external_store.list_providers().await?;
-    let (recent_audit, _) = state
+    let (mut recent_audit, _) = state
         .audit_store
         .query(&AuditQueryFilter {
             limit: 20,
             ..Default::default()
         })
         .await?;
+    localize_audit_events(&mut recent_audit, locale.0);
 
     let operator_status = state.operator_port.operator_status().await.ok();
     let ns_filter = principal.effective_namespace_filter(state.watch_namespace.as_deref());
@@ -159,6 +185,11 @@ pub async fn create_tenant(
         }
     }
 
+    validate_optional_tenant_preferences(
+        req.default_locale.as_deref().map(Some),
+        req.default_timezone.as_deref().map(Some),
+    )?;
+
     let tier = req
         .tier
         .as_deref()
@@ -167,7 +198,13 @@ pub async fn create_tenant(
         .unwrap_or("standard");
     let mut tenant = state
         .auth_store
-        .create_tenant(&req.id, &req.name, tier)
+        .create_tenant_with_preferences(
+            &req.id,
+            &req.name,
+            tier,
+            req.default_locale.as_deref(),
+            req.default_timezone.as_deref(),
+        )
         .await?;
 
     if let Some(binding_req) = req.cluster_binding {
@@ -193,7 +230,12 @@ pub async fn create_tenant(
                 resource_id: &tenant.id,
                 target_tenant_id: Some(&tenant.id),
             },
-            AuditDetails::allowed_write(json!({ "name": tenant.name, "tier": tenant.tier })),
+            AuditDetails::allowed_write(json!({
+                "name": tenant.name,
+                "tier": tenant.tier,
+                "default_locale": tenant.default_locale,
+                "default_timezone": tenant.default_timezone,
+            })),
         )
         .await;
 
@@ -261,6 +303,11 @@ pub async fn update_tenant(
         .await?
         .ok_or_else(|| AdminError::NotFound(format!("tenant '{tenant_id}' not found")))?;
 
+    validate_optional_tenant_preferences(
+        req.default_locale.as_ref().map(|o| o.as_deref()),
+        req.default_timezone.as_ref().map(|o| o.as_deref()),
+    )?;
+
     if let Some(status @ (AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning)) =
         req.status
     {
@@ -297,11 +344,13 @@ pub async fn update_tenant(
 
     let updated = state
         .auth_store
-        .update_tenant(
+        .update_tenant_with_preferences(
             &tenant_id,
             req.name.as_deref(),
             req.tier.as_deref(),
             req.status,
+            req.default_locale.as_ref().map(|o| o.as_deref()),
+            req.default_timezone.as_ref().map(|o| o.as_deref()),
         )
         .await?;
 
@@ -319,6 +368,8 @@ pub async fn update_tenant(
                 "name": updated.name,
                 "tier": updated.tier,
                 "status": updated.status.as_str(),
+                "default_locale": updated.default_locale,
+                "default_timezone": updated.default_timezone,
             })),
         )
         .await;

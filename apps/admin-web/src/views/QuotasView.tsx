@@ -11,34 +11,36 @@ import { useShallow } from 'zustand/react/shallow';
 
 import { adminApi } from '@/api/adminApi';
 import { MeteringSupportBadge } from '@/components/StatusIndicators';
+import { useAdminI18n } from '@/i18n';
 import { isPlatformSuperadmin, useAdminStore } from '@/store/adminStore';
 import { errorMessage, formatNumber, formatTimestamp, generateIdempotencyKey } from '@/utils/format';
 
 type LimitKey = keyof TenantQuotaLimitsDto;
 
-const LIMIT_FIELDS: readonly { key: LimitKey; label: string }[] = [
-  { key: 'max_members', label: 'Max Members' },
-  { key: 'max_api_keys', label: 'Max API Keys' },
-  { key: 'max_sessions', label: 'Max Sessions' },
-  { key: 'max_ui_leases', label: 'Max UI Leases' },
-  { key: 'max_concurrent_turns', label: 'Max Concurrent Turns' },
-  { key: 'max_concurrent_sandboxes', label: 'Max Concurrent Sandboxes' },
-  { key: 'max_storage_bytes', label: 'Max Storage Bytes' },
-  { key: 'max_monthly_model_tokens', label: 'Max Monthly Model Tokens' },
-  { key: 'max_sandbox_vcpu_millis', label: 'Max Sandbox vCPU Millis' },
-  { key: 'max_sandbox_memory_mb', label: 'Max Sandbox Memory (MB)' },
+const LIMIT_FIELD_KEYS: readonly LimitKey[] = [
+  'max_members',
+  'max_api_keys',
+  'max_sessions',
+  'max_ui_leases',
+  'max_concurrent_turns',
+  'max_concurrent_sandboxes',
+  'max_storage_bytes',
+  'max_monthly_model_tokens',
+  'max_sandbox_vcpu_millis',
+  'max_sandbox_memory_mb',
 ];
 
 function limitsToDraft(limits: TenantQuotaLimitsDto): Record<LimitKey, string> {
   const draft = {} as Record<LimitKey, string>;
-  for (const field of LIMIT_FIELDS) {
-    const val = limits[field.key];
-    draft[field.key] = val === null ? '' : String(val);
+  for (const key of LIMIT_FIELD_KEYS) {
+    const val = limits[key];
+    draft[key] = val === null ? '' : String(val);
   }
   return draft;
 }
 
 export function QuotasView() {
+  const { t } = useAdminI18n();
   const { principal, selectedTenantId, setSelectedTenantId } = useAdminStore(
     useShallow((s) => ({
       principal: s.principal,
@@ -113,16 +115,18 @@ export function QuotasView() {
     setError(null);
     try {
       const limits = {} as TenantQuotaLimitsDto;
-      for (const field of LIMIT_FIELDS) {
-        const raw = draftLimits[field.key].trim();
+      for (const key of LIMIT_FIELD_KEYS) {
+        const raw = draftLimits[key].trim();
         if (raw === '') {
-          limits[field.key] = null;
+          limits[key] = null;
         } else {
           const parsed = Number(raw);
           if (!Number.isInteger(parsed) || parsed < 0) {
-            throw new Error(`${field.label} must be a non-negative integer or blank for unbounded`);
+            throw new Error(
+              t('quotas:invalidLimitError', { label: t(`quotas:fields.${key}`) }),
+            );
           }
-          limits[field.key] = parsed;
+          limits[key] = parsed;
         }
       }
       const updated = await adminApi.updateQuota(selectedTenantId, {
@@ -135,8 +139,11 @@ export function QuotasView() {
       setDraftLimits(limitsToDraft(updated.limits));
       pushToast({
         tone: 'success',
-        title: 'Quota policy updated',
-        message: `${selectedTenantId} policy revision ${updated.revision}`,
+        title: t('quotas:toastUpdatedTitle'),
+        message: t('quotas:toastUpdatedMsg', {
+          tenantId: selectedTenantId,
+          revision: updated.revision,
+        }),
       });
       await loadTenantQuota(selectedTenantId);
     } catch (err) {
@@ -150,17 +157,15 @@ export function QuotasView() {
     <div className="admin-section-stack">
       <header className="admin-page-header">
         <div>
-          <h1 className="admin-page-title">Quotas, Usage, Reservations & Ledger</h1>
-          <p className="admin-page-subtitle">
-            10-dimension optimistic-concurrency quota policy with truthful metering disclosure (authoritative / estimated / unsupported).
-          </p>
+          <h1 className="admin-page-title">{t('quotas:title')}</h1>
+          <p className="admin-page-subtitle">{t('quotas:subtitle')}</p>
         </div>
         <div className="admin-actions-row">
           <Select
-            aria-label="Select tenant for quota inspection"
+            aria-label={t('quotas:selectTenantAria')}
             value={selectedTenantId ?? ''}
             onChange={(e) => setSelectedTenantId(e.target.value || null)}
-            options={tenants.map((t) => ({ value: t.id, label: `${t.id} (${t.name})` }))}
+            options={tenants.map((item) => ({ value: item.id, label: `${item.id} (${item.name})` }))}
           />
           <Button
             type="button"
@@ -169,32 +174,40 @@ export function QuotasView() {
             disabled={loading || !selectedTenantId}
           >
             <RefreshCw size={14} aria-hidden="true" />
-            <span>Refresh</span>
+            <span>{t('common:actions.refresh')}</span>
           </Button>
         </div>
       </header>
 
       {error ? (
-        <StatusBanner tone="danger" title="Quota operation failed" role="alert">
+        <StatusBanner tone="danger" title={t('quotas:operationFailedTitle')} role="alert">
           {error}
         </StatusBanner>
       ) : null}
 
       {usage ? (
         <Card
-          title="Live Usage & Metering Truthfulness"
-          description={`Policy revision ${String(usage.policy_revision)} | Observed ${formatTimestamp(usage.observed_at_ms)}`}
+          title={t('quotas:usageTitle')}
+          description={t('quotas:usageDesc', {
+            revision: String(usage.policy_revision),
+            time: formatTimestamp(usage.observed_at_ms),
+          })}
         >
-          <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Tenant usage breakdown">
+          <div
+            className="admin-table-wrap"
+            tabIndex={0}
+            role="region"
+            aria-label={t('quotas:usageTableAria')}
+          >
             <table className="admin-table">
               <thead>
                 <tr>
-                  <th>Dimension</th>
-                  <th>Metering Support</th>
-                  <th>Used</th>
-                  <th>Reserved</th>
-                  <th>Limit</th>
-                  <th>Note</th>
+                  <th>{t('quotas:colDimension')}</th>
+                  <th>{t('quotas:colSupport')}</th>
+                  <th>{t('quotas:colUsed')}</th>
+                  <th>{t('quotas:colReserved')}</th>
+                  <th>{t('quotas:colLimit')}</th>
+                  <th>{t('quotas:colNote')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -206,7 +219,9 @@ export function QuotasView() {
                     <td>
                       <MeteringSupportBadge support={item.support} />
                     </td>
-                    <td className="admin-mono">{item.used === null ? 'N/A' : formatNumber(item.used)}</td>
+                    <td className="admin-mono">
+                      {item.used === null ? t('common:values.notAvailable') : formatNumber(item.used)}
+                    </td>
                     <td className="admin-mono">{formatNumber(item.reserved)}</td>
                     <td className="admin-mono">{formatNumber(item.limit)}</td>
                     <td className="admin-muted">{item.note}</td>
@@ -220,45 +235,51 @@ export function QuotasView() {
 
       {policy && draftLimits ? (
         <Card
-          title="10-Dimension Quota Policy"
-          description={`Revision ${policy.revision} | Updated by ${policy.updated_by} at ${formatTimestamp(policy.updated_at_ms)}`}
+          title={t('quotas:policyTitle')}
+          description={t('quotas:policyDesc', {
+            revision: policy.revision,
+            updatedBy: policy.updated_by,
+            time: formatTimestamp(policy.updated_at_ms),
+          })}
         >
           <form onSubmit={handleSaveQuota} className="admin-section-stack">
             <div className="admin-form-grid">
               <Select
-                label="Enforcement Mode"
+                label={t('quotas:enforcementMode')}
                 value={enforcementMode}
                 disabled={!canWrite}
                 onChange={(e) => setEnforcementMode(e.target.value)}
                 options={[
-                  { value: 'enforce', label: 'enforce (reject over-quota with 429)' },
-                  { value: 'audit_only', label: 'audit_only (record without rejecting)' },
+                  { value: 'enforce', label: t('quotas:modeEnforce') },
+                  { value: 'audit_only', label: t('quotas:modeAuditOnly') },
                 ]}
               />
-              {LIMIT_FIELDS.map((field) => (
-                <div key={field.key} className="form-row">
-                  <label htmlFor={`quota-${field.key}`} className="form-label">
-                    {field.label}
+              {LIMIT_FIELD_KEYS.map((key) => (
+                <div key={key} className="form-row">
+                  <label htmlFor={`quota-${key}`} className="form-label">
+                    {t(`quotas:fields.${key}`)}
                   </label>
                   <input
-                    id={`quota-${field.key}`}
-                    name={field.key}
+                    id={`quota-${key}`}
+                    name={key}
                     type="text"
                     inputMode="numeric"
                     className="text-input admin-mono"
                     disabled={!canWrite}
-                    value={draftLimits[field.key]}
+                    value={draftLimits[key]}
                     onChange={(e) =>
-                      setDraftLimits((prev) => (prev ? { ...prev, [field.key]: e.target.value } : prev))
+                      setDraftLimits((prev) => (prev ? { ...prev, [key]: e.target.value } : prev))
                     }
-                    placeholder="Unbounded"
+                    placeholder={t('common:values.unbounded')}
                   />
                 </div>
               ))}
             </div>
             <div>
               <Button type="submit" variant="primary" disabled={!canWrite || saving}>
-                {saving ? 'Saving Policy...' : `Save Policy (expected_revision=${policy.revision})`}
+                {saving
+                  ? t('quotas:savingPolicy')
+                  : t('quotas:savePolicy', { revision: policy.revision })}
               </Button>
             </div>
           </form>
@@ -267,8 +288,8 @@ export function QuotasView() {
 
       <div className="admin-grid-2">
         <Card
-          title="Quota Reservations"
-          description="Renewable lease-backed reservations"
+          title={t('quotas:reservationsTitle')}
+          description={t('quotas:reservationsDesc')}
           headerAction={
             <label className="admin-checkbox-row">
               <input
@@ -276,21 +297,26 @@ export function QuotasView() {
                 checked={activeOnly}
                 onChange={(e) => setActiveOnly(e.target.checked)}
               />
-              <span>Active only</span>
+              <span>{t('quotas:activeOnly')}</span>
             </label>
           }
         >
           {reservations.length === 0 ? (
-            <EmptyState title="No reservations" />
+            <EmptyState title={t('quotas:noReservations')} />
           ) : (
-            <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Reservations table">
+            <div
+              className="admin-table-wrap"
+              tabIndex={0}
+              role="region"
+              aria-label={t('quotas:reservationsTableAria')}
+            >
               <table className="admin-table">
                 <thead>
                   <tr>
-                    <th>Dimension</th>
-                    <th>Amount</th>
-                    <th>State</th>
-                    <th>Resource</th>
+                    <th>{t('quotas:colDimension')}</th>
+                    <th>{t('quotas:colAmount')}</th>
+                    <th>{t('quotas:colState')}</th>
+                    <th>{t('quotas:colResource')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -312,18 +338,23 @@ export function QuotasView() {
           )}
         </Card>
 
-        <Card title="Usage Ledger Events" description="Append-only authoritative ledger entries">
+        <Card title={t('quotas:ledgerTitle')} description={t('quotas:ledgerDesc')}>
           {ledger.length === 0 ? (
-            <EmptyState title="No usage ledger events yet" />
+            <EmptyState title={t('quotas:noLedger')} />
           ) : (
-            <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Usage ledger table">
+            <div
+              className="admin-table-wrap"
+              tabIndex={0}
+              role="region"
+              aria-label={t('quotas:ledgerTableAria')}
+            >
               <table className="admin-table">
                 <thead>
                   <tr>
-                    <th>Time</th>
-                    <th>Dimension</th>
-                    <th>Delta</th>
-                    <th>Resource</th>
+                    <th>{t('quotas:colTime')}</th>
+                    <th>{t('quotas:colDimension')}</th>
+                    <th>{t('quotas:colDelta')}</th>
+                    <th>{t('quotas:colResource')}</th>
                   </tr>
                 </thead>
                 <tbody>

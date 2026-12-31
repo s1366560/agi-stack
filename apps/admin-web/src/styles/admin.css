@@ -108,6 +108,37 @@
   gap: 6px;
 }
 
+.admin-pref-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.admin-pref-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.admin-pref-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+}
+
+.admin-login-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 .admin-main {
   display: flex;
   flex-direction: column;

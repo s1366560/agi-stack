@@ -3,6 +3,7 @@ import type { TerminalSessionDto } from '@agistack/dev-workspace-contracts/gener
 import type { BackgroundJobInfo } from '@agistack/orchestration-contracts/generated/BackgroundJobInfo';
 import type { SessionList } from './frame/agentSurface';
 import type { NotificationStore } from './notifications/store';
+import { localeRuntime, type I18nKey } from '@/i18n/localeRuntime';
 import { displayText } from './notifications/displayText';
 
 type Guard = ()=>'dirty'|'busy'|'ready';
@@ -53,10 +54,20 @@ export function restartInspection() {
     const first=current();
     const scope: InspectionScope = first.scope ?? 'host-restart';
     const isPageReload = scope === 'page-reload';
-    const zh=first.locale.startsWith('zh');
-    const names=zh
-      ? {settings:'设置',editor:'编辑器',saving:'正在保存',approval:'正在提交审批',session:'会话',job:'任务',terminal:'终端',pending:'等待审批',unsaved:'未保存',unknown:'检查未完成',pluginTask:'插件任务'}
-      : {settings:'Settings',editor:'Editor',saving:'Saving changes',approval:'Submitting approval',session:'Session',job:'Job',terminal:'Terminal',pending:'Approval',unsaved:'Unsaved',unknown:'Check incomplete',pluginTask:'Plugin task'};
+    const tr = (key: I18nKey) => localeRuntime.translateForLocale(first.locale, key);
+    const names = {
+      settings: tr('restart.settings'),
+      editor: tr('restart.editor'),
+      saving: tr('restart.saving'),
+      approval: tr('restart.approval'),
+      session: tr('restart.session'),
+      job: tr('restart.job'),
+      terminal: tr('restart.terminal'),
+      pending: tr('restart.pending'),
+      unsaved: tr('restart.unsaved'),
+      unknown: tr('restart.unknown'),
+      pluginTask: tr('restart.pluginTask'),
+    };
     const work=new Map<string,string>();
     let blocked=false;
     const initial=first.readChat?.();
@@ -136,12 +147,12 @@ export function restartInspection() {
       if (saved.owner!==latest.owner) continue;
       const target=ids.includes(saved.session)?title(saved.session):names.editor;
       const attachCopy = isPageReload
-        ? (zh ? '重新加载后需重新选择的附件' : 'Attachments to reselect after reload')
-        : (zh ? '重启后需重新选择的附件' : 'Attachments to reselect after restart');
+        ? tr('restart.reselectAttachmentsReload')
+        : tr('restart.reselectAttachments');
       if (saved.attachments) work.set('attachment:'+saved.session,
         [target,attachCopy,saved.attachments].join(' · '));
       if (saved.approvals) work.set('receipt:'+saved.session,
-        [target,zh?'审批结果待核对':'Approval result unconfirmed',saved.approvals].join(' · '));
+        [target,tr('restart.unconfirmedApproval'),saved.approvals].join(' · '));
     }
     for (const risk of latest.risks) {
       work.set(JSON.stringify([risk.plugin,risk.session]),names.unsaved+' · '+(ids.includes(risk.session)?title(risk.session):names.editor));

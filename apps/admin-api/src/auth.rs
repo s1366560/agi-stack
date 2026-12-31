@@ -6,6 +6,7 @@ use std::fmt;
 use agistack_admin_contracts::{
     AdminPrincipalDto, PlatformAuditAccessKind, PlatformAuditOutcome, PlatformRoleDto,
 };
+use agistack_i18n::{resolve_effective_locale, resolve_effective_timezone, SupportedLocale};
 use agistack_saas_governance::{now_ms, NewAuditEvent};
 use agistack_vault_auth::verify_session_token;
 use axum::extract::{Request, State};
@@ -21,6 +22,16 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub struct RequestTraceId(pub String);
 
+/// Negotiated request locale attached by the outer middleware (and upgraded by `auth_middleware`
+/// once user/tenant preferences are loaded).
+#[derive(Debug, Clone, Copy)]
+pub struct RequestLocale(pub SupportedLocale);
+
+/// Effective response locale attached to response extensions by `auth_middleware` or preference
+/// handlers so the outer middleware sets `Content-Language` and localizes errors accurately.
+#[derive(Debug, Clone, Copy)]
+pub struct EffectiveResponseLocale(pub SupportedLocale);
+
 /// Live-verified platform administrator identity attached to every authenticated request.
 ///
 /// Custom `Debug` redacts `raw_bearer_token` so tokens can never leak into logs.
@@ -35,6 +46,10 @@ pub struct AdminPrincipal {
     pub allowed_namespaces: Vec<String>,
     pub session_id: String,
     pub raw_bearer_token: String,
+    pub preferred_locale: Option<String>,
+    pub preferred_timezone: Option<String>,
+    pub tenant_default_locale: Option<String>,
+    pub tenant_default_timezone: Option<String>,
 }
 
 impl fmt::Debug for AdminPrincipal {
@@ -53,6 +68,19 @@ impl fmt::Debug for AdminPrincipal {
 
 impl AdminPrincipal {
     pub fn to_dto(&self) -> AdminPrincipalDto {
+        self.to_dto_for_accept_language(None)
+    }
+
+    pub fn to_dto_for_accept_language(&self, accept_language: Option<&str>) -> AdminPrincipalDto {
+        let eff_locale = resolve_effective_locale(
+            self.preferred_locale.as_deref(),
+            self.tenant_default_locale.as_deref(),
+            accept_language,
+        );
+        let eff_tz = resolve_effective_timezone(
+            self.preferred_timezone.as_deref(),
+            self.tenant_default_timezone.as_deref(),
+        );
         AdminPrincipalDto {
             user_id: self.user_id.clone(),
             email: self.email.clone(),
@@ -63,6 +91,12 @@ impl AdminPrincipal {
             session_id: self.session_id.clone(),
             permissions: permissions_for_role(self.platform_role),
             is_platform_scope: true,
+            preferred_locale: self.preferred_locale.clone(),
+            preferred_timezone: self.preferred_timezone.clone(),
+            tenant_default_locale: self.tenant_default_locale.clone(),
+            tenant_default_timezone: self.tenant_default_timezone.clone(),
+            effective_locale: Some(eff_locale.as_str().to_string()),
+            effective_timezone: Some(eff_tz),
         }
     }
 
@@ -300,6 +334,17 @@ pub async fn auth_middleware(
             }
         };
 
+    let accept_language = req
+        .headers()
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let effective_locale = resolve_effective_locale(
+        identity.preferred_locale.as_deref(),
+        identity.tenant_default_locale.as_deref(),
+        accept_language.as_deref(),
+    );
+    req.extensions_mut().insert(RequestLocale(effective_locale));
     req.extensions_mut().insert(AdminPrincipal {
         user_id: identity.user_id,
         email: identity.email,
@@ -310,9 +355,18 @@ pub async fn auth_middleware(
         allowed_namespaces,
         session_id: claims.session_id,
         raw_bearer_token: raw_token,
+        preferred_locale: identity.preferred_locale,
+        preferred_timezone: identity.preferred_timezone,
+        tenant_default_locale: identity.tenant_default_locale,
+        tenant_default_timezone: identity.tenant_default_timezone,
     });
 
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    if resp.extensions().get::<EffectiveResponseLocale>().is_none() {
+        resp.extensions_mut()
+            .insert(EffectiveResponseLocale(effective_locale));
+    }
+    resp
 }
 
 /// Structured audit metadata describing the target of an access-control check.

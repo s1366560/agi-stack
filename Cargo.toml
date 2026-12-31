@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/i18n",
     "crates/workspace-policy",
     "plugins/agistack.agent-runtime/backend",
     "plugins/agistack.agent-runtime/contracts",

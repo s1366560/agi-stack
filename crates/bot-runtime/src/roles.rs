@@ -33,13 +33,24 @@ pub(super) fn is_reserved_bot_name(name: &str) -> bool {
         || matches!(trimmed, "所有人" | "全体")
 }
 
+/// Render the restricted Bot/Group settings guardrail message in `locale`.
+pub fn restricted_settings_notice(locale: agistack_i18n::SupportedLocale) -> String {
+    agistack_i18n::render_message(
+        locale,
+        agistack_i18n::ServerMessageKey::BotRestrictedSettingsNotice,
+        &[],
+    )
+}
+
 fn check_no_forbidden_fields(ta: &Value) -> Result<()> {
     for &field in FORBIDDEN_MODEL_FIELDS {
         if ta.get(field).is_some_and(|v| !v.is_null()) {
-            return Err(
-                "Models cannot modify workspace, approval_mode, autonomous, preapproved, allow_network, acp_grants, tools, is_main, or private settings. Ask the user to configure these in Bot or Group settings."
-                    .into(),
+            let locale = agistack_i18n::resolve_effective_locale(
+                ta.get("locale").and_then(Value::as_str),
+                None,
+                None,
             );
+            return Err(restricted_settings_notice(locale));
         }
     }
     Ok(())

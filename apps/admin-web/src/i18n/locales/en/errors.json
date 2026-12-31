@@ -1,0 +1,19 @@
+{
+  "invalid_credentials": "Invalid email or password.",
+  "session_revoked": "Your session has been revoked or expired. Please sign in again.",
+  "unauthorized": "Authentication is required to access this resource.",
+  "forbidden": "You do not have permission to perform this action.",
+  "bad_request": "Invalid request parameters.",
+  "not_found": "The requested resource was not found.",
+  "conflict": "The operation conflicted with the current resource state. Refresh and retry.",
+  "confirm_replay": "This confirmation challenge has already been redeemed. Request a new challenge.",
+  "quota_exceeded": "Tenant quota exceeded. Please try again later or request a limit increase.",
+  "rate_limited": "Too many attempts. Please retry after {retry_after_secs}s.",
+  "service_unavailable": "The service is temporarily unavailable. Please retry shortly.",
+  "bad_gateway": "Upstream cluster or provider request failed.",
+  "internal_error": "An internal platform error occurred.",
+  "invalid_locale": "Invalid BCP-47 locale tag.",
+  "invalid_timezone": "Invalid IANA timezone identifier.",
+  "tenant_suspended": "This tenant is currently suspended or deprovisioning.",
+  "unknown": "An unexpected error occurred."
+}

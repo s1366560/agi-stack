@@ -52,6 +52,8 @@ const ALL_MIGRATIONS: &[&str] = &[
     include_str!("../../storage-pg/migrations/0016_cloud_plugin_registry.sql"),
     include_str!("../../storage-pg/migrations/0017_cloud_seed_installations.sql"),
     include_str!("../../storage-pg/migrations/0018_saas_governance_hardening.sql"),
+    include_str!("../../storage-pg/migrations/0019_cloud_agent_workspaces.sql"),
+    include_str!("../../storage-pg/migrations/0020_saas_i18n_preferences.sql"),
 ];
 
 async fn migrated_pool(base_url: &str, schema: &str) -> PgPool {

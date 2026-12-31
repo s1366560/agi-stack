@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 agistack-admin-contracts = { path = "../admin-contracts" }
+agistack-i18n = { path = "../i18n" }
 agistack-vault-auth = { path = "../vault-auth" }
 async-trait.workspace = true
 base64 = "0.22"

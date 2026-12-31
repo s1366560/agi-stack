@@ -13,6 +13,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { adminApi } from '@/api/adminApi';
 import { ConfirmActionModal, type ConfirmActionSpec } from '@/components/ConfirmActionModal';
 import { AttributionBadge, FreshnessBadge } from '@/components/StatusIndicators';
+import { useAdminI18n } from '@/i18n';
 import { canOperateInfra, isPlatformSuperadmin, useAdminStore } from '@/store/adminStore';
 import { errorMessage, formatTimestamp, generateIdempotencyKey } from '@/utils/format';
 
@@ -21,6 +22,7 @@ type SandboxConfirmTarget =
   | { kind: 'terminate_instance'; providerId: string; sandboxId: string };
 
 export function SandboxesView() {
+  const { t } = useAdminI18n();
   const { principal } = useAdminStore(useShallow((s) => ({ principal: s.principal })));
   const canOperate = canOperateInfra(principal);
   const canRegisterProvider = isPlatformSuperadmin(principal);
@@ -123,7 +125,7 @@ export function SandboxesView() {
       setCsName('');
       pushToast({
         tone: 'success',
-        title: 'AgiStackCubeSandbox submitted',
+        title: t('sandboxes:toastCrSubmittedTitle'),
         message: `${receipt.namespace}/${receipt.name} (${receipt.status})`,
       });
       await load();
@@ -136,9 +138,10 @@ export function SandboxesView() {
     event.preventDefault();
     if (!canRegisterProvider) return;
     setError(null);
+    const createdProviderId = provId.trim();
     try {
       await adminApi.registerProvider({
-        provider_id: provId.trim(),
+        provider_id: createdProviderId,
         kind: provKind,
         display_name: provDisplay.trim(),
         endpoint_url: provUrl.trim(),
@@ -151,7 +154,11 @@ export function SandboxesView() {
       setProvDisplay('');
       setProvUrl('');
       setProvApiKey('');
-      pushToast({ tone: 'success', title: 'External provider registered', message: provId.trim() });
+      pushToast({
+        tone: 'success',
+        title: t('sandboxes:toastProviderRegisteredTitle'),
+        message: createdProviderId,
+      });
       await load();
     } catch (err) {
       setError(errorMessage(err));
@@ -166,8 +173,8 @@ export function SandboxesView() {
       setTemplates((prev) => ({ ...prev, [providerId]: synced }));
       pushToast({
         tone: 'success',
-        title: 'Templates synchronized',
-        message: `${providerId}: ${synced.length} template(s)`,
+        title: t('sandboxes:toastTemplatesSyncedTitle'),
+        message: t('sandboxes:toastTemplatesSyncedMsg', { providerId, count: synced.length }),
       });
       await load();
     } catch (err) {
@@ -182,8 +189,13 @@ export function SandboxesView() {
       const summary = await adminApi.reconcileProvider(providerId);
       pushToast({
         tone: 'info',
-        title: 'Provider reconciled',
-        message: `remote=${summary.remote_count}, attributed=${summary.attributed_count}, orphan=${summary.orphan_count}, drift=${summary.drift_marked_count}`,
+        title: t('sandboxes:toastReconciledTitle'),
+        message: t('sandboxes:toastReconciledMsg', {
+          remote: summary.remote_count,
+          attributed: summary.attributed_count,
+          orphan: summary.orphan_count,
+          drift: summary.drift_marked_count,
+        }),
       });
       await load();
     } catch (err) {
@@ -197,7 +209,7 @@ export function SandboxesView() {
       await adminApi.deleteCubeSandbox(confirmTarget.ns, confirmTarget.name, submission);
       pushToast({
         tone: 'warning',
-        title: 'CubeSandbox CR deleted',
+        title: t('sandboxes:toastCrDeletedTitle'),
         message: `${confirmTarget.ns}/${confirmTarget.name}`,
       });
     } else {
@@ -208,7 +220,7 @@ export function SandboxesView() {
       );
       pushToast({
         tone: 'warning',
-        title: 'Sandbox terminated',
+        title: t('sandboxes:toastTerminatedTitle'),
         message: `${confirmTarget.providerId}/${confirmTarget.sandboxId}`,
       });
     }
@@ -219,118 +231,207 @@ export function SandboxesView() {
     <div className="admin-section-stack">
       <header className="admin-page-header">
         <div>
-          <h1 className="admin-page-title">External Sandboxes & CubeSandbox Deployments</h1>
-          <p className="admin-page-subtitle">
-            Manage Decision D-1 CubeSandbox control planes, external provider capability matrices, templates, and instance reconciliation.
-          </p>
+          <h1 className="admin-page-title">{t('sandboxes:title')}</h1>
+          <p className="admin-page-subtitle">{t('sandboxes:subtitle')}</p>
         </div>
         <Button type="button" size="sm" onClick={load} disabled={loading}>
           <RefreshCw size={14} aria-hidden="true" />
-          <span>Refresh</span>
+          <span>{t('common:actions.refresh')}</span>
         </Button>
       </header>
 
       {error ? (
-        <StatusBanner tone="danger" title="Sandbox operation failed" role="alert">
+        <StatusBanner tone="danger" title={t('sandboxes:operationFailedTitle')} role="alert">
           {error}
         </StatusBanner>
       ) : null}
 
       <Tabs
-        ariaLabel="Sandbox control sections"
+        ariaLabel={t('sandboxes:tabsAria')}
         activeId={tab}
         onChange={(id) => setTab(id as 'deployments' | 'providers' | 'instances')}
         items={[
-          { id: 'deployments', label: 'AgiStackCubeSandbox CRs', count: deployments.length },
-          { id: 'providers', label: 'External Providers', count: providers.length },
-          { id: 'instances', label: 'Instance Ledger', count: instances.length },
+          { id: 'deployments', label: t('sandboxes:tabs.deployments'), count: deployments.length },
+          { id: 'providers', label: t('sandboxes:tabs.providers'), count: providers.length },
+          { id: 'instances', label: t('sandboxes:tabs.instances'), count: instances.length },
         ]}
       />
 
       {tab === 'deployments' ? (
         <div className="admin-section-stack">
-          <Card
-            title="Create AgiStackCubeSandbox Deployment"
-            description="Decision D-1 boundary: OperatorManaged deploys stateless control-plane workloads only (computeEnabled is strictly false)"
-          >
-            <StatusBanner tone="info" title="Decision D-1 Stateless Boundary">
-              OperatorManaged mode reconciles ONLY stateless control-plane Deployments and ClusterIP Services
-              (api, master, proxy) with computeEnabled=false. Privileged KVM/FUSE compute nodes must be deployed
-              via infrastructure automation or the upstream CubeSandbox Helm chart.
+          <Card title={t('sandboxes:createTitle')} description={t('sandboxes:createDesc')}>
+            <StatusBanner tone="info" title={t('sandboxes:d1BannerTitle')}>
+              {t('sandboxes:d1BannerBody')}
             </StatusBanner>
 
             <form onSubmit={handleCreateDeployment} className="admin-form-grid">
               <div className="form-row">
-                <label htmlFor="cs-ns" className="form-label">Namespace</label>
-                <input id="cs-ns" type="text" className="text-input admin-mono" value={csNamespace} onChange={(e) => setCsNamespace(e.target.value)} disabled={!canOperate} required />
+                <label htmlFor="cs-ns" className="form-label">
+                  {t('sandboxes:namespaceLabel')}
+                </label>
+                <input
+                  id="cs-ns"
+                  type="text"
+                  className="text-input admin-mono"
+                  value={csNamespace}
+                  onChange={(e) => setCsNamespace(e.target.value)}
+                  disabled={!canOperate}
+                  required
+                />
               </div>
               <div className="form-row">
-                <label htmlFor="cs-name" className="form-label">CR Name</label>
-                <input id="cs-name" type="text" className="text-input admin-mono" value={csName} onChange={(e) => setCsName(e.target.value)} disabled={!canOperate} required placeholder="cubesandbox-cp" />
+                <label htmlFor="cs-name" className="form-label">
+                  {t('sandboxes:crName')}
+                </label>
+                <input
+                  id="cs-name"
+                  type="text"
+                  className="text-input admin-mono"
+                  value={csName}
+                  onChange={(e) => setCsName(e.target.value)}
+                  disabled={!canOperate}
+                  required
+                  placeholder="cubesandbox-cp"
+                />
               </div>
               <Select
-                label="Deployment Mode"
+                label={t('sandboxes:deployMode')}
                 value={csMode}
                 disabled={!canOperate}
                 onChange={(e) => setCsMode(e.target.value as CubeSandboxDeployMode)}
                 options={[
-                  { value: 'external', label: 'External (connect to existing endpoint)' },
-                  { value: 'operator_managed', label: 'OperatorManaged (stateless control plane only)' },
+                  { value: 'external', label: t('sandboxes:modeExternal') },
+                  { value: 'operator_managed', label: t('sandboxes:modeOperatorManaged') },
                 ]}
               />
               <div className="form-row">
-                <label htmlFor="cs-domain" className="form-label">Sandbox Domain</label>
-                <input id="cs-domain" type="text" className="text-input admin-mono" value={csDomain} onChange={(e) => setCsDomain(e.target.value)} disabled={!canOperate} required />
+                <label htmlFor="cs-domain" className="form-label">
+                  {t('sandboxes:sandboxDomain')}
+                </label>
+                <input
+                  id="cs-domain"
+                  type="text"
+                  className="text-input admin-mono"
+                  value={csDomain}
+                  onChange={(e) => setCsDomain(e.target.value)}
+                  disabled={!canOperate}
+                  required
+                />
               </div>
               {csMode === 'external' ? (
                 <div className="form-row">
-                  <label htmlFor="cs-ext-url" className="form-label">External API URL</label>
-                  <input id="cs-ext-url" type="url" className="text-input admin-mono" value={csExternalUrl} onChange={(e) => setCsExternalUrl(e.target.value)} disabled={!canOperate} required />
+                  <label htmlFor="cs-ext-url" className="form-label">
+                    {t('sandboxes:externalApiUrl')}
+                  </label>
+                  <input
+                    id="cs-ext-url"
+                    type="url"
+                    className="text-input admin-mono"
+                    value={csExternalUrl}
+                    onChange={(e) => setCsExternalUrl(e.target.value)}
+                    disabled={!canOperate}
+                    required
+                  />
                 </div>
               ) : (
                 <>
                   <div className="form-row">
-                    <label htmlFor="cs-replicas" className="form-label">API Replicas</label>
-                    <input id="cs-replicas" type="text" inputMode="numeric" className="text-input admin-mono" value={csApiReplicas} onChange={(e) => setCsApiReplicas(e.target.value)} disabled={!canOperate} />
+                    <label htmlFor="cs-replicas" className="form-label">
+                      {t('sandboxes:apiReplicas')}
+                    </label>
+                    <input
+                      id="cs-replicas"
+                      type="text"
+                      inputMode="numeric"
+                      className="text-input admin-mono"
+                      value={csApiReplicas}
+                      onChange={(e) => setCsApiReplicas(e.target.value)}
+                      disabled={!canOperate}
+                    />
                   </div>
                   <div className="form-row">
-                    <label htmlFor="cs-img-api" className="form-label">API Image</label>
-                    <input id="cs-img-api" type="text" className="text-input admin-mono" value={csApiImage} onChange={(e) => setCsApiImage(e.target.value)} disabled={!canOperate} required />
+                    <label htmlFor="cs-img-api" className="form-label">
+                      {t('sandboxes:apiImage')}
+                    </label>
+                    <input
+                      id="cs-img-api"
+                      type="text"
+                      className="text-input admin-mono"
+                      value={csApiImage}
+                      onChange={(e) => setCsApiImage(e.target.value)}
+                      disabled={!canOperate}
+                      required
+                    />
                   </div>
                   <div className="form-row">
-                    <label htmlFor="cs-img-master" className="form-label">Master Image</label>
-                    <input id="cs-img-master" type="text" className="text-input admin-mono" value={csMasterImage} onChange={(e) => setCsMasterImage(e.target.value)} disabled={!canOperate} required />
+                    <label htmlFor="cs-img-master" className="form-label">
+                      {t('sandboxes:masterImage')}
+                    </label>
+                    <input
+                      id="cs-img-master"
+                      type="text"
+                      className="text-input admin-mono"
+                      value={csMasterImage}
+                      onChange={(e) => setCsMasterImage(e.target.value)}
+                      disabled={!canOperate}
+                      required
+                    />
                   </div>
                   <div className="form-row">
-                    <label htmlFor="cs-img-proxy" className="form-label">Proxy Image</label>
-                    <input id="cs-img-proxy" type="text" className="text-input admin-mono" value={csProxyImage} onChange={(e) => setCsProxyImage(e.target.value)} disabled={!canOperate} required />
+                    <label htmlFor="cs-img-proxy" className="form-label">
+                      {t('sandboxes:proxyImage')}
+                    </label>
+                    <input
+                      id="cs-img-proxy"
+                      type="text"
+                      className="text-input admin-mono"
+                      value={csProxyImage}
+                      onChange={(e) => setCsProxyImage(e.target.value)}
+                      disabled={!canOperate}
+                      required
+                    />
                   </div>
                 </>
               )}
               <div className="form-row">
-                <label htmlFor="cs-secret" className="form-label">API Key Secret Name (key: CUBE_API_KEY)</label>
-                <input id="cs-secret" type="text" className="text-input admin-mono" value={csSecretName} onChange={(e) => setCsSecretName(e.target.value)} disabled={!canOperate} placeholder="Optional K8s Secret" />
+                <label htmlFor="cs-secret" className="form-label">
+                  {t('sandboxes:secretNameLabel')}
+                </label>
+                <input
+                  id="cs-secret"
+                  type="text"
+                  className="text-input admin-mono"
+                  value={csSecretName}
+                  onChange={(e) => setCsSecretName(e.target.value)}
+                  disabled={!canOperate}
+                  placeholder={t('sandboxes:secretNamePlaceholder')}
+                />
               </div>
               <Button type="submit" variant="primary" disabled={!canOperate}>
-                Submit AgiStackCubeSandbox CR
+                {t('sandboxes:submitCr')}
               </Button>
             </form>
           </Card>
 
-          <Card title="AgiStackCubeSandbox Inventory">
+          <Card title={t('sandboxes:inventoryTitle')}>
             {deployments.length === 0 ? (
-              <EmptyState title="No AgiStackCubeSandbox CRs found" />
+              <EmptyState title={t('sandboxes:noDeployments')} />
             ) : (
-              <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="CubeSandbox deployments">
+              <div
+                className="admin-table-wrap"
+                tabIndex={0}
+                role="region"
+                aria-label={t('sandboxes:deploymentsTableAria')}
+              >
                 <table className="admin-table">
                   <thead>
                     <tr>
-                      <th>Resource</th>
-                      <th>Mode</th>
-                      <th>Phase / Freshness</th>
-                      <th>Control Plane Ready</th>
-                      <th>Compute (D-1)</th>
-                      <th>Action</th>
+                      <th>{t('sandboxes:colResource')}</th>
+                      <th>{t('sandboxes:colMode')}</th>
+                      <th>{t('sandboxes:colPhaseFreshness')}</th>
+                      <th>{t('sandboxes:colCpReady')}</th>
+                      <th>{t('sandboxes:colComputeD1')}</th>
+                      <th>{t('sandboxes:colAction')}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -352,7 +453,9 @@ export function SandboxesView() {
                         </td>
                         <td>
                           <Badge tone={d.compute_enabled ? 'warn' : 'ok'}>
-                            {d.compute_enabled ? 'external/custom' : 'stateless (false)'}
+                            {d.compute_enabled
+                              ? t('sandboxes:computeExternal')
+                              : t('sandboxes:computeStateless')}
                           </Badge>
                         </td>
                         <td>
@@ -364,15 +467,18 @@ export function SandboxesView() {
                             onClick={() => {
                               setConfirmTarget({ kind: 'delete_deployment', ns: d.namespace, name: d.name });
                               setConfirmSpec({
-                                title: `Delete AgiStackCubeSandbox ${d.namespace}/${d.name}`,
+                                title: t('sandboxes:deleteConfirmTitle', {
+                                  namespace: d.namespace,
+                                  name: d.name,
+                                }),
                                 action: 'cubesandbox.delete',
                                 targetRef: `${d.namespace}/${d.name}`,
                                 payload: { namespace: d.namespace, name: d.name },
-                                confirmButtonLabel: 'Delete CubeSandbox CR',
+                                confirmButtonLabel: t('sandboxes:deleteConfirmBtn'),
                               });
                             }}
                           >
-                            Delete
+                            {t('common:actions.delete')}
                           </Button>
                         </td>
                       </tr>
@@ -388,14 +494,27 @@ export function SandboxesView() {
       {tab === 'providers' ? (
         <div className="admin-section-stack">
           {canRegisterProvider ? (
-            <Card title="Register External Provider" description="Credentials are encrypted at rest via Vault (never echoed back)">
+            <Card
+              title={t('sandboxes:registerProviderTitle')}
+              description={t('sandboxes:registerProviderDesc')}
+            >
               <form onSubmit={handleRegisterProvider} className="admin-form-grid">
                 <div className="form-row">
-                  <label htmlFor="prov-id" className="form-label">Provider ID</label>
-                  <input id="prov-id" type="text" className="text-input admin-mono" value={provId} onChange={(e) => setProvId(e.target.value)} required placeholder="cubesandbox-prod" />
+                  <label htmlFor="prov-id" className="form-label">
+                    {t('sandboxes:providerIdLabel')}
+                  </label>
+                  <input
+                    id="prov-id"
+                    type="text"
+                    className="text-input admin-mono"
+                    value={provId}
+                    onChange={(e) => setProvId(e.target.value)}
+                    required
+                    placeholder="cubesandbox-prod"
+                  />
                 </div>
                 <Select
-                  label="Kind"
+                  label={t('sandboxes:kindLabel')}
                   value={provKind}
                   onChange={(e) => setProvKind(e.target.value as ExternalProviderKind)}
                   options={[
@@ -406,24 +525,53 @@ export function SandboxesView() {
                   ]}
                 />
                 <div className="form-row">
-                  <label htmlFor="prov-display" className="form-label">Display Name</label>
-                  <input id="prov-display" type="text" className="text-input" value={provDisplay} onChange={(e) => setProvDisplay(e.target.value)} required />
+                  <label htmlFor="prov-display" className="form-label">
+                    {t('sandboxes:displayNameLabel')}
+                  </label>
+                  <input
+                    id="prov-display"
+                    type="text"
+                    className="text-input"
+                    value={provDisplay}
+                    onChange={(e) => setProvDisplay(e.target.value)}
+                    required
+                  />
                 </div>
                 <div className="form-row">
-                  <label htmlFor="prov-url" className="form-label">Endpoint URL</label>
-                  <input id="prov-url" type="url" className="text-input admin-mono" value={provUrl} onChange={(e) => setProvUrl(e.target.value)} required />
+                  <label htmlFor="prov-url" className="form-label">
+                    {t('sandboxes:endpointUrlLabel')}
+                  </label>
+                  <input
+                    id="prov-url"
+                    type="url"
+                    className="text-input admin-mono"
+                    value={provUrl}
+                    onChange={(e) => setProvUrl(e.target.value)}
+                    required
+                  />
                 </div>
                 <div className="form-row">
-                  <label htmlFor="prov-key" className="form-label">API Key (Encrypted)</label>
-                  <input id="prov-key" type="password" className="text-input" value={provApiKey} onChange={(e) => setProvApiKey(e.target.value)} autoComplete="new-password" />
+                  <label htmlFor="prov-key" className="form-label">
+                    {t('sandboxes:apiKeyLabel')}
+                  </label>
+                  <input
+                    id="prov-key"
+                    type="password"
+                    className="text-input"
+                    value={provApiKey}
+                    onChange={(e) => setProvApiKey(e.target.value)}
+                    autoComplete="new-password"
+                  />
                 </div>
-                <Button type="submit" variant="primary">Register Provider</Button>
+                <Button type="submit" variant="primary">
+                  {t('sandboxes:registerProviderBtn')}
+                </Button>
               </form>
             </Card>
           ) : null}
 
           {providers.length === 0 ? (
-            <EmptyState title="No external providers registered" />
+            <EmptyState title={t('sandboxes:noProviders')} />
           ) : (
             providers.map((p) => (
               <Card
@@ -433,11 +581,22 @@ export function SandboxesView() {
                 headerAction={
                   <div className="admin-actions-row">
                     <FreshnessBadge state={p.freshness} />
-                    <Button type="button" size="sm" disabled={!canOperate} onClick={() => void handleSyncTemplates(p.provider_id)}>
-                      Sync Templates
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={!canOperate}
+                      onClick={() => void handleSyncTemplates(p.provider_id)}
+                    >
+                      {t('sandboxes:syncTemplatesBtn')}
                     </Button>
-                    <Button type="button" size="sm" variant="primary" disabled={!canOperate} onClick={() => void handleReconcile(p.provider_id)}>
-                      Reconcile Instances
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      disabled={!canOperate}
+                      onClick={() => void handleReconcile(p.provider_id)}
+                    >
+                      {t('sandboxes:reconcileBtn')}
                     </Button>
                   </div>
                 }
@@ -476,21 +635,26 @@ export function SandboxesView() {
       ) : null}
 
       {tab === 'instances' ? (
-        <Card title="External Sandbox Instance Ledger" description="Attributed, orphan, and drift instances across providers">
+        <Card title={t('sandboxes:ledgerTitle')} description={t('sandboxes:ledgerDesc')}>
           {instances.length === 0 ? (
-            <EmptyState title="No external sandbox instances tracked" />
+            <EmptyState title={t('sandboxes:noInstances')} />
           ) : (
-            <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Sandbox instances">
+            <div
+              className="admin-table-wrap"
+              tabIndex={0}
+              role="region"
+              aria-label={t('sandboxes:instancesTableAria')}
+            >
               <table className="admin-table">
                 <thead>
                   <tr>
-                    <th>Sandbox ID</th>
-                    <th>Provider / Template</th>
-                    <th>Tenant</th>
-                    <th>State</th>
-                    <th>Attribution</th>
-                    <th>Last Seen</th>
-                    <th>Action</th>
+                    <th>{t('sandboxes:colSandboxId')}</th>
+                    <th>{t('sandboxes:colProviderTemplate')}</th>
+                    <th>{t('sandboxes:colTenant')}</th>
+                    <th>{t('sandboxes:colState')}</th>
+                    <th>{t('sandboxes:colAttribution')}</th>
+                    <th>{t('sandboxes:colLastSeen')}</th>
+                    <th>{t('sandboxes:colAction')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -500,7 +664,9 @@ export function SandboxesView() {
                       <td className="admin-mono">
                         {inst.provider_id} / {inst.template_id}
                       </td>
-                      <td className="admin-mono">{inst.tenant_id ?? 'unattributed'}</td>
+                      <td className="admin-mono">
+                        {inst.tenant_id ?? t('sandboxes:unattributed')}
+                      </td>
                       <td>
                         <Badge tone={inst.state === 'running' ? 'ok' : 'neutral'}>{inst.state}</Badge>
                       </td>
@@ -521,18 +687,20 @@ export function SandboxesView() {
                               sandboxId: inst.external_sandbox_id,
                             });
                             setConfirmSpec({
-                              title: `Force-terminate sandbox ${inst.external_sandbox_id}`,
+                              title: t('sandboxes:terminateConfirmTitle', {
+                                sandboxId: inst.external_sandbox_id,
+                              }),
                               action: 'sandbox.terminate',
                               targetRef: `${inst.provider_id}/${inst.external_sandbox_id}`,
                               payload: {
                                 provider_id: inst.provider_id,
                                 sandbox_id: inst.external_sandbox_id,
                               },
-                              confirmButtonLabel: 'Force Terminate Sandbox',
+                              confirmButtonLabel: t('sandboxes:terminateConfirmBtn'),
                             });
                           }}
                         >
-                          Force Terminate
+                          {t('sandboxes:forceTerminate')}
                         </Button>
                       </td>
                     </tr>

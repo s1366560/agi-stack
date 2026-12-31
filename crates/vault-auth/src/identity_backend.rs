@@ -172,4 +172,36 @@ pub trait IdentityBackend: Send + Sync {
         enabled: bool,
         expected_revision: u32,
     ) -> Result<bool, String>;
+
+    fn get_user_locale_preferences(
+        &self,
+        _user_id: &str,
+    ) -> Result<crate::tenant_store::LocalePreferencesRecord, String> {
+        Ok(Default::default())
+    }
+
+    fn set_user_locale_preferences(
+        &self,
+        _user_id: &str,
+        _locale: Option<Option<&str>>,
+        _timezone: Option<Option<&str>>,
+    ) -> Result<crate::tenant_store::LocalePreferencesRecord, String> {
+        Err("user locale preferences are not supported by this identity backend".into())
+    }
+
+    fn get_tenant_locale_preferences(
+        &self,
+        _tenant_id: &str,
+    ) -> Result<crate::tenant_store::LocalePreferencesRecord, String> {
+        Ok(Default::default())
+    }
+
+    fn set_tenant_locale_preferences(
+        &self,
+        _tenant_id: &str,
+        _locale: Option<Option<&str>>,
+        _timezone: Option<Option<&str>>,
+    ) -> Result<crate::tenant_store::LocalePreferencesRecord, String> {
+        Err("tenant locale preferences are not supported by this identity backend".into())
+    }
 }

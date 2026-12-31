@@ -8,7 +8,7 @@ const workerExecArgv = nodeMajor >= 25 ? ['--no-experimental-webstorage'] : [];
 export default defineConfig({
   plugins: [react()],
   resolve: {
-    dedupe: ['react', 'react-dom', 'zustand', '@agistack/ui-primitives'],
+    dedupe: ['react', 'react-dom', 'zustand', 'i18next', 'react-i18next', '@agistack/i18n', '@agistack/ui-primitives'],
     alias: {
       '@': path.resolve(__dirname, 'src'),
     },

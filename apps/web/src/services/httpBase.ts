@@ -1,4 +1,5 @@
 import { fetchObservation } from './readRecovery';
+import { localeRuntime } from '@/i18n/localeRuntime';
 import type { PrincipalDto } from '@/generated/PrincipalDto';
 import type { FailureInfo } from '@/generated/FailureInfo';
 import type { ClientWireCommand } from '@/generated/ClientWireCommand';
@@ -26,14 +27,31 @@ export class HttpError extends Error {
   readonly status: number;
   readonly bodyText: string;
   readonly failure?: FailureInfo;
+  readonly code?: string;
+  readonly params?: Record<string, string | number>;
 
   constructor(status: number, bodyText: string, _statusText = '') {
     super(`HTTP ${status}`);
     try {
-      const value = JSON.parse(bodyText)?.failure as FailureInfo | undefined;
+      const parsed = JSON.parse(bodyText) as Record<string, unknown> | null;
+      const value = parsed?.failure as FailureInfo | undefined;
       if (value && /^[A-Z0-9_]{1,64}$/.test(value.code) && /^[A-Za-z0-9_-]{1,80}$/.test(value.diagnostic_id)) {
         this.failure = value;
         this.message += ' · ' + value.code + ' · ' + value.diagnostic_id;
+      }
+      if (typeof parsed?.code === 'string' && /^[a-z0-9_.-]{1,64}$/i.test(parsed.code)) {
+        this.code = parsed.code;
+      }
+      if (parsed?.params && typeof parsed.params === 'object' && !Array.isArray(parsed.params)) {
+        const cleanParams: Record<string, string | number> = {};
+        for (const [k, v] of Object.entries(parsed.params as Record<string, unknown>)) {
+          if (typeof v === 'string' || typeof v === 'number') {
+            cleanParams[k] = v;
+          }
+        }
+        if (Object.keys(cleanParams).length > 0) {
+          this.params = cleanParams;
+        }
       }
     } catch { /* Raw responses are never interpolated into UI messages. */ }
     this.name = 'HttpError';
@@ -82,7 +100,11 @@ function verifyIdentity(): void {
   const version = authVersion;
   identityUnverified = true;
   window.dispatchEvent(new Event('agistack:identity-check'));
-  identityCheck = fetch(API_BASE + '/auth/me', {headers: {Authorization:'Bearer ' + authToken},
+  identityCheck = fetch(API_BASE + '/auth/me', {
+    headers: {
+      Authorization: 'Bearer ' + authToken,
+      'Accept-Language': localeRuntime.getAcceptLanguageHeader(),
+    },
     cache:'no-store',redirect:'error',signal:AbortSignal.timeout(10000)}).then(async response => {
     if (authVersion !== version) return;
     if (response.ok) {
@@ -122,6 +144,9 @@ export function onHostAuthTokenChange(listener: (token: string | null) => void):
 
 export function setHostAuthToken(token: string | null): void {
   if (authToken === token) return;
+  if (token === null) {
+    localeRuntime.resetExplicitSelection();
+  }
   authVersion++;
   currentPrincipal = undefined;
   identityCheck = null;
@@ -340,6 +365,9 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
   }
   if (authToken && !hasHeaderCaseInsensitive(headers, 'authorization')) {
     headers.Authorization = `Bearer ${authToken}`;
+  }
+  if (!hasHeaderCaseInsensitive(headers, 'accept-language')) {
+    headers['Accept-Language'] = localeRuntime.getAcceptLanguageHeader();
   }
   const version = authVersion;
   if (identityUnverified && (init?.method ?? 'GET') !== 'GET' && url !== API_BASE + '/auth/login') {

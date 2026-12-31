@@ -31,6 +31,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../storage-pg/migrations/0015_external_resources.sql"),
     include_str!("../../storage-pg/migrations/0016_cloud_plugin_registry.sql"),
     include_str!("../../storage-pg/migrations/0017_cloud_seed_installations.sql"),
+    include_str!("../../storage-pg/migrations/0018_saas_governance_hardening.sql"),
+    include_str!("../../storage-pg/migrations/0019_cloud_agent_workspaces.sql"),
+    include_str!("../../storage-pg/migrations/0020_saas_i18n_preferences.sql"),
 ];
 
 async fn isolated_pool(base_url: &str, schema: &str) -> PgPool {
@@ -412,6 +415,11 @@ async fn pg_verify_data_plane_access_revocation_d3_roles_and_unknown_status_fail
     ));
 
     // 5. P1-S4: Unknown tenants.status MUST fail closed with GovernanceError::Storage everywhere.
+    // Drop the 0018 CHECK constraint in this isolated test schema to simulate legacy/corrupt rows.
+    sqlx::query("ALTER TABLE tenants DROP CONSTRAINT IF EXISTS tenants_status_check")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE tenants SET status = 'unexpected_corrupt_state' WHERE id = 'tenant-beta'")
         .execute(&pool)
         .await

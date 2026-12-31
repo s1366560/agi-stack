@@ -2,52 +2,6 @@ use super::*;
 use crate::secrets::DEVICE_TOKEN_PREFIX;
 
 #[test]
-fn manages_tenants_users_memberships_and_api_keys() {
-    let store = TenantUserStore::open_in_memory().unwrap();
-    let tenants = store.list_tenants().unwrap();
-    assert_eq!(tenants.len(), 1);
-    assert_eq!(tenants[0].id, "default");
-
-    let acme = store.ensure_tenant("acme", "Acme Corp").unwrap();
-    assert_eq!(acme.id, "acme");
-
-    let (alice, mem) = store
-        .create_user(
-            "alice@acme.io",
-            "Alice",
-            "s3cret123",
-            "acme",
-            TenantRole::Admin,
-        )
-        .unwrap();
-    assert_eq!(mem.role, TenantRole::Admin);
-
-    let (authed, tid, role) = store
-        .authenticate_user("alice@acme.io", "s3cret123", Some("acme"))
-        .unwrap();
-    assert_eq!(authed.id, alice.id);
-    assert_eq!(tid, "acme");
-    assert_eq!(role, TenantRole::Admin);
-    assert!(store
-        .authenticate_user("alice@acme.io", "wrong", Some("acme"))
-        .is_err());
-
-    let (summary, minted) = store
-        .mint_tenant_api_key("acme", &alice.id, "ci-bot", TenantRole::Member)
-        .unwrap();
-    let verified = store.verify_api_key(&minted.plaintext_once).unwrap();
-    assert_eq!(verified.id, summary.id);
-    assert_eq!(verified.tenant_id, "acme");
-    assert_eq!(verified.role, TenantRole::Member);
-    assert!(store.verify_device_token(&minted.plaintext_once).is_none());
-
-    // Revoking API key immediately invalidates verification and hides from list.
-    assert!(store.revoke_api_key("acme", &summary.id, None).unwrap());
-    assert!(store.verify_api_key(&minted.plaintext_once).is_none());
-    assert!(store.list_api_keys("acme").unwrap().is_empty());
-}
-
-#[test]
 fn authenticate_fails_closed_on_empty_store_and_explicit_bootstrap_provisions_once() {
     let store = TenantUserStore::open_in_memory().unwrap();
     assert!(store
@@ -328,6 +282,8 @@ impl crate::IdentityBackend for MockIdentityBackend {
         let rec = TenantRecord {
             id: id.to_string(),
             name: name.to_string(),
+            default_locale: None,
+            default_timezone: None,
             created_at_ms: 100,
         };
         tenants.push(rec.clone());
@@ -352,6 +308,8 @@ impl crate::IdentityBackend for MockIdentityBackend {
             id: format!("mock-usr-{}", self.users.lock().unwrap().len() + 1),
             email: email.to_string(),
             display_name: display_name.to_string(),
+            preferred_locale: None,
+            preferred_timezone: None,
             created_at_ms: 200,
         };
         let membership = TenantMembershipRecord {

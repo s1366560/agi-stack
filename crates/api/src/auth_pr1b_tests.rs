@@ -68,6 +68,8 @@ impl IdentityBackend for FastMockIdentityBackend {
         Ok(TenantRecord {
             id: id.into(),
             name: name.into(),
+            default_locale: None,
+            default_timezone: None,
             created_at_ms: 0,
         })
     }
@@ -124,6 +126,8 @@ impl IdentityBackend for FastMockIdentityBackend {
                     id: format!("usr-{norm}"),
                     email: norm,
                     display_name: "Legit".into(),
+                    preferred_locale: None,
+                    preferred_timezone: None,
                     created_at_ms: 0,
                 },
                 preferred_tenant.unwrap_or("default").to_string(),

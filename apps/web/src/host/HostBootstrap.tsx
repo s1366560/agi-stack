@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { HostLogin } from './HostLogin';
 
-import { useI18n } from '@/i18n/localeRuntime';
+import { localeRuntime, useI18n } from '@/i18n/localeRuntime';
 import { restoreStage } from './restoreStage';
 import { hostApiClient } from '@/services/hostApiClient';
 import { bindHostPrincipal, HttpError, retryIdentity, setHostAuthToken, verifiedPrincipal } from '@/services/httpBase';
@@ -58,7 +58,7 @@ async function loadSession(report: (stage: Stage, ok: boolean) => void): Promise
 export function HostBootstrap({ children }: {
   children: (session: HostSession) => React.JSX.Element;
 }): React.JSX.Element {
-  const { t, locale } = useI18n();
+  const { t } = useI18n();
   const [session, setSession] = useState<Bootstrap>('loading');
   const [progress, setProgress] = useState<Progress>({});
   const authenticating = useRef(false);
@@ -73,7 +73,10 @@ export function HostBootstrap({ children }: {
     };
     const refresh = () => {
       const principal = verifiedPrincipal();
-      if (principal) setSession(prev => typeof prev === 'string' ? prev : { ...prev, principal });
+      if (principal) {
+        localeRuntime.hydrateServerPreferences(principal);
+        setSession(prev => typeof prev === 'string' ? prev : { ...prev, principal });
+      }
     };
     window.addEventListener('agistack:identity-ok', refresh);
     window.addEventListener('agistack:login-required', login);
@@ -105,7 +108,10 @@ export function HostBootstrap({ children }: {
         setFailed(authenticating.current);
       }
       authenticating.current = false;
-      if (typeof value !== 'string' && value.principal) bindHostPrincipal(value.principal);
+      if (typeof value !== 'string' && value.principal) {
+        bindHostPrincipal(value.principal);
+        localeRuntime.hydrateServerPreferences(value.principal);
+      }
       setSession(value);
     });
     return () => { cancelled = true; clearTimeout(timeout); };
@@ -117,27 +123,28 @@ export function HostBootstrap({ children }: {
     return <Fragment key={owner}>{children(session)}</Fragment>;
   }
 
-  const zh = locale === 'zh-CN';
-  const stages: Record<Stage, string> = zh
-    ? { service: '本地或云端服务', identity: '身份验证', plugins: '插件列表' }
-    : { service: 'Service', identity: 'Identity', plugins: 'Plugins' };
+  const stages: Record<Stage, string> = {
+    service: t('bootstrap.stage.service'),
+    identity: t('bootstrap.stage.identity'),
+    plugins: t('bootstrap.stage.plugins'),
+  };
   return (
     <main className="host-bootstrap">
       {session !== 'login' && <section className="host-login" role="status">
-        <h1>{zh ? '正在恢复 AGI Stack' : 'Restoring AGI Stack'}</h1>
+        <h1>{t('bootstrap.restoring')}</h1>
         {(Object.keys(stages) as Stage[]).map(stage => (
           <div className="host-stage" key={stage}>
             <span>{stages[stage]}</span>
-            <span>{progress[stage] === true ? (zh ? '已就绪' : 'Ready')
-              : progress[stage] === false ? (zh ? '未就绪' : 'Unavailable')
-              : stalled ? (zh ? '超时' : 'Timed out') : t('common.loading')}</span>
+            <span>{progress[stage] === true ? t('bootstrap.status.ready')
+              : progress[stage] === false ? t('bootstrap.status.unavailable')
+              : stalled ? t('bootstrap.status.timedOut') : t('common.loading')}</span>
           </div>
         ))}
         {session === 'unavailable' && <>
-          <p role="alert">{stalled ? (locale === 'zh-CN' ? '恢复登录或插件列表超时' : 'Session or plugin recovery timed out') : t('auth.loadFailed')}</p>
+          <p role="alert">{stalled ? t('bootstrap.timedOut') : t('auth.loadFailed')}</p>
           {window.agistackDesktop?.startupRecovery && <button type="button" className="btn"
             onClick={() => void window.agistackDesktop?.startupRecovery?.()}>
-            {locale === 'zh-CN' ? '安全模式与诊断' : 'Safe mode and diagnostics'}</button>}
+            {t('bootstrap.safeMode')}</button>}
           <button className="btn primary" type="button" onClick={() => setSession('loading')}>
             {t('auth.retry')}
           </button>

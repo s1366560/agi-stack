@@ -32,6 +32,15 @@ impl PlatformRoleDto {
     }
 }
 
+/// Deserialize a JSON PATCH field that distinguishes omitted (`None`), explicit `null` (`Some(None)`),
+/// and a string value (`Some(Some(val))`).
+pub fn deserialize_patch_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
 /// Authenticated principal snapshot returned by `/admin/api/v1/auth/me` and login.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../packages/admin-contracts/src/generated/")]
@@ -45,6 +54,49 @@ pub struct AdminPrincipalDto {
     pub session_id: String,
     pub permissions: Vec<String>,
     pub is_platform_scope: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preferred_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preferred_timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tenant_default_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tenant_default_timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effective_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effective_timezone: Option<String>,
+}
+
+/// Resolved locale & timezone preferences returned by `/admin/api/v1/auth/preferences`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../packages/admin-contracts/src/generated/")]
+pub struct AdminPreferencesDto {
+    pub preferred_locale: Option<String>,
+    pub preferred_timezone: Option<String>,
+    pub tenant_default_locale: Option<String>,
+    pub tenant_default_timezone: Option<String>,
+    pub effective_locale: String,
+    pub effective_timezone: String,
+}
+
+/// Self-service request for `PATCH /admin/api/v1/auth/preferences`.
+/// Omitting a field leaves it unchanged; setting `null` clears it to inherit fallback defaults.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../packages/admin-contracts/src/generated/")]
+pub struct UpdateAdminPreferencesRequest {
+    #[serde(default, deserialize_with = "deserialize_patch_string")]
+    #[ts(optional, type = "string | null")]
+    pub preferred_locale: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_patch_string")]
+    #[ts(optional, type = "string | null")]
+    pub preferred_timezone: Option<Option<String>>,
 }
 
 /// Email + password login payload for the independent Admin Portal session.

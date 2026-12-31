@@ -155,6 +155,20 @@ pub async fn login(
     let access_token = sign_session_token(&claims, &state.secret_key)
         .map_err(|e| AdminError::Internal(format!("sign admin session token: {e}")))?;
 
+    let accept_lang = headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let eff_locale = agistack_i18n::resolve_effective_locale(
+        identity.preferred_locale.as_deref(),
+        identity.tenant_default_locale.as_deref(),
+        accept_lang,
+    );
+    let eff_tz = agistack_i18n::resolve_effective_timezone(
+        identity.preferred_timezone.as_deref(),
+        identity.tenant_default_timezone.as_deref(),
+    );
     let principal_dto = AdminPrincipalDto {
         user_id: identity.user_id.clone(),
         email: identity.email.clone(),
@@ -165,6 +179,12 @@ pub async fn login(
         session_id: session.session_id.clone(),
         permissions: permissions_for_role(platform_role),
         is_platform_scope: true,
+        preferred_locale: identity.preferred_locale.clone(),
+        preferred_timezone: identity.preferred_timezone.clone(),
+        tenant_default_locale: identity.tenant_default_locale.clone(),
+        tenant_default_timezone: identity.tenant_default_timezone.clone(),
+        effective_locale: Some(eff_locale.as_str().to_string()),
+        effective_timezone: Some(eff_tz),
     };
 
     state.metrics.inc_login_success();
@@ -225,8 +245,108 @@ pub async fn logout(
 /// `GET /admin/api/v1/auth/me`
 pub async fn me(
     Extension(principal): Extension<AdminPrincipal>,
+    headers: HeaderMap,
 ) -> AdminResult<Json<AdminPrincipalDto>> {
-    Ok(Json(principal.to_dto()))
+    let accept_lang = headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Ok(Json(principal.to_dto_for_accept_language(accept_lang)))
+}
+
+/// `GET /admin/api/v1/auth/preferences`
+pub async fn get_preferences(
+    Extension(principal): Extension<AdminPrincipal>,
+    headers: HeaderMap,
+) -> AdminResult<Json<agistack_admin_contracts::AdminPreferencesDto>> {
+    let accept_lang = headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let eff_locale = agistack_i18n::resolve_effective_locale(
+        principal.preferred_locale.as_deref(),
+        principal.tenant_default_locale.as_deref(),
+        accept_lang,
+    );
+    let eff_tz = agistack_i18n::resolve_effective_timezone(
+        principal.preferred_timezone.as_deref(),
+        principal.tenant_default_timezone.as_deref(),
+    );
+    Ok(Json(agistack_admin_contracts::AdminPreferencesDto {
+        preferred_locale: principal.preferred_locale,
+        preferred_timezone: principal.preferred_timezone,
+        tenant_default_locale: principal.tenant_default_locale,
+        tenant_default_timezone: principal.tenant_default_timezone,
+        effective_locale: eff_locale.as_str().to_string(),
+        effective_timezone: eff_tz,
+    }))
+}
+
+/// `PATCH /admin/api/v1/auth/preferences`
+pub async fn update_preferences(
+    State(state): State<AppState>,
+    Extension(trace_id): Extension<RequestTraceId>,
+    Extension(principal): Extension<AdminPrincipal>,
+    headers: HeaderMap,
+    Json(req): Json<agistack_admin_contracts::UpdateAdminPreferencesRequest>,
+) -> AdminResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+
+    let (preferred_locale, preferred_timezone) = state
+        .auth_store
+        .update_user_preferences(
+            &principal.user_id,
+            req.preferred_locale.as_ref().map(|o| o.as_deref()),
+            req.preferred_timezone.as_ref().map(|o| o.as_deref()),
+        )
+        .await?;
+
+    let accept_lang = headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let eff_locale = agistack_i18n::resolve_effective_locale(
+        preferred_locale.as_deref(),
+        principal.tenant_default_locale.as_deref(),
+        accept_lang,
+    );
+    let eff_tz = agistack_i18n::resolve_effective_timezone(
+        preferred_timezone.as_deref(),
+        principal.tenant_default_timezone.as_deref(),
+    );
+
+    state
+        .record_audit(
+            &principal,
+            &trace_id.0,
+            AuditTarget {
+                action: "admin.preferences.update",
+                resource_type: "user_preferences",
+                resource_id: &principal.user_id,
+                target_tenant_id: Some(&principal.tenant_id),
+            },
+            AuditDetails::allowed_write(json!({
+                "preferred_locale": preferred_locale,
+                "preferred_timezone": preferred_timezone,
+            })),
+        )
+        .await;
+
+    let dto = agistack_admin_contracts::AdminPreferencesDto {
+        preferred_locale,
+        preferred_timezone,
+        tenant_default_locale: principal.tenant_default_locale,
+        tenant_default_timezone: principal.tenant_default_timezone,
+        effective_locale: eff_locale.as_str().to_string(),
+        effective_timezone: eff_tz,
+    };
+    let mut resp = Json(dto).into_response();
+    resp.extensions_mut()
+        .insert(crate::auth::EffectiveResponseLocale(eff_locale));
+    Ok(resp)
 }
 
 /// `POST /admin/api/v1/confirm-challenges`

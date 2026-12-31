@@ -6,8 +6,8 @@ use agistack_plugins::{
 };
 use agistack_runtime::{
     CatalogPermissionEntry, EventAuditEntry, PluginRouteSpec, PluginUiCommandSpec,
-    PluginUiRenderer, PluginUiSlotSpec, PluginUiViewSpec, PrincipalContext, RegisteredRouteInfo,
-    RouteAuthMode, SecurityAuditRecord, SettingsScope, TopicCatalogEntry, TopicKind,
+    PluginUiRenderer, PluginUiSlotSpec, PluginUiViewSpec, RegisteredRouteInfo, RouteAuthMode,
+    SecurityAuditRecord, SettingsScope, TopicCatalogEntry, TopicKind,
 };
 use agistack_vault_auth::{ApiKeySummary, TenantMembershipRecord, TenantRecord, UserRecord};
 use serde::{Deserialize, Serialize};
@@ -96,36 +96,7 @@ pub struct MintApiKeyResponse {
     pub role: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct PrincipalDto {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub project_id: Option<String>,
-    pub tenant_id: String,
-    pub user_id: String,
-    pub email: String,
-    pub role: String,
-    pub permissions: Vec<String>,
-    pub auth_method: String,
-}
-
-impl From<PrincipalContext> for PrincipalDto {
-    fn from(p: PrincipalContext) -> Self {
-        Self {
-            project_id: None,
-            tenant_id: p.tenant_id,
-            user_id: p.user_id,
-            email: p.email,
-            role: p.role,
-            permissions: p.permissions.into_iter().collect(),
-            auth_method: p.auth_method,
-        }
-    }
-}
+pub use crate::contracts_preferences::PrincipalDto;
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(
@@ -146,6 +117,12 @@ pub struct WsTicketResponse {
 pub struct TenantDto {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_timezone: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
 }
@@ -155,6 +132,8 @@ impl From<TenantRecord> for TenantDto {
         Self {
             id: r.id,
             name: r.name,
+            default_locale: r.default_locale,
+            default_timezone: r.default_timezone,
             created_at_ms: r.created_at_ms,
         }
     }
