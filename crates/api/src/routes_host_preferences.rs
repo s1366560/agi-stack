@@ -93,27 +93,50 @@ pub(crate) fn resolve_principal_preferences(
     )
 }
 
+fn extract_invalid_value(detail: &str) -> &str {
+    let trimmed = detail.trim();
+    if let Some(start) = trimmed.find('\'') {
+        if let Some(end) = trimmed[start + 1..].find('\'') {
+            return &trimmed[start + 1..start + 1 + end];
+        }
+    }
+    trimmed
+}
+
 fn preference_validation_err(err: String, locale: SupportedLocale) -> (StatusCode, Json<Value>) {
-    if let Some(detail) = err.strip_prefix("invalid_locale:") {
-        let msg = render_message(locale, ServerMessageKey::PreferenceInvalidLocale, &[]);
+    let normalized = err.strip_prefix("plan error: ").unwrap_or(&err);
+    if let Some(detail) = normalized.strip_prefix("invalid_locale:") {
+        let value = extract_invalid_value(detail);
+        let msg = render_message(
+            locale,
+            ServerMessageKey::PreferenceInvalidLocale,
+            &[("value", value)],
+        );
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": "invalid_locale",
                 "code": "invalid_locale",
                 "message": msg,
+                "params": { "value": value },
                 "detail": detail.trim(),
             })),
         );
     }
-    if let Some(detail) = err.strip_prefix("invalid_timezone:") {
-        let msg = render_message(locale, ServerMessageKey::PreferenceInvalidTimezone, &[]);
+    if let Some(detail) = normalized.strip_prefix("invalid_timezone:") {
+        let value = extract_invalid_value(detail);
+        let msg = render_message(
+            locale,
+            ServerMessageKey::PreferenceInvalidTimezone,
+            &[("value", value)],
+        );
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": "invalid_timezone",
                 "code": "invalid_timezone",
                 "message": msg,
+                "params": { "value": value },
                 "detail": detail.trim(),
             })),
         );

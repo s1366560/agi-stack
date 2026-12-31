@@ -127,12 +127,31 @@ pub trait PlatformAuthStore: Send + Sync {
         tier: &str,
     ) -> GovernanceResult<AdminTenantDto>;
 
+    async fn create_tenant_with_preferences(
+        &self,
+        id: &str,
+        name: &str,
+        tier: &str,
+        default_locale: Option<&str>,
+        default_timezone: Option<&str>,
+    ) -> GovernanceResult<AdminTenantDto>;
+
     async fn update_tenant(
         &self,
         tenant_id: &str,
         name: Option<&str>,
         tier: Option<&str>,
         status: Option<AdminTenantStatus>,
+    ) -> GovernanceResult<AdminTenantDto>;
+
+    async fn update_tenant_with_preferences(
+        &self,
+        tenant_id: &str,
+        name: Option<&str>,
+        tier: Option<&str>,
+        status: Option<AdminTenantStatus>,
+        default_locale: Option<Option<&str>>,
+        default_timezone: Option<Option<&str>>,
     ) -> GovernanceResult<AdminTenantDto>;
 
     async fn get_cluster_binding(

@@ -5,6 +5,7 @@ use agistack_admin_contracts::{
     CreateAdminTenantRequest, FreshnessState, PlatformAuditAccessKind, TenantClusterBindingDto,
     UpdateAdminTenantRequest, UpsertTenantClusterBindingRequest,
 };
+use agistack_i18n::{normalize_locale_tag, validate_iana_timezone};
 use agistack_saas_governance::{now_ms, AuditQueryFilter};
 use axum::extract::{Extension, Path, State};
 use axum::Json;
@@ -14,6 +15,28 @@ use crate::auth::{require_superadmin, AdminPrincipal, AuditTarget, RequestLocale
 use crate::error::{AdminError, AdminResult};
 use crate::routes::audit::localize_audit_events;
 use crate::state::{AppState, AuditDetails, ConfirmRedeemRequest};
+
+fn validate_optional_tenant_preferences(
+    default_locale: Option<Option<&str>>,
+    default_timezone: Option<Option<&str>>,
+) -> AdminResult<()> {
+    if let Some(Some(raw)) = default_locale {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && normalize_locale_tag(trimmed).is_none() {
+            return Err(AdminError::BadRequest(format!(
+                "invalid_locale: invalid BCP-47 locale '{trimmed}'"
+            )));
+        }
+    }
+    if let Some(Some(raw)) = default_timezone {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            validate_iana_timezone(trimmed)
+                .map_err(|e| AdminError::BadRequest(format!("invalid_timezone: {e}")))?;
+        }
+    }
+    Ok(())
+}
 
 /// `GET /admin/api/v1/overview`
 pub async fn overview(
@@ -162,6 +185,11 @@ pub async fn create_tenant(
         }
     }
 
+    validate_optional_tenant_preferences(
+        req.default_locale.as_deref().map(Some),
+        req.default_timezone.as_deref().map(Some),
+    )?;
+
     let tier = req
         .tier
         .as_deref()
@@ -170,19 +198,14 @@ pub async fn create_tenant(
         .unwrap_or("standard");
     let mut tenant = state
         .auth_store
-        .create_tenant(&req.id, &req.name, tier)
+        .create_tenant_with_preferences(
+            &req.id,
+            &req.name,
+            tier,
+            req.default_locale.as_deref(),
+            req.default_timezone.as_deref(),
+        )
         .await?;
-
-    if req.default_locale.is_some() || req.default_timezone.is_some() {
-        tenant = state
-            .auth_store
-            .update_tenant_preferences(
-                &tenant.id,
-                req.default_locale.as_deref().map(Some),
-                req.default_timezone.as_deref().map(Some),
-            )
-            .await?;
-    }
 
     if let Some(binding_req) = req.cluster_binding {
         let binding = state
@@ -280,6 +303,11 @@ pub async fn update_tenant(
         .await?
         .ok_or_else(|| AdminError::NotFound(format!("tenant '{tenant_id}' not found")))?;
 
+    validate_optional_tenant_preferences(
+        req.default_locale.as_ref().map(|o| o.as_deref()),
+        req.default_timezone.as_ref().map(|o| o.as_deref()),
+    )?;
+
     if let Some(status @ (AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning)) =
         req.status
     {
@@ -314,26 +342,17 @@ pub async fn update_tenant(
             .await?;
     }
 
-    let mut updated = state
+    let updated = state
         .auth_store
-        .update_tenant(
+        .update_tenant_with_preferences(
             &tenant_id,
             req.name.as_deref(),
             req.tier.as_deref(),
             req.status,
+            req.default_locale.as_ref().map(|o| o.as_deref()),
+            req.default_timezone.as_ref().map(|o| o.as_deref()),
         )
         .await?;
-
-    if req.default_locale.is_some() || req.default_timezone.is_some() {
-        updated = state
-            .auth_store
-            .update_tenant_preferences(
-                &tenant_id,
-                req.default_locale.as_ref().map(|o| o.as_deref()),
-                req.default_timezone.as_ref().map(|o| o.as_deref()),
-            )
-            .await?;
-    }
 
     state
         .record_audit(

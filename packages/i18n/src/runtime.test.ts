@@ -139,5 +139,34 @@ describe('AgistackI18nRuntime (i18next)', () => {
       tenantDefaultLocale: 'zh-CN',
     });
     expect(rt.getSnapshot().active).toBe('en');
+
+    // Signing out clears explicit latches so switching to a tenant with a different default
+    // timezone inherits the new tenant's timezone instead of staying stuck on the old one.
+    rt.resetExplicitSelection();
+    rt.hydrateFromServerPreferences({
+      preferredLocale: null,
+      preferredTimezone: null,
+      tenantDefaultLocale: 'en',
+      tenantDefaultTimezone: 'America/New_York',
+    });
+    expect(rt.getSnapshot().active).toBe('en');
+    expect(rt.getSnapshot().timezone).toBe('America/New_York');
+    expect(rt.getSnapshot().resolvedTimezone).toBe('America/New_York');
+
+    // Clearing user & tenant timezone preferences resets back to browser local instead of
+    // keeping a previously cached timezone.
+    rt.hydrateFromServerPreferences({
+      preferredTimezone: null,
+      tenantDefaultTimezone: null,
+    });
+    expect(rt.getSnapshot().timezone).toBe('local');
+
+    // Explicit timezone selection within the current session is not overwritten by passive hydration.
+    rt.setTimezone('Asia/Tokyo');
+    rt.hydrateFromServerPreferences({
+      preferredTimezone: null,
+      tenantDefaultTimezone: 'Europe/London',
+    });
+    expect(rt.getSnapshot().timezone).toBe('Asia/Tokyo');
   });
 });

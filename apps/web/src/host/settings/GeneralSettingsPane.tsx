@@ -10,7 +10,7 @@ import { formatShortcut } from '@agistack/ui-primitives';
 import { developerModeRuntime, useDeveloperMode } from '@/host/developerMode';
 import { useI18n } from '@/i18n/localeRuntime';
 import { hostApiClient } from '@/services/hostApiClient';
-import { getHostAuthToken } from '@/services/httpBase';
+import { getHostAuthToken, verifiedPrincipal } from '@/services/httpBase';
 import {
   themeRuntime,
   useTheme,
@@ -34,16 +34,20 @@ export function GeneralSettingsPane(): React.JSX.Element {
       ? [timezone, ...COMMON_TIMEZONES]
       : COMMON_TIMEZONES;
 
+  function canSyncPreferences(): boolean {
+    return Boolean(getHostAuthToken() || verifiedPrincipal());
+  }
+
   function handleLocaleChange(next: string): void {
     setLocale(next);
-    if (getHostAuthToken()) {
+    if (canSyncPreferences()) {
       void hostApiClient.updatePreferences({ preferred_locale: next }).catch(() => {});
     }
   }
 
   function handleTimezoneChange(next: TimezonePreference): void {
     setTimezone(next);
-    if (getHostAuthToken()) {
+    if (canSyncPreferences()) {
       void hostApiClient
         .updatePreferences({ preferred_timezone: next === 'local' ? null : next })
         .catch(() => {});

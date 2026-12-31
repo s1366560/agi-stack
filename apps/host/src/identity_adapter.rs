@@ -646,7 +646,7 @@ impl IdentityBackend for PgIdentityBackend {
                     tz_owned.as_ref().map(|o| o.as_deref()),
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(map_preference_store_err)?;
             Ok(agistack_vault_auth::LocalePreferencesRecord {
                 locale: row.preferred_locale,
                 timezone: row.preferred_timezone,
@@ -688,12 +688,19 @@ impl IdentityBackend for PgIdentityBackend {
                     tz_owned.as_ref().map(|o| o.as_deref()),
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(map_preference_store_err)?;
             Ok(agistack_vault_auth::LocalePreferencesRecord {
                 locale: row.default_locale,
                 timezone: row.default_timezone,
             })
         })
+    }
+}
+
+fn map_preference_store_err(err: agistack_core::CoreError) -> String {
+    match err {
+        agistack_core::CoreError::Plan(msg) => msg,
+        other => other.to_string(),
     }
 }
 
@@ -726,5 +733,22 @@ mod tests {
         assert!(validate_device_id("").is_err());
         assert!(validate_device_id("bad/device").is_err());
         assert!(validate_device_id(&"d".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn preference_store_error_mapping_preserves_validation_prefixes() {
+        let loc_err = map_preference_store_err(agistack_core::CoreError::Plan(
+            "invalid_locale: invalid BCP-47 locale 'bad!!'".into(),
+        ));
+        assert!(loc_err.starts_with("invalid_locale:"));
+
+        let tz_err = map_preference_store_err(agistack_core::CoreError::Plan(
+            "invalid_timezone: invalid IANA timezone 'Mars/Olympus'".into(),
+        ));
+        assert!(tz_err.starts_with("invalid_timezone:"));
+
+        let other_err =
+            map_preference_store_err(agistack_core::CoreError::Storage("connection lost".into()));
+        assert!(other_err.contains("connection lost"));
     }
 }

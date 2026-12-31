@@ -10,7 +10,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::common::{login_token, make_harness, send_json};
+use crate::common::{issue_confirm, login_token, make_harness, send_json};
 
 async fn send_json_lang(
     router: &axum::Router,
@@ -244,4 +244,112 @@ async fn admin_api_negotiates_locale_localizes_errors_and_persists_preferences()
     let en_summary = en_items[0]["localized_summary"].as_str().unwrap();
     assert!(en_summary.contains("Update locale/timezone preferences"));
     assert!(en_summary.contains("allowed"));
+
+    // 9. Creating a tenant with an invalid default_timezone must fail with 400 and leave no
+    // partial tenant row behind, so retrying with a valid timezone succeeds.
+    let (bad_create_status, _, bad_create_body) = send_json_lang(
+        &h.api,
+        Method::POST,
+        "/admin/api/v1/tenants",
+        Some(&token),
+        Some("zh-CN"),
+        Some(json!({
+            "id": "tenant-atomic",
+            "name": "Atomic Tenant",
+            "tier": "pro",
+            "default_locale": "zh-CN",
+            "default_timezone": "Mars/Olympus"
+        })),
+    )
+    .await;
+    assert_eq!(bad_create_status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_create_body["error"]["code"], "invalid_timezone");
+    assert!(h
+        .state
+        .auth_store
+        .get_tenant("tenant-atomic")
+        .await
+        .unwrap()
+        .is_none());
+
+    let (ok_create_status, _, ok_create_body) = send_json_lang(
+        &h.api,
+        Method::POST,
+        "/admin/api/v1/tenants",
+        Some(&token),
+        Some("en"),
+        Some(json!({
+            "id": "tenant-atomic",
+            "name": "Atomic Tenant",
+            "tier": "pro",
+            "default_locale": "zh-CN",
+            "default_timezone": "Asia/Shanghai"
+        })),
+    )
+    .await;
+    assert_eq!(ok_create_status, StatusCode::OK);
+    assert_eq!(ok_create_body["default_locale"], "zh-CN");
+    assert_eq!(ok_create_body["default_timezone"], "Asia/Shanghai");
+
+    // 10. Patching a tenant with a confirmed suspension AND an invalid locale must fail with 400
+    // before redeeming the confirmation token or mutating the tenant's status.
+    let ch = issue_confirm(
+        &h.api,
+        &token,
+        "tenant.suspend",
+        "tenant-atomic",
+        json!({ "status": "suspended" }),
+    )
+    .await;
+    let confirm_token = ch.confirm_token;
+    let confirm_phrase = ch.required_phrase;
+
+    let (bad_patch_status, _, bad_patch_body) = send_json_lang(
+        &h.api,
+        Method::PATCH,
+        "/admin/api/v1/tenants/tenant-atomic",
+        Some(&token),
+        Some("en"),
+        Some(json!({
+            "status": "suspended",
+            "default_locale": "bad;;locale",
+            "confirm_token": confirm_token,
+            "confirm_phrase": confirm_phrase,
+            "idempotency_key": "idem-atomic-1"
+        })),
+    )
+    .await;
+    assert_eq!(bad_patch_status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_patch_body["error"]["code"], "invalid_locale");
+    let still_active = h
+        .state
+        .auth_store
+        .get_tenant("tenant-atomic")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_active.status,
+        agistack_admin_contracts::AdminTenantStatus::Active
+    );
+
+    // Retrying with the same confirmation token and a valid locale succeeds atomically.
+    let (ok_patch_status, _, ok_patch_body) = send_json_lang(
+        &h.api,
+        Method::PATCH,
+        "/admin/api/v1/tenants/tenant-atomic",
+        Some(&token),
+        Some("en"),
+        Some(json!({
+            "status": "suspended",
+            "default_locale": "en",
+            "confirm_token": confirm_token,
+            "confirm_phrase": confirm_phrase,
+            "idempotency_key": "idem-atomic-1"
+        })),
+    )
+    .await;
+    assert_eq!(ok_patch_status, StatusCode::OK);
+    assert_eq!(ok_patch_body["status"], "suspended");
+    assert_eq!(ok_patch_body["default_locale"], "en");
 }

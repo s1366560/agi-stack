@@ -83,7 +83,10 @@ export class LocaleRuntime {
     this.inner.setLocale(localeId, options);
   }
 
-  setTimezone(timezone: TimezonePreference, options?: { persist?: boolean }): void {
+  setTimezone(
+    timezone: TimezonePreference,
+    options?: { persist?: boolean; explicit?: boolean },
+  ): void {
     this.inner.setTimezone(timezone, options);
   }
 

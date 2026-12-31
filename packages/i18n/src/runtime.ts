@@ -101,6 +101,7 @@ export class AgistackI18nRuntime {
   private readonly inFlightLoads = new Map<string, Promise<void>>();
   private readonly listeners = new Set<() => void>();
   private userSelectedLocaleExplicitly = false;
+  private userSelectedTimezoneExplicitly = false;
   private snapshot: LocaleSnapshot;
 
   constructor(options: AgistackI18nOptions = {}) {
@@ -281,25 +282,35 @@ export class AgistackI18nRuntime {
     }
   }
 
-  setTimezone(timezone: TimezonePreference, options?: { persist?: boolean }): void {
+  setTimezone(
+    timezone: TimezonePreference,
+    options?: { persist?: boolean; explicit?: boolean },
+  ): void {
     const normalized: TimezonePreference = isValidIanaTimezone(timezone) ? timezone.trim() : 'local';
-    if (options?.persist ?? true) {
+    const explicit = options?.explicit ?? true;
+    if (explicit) {
+      this.userSelectedTimezoneExplicitly = true;
+    }
+    if (options?.persist ?? explicit) {
       writeStorage(this.timezoneStorageKey, normalized);
     }
     this.commit(this.snapshot.active, normalized, this.snapshot.loadingLocale);
   }
 
   /**
-   * Clear the in-memory explicit-selection latch (for example on sign-out or between tests)
+   * Clear in-memory explicit-selection latches (for example on sign-out or between tests)
    * so subsequent server preference hydration applies for the next authenticated principal.
    */
   resetExplicitSelection(): void {
     this.userSelectedLocaleExplicitly = false;
+    this.userSelectedTimezoneExplicitly = false;
+    writeStorage(this.timezoneStorageKey, null);
   }
 
   /**
    * Hydrate effective locale and timezone from authenticated server principal data
-   * (`user preference -> tenant default -> Accept-Language -> en`).
+   * (`user preference -> tenant default -> Accept-Language -> en`, and
+   * `user timezone -> tenant default timezone -> browser local`).
    */
   hydrateFromServerPreferences(input: PreferenceHydrationInput): void {
     const serverLocaleCandidate =
@@ -310,11 +321,18 @@ export class AgistackI18nRuntime {
         this.setLocale(matched, { persist: true, explicit: false });
       }
     }
-    const serverTz = input.preferredTimezone ?? input.tenantDefaultTimezone ?? null;
-    if (serverTz && isValidIanaTimezone(serverTz)) {
-      const storedTz = readStorage(this.timezoneStorageKey);
-      if (!storedTz || storedTz === 'local' || input.preferredTimezone) {
-        this.setTimezone(serverTz, { persist: true });
+    if (!this.userSelectedTimezoneExplicitly) {
+      const serverTz = input.preferredTimezone ?? input.tenantDefaultTimezone ?? null;
+      if (serverTz && isValidIanaTimezone(serverTz)) {
+        if (this.snapshot.timezone !== serverTz) {
+          this.setTimezone(serverTz, { persist: false, explicit: false });
+        }
+      } else {
+        // Inherit browser local (or explicit non-stale default) when neither user nor tenant sets one.
+        writeStorage(this.timezoneStorageKey, null);
+        if (this.snapshot.timezone !== 'local') {
+          this.setTimezone('local', { persist: false, explicit: false });
+        }
       }
     }
   }

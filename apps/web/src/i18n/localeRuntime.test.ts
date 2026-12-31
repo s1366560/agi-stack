@@ -11,7 +11,7 @@ describe('LocaleRuntime & i18n Dictionary Parity', () => {
   afterEach(() => {
     localeRuntime.resetExplicitSelection();
     localeRuntime.setLocale('en', { persist: false, explicit: false });
-    localeRuntime.setTimezone('local', { persist: false });
+    localeRuntime.setTimezone('local', { persist: false, explicit: false });
     localStorage.clear();
   });
 
