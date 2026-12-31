@@ -150,10 +150,10 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
     await delta(ws,id+'-a');
     return {ws,command,finish:gate.resolve};
   }
-  async function tool(id,command) {
+  async function tool(id,command,timeout_ms) {
     await host.createSession({session_id:id,title:id});
-    mock.enqueueTurn({toolCalls:[{id,name:'bash',arguments:{command}}]});
-    const turn=host.request('POST',path(id)+'/messages',{json:message(id),timeoutMs:90000});
+    mock.enqueueTurn({toolCalls:[{id,name:'bash',arguments:{command,timeout_ms}}]});
+    const turn=host.request('POST',path(id)+'/messages',{json:message(id),timeoutMs:180000});
     const [pending]=await waitForPendingApproval(host,id);
     assert.equal(pending.call_id,id);
     const approve=()=>post(path(id)+'/approvals/'+id,{decision:'approve_once'});
@@ -176,9 +176,10 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   const waiting=await tool('waiting','echo gate-open');
   check('waiting');
   // The bash tool uses /bin/sh, where brace expansion is optional. Only the
-  // resume file should open this gate. The sandbox bounds the wait to 30 s.
+  // resume file should open this gate. Allow the sandbox's full two minutes
+  // for two cold Wasm compilations and signed promotion under contention.
   const running=await tool('running',
-    'touch started || exit 1; while [ ! -f resume ]; do sleep 1 || exit 1; done; echo gate-open');
+    'touch started || exit 1; while [ ! -f resume ]; do sleep 1 || exit 1; done; echo gate-open',120000);
   await running.approve();
   await waitUntil(()=>existsSync(join(host.workspaceDir,'started')),{label:'tool started',timeoutMs:5000});
   await publish(model2,router);
@@ -192,7 +193,8 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   const newer=await pause('new');
   check('new',true,true,'second');
   // Both continuations must use the original transport and original model.
-  assert.equal(findToolResults(await events('running'),'running').length,0,'tool finished before release');
+  const early=findToolResults(await events('running'),'running');
+  assert.equal(early.length,0,'tool finished before release '+JSON.stringify(early).slice(0,400));
   mock.enqueueTurn({text:'running done'});
   writeFileSync(join(host.workspaceDir,'resume'),'go');
   await running.verify();
