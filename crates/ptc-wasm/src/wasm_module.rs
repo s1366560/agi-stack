@@ -740,10 +740,7 @@ impl GuestCallbacks for Mount {
         } else {
             self.host.journal_caller_from_event(&env)
         };
-        let mut abi_env = abi::EventEnvelope::from(env.clone());
-        if self.code.manifest.requires_resource_rpc() && env.topic.starts_with("mcp.server.") {
-            abi_env.payload = Value::Null;
-        }
+        let abi_env = self.host.guest_resource_event(kind, env.clone());
         let is_session_mod = agistack_runtime::session_module(&self.code.manifest);
         if !pure_no_imports && is_session_mod {
             let sid = env.payload["session_id"].as_str().or_else(|| {

@@ -9,6 +9,7 @@ use crate::ResourceOrigin;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, Weak};
 
+mod events;
 mod replies;
 pub(crate) use replies::Responses;
 
