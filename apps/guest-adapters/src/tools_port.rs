@@ -84,7 +84,7 @@ pub(super) fn register(kernel: &HostKernel, defaults: &super::Resources) -> Runt
                 let handler: ResourceHandler = Arc::new(move |_, request, origin| {
                     let session = session.clone();
                     let admitted = match &origin {
-                        ResourceOrigin::Event(env) => validate(topic, &request)
+                        ResourceOrigin::Event(env) => validate(&env.topic, &request)
                             .and_then(|()| host.claim_resource_request(&origin)),
                         ResourceOrigin::Route(route)
                             if route.plugin_id == TOOLS_PLUGIN_ID

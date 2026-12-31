@@ -167,3 +167,48 @@ fn private_operations_use_the_original_request_and_same_generation_policy() {
         drop(fiber);
     })
 }
+
+#[test]
+fn large_route_responses_follow_the_exact_invocation() {
+    use super::replies::Responses;
+    use agistack_plugin_abi::PluginHttpResponse as Reply;
+    let route = Arc::new(PluginHttpRequest {
+        principal: PrincipalContext::local_desktop(),
+        method: "GET".into(),
+        plugin_id: ID.into(),
+        relative_path: "/attachments/a".into(),
+        full_path: format!("/api/v1/p/{ID}/attachments/a"),
+        path_params: [("id".into(), "a".into())].into(),
+        trace_id: "trace".into(),
+        query: Default::default(),
+        headers: Default::default(),
+        body: Vec::new(),
+    });
+    let response = || Reply {
+        status: 200,
+        headers: [("content-type".into(), "application/octet-stream".into())].into(),
+        body: vec![255; 2 * 1024 * 1024],
+    };
+    let replies = Responses::default();
+    let proof = Arc::downgrade(&route);
+    let complete = replies.begin(ResourceOrigin::Route(route.clone()));
+    let other = replies.begin(ResourceOrigin::Route(Arc::new((*route).clone())));
+    let encoded = replies.encode(&proof, response()).unwrap();
+    assert!(serde_json::to_vec(&encoded).unwrap().len() < 128);
+    let marker: Reply = serde_json::from_value(encoded).unwrap();
+    assert!(replies.encode(&proof, response()).is_err());
+    assert_eq!(other(marker.clone()).status, 503);
+    assert_eq!(
+        Reply::try_from(complete(marker.clone())).unwrap(),
+        response()
+    );
+    assert!(replies.encode(&proof, response()).is_err());
+
+    let tampered = replies.begin(ResourceOrigin::Route(route.clone()));
+    replies.encode(&proof, response()).unwrap();
+    assert_eq!(tampered(Reply::not_found()).status, 503);
+    let cancelled = replies.begin(ResourceOrigin::Route(route.clone()));
+    replies.encode(&proof, response()).unwrap();
+    drop(cancelled);
+    assert!(replies.encode(&proof, response()).is_err());
+}

@@ -9,6 +9,9 @@ use crate::ResourceOrigin;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, Weak};
 
+mod replies;
+pub(crate) use replies::Responses;
+
 type Selector = fn(&str, &str) -> Option<&'static str>;
 type Handlers = BTreeMap<String, (String, EventRequestHandler)>;
 
@@ -134,11 +137,12 @@ impl Operations {
                 if let Some(permission) = route.permission {
                     api.check_principal_permission(&req.principal, &permission)?;
                 }
+                let proof = Arc::downgrade(&req);
                 let response = (matched.handler)(Arc::unwrap_or_clone(req)).await;
                 api.require_capability(&caller.tenant_id, &cap)?;
                 let reply = agistack_plugin_abi::PluginHttpResponse::try_from(response)
                     .map_err(|_| denied())?;
-                serde_json::to_value(reply).map_err(|_| denied())
+                api.resources.replies.encode(&proof, reply)
             }
             ResourceOrigin::None => Err(denied()),
         }
