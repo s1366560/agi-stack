@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "20261231-desktop-mcp-first-run",
+  "summary": "Connect Browser and LSP on first install and offer a scoped retry when a local prerequisite is unavailable.",
+  "changes": [
+    {
+      "plugin_id": "agistack.browser",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Expose a managed retry for the current browser bridge and explain automatic Desktop configuration."
+    },
+    {
+      "plugin_id": "agistack.lsp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Discover installed language servers in empty workspaces, route files by language and support scoped reconnect."
+    },
+    {
+      "plugin_id": "agistack.mcp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Report a missing local Chromium browser separately from other signed bridge connection failures."
+    }
+  ]
+}

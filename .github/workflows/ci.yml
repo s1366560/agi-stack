@@ -508,17 +508,19 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: pnpm install --frozen-lockfile
-      - name: Install clangd and private GTK test dependencies
+      - name: Install clangd, Chrome and private GTK test dependencies
         if: env.SUITE == 'tools-e2e'
         run: |
           sudo apt-get update
           packages=(at-spi2-core dbus-daemon python3-gi python3-pil gir1.2-gtk-3.0 xvfb xauth weston xwayland)
           test -x /usr/bin/clangd || packages+=(clangd)
+          test -x /opt/google/chrome/chrome || packages+=(google-chrome-stable)
           sudo apt-get install --no-install-recommends -y "${packages[@]}"
           test -x /usr/bin/clangd
           test -x /usr/bin/Xvfb
+          test -x /opt/google/chrome/chrome
       - name: Build, sign and exercise local packages
-        env:
+        env: &signed-test-env
           AGISTACK_SDK_ROOT: ${{ github.workspace }}
           AGISTACK_PLUGIN_WASM_TARGET_DIR: ${{ github.workspace }}/target/plugin-wasm-staged
           # The unoptimized host compiles each guest during inspection and mount.
@@ -527,6 +529,9 @@ jobs:
         run: |
           AGISTACK_E2E_UNSIGNED_CACHE=$(mktemp -d "$RUNNER_TEMP/unsigned.XXXXXXXX")
           export AGISTACK_E2E_UNSIGNED_CACHE
+          if [[ "$SUITE" == tools-e2e ]]; then
+            echo "AGISTACK_E2E_UNSIGNED_CACHE=$AGISTACK_E2E_UNSIGNED_CACHE" >> "$GITHUB_ENV"
+          fi
           # Only Catalog and Tools E2E use this override.
           if (( $(nproc) >= 4 )); then
             export SIGNED_TEST_WORKERS=3
@@ -542,6 +547,30 @@ jobs:
           AGISTACK_XVFB: /usr/bin/Xvfb
           AGISTACK_CUA_TEST_WAYLAND: "1"
         run: make test-cua-linux-fixtures
+      - name: Verify Browser and LSP on first install in packaged Electron
+        if: env.SUITE == 'tools-e2e'
+        env: *signed-test-env
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/desktop-lsp" --ignore-scripts --no-audit --no-fund pyright@1.1.407
+          export PATH="$RUNNER_TEMP/desktop-lsp/node_modules/.bin:$PATH"
+          # The desktop obtains PATH from a login shell, which can reset a step's PATH.
+          if ! bash -ilc 'command -v pyright-langserver'; then
+            sudo ln -s "$(command -v pyright-langserver)" /usr/local/bin/pyright-langserver
+          fi
+          bash -ilc 'command -v pyright-langserver && command -v node'
+          pnpm --filter @agistack/web exec vite build
+          pnpm --filter @agistack/desktop build
+          # This is a same-runner test of the shared debug executables. Release packaging
+          # still checks the Linux ABI floor against the actual release binaries.
+          node scripts/desktop-stage-resources.mjs stage \
+            --desktop-dir apps/desktop --web-dist apps/web/dist \
+            --host-bin target/debug/agistack-host --plugin-host-bin target/debug/agistack-plugin-host \
+            --platform linux --arch x64 --release-repo s1366560/agi-stack-releases --skip-glibc-check
+          pnpm --filter @agistack/desktop exec electron-builder --dir --linux --x64 --config staged/builder-override.json --publish never
+          export AGISTACK_PACKAGED_DESKTOP="$GITHUB_WORKSPACE/apps/desktop/release/linux-unpacked/agi-stack"
+          test -x "$AGISTACK_PACKAGED_DESKTOP"
+          xvfb-run -a node --test tests/e2e/desktop_mcp_first_run.mjs
 
   signed-sessions:
     name: Signed packages and isolated runtime profiles (sessions)

@@ -239,7 +239,14 @@ pub(super) async fn connect(
                 agistack_mcp::McpError::Disconnected(message)
                     if message == "MCP connection closed" =>
                 {
-                    "MCP sidecar closed during handshake"
+                    if isolated_chrome
+                        && std::env::var("AGISTACK_DESKTOP_BROWSER_UNAVAILABLE").as_deref()
+                            == Ok("1")
+                    {
+                        "MCP desktop browser unavailable"
+                    } else {
+                        "MCP sidecar closed during handshake"
+                    }
                 }
                 _ => "MCP sidecar handshake failed",
             };

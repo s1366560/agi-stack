@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import fs, { readFileSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { availableParallelism, loadavg } from 'node:os';
@@ -40,6 +41,22 @@ async function serve(t, handler) {
   await once(server, 'listening');
   return server;
 }
+
+test('browser detection prefers installed Chrome, then Chromium and Edge at known locations', t => {
+  let candidate = /chrome/i;
+  t.mock.method(fs, 'accessSync', (file, mode) => {
+    assert.ok(isAbsolute(file));
+    assert.equal(mode, fs.constants.X_OK);
+    if (!candidate.test(file)) throw new Error('unavailable');
+  });
+  t.mock.method(fs, 'statSync', () => ({ isFile: () => true }));
+  for (const name of [/chrome/i, /chromium/i, /edge/i]) {
+    candidate = name;
+    assert.match(browserExecutable(), name);
+  }
+  candidate = /not-installed/;
+  assert.equal(browserExecutable(), undefined);
+});
 
 test('launch diagnostics preserve the failure without copying Chrome logs or retrying', async t => {
   const failure = new Error('<launched> pid=123 --user-data-dir=private-path\nFontconfig error: No writable cache directories');

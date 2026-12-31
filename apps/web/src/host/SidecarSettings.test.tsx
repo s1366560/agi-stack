@@ -12,7 +12,7 @@ const props = {
 it('shows the selected program and an actionable missing-program status from the scoped read route',async () => {
   const selection={language:'typescript',executable:'typescript-language-server'};
   const fetch = vi.fn().mockResolvedValueOnce({mode:'mcp_sidecar',servers:[{
-    connected:true,program_status:{...selection,state:'selected'},
+    connected:true,tool_count:1,program_status:{...selection,state:'selected'},
   }]}).mockResolvedValue({mode:'mcp_sidecar',servers:[{
     connected:false,program_status:{...selection,state:'missing_program'},
   }]});
@@ -64,4 +64,55 @@ it('automatically exposes the program input when the selected language has no st
     uiSchema={{...props.uiSchema,command:{label:'Custom program',advanced:true}}} value={{language:'other-id'}}/>);
   await screen.findByLabelText('Custom Code language');
   expect(screen.getByLabelText('Custom program')).toBeVisible();
+});
+
+it('does not treat a selected program or a successful reconnect as proof of tool discovery', async () => {
+  const selection = {state:'selected',language:'python',executable:'pyright-langserver'};
+  const fetch=vi.fn()
+    .mockResolvedValueOnce({mode:'mcp_sidecar',servers:[{
+      connected:false,tool_count:0,retryable:true,error:'no_tools',program_status:{state:'no_project'},
+    }]})
+    .mockResolvedValueOnce({connected:true,tool_count:1})
+    .mockResolvedValue({mode:'mcp_sidecar',servers:[{connected:true,tool_count:0,program_status:selection}]});
+  render(<SchemaSettingsRenderer {...props} canManageMcp routes={{fetch}}
+    uiSchema={{...props.uiSchema,reconnect_path:'/reconnect'}}/>);
+  await screen.findByText(/pyright-langserver/);
+  fireEvent.click(screen.getByRole('button',{name:'Reconnect'}));
+  expect(await screen.findByText(/No tools/)).toBeVisible();
+  expect(screen.queryByText('Ready')).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it('never posts to a manifest-supplied path or displays raw reconnect failures', async () => {
+  const fetch=vi.fn().mockResolvedValue({mode:'mcp_sidecar',servers:[{connected:false,tool_count:0,retryable:true}]});
+  const view=render(<SchemaSettingsRenderer {...props} canManageMcp routes={{fetch}}
+    uiSchema={{...props.uiSchema,reconnect_path:'/../other/reconnect'}}/>);
+  await screen.findByText('Connection error');
+  expect(screen.queryByRole('button',{name:'Reconnect'})).toBeNull();
+  view.rerender(<SchemaSettingsRenderer {...props} canManageMcp routes={{fetch}}
+    uiSchema={{...props.uiSchema,reconnect_path:'/reconnect'}}/>);
+  const reconnect = await screen.findByRole('button',{name:'Reconnect'});
+  fetch.mockRejectedValueOnce(new Error('private-key'));
+  fireEvent.click(reconnect);
+  await screen.findByText(/Could not reconnect/);
+  expect(screen.queryByText(/private-key/)).toBeNull();
+  expect(screen.queryByText('Ready')).toBeNull();
+});
+
+it('drops a late connection result when the active instance changes', async () => {
+  let finish!: (value: unknown) => void;
+  const previous = vi.fn().mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  const fetch = vi.fn().mockResolvedValue({mode:'mcp_sidecar',servers:[{
+    connected:false,tool_count:0,retryable:false,error:'permission_denied',
+  }]});
+  const view = render(<SchemaSettingsRenderer {...props} routes={{fetch:previous}}/>);
+  expect(screen.getByText('Checking the connection…')).toBeVisible();
+  view.rerender(<SchemaSettingsRenderer {...props} routes={{fetch}} canManageMcp
+    uiSchema={{...props.uiSchema,reconnect_path:'/reconnect'}}/>);
+  await screen.findByText(/permissions granted/);
+  expect(previous.mock.calls[0][1].signal.aborted).toBe(true);
+  finish({mode:'mcp_sidecar',servers:[{connected:true,tool_count:15}]});
+  await Promise.resolve();
+  expect(screen.queryByText('Ready')).toBeNull();
+  expect(screen.queryByRole('button',{name:'Reconnect'})).toBeNull();
 });

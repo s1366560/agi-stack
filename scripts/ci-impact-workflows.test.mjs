@@ -194,6 +194,8 @@ test('all CI test suites cover 100% of their transitive local script/helper impo
     ['DESKTOP_SHELL_TESTS', desktopTests, (p) => p.run_frontend],
     ['SIGNED_CATALOG', [...SIGNED_SUITE_FILES.catalog, 'scripts/plugin-governance/policy-parity.test.mjs'], (p) => p.run_signed_catalog && p.run_plugin_host],
     ['SIGNED_TOOLS_E2E', [...SIGNED_SUITE_FILES['tools-e2e']], (p) => p.run_tools_e2e && p.run_plugin_host],
+    ['PACKAGED_DESKTOP_MCP', ['tests/e2e/desktop_mcp_first_run.mjs', 'scripts/desktop-stage-resources.mjs'],
+      (p) => p.run_tools_e2e && p.run_plugin_host],
     ['SIGNED_SESSIONS', [...SIGNED_SUITE_FILES.sessions], (p) => p.run_signed_sessions && p.run_plugin_host],
     ['SIGNED_AUTOMATION', [...SIGNED_SUITE_FILES.automation], (p) => p.run_signed_automation && p.run_plugin_host],
     ['MARKET_PROGRAMS', ['scripts/plugin-programs.mjs', 'scripts/plugin-programs.test.mjs', 'scripts/lib/plugin-programs.test.mjs'], (p) => p.run_market_programs],
@@ -248,6 +250,44 @@ test('workspace build feeds repeatable exports and still runs nextest and doctes
   assert.match(steps, /node scripts\/export-ts\.mjs --check --packages "\$EXPORT_TS_PACKAGES"/);
   assert.match(steps, /cargo nextest run --locked --no-tests=pass --no-fail-fast .*"\${ARGS\[@\]}"/);
   assert.match(steps, /cargo test --locked --doc --quiet "\${DOC_ARGS\[@\]}"/);
+});
+
+test('packaged desktop bridge, startup and stage changes exercise signed tools only', () => {
+  for (const file of [
+    'apps/desktop/electron/main.ts',
+    'apps/desktop/electron/desktopBridge.ts',
+    'apps/desktop/electron/chromeBridge.ts',
+    'apps/desktop/electron/loginShellEnv.ts',
+    'apps/desktop/electron/hostProcess.ts',
+    'apps/desktop/electron/updaterConfig.ts',
+    'apps/desktop/electron-builder.yml',
+    'apps/desktop/tsconfig.json',
+    'scripts/desktop-stage-resources.mjs',
+    'tests/e2e/desktop_mcp_first_run.mjs',
+  ]) {
+    const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(plan.mode, 'incremental', file);
+    assert.equal(plan.run_tools_e2e, true, file);
+    assert.equal(plan.run_plugin_host, true, file);
+    assert.equal(plan.run_signed_catalog || plan.run_signed_sessions || plan.run_signed_automation, false, file);
+    assert.equal(plan.run_rust || plan.run_tools_rust || plan.run_market_programs, false, file);
+    if (file.startsWith('apps/desktop/')) assert.equal(plan.frontend_scope, 'desktop_only', file);
+  }
+  const menu = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['apps/desktop/electron/appMenu.ts'] });
+  assert.equal(menu.run_tools_e2e, false);
+});
+
+test('Tools E2E exercises the unpacked production shell using the signed suite executables', () => {
+  const workflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const step = workflow.split(/^      - name: /m).find(part => part.includes('node --test tests/e2e/desktop_mcp_first_run.mjs'));
+  assert.ok(step);
+  assert.match(step, /if: env\.SUITE == 'tools-e2e'/);
+  assert.match(step, /--host-bin target\/debug\/agistack-host/);
+  assert.match(step, /--plugin-host-bin target\/debug\/agistack-plugin-host/);
+  assert.match(step, /electron-builder .*--dir .*--config staged\/builder-override\.json --publish never/);
+  assert.match(step, /AGISTACK_PACKAGED_DESKTOP=.*linux-unpacked\/agi-stack/);
+  assert.match(step, /xvfb-run -a node --test tests\/e2e\/desktop_mcp_first_run\.mjs/);
+  assert.doesNotMatch(step, /cargo build|--no-sandbox|continue-on-error/);
 });
 
 test('workflow contracts preserve fail-closed rust-lint-wasm gating, desktop_only scope, and Market schedule drift preflight', () => {

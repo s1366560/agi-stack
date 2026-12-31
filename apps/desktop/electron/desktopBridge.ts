@@ -1,8 +1,9 @@
-// The dev shell can supply an isolated Chrome endpoint when no external broker is running.
+// The desktop shell supplies an isolated Chrome endpoint for the default browser plugin.
 // Never export a Chrome debugging port or attach to the user's browser profile.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
+import { browserExecutable, createChromeBridge } from './chromeBridge';
 
 type Notification = (method: string, params: unknown) => void;
 type BridgeFactory = (notify: Notification) => {
@@ -40,7 +41,7 @@ function externalBridgePresent(port: number): Promise<boolean> {
   });
 }
 
-export async function startDesktopBridge(create: BridgeFactory, externalPort = 9229) {
+export async function startDesktopBridge(create: BridgeFactory, externalPort = 9229, available = () => true) {
   if (externalPort && await externalBridgePresent(externalPort)) return null;
   const token = randomBytes(32).toString('hex');
   const auth = Buffer.from('Bearer ' + token);
@@ -52,6 +53,12 @@ export async function startDesktopBridge(create: BridgeFactory, externalPort = 9
     if (req.headers.origin !== undefined || req.url !== BRIDGE_PATH
         || header.length !== auth.length || !timingSafeEqual(header, auth)) {
       socket.destroy();
+      return;
+    }
+    // Do not announce usable tools without a browser. A reconnect after installation
+    // rechecks this condition without restarting the desktop or exposing it to callers.
+    if (!available()) {
+      socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       return;
     }
     sockets.handleUpgrade(req, socket, head, ws => {
@@ -102,9 +109,25 @@ export async function startDesktopBridge(create: BridgeFactory, externalPort = 9
   return { port: address.port, token, close: () => shutdown ??= close() };
 }
 
-export async function startDevelopmentBridge(env: NodeJS.ProcessEnv) {
-  if (env.AGISTACK_BROWSER_BRIDGE_URL !== undefined || env.AGISTACK_BROWSER_BRIDGE_TOKEN !== undefined
+export async function startHostBrowserBridge(
+  env: NodeJS.ProcessEnv,
+  opts: { isPackaged: boolean; disableExternalPlugins: boolean },
+  available = () => browserExecutable() !== undefined,
+) {
+  delete env.AGISTACK_DESKTOP_BRIDGE_TOKEN;
+  delete env.AGISTACK_DESKTOP_BRIDGE_PORT;
+  delete env.AGISTACK_DESKTOP_BROWSER_UNAVAILABLE;
+  if (opts.disableExternalPlugins || env.AGISTACK_BROWSER_BRIDGE_URL !== undefined
+      || env.AGISTACK_BROWSER_BRIDGE_TOKEN !== undefined
       || env.AGISTACK_DESKTOP_BROWSER_BRIDGE === '0') return null;
-  const { browserExecutable, createChromeBridge } = await import('./chromeBridge');
-  return browserExecutable() ? startDesktopBridge(createChromeBridge) : null;
+  // Preserve dev broker discovery. Packaged installs must never trust an
+  // unsolicited listener on 9229. Explicit plugin URLs still take precedence
+  // because the host only substitutes these credentials for the default URL.
+  const bridge = await startDesktopBridge(createChromeBridge, opts.isPackaged ? 0 : 9229, available);
+  if (bridge) {
+    env.AGISTACK_DESKTOP_BRIDGE_TOKEN = bridge.token;
+    env.AGISTACK_DESKTOP_BRIDGE_PORT = String(bridge.port);
+    if (!available()) env.AGISTACK_DESKTOP_BROWSER_UNAVAILABLE = '1';
+  }
+  return bridge;
 }

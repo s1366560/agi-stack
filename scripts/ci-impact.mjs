@@ -73,6 +73,25 @@ const SHARED_E2E_INFRA_PATTERNS = [
   /^apps\/guest-adapters\/(?:src\/|Cargo\.toml$)/,
 ];
 
+// This case needs a real packaged Linux shell and runs beside the CUA fixtures
+// in Tools E2E. It imports the desktop transport and its public-market helpers.
+const PACKAGED_MCP_INPUTS = new Set([
+  'tests/e2e/desktop_mcp_first_run.mjs',
+  'scripts/desktop-stage-resources.mjs',
+  'scripts/lib/profile-defaults.mjs',
+  'scripts/check-market-publication.mjs',
+  'scripts/plugin-governance/automation-bundle.mjs',
+  'scripts/plugin-governance/contract-continuity.mjs',
+  'apps/desktop/electron-builder.yml',
+  'apps/desktop/tsconfig.json',
+  'apps/desktop/electron/main.ts',
+  'apps/desktop/electron/desktopBridge.ts',
+  'apps/desktop/electron/chromeBridge.ts',
+  'apps/desktop/electron/hostProcess.ts',
+  'apps/desktop/electron/loginShellEnv.ts',
+  'apps/desktop/electron/updaterConfig.ts',
+]);
+
 function toPosix(rel) {
   return rel.replace(/\\/g, '/').replace(/^\.\//, '');
 }
@@ -308,6 +327,11 @@ export function planCiImpact({
     if (file.startsWith('apps/cua-helper/')) {
       directPlugins.add('agistack.cua');
       runMarketPrograms = true;
+      classified = true;
+    }
+
+    if (PACKAGED_MCP_INPUTS.has(file)) {
+      signedSuites.add('tools-e2e');
       classified = true;
     }
 

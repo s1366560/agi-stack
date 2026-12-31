@@ -297,3 +297,118 @@ async fn workspace_settings_reconnect_and_report_an_unavailable_selected_program
     )
     .await;
 }
+
+#[tokio::test]
+async fn signed_non_workspace_settings_reconnect_without_requiring_a_workspace() {
+    replace(
+        Reply::Ready,
+        Reply::Ready,
+        json!({"args_from_settings":[{"flag":"--language","setting":"language"}]}),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn retry_only_repairs_the_current_lease_and_requires_management_access() {
+    use std::sync::atomic::AtomicUsize;
+    let kernel = HostKernel::new("desktop");
+    let dir = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(
+        "desktop",
+        dir.path(),
+        kernel.clone(),
+        Arc::new(WasmtimePtcRuntime::new()),
+    );
+    let attempts = Arc::new(AtomicUsize::new(0));
+    for topic in [
+        "mcp.server.connect",
+        "mcp.server.disconnect",
+        "mcp.server.status",
+    ] {
+        let count = attempts.clone();
+        kernel
+            .events()
+            .handle(
+                "provider",
+                topic,
+                Arc::new(move |event| {
+                    let reply = if event.topic == "mcp.server.connect"
+                        && count.fetch_add(1, Ordering::Relaxed) == 0
+                    {
+                        Reply::Closed
+                    } else {
+                        Reply::Ready
+                    };
+                    Box::pin(async move { reply.response() })
+                }),
+                kernel.context().effects(),
+            )
+            .unwrap();
+    }
+    let manifest = serde_json::from_value(json!({
+        "schema_version":"2.1","id":ID,"name":"Example","version":"0.2.1",
+        "runtime":{"kind":"mcp","mcp_servers":[{"name":"demo","transport":"stdio","sidecar_bin":"demo-mcp"}]},
+        "permissions":{"required":["route:register:/status","route:register:/reconnect",
+            "event:request:mcp.server.connect","event:request:mcp.server.status","event:request:mcp.server.disconnect"]},
+        "routes":[{"method":"GET","path":"/status"},{"method":"POST","path":"/reconnect","auth":"required","permission":"agistack.mcp:manage"}]
+    })).unwrap();
+    let pkg = InstalledPackageState {
+        package_binding: None,
+        client_assets: None,
+        dir: dir.path().to_owned(),
+        manifest,
+        source: "test".into(),
+        readme: None,
+    };
+    manager
+        .mount_installed_package(&pkg, None, false)
+        .await
+        .unwrap();
+    assert_eq!(status(&kernel).await["connected"], false);
+    let call = |principal, body: Value| {
+        let route = kernel
+            .routes()
+            .match_route(ID, "POST", "/reconnect")
+            .unwrap();
+        (route.handler)(PluginHttpRequest {
+            method: "POST".into(),
+            plugin_id: ID.into(),
+            relative_path: "/reconnect".into(),
+            full_path: format!("/api/v1/p/{ID}/reconnect"),
+            path_params: Default::default(),
+            query: Default::default(),
+            headers: Default::default(),
+            body: serde_json::to_vec(&body).unwrap(),
+            principal,
+            trace_id: "test".into(),
+        })
+    };
+    assert_eq!(
+        call(PrincipalContext::anonymous("default"), json!({}))
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        call(
+            PrincipalContext::local_desktop(),
+            json!({"command":"other"})
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    for _ in 0..2 {
+        assert_eq!(
+            call(PrincipalContext::local_desktop(), json!({}))
+                .await
+                .status,
+            200
+        );
+        assert_eq!(status(&kernel).await["connected"], true);
+    }
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    kernel.dispose().await;
+}

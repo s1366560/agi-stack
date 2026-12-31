@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { startDesktopBridge, startDevelopmentBridge } from '../dist/desktopBridge.js';
+import { startDesktopBridge, startHostBrowserBridge } from '../dist/desktopBridge.js';
 
 test('dedicated desktop bridge authenticates before creating a browser and releases its peer', async t => {
   let opened = 0, closed = 0;
@@ -90,12 +90,59 @@ test('a WebSocket speaking another protocol is ignored', async t => {
   await server.close();
 });
 
-test('the dev bridge respects explicit operator settings and opt-out', async () => {
-  for (const env of [
-    { AGISTACK_BROWSER_BRIDGE_URL: 'ws://localhost:45000/custom' },
-    { AGISTACK_BROWSER_BRIDGE_TOKEN: 'provided' },
-    { AGISTACK_DESKTOP_BROWSER_BRIDGE: '0' },
-  ]) {
-    assert.equal(await startDevelopmentBridge(env), null);
+test('desktop respects external settings, opt-out and safe mode and clears inherited bridge credentials', async () => {
+  for (const isPackaged of [true, false]) {
+    for (const overrides of [
+      { AGISTACK_BROWSER_BRIDGE_URL: 'ws://localhost:45000/custom' },
+      { AGISTACK_BROWSER_BRIDGE_TOKEN: 'provided' },
+      { AGISTACK_DESKTOP_BROWSER_BRIDGE: '0' },
+      {},
+    ]) {
+      const env = {
+        AGISTACK_DESKTOP_BRIDGE_TOKEN: 'stale',
+        AGISTACK_DESKTOP_BRIDGE_PORT: '1',
+        AGISTACK_DESKTOP_BROWSER_UNAVAILABLE: '1',
+        ...overrides,
+      };
+      const disableExternalPlugins = Object.keys(overrides).length === 0;
+      assert.equal(await startHostBrowserBridge(env, { isPackaged, disableExternalPlugins }, assert.fail), null);
+      assert.deepEqual(env, overrides);
+    }
   }
+});
+
+test('packaged desktop supplies a private bridge and rechecks browser availability on reconnect', async t => {
+  let installed = false;
+  const available = t.mock.fn(() => installed);
+  const env = {};
+  const options = { isPackaged: true, disableExternalPlugins: false };
+  const server = await startHostBrowserBridge(env, options, available);
+  assert.ok(server);
+  t.after(() => server.close());
+  assert.equal(env.AGISTACK_DESKTOP_BROWSER_UNAVAILABLE, '1');
+  assert.ok(server.port > 0 && server.port !== 9229);
+  assert.equal(env.AGISTACK_DESKTOP_BRIDGE_PORT, String(server.port));
+  assert.ok(env.AGISTACK_DESKTOP_BRIDGE_TOKEN === server.token && /^[0-9a-f]{64}$/.test(server.token));
+  const url = 'ws://127.0.0.1:' + server.port + '/api/v1/browser-bridge/ws';
+  const headers = { authorization: 'Bearer ' + server.token };
+  await once(new WebSocket(url), 'error');
+  assert.equal(available.mock.callCount(), 1, 'only the startup probe ran before authentication');
+  const first = new WebSocket(url, { headers });
+  const [error] = await once(first, 'error');
+  assert.match(error.message, /503/);
+  assert.equal(available.mock.callCount(), 2);
+
+  installed = true;
+  const ws = new WebSocket(url, { headers });
+  await once(ws, 'open');
+  assert.equal(available.mock.callCount(), 3);
+  const reply = once(ws, 'message');
+  ws.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'hello', params: {} }));
+  assert.equal(JSON.parse((await reply)[0].toString()).result.extensionId, 'agistack.isolated-chrome');
+  await server.close();
+
+  const fresh = await startHostBrowserBridge(env, options, available);
+  t.after(() => fresh.close());
+  assert.equal(env.AGISTACK_DESKTOP_BROWSER_UNAVAILABLE, undefined);
+  assert.ok(fresh.token !== server.token);
 });

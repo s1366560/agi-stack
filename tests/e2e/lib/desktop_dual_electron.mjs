@@ -23,7 +23,7 @@ export function desktopHostPid(processTable, electronPid) {
   return Number(rows[0][0]);
 }
 
-function transport(page, app) {
+export function transport(page, app) {
   const child = app.process();
   const pid = () => desktopHostPid(
     execFileSync('ps', ['-axo', 'pid=,ppid=,comm='], { encoding: 'utf8' }), child.pid,
