@@ -41,17 +41,27 @@ impl PublishedSidecars {
         let mut held = None;
         if let Some(code) = current.error.filter(|_| required || replacing) {
             if optional && current.offline {
-                let old = self.0.lock().ok().and_then(|map| map.get(&id)?.upgrade());
-                held = old
-                    .filter(|old| server.same_target(old))
-                    .and_then(|old| old.state.clone().try_lock_owned().ok())
-                    .filter(|prior| {
+                let old = self
+                    .0
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&id)?.upgrade())
+                    .filter(|old| server.same_target(old));
+                if let Some(old) = old {
+                    let guard = tokio::time::timeout(
+                        std::time::Duration::from_millis(1500),
+                        old.state.clone().lock_owned(),
+                    )
+                    .await
+                    .ok();
+                    held = guard.filter(|prior| {
                         prior.offline
                             && prior.error == current.error
                             && prior.active_args == current.active_args
                             && prior.workspace == current.workspace
                             && prior.workspace_provider == current.workspace_provider
                     });
+                }
             }
             if held.is_none() {
                 let action = if replacing {
@@ -69,10 +79,12 @@ impl PublishedSidecars {
             return Ok(());
         }
         // Keep a workspace refresh from restoring the old connection between
-        // comparison and cutover. A discarded draft drops this guard as well.
+        // comparison and cutover. Register synchronously inside `seal()` under
+        // `host.lifecycle` lock so adjacent commits cannot invert sidecar pointers.
+        // A discarded draft drops this closure and releases `held` immediately.
         let published = self.clone();
         let weak = Arc::downgrade(server);
-        server.host.on_published(move || async move {
+        server.host.on_committed(move || {
             drop(held);
             let mut entries = published.0.lock().unwrap_or_else(|e| e.into_inner());
             entries.retain(|_, value| value.strong_count() != 0);
@@ -391,20 +403,27 @@ impl LiveSidecar {
     }
 
     pub(super) async fn status(&self, principal: &PrincipalContext) -> status::SidecarServerDto {
-        let state = self.state.lock().await;
-        let mut error = state.error;
-        // Settings notifications are asynchronous. Avoid reporting the last invocation as current
-        // in the brief interval between committing the form and the reconnect acquiring this lock.
-        if self.binding().is_some() {
-            let (config, denied) = self.invocation();
-            if denied {
-                error = Some("program_override_denied");
-            } else if state.active_args.as_ref() != Some(&config["args"])
-                && error != Some("disconnect_denied")
-            {
-                error = Some("reconnecting");
+        let (mut error, workspace_revision, program_status) = {
+            let state = self.state.lock().await;
+            let mut error = state.error;
+            // Settings notifications are asynchronous. Avoid reporting the last invocation as current
+            // in the brief interval between committing the form and the reconnect acquiring this lock.
+            if self.binding().is_some() {
+                let (config, denied) = self.invocation();
+                if denied {
+                    error = Some("program_override_denied");
+                } else if state.active_args.as_ref() != Some(&config["args"])
+                    && error != Some("disconnect_denied")
+                {
+                    error = Some("reconnecting");
+                }
             }
-        }
+            (
+                error,
+                state.workspace.as_ref().map(|(_, revision)| *revision),
+                state.program_status.clone(),
+            )
+        };
         let mut tool_count = 0;
         if error.is_none() {
             match self
@@ -432,7 +451,7 @@ impl LiveSidecar {
             error,
             retryable: error.is_some() && error != Some("permission_denied"),
             tool_count: u32::try_from(tool_count).unwrap_or(u32::MAX),
-            workspace_revision: state.workspace.as_ref().map(|(_, revision)| *revision),
+            workspace_revision,
             program_sha256: self
                 .resolved
                 .config
@@ -442,7 +461,7 @@ impl LiveSidecar {
             program_status: if matches!(error, Some("reconnecting" | "program_override_denied")) {
                 None
             } else {
-                state.program_status.clone()
+                program_status
             },
         }
     }

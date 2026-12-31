@@ -27,6 +27,7 @@ use super::{default_active_deadline_seconds, default_true, Condition, S3BackupDe
 #[serde(rename_all = "camelCase")]
 pub struct AgiStackBackupSpec {
     /// Name of the target `AgiStackCluster` in the same namespace.
+    #[schemars(length(min = 1))]
     pub cluster_ref: String,
     /// Optional backup destination override (defaults to the cluster's `spec.backup.destination`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,6 +43,7 @@ pub struct AgiStackBackupSpec {
     pub delete_remote_on_delete: bool,
     /// Maximum runtime in seconds for the backup Kubernetes Job (default `3600`).
     #[serde(default = "default_active_deadline_seconds")]
+    #[schemars(range(min = 1))]
     pub active_deadline_seconds: i64,
 }
 
@@ -88,6 +90,8 @@ pub struct AgiStackBackupStatus {
     pub resolved_destination: Option<S3BackupDestination>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_job_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

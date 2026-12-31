@@ -2,14 +2,14 @@
 // Only explicit test fixtures may enable the external PostgreSQL/MinIO case.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {randomSecret,waitUntil} from './lib/env.mjs';
+import {waitUntil} from './lib/env.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {floatingLayout} from './lib/parallel_layout.mjs';
 import {findEventsByType, installLocalPluginAndWait, provisionTenantActors, startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
 import {allowLoopbackNetworkPolicy} from './lib/phase_mocks.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
 
-import {pgFixture} from './lib/plan_pg.mjs';
+import {fixtureAdminPassword,pgFixture} from './lib/plan_pg.mjs';
 
 const api = '/api/v1/p/agistack.';
 async function cloudState(t, storage) {
@@ -17,7 +17,7 @@ async function cloudState(t, storage) {
   const mock = await startMockLlm();
   const {dataDir,workspaceDir,env} = kit.options;
   const hostOpts = {dataDir,workspaceDir,env:{...env,...storage},skipDefaultPlugins:true};
-  const adminPassword = 'Aa!'+randomSecret();
+  const adminPassword = fixtureAdminPassword(storage);
   let host, auth;
   t.after(async () => {
     await host?.stop();
@@ -123,27 +123,50 @@ async function cloudState(t, storage) {
   assert.notEqual(first.graph.plugins[0].rev,secondPanel.graph.plugins[0].rev);
   const rollback = layout+'/rollback/';
   assert.equal((await host.request('POST',rollback+after.revision,{auth:actors.owner.auth})).status,403);
-  assert.equal((await host.request('POST',rollback+before.revision,{auth})).status,400);
+  const stale = await host.request('POST',rollback+before.revision,{auth});
+  if (storage.DATABASE_URL) {
+    // The cluster worker checks the expected release after claiming the rollback.
+    assert.equal(stale.status,200);
+    const rejected = await host.pollPluginTask(stale.json.id,{auth});
+    assert.equal(rejected.status,'failed');
+    assert.match(rejected.error,/rollback release mismatch/);
+    const unchanged = await get(layout+'/release');
+    assert.equal(unchanged.revision,after.revision);
+    assert.equal(unchanged.artifact,after.artifact);
+  } else {
+    assert.equal(stale.status,400);
+  }
   const retained = await checkpoint();
   const obsolete = await checkpoint();
   await host.stop({keepDirs:true});
   await start();
   await verify();
-  async function verifyPanels(restarted) {
+  async function verifyPanels(previous) {
+    const generations = [];
     await panel(first.scope, secondPanel.lease_id, 404);
     for (const original of [first,secondPanel]) {
       const copy = await panel(original.scope, original.lease_id);
       assert.equal(copy.lease_id,original.lease_id);
       assert.deepEqual(copy.graph,original.graph);
-      if (restarted) assert.notEqual(copy.generation,original.generation);
+      // Shared leases survive a Pod replacement. A local lease is bound to a boot.
+      if (previous) {
+        assert.equal(copy.generation, previous[generations.length]);
+      } else if (storage.DATABASE_URL) {
+        assert.match(copy.generation, /^cloud-.+/);
+        assert.equal(copy.generation, original.generation);
+      } else {
+        assert.notEqual(copy.generation, original.generation);
+      }
+      generations.push(copy.generation);
     }
+    return generations;
   }
-  await verifyPanels(true);
+  const restarted = await verifyPanels();
   const job = await host.json('POST',rollback+after.revision,{auth});
   const restored = await host.pollPluginTask(job.id,{auth});
   assert.equal(restored.status,'done',restored.error);
   assert.equal((await get(layout+'/release')).artifact,before.artifact);
-  await verifyPanels(false);
+  await verifyPanels(restarted);
   const resumed = await host.json('POST',run,{auth,json:retained});
   assert.equal(resumed.status,'completed');
   assert.deepEqual(await host.json('POST',run,{auth,json:retained}),resumed);

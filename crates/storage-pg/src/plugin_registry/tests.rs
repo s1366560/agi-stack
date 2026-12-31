@@ -376,10 +376,11 @@ async fn pg_live_0016_migrations_cas_composite_fk_tombstone_and_backup_barrier()
     );
 
     // 4. Remove desired reference, acquire backup barrier -> GC MUST stay frozen.
+    let now = reg_a.server_now_ms().await.unwrap();
     let commit2 = reg_a
         .commit_desired_mutation(&DesiredStateMutation {
             expected_desired_revision: 1,
-            now_ms: 2_000,
+            now_ms: now,
             delete_packages: vec!["agistack.demo".into()],
             delete_rows: vec!["agistack.demo".into()],
             ..Default::default()
@@ -387,7 +388,7 @@ async fn pg_live_0016_migrations_cas_composite_fk_tombstone_and_backup_barrier()
         .await
         .expect("commit 2 uninstall");
     assert!(matches!(commit2, CommitDesiredOutcome::Committed(_)));
-    assert!(reg_a.mark_gc_after(SHA_A, 2_500).await.unwrap());
+    assert!(reg_a.mark_gc_after(SHA_A, now - 1_000).await.unwrap());
 
     reg_a
         .acquire_pin(&AcquirePinInput {
@@ -395,15 +396,15 @@ async fn pg_live_0016_migrations_cas_composite_fk_tombstone_and_backup_barrier()
             pin_kind: PluginPinKind::BackupSnapshot,
             archive_sha256: None,
             holder_id: "backup-job-1".into(),
-            expires_at_ms: 10_000,
-            now_ms: 2_600,
+            expires_at_ms: now + 60_000,
+            now_ms: now,
         })
         .await
         .expect("acquire backup pin");
-    assert!(reg_a.has_active_backup_barrier(3_000).await.unwrap());
+    assert!(reg_a.has_active_backup_barrier(now).await.unwrap());
     let frozen = reg_a
         .stage_unreferenced_for_gc(StageGcOptions {
-            now_ms: 3_000,
+            now_ms: now,
             staging_orphan_grace_ms: 1_000,
             limit: 10,
         })
@@ -415,7 +416,7 @@ async fn pg_live_0016_migrations_cas_composite_fk_tombstone_and_backup_barrier()
     assert!(reg_a.release_pin("bak-1").await.unwrap());
     let queued = reg_a
         .stage_unreferenced_for_gc(StageGcOptions {
-            now_ms: 3_000,
+            now_ms: now,
             staging_orphan_grace_ms: 1_000,
             limit: 10,
         })
@@ -434,7 +435,7 @@ async fn pg_live_0016_migrations_cas_composite_fk_tombstone_and_backup_barrier()
     // any new claims while the barrier is installed; concurrent re-upload on deleting g1 -> g2
     // and artifact-first Stage 3 confirm_s3_deleted complete without deadlock.
     let claimed_gc = reg_a
-        .claim_gc_queue_batch("gc-worker-1", 10_000, 3_050, 10)
+        .claim_gc_queue_batch("gc-worker-1", 10_000, now, 10)
         .await
         .unwrap();
     assert_eq!(claimed_gc.len(), 1);
@@ -447,8 +448,8 @@ async fn pg_live_0016_migrations_cas_composite_fk_tombstone_and_backup_barrier()
             pin_kind: PluginPinKind::BackupSnapshot,
             archive_sha256: None,
             holder_id: "backup-job-2".into(),
-            expires_at_ms: 20_000,
-            now_ms: 3_060,
+            expires_at_ms: now + 60_000,
+            now_ms: now,
         })
         .await
         .is_err());
@@ -460,15 +461,15 @@ async fn pg_live_0016_migrations_cas_composite_fk_tombstone_and_backup_barrier()
             pin_kind: PluginPinKind::BackupSnapshot,
             archive_sha256: None,
             holder_id: "backup-job-2".into(),
-            expires_at_ms: 20_000,
-            now_ms: 3_070,
+            expires_at_ms: now + 60_000,
+            now_ms: now,
         })
         .await
         .unwrap();
     assert!(!barrier.is_quiesced());
     assert_eq!(barrier.in_flight_gc_deletions, 1);
     assert!(reg_a
-        .claim_gc_queue_batch("gc-worker-2", 10_000, 3_080, 10)
+        .claim_gc_queue_batch("gc-worker-2", 10_000, now, 10)
         .await
         .unwrap()
         .is_empty());
@@ -476,7 +477,7 @@ async fn pg_live_0016_migrations_cas_composite_fk_tombstone_and_backup_barrier()
     // Concurrent re-upload while g1 is 'deleting' MUST bump to g2 (never reuse g1).
     let reupload = reg_a
         .reserve_artifact_generation(&ReserveArtifactInput {
-            now_ms: 3_100,
+            now_ms: now,
             ..input_a.clone()
         })
         .await
@@ -501,9 +502,9 @@ async fn pg_live_0016_migrations_cas_composite_fk_tombstone_and_backup_barrier()
     // Delayed artifact-first Stage 3 confirm_s3_deleted for g1 drains the in-flight deletion
     // and removes the g1 outbox WITHOUT regressing active g2!
     assert!(reg_a.confirm_s3_deleted(SHA_A, 1).await.unwrap());
-    assert_eq!(reg_a.has_in_flight_gc_deletions(3_150).await.unwrap(), 0);
+    assert_eq!(reg_a.has_in_flight_gc_deletions(now).await.unwrap(), 0);
     assert!(reg_a.release_pin("bak-drain").await.unwrap());
-    assert!(reg_a.list_gc_queue(3_200, 10).await.unwrap().is_empty());
+    assert!(reg_a.list_gc_queue(now, 10).await.unwrap().is_empty());
     let after_g1_del = reg_a.get_artifact(SHA_A).await.unwrap().unwrap();
     assert_eq!(after_g1_del.storage_generation, 2);
     assert_eq!(after_g1_del.gc_state, PluginArtifactGcState::Active);
@@ -524,6 +525,7 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let proj = format!("proj_ops_{suffix}");
     let reg = store.plugin_registry(&proj, "cloud", None).unwrap();
+    let now = reg.server_now_ms().await.unwrap();
 
     // 1. Task enqueue, idempotency dedup, active-plugin conflict, FIFO claim & lease takeover.
     let t1_id = format!("task-1-{suffix}");
@@ -536,7 +538,7 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
             idempotency_key: Some(format!("idem-{suffix}")),
             expected_patch_revision: Some(0),
             request_json: json!({"spec": "agistack.demo@1.0.0"}),
-            now_ms: 1_000,
+            now_ms: now,
         })
         .await
         .unwrap();
@@ -551,7 +553,7 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
             idempotency_key: Some(format!("idem-{suffix}")),
             expected_patch_revision: Some(0),
             request_json: json!({}),
-            now_ms: 1_001,
+            now_ms: now,
         })
         .await
         .unwrap();
@@ -570,7 +572,7 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
             idempotency_key: Some(format!("idem-{suffix}")),
             expected_patch_revision: Some(0),
             request_json: json!({}),
-            now_ms: 1_001,
+            now_ms: now,
         })
         .await;
     assert!(idem_mismatch.is_err());
@@ -584,30 +586,31 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
             idempotency_key: None,
             expected_patch_revision: None,
             request_json: json!({}),
-            now_ms: 1_002,
+            now_ms: now,
         })
         .await
         .unwrap();
     assert_eq!(conflict, EnqueueTaskOutcome::ActivePluginConflict);
 
-    // Pod A claims -> lease expires -> Pod B takes over with lease_epoch = 2; stale Pod A fenced out.
+    // Pod A claims -> real PG lease expires -> Pod B takes over with lease_epoch = 2; Pod A fenced.
     let claim_a = reg
-        .claim_next_task("pod-a", 5_000, 3, 1_100)
+        .claim_next_task("pod-a", 120, 3, now)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(claim_a.lease_epoch, 1);
     assert_eq!(claim_a.claimed_by_replica.as_deref(), Some("pod-a"));
 
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
     let claim_b = reg
-        .claim_next_task("pod-b", 5_000, 3, 7_000)
+        .claim_next_task("pod-b", 5_000, 3, now)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(claim_b.lease_epoch, 2);
     assert_eq!(claim_b.claimed_by_replica.as_deref(), Some("pod-b"));
     assert!(!reg
-        .renew_task_lease(&t1_id, "pod-a", 1, 5_000, 7_100)
+        .renew_task_lease(&t1_id, "pod-a", 1, 5_000, now)
         .await
         .unwrap());
     assert!(reg
@@ -619,7 +622,7 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
             target_desired_revision: Some(1),
             result_json: None,
             error_message: None,
-            now_ms: 7_200,
+            now_ms: now,
         })
         .await
         .unwrap()
@@ -641,19 +644,19 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
             idempotency_key: None,
             expected_patch_revision: None,
             request_json: json!({}),
-            now_ms: 7_100,
+            now_ms: now,
         })
         .await
         .unwrap();
     assert!(matches!(enq_second, EnqueueTaskOutcome::Enqueued(_)));
-    let concurrent_claim = reg.claim_next_task("pod-c", 5_000, 3, 7_200).await.unwrap();
+    let concurrent_claim = reg.claim_next_task("pod-c", 5_000, 3, now).await.unwrap();
     assert!(
         concurrent_claim.is_none(),
         "scoped serial FIFO must block claiming a second task while head lease is live"
     );
 
     // 2. Replica telemetry + draining exclusion + post-restore cleanup.
-    reg.ensure_head(1_000).await.unwrap();
+    reg.ensure_head(now).await.unwrap();
     reg.upsert_replica_state(&UpsertReplicaStateInput {
         replica_id: "pod-a".into(),
         boot_id: "boot-a".into(),
@@ -663,9 +666,9 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
         sync_phase: PluginSyncPhase::Synced,
         plugins_json: json!([{"plugin_id": "agistack.demo", "dir_sha256": "d1"}]),
         last_error: None,
-        last_sync_ms: 7_500,
-        heartbeat_at_ms: 7_500,
-        lease_expires_at_ms: 37_500,
+        last_sync_ms: now,
+        heartbeat_at_ms: now,
+        lease_expires_at_ms: now + 30_000,
     })
     .await
     .unwrap();
@@ -678,18 +681,18 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
         sync_phase: PluginSyncPhase::Synced,
         plugins_json: json!([]),
         last_error: None,
-        last_sync_ms: 7_500,
-        heartbeat_at_ms: 7_500,
-        lease_expires_at_ms: 37_500,
+        last_sync_ms: now,
+        heartbeat_at_ms: now,
+        lease_expires_at_ms: now + 30_000,
     })
     .await
     .unwrap();
     assert!(reg
-        .mark_replica_draining("pod-old", "boot-old", 7_600)
+        .mark_replica_draining("pod-old", "boot-old", now)
         .await
         .unwrap());
 
-    let summary = reg.aggregate_cluster_sync(8_000).await.unwrap();
+    let summary = reg.aggregate_cluster_sync(now).await.unwrap();
     assert_eq!(summary.active_replicas, 1);
     assert_eq!(summary.synced_replicas, 1);
     assert_eq!(summary.status, ClusterSyncStatus::Synced);
@@ -699,15 +702,15 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
         pin_kind: PluginPinKind::BackupSnapshot,
         archive_sha256: None,
         holder_id: "bak-id".into(),
-        expires_at_ms: 50_000,
-        now_ms: 8_000,
+        expires_at_ms: now + 60_000,
+        now_ms: now,
     })
     .await
     .unwrap();
 
     // Post-restore cleanup clears stale replicas & backup pins and fails interrupted running task.
     let cleanup = reg
-        .cleanup_after_restore(9_000, "interrupted by cluster restore")
+        .cleanup_after_restore(now, "interrupted by cluster restore")
         .await
         .unwrap();
     assert_eq!(cleanup.cleared_replicas, 2);
@@ -720,7 +723,7 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
 
     // Once the interrupted head task is failed, the queued second task becomes claimable in FIFO order.
     let second_claim = reg
-        .claim_next_task("pod-c", 5_000, 3, 9_050)
+        .claim_next_task("pod-c", 5_000, 3, now)
         .await
         .unwrap()
         .expect("second FIFO task becomes claimable once running head terminates");
@@ -734,7 +737,7 @@ async fn pg_live_0016_tasks_replicas_restore_cleanup_and_notify_broker() {
             target_desired_revision: Some(1),
             result_json: None,
             error_message: None,
-            now_ms: 9_080,
+            now_ms: now,
         })
         .await
         .unwrap()

@@ -36,13 +36,15 @@ pub(crate) struct PendingDurableCreate {
     pub reconcile_progress: ReconcileProgress,
 }
 
-fn is_definite_non_creating_error(err: &SandboxProviderError) -> bool {
+pub(crate) fn is_definite_non_creating_error(err: &SandboxProviderError) -> bool {
     matches!(
         err,
         SandboxProviderError::InvalidConfig(_)
             | SandboxProviderError::DurabilityViolation(_)
             | SandboxProviderError::Conflict(_)
             | SandboxProviderError::Unsupported(_, _)
+            | SandboxProviderError::QuotaExceeded(_)
+            | SandboxProviderError::PermissionDenied(_)
     )
 }
 
@@ -84,6 +86,9 @@ impl SessionSandboxManager {
             circuit: RwLock::new(FallbackCircuitState::default()),
             on_degraded: RwLock::new(None),
             persistence_mode: RwLock::new(WorkspacePersistenceMode::DurableVolume),
+            quota_port: RwLock::new(None),
+            workspace_coordinator: RwLock::new(None),
+            coordinated_leases: RwLock::new(HashMap::new()),
         })
     }
 
@@ -215,6 +220,11 @@ impl SessionSandboxManager {
         old: &SessionSandboxLease,
         keep_writable_volumes: &[String],
     ) -> SandboxProviderResult<()> {
+        if let Some(coord) = self.workspace_coordinator() {
+            let _ = self
+                .acquire_or_renew_coordinated_lease_for_lifecycle(&coord, key, &old.sandbox_id)
+                .await?;
+        }
         let old_provider = self.registry.get(&old.provider_id).ok_or_else(|| {
             SandboxProviderError::Unavailable(
                 old.provider_id.clone(),
@@ -224,7 +234,10 @@ impl SessionSandboxManager {
                 ),
             )
         })?;
-        old_provider.destroy_sandbox(&old.sandbox_id).await?;
+        match old_provider.destroy_sandbox(&old.sandbox_id).await {
+            Ok(()) | Err(SandboxProviderError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
         match old_provider.list_remote_sandboxes().await {
             Ok(remote) => {
                 if remote.iter().any(|s| s.sandbox_id == old.sandbox_id) {
@@ -255,6 +268,14 @@ impl SessionSandboxManager {
         if !keep_writable_volumes.is_empty() || !self.has_pending_durable_create(&key.0, &key.1) {
             self.release_unused_writable_volumes_for_session(key, keep_writable_volumes);
         }
+        self.clear_coordinated_sandbox_after_termination(
+            key,
+            &old.sandbox_id,
+            keep_writable_volumes.is_empty(),
+        )
+        .await;
+        self.notify_quota_sandbox_state(&old.provider_id, &old.sandbox_id, "stopped")
+            .await;
         Ok(())
     }
 
@@ -544,9 +565,18 @@ impl SessionSandboxManager {
                 if live.state != lease.state {
                     self.sync_lease_state(key, &lease.sandbox_id, live.state);
                 }
+                if live.state == SandboxState::Stopped {
+                    self.notify_quota_sandbox_state(
+                        &lease.provider_id,
+                        &lease.sandbox_id,
+                        "stopped",
+                    )
+                    .await;
+                }
             }
             None => {
-                self.sync_lease_state(key, &lease.sandbox_id, SandboxState::Unknown);
+                self.mark_lease_missing(key, &lease.provider_id, &lease.sandbox_id)
+                    .await;
             }
         }
         let Some(live) = live_opt else {
@@ -563,6 +593,10 @@ impl SessionSandboxManager {
             let resumed = match provider.resume_sandbox(&lease.sandbox_id).await {
                 Ok(r) => r,
                 Err(err) => {
+                    if matches!(err, SandboxProviderError::NotFound(_)) {
+                        self.mark_lease_missing(key, &lease.provider_id, &lease.sandbox_id)
+                            .await;
+                    }
                     self.rollback_writable_volume_reservations(key, newly_reserved);
                     return Err(err);
                 }
@@ -571,6 +605,8 @@ impl SessionSandboxManager {
             if let Ok(mut leases) = self.leases.write() {
                 leases.insert(key.clone(), updated.clone());
             }
+            self.notify_quota_sandbox_state(&updated.provider_id, &updated.sandbox_id, "running")
+                .await;
             return Ok(Some(updated));
         }
         if live.state == SandboxState::Running {
@@ -613,19 +649,31 @@ impl SessionSandboxManager {
         key: &(String, String),
         provider: &Arc<dyn CloudSandboxProvider>,
         spec: &mut SandboxCreateSpec,
+        newly_reserved: &[String],
     ) -> SandboxProviderResult<SandboxInstance> {
-        let (primary_vol_id, primary_ro) = spec
+        let Some((primary_vol_id, primary_ro)) = spec
             .volume_mounts
             .iter()
             .find(|m| !m.read_only)
             .or_else(|| spec.volume_mounts.first())
             .map(|m| (m.volume_id.clone(), m.read_only))
-            .ok_or_else(|| {
-                SandboxProviderError::DurabilityViolation(format!(
-                    "DurableVolume mode requires a persistent volume mount bound to session ({}, {})",
-                    key.0, key.1
-                ))
-            })?;
+        else {
+            self.release_pre_intent_volumes(key, newly_reserved);
+            return Err(SandboxProviderError::DurabilityViolation(format!(
+                "DurableVolume mode requires a persistent volume mount bound to session ({}, {})",
+                key.0, key.1
+            )));
+        };
+        let reserved = match self
+            .reserve_sandbox_quota_for_spec(provider.provider_id(), spec)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                self.release_pre_intent_volumes(key, newly_reserved);
+                return Err(err);
+            }
+        };
         let intent_id = format!("mgr-intent-{}", uuid::Uuid::new_v4().simple());
         let lease_epoch = self.durable_epoch.fetch_add(1, Ordering::SeqCst);
         apply_workspace_create_metadata(
@@ -650,11 +698,19 @@ impl SessionSandboxManager {
         };
         // Persist unresolved intent BEFORE awaiting `create_sandbox` so timeouts, post-201
         // `wait_envd_ready` failures, and cancelled futures all fail closed on subsequent retries.
-        {
-            let mut guard = self.pending_durable_creates.write().map_err(|_| {
-                SandboxProviderError::Execution("pending_durable_creates lock poisoned".into())
-            })?;
-            guard.insert(key.clone(), pending);
+        let inserted = self
+            .pending_durable_creates
+            .write()
+            .map(|mut guard| {
+                guard.insert(key.clone(), pending);
+            })
+            .is_ok();
+        if !inserted {
+            self.release_sandbox_quota(reserved).await;
+            self.release_pre_intent_volumes(key, newly_reserved);
+            return Err(SandboxProviderError::Execution(
+                "pending_durable_creates lock poisoned".into(),
+            ));
         }
 
         match provider.create_sandbox(spec.clone()).await {
@@ -676,35 +732,44 @@ impl SessionSandboxManager {
                     .map(|e| e.to_string())
                 };
                 if let Some(reason) = contract_err {
-                    let cleaned = if provider.destroy_sandbox(&created.sandbox_id).await.is_ok() {
-                        match provider.list_remote_sandboxes().await {
-                            Ok(remote) => remote.iter().all(|s| s.sandbox_id != created.sandbox_id),
-                            Err(SandboxProviderError::Unsupported(_, _)) => {
-                                matches!(provider.get_sandbox(&created.sandbox_id).await, Ok(None))
-                            }
-                            Err(_) => false,
-                        }
-                    } else {
-                        false
-                    };
+                    self.release_sandbox_quota(reserved).await;
+                    let cleaned = crate::quota_port::confirm_remote_sandbox_destroyed(
+                        provider,
+                        &created.sandbox_id,
+                    )
+                    .await;
                     if cleaned {
-                        if let Ok(mut guard) = self.pending_durable_creates.write() {
-                            if guard
-                                .get(key)
-                                .is_some_and(|p| p.intent.intent_id == intent_id)
-                            {
-                                guard.remove(key);
-                            }
-                        }
-                        if self.leases.read().is_ok_and(|g| !g.contains_key(key)) {
-                            self.release_unused_writable_volumes_for_session(key, &[]);
-                        }
+                        self.clear_pending_and_release_volumes_if_idle(key, &intent_id);
                         return Err(SandboxProviderError::DurabilityViolation(reason));
                     }
                     return Err(SandboxProviderError::Unavailable(
                         provider.provider_id().to_string(),
                         format!(
                             "durable sandbox '{}' violated post-create contract ({reason}) and could not be confirmed terminated; reconciliation required",
+                            created.sandbox_id
+                        ),
+                    ));
+                }
+                if let Err(err) = self.commit_created_sandbox_only(&created, reserved).await {
+                    let cleaned = crate::quota_port::confirm_remote_sandbox_destroyed(
+                        provider,
+                        &created.sandbox_id,
+                    )
+                    .await;
+                    if cleaned {
+                        self.notify_quota_sandbox_state(
+                            &created.provider_id,
+                            &created.sandbox_id,
+                            "stopped",
+                        )
+                        .await;
+                        self.clear_pending_and_release_volumes_if_idle(key, &intent_id);
+                        return Err(err);
+                    }
+                    return Err(SandboxProviderError::Unavailable(
+                        provider.provider_id().to_string(),
+                        format!(
+                            "durable sandbox '{}' failed quota commit ({err}) and could not be confirmed terminated; reconciliation required",
                             created.sandbox_id
                         ),
                     ));
@@ -720,18 +785,9 @@ impl SessionSandboxManager {
                 Ok(created)
             }
             Err(err) => {
+                self.release_sandbox_quota(reserved).await;
                 if is_definite_non_creating_error(&err) {
-                    if let Ok(mut guard) = self.pending_durable_creates.write() {
-                        if guard
-                            .get(key)
-                            .is_some_and(|p| p.intent.intent_id == intent_id)
-                        {
-                            guard.remove(key);
-                        }
-                    }
-                    if self.leases.read().is_ok_and(|g| !g.contains_key(key)) {
-                        self.release_unused_writable_volumes_for_session(key, &[]);
-                    }
+                    self.clear_pending_and_release_volumes_if_idle(key, &intent_id);
                 }
                 Err(err)
             }

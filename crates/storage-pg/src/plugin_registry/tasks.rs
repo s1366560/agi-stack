@@ -184,7 +184,7 @@ impl PgPluginRegistryStore {
                 task_id, project_id, profile_name, batch_id, plugin_id,
                 operation, idempotency_key, expected_patch_revision,
                 request_json, status, created_at_ms
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', $10)
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
              RETURNING *",
         )
         .bind(input.task_id.trim())
@@ -196,7 +196,6 @@ impl PgPluginRegistryStore {
         .bind(clean_idem)
         .bind(input.expected_patch_revision)
         .bind(&input.request_json)
-        .bind(input.now_ms)
         .fetch_one(&self.pool)
         .await;
 
@@ -267,11 +266,11 @@ impl PgPluginRegistryStore {
     }
 
     /// Claim the next eligible FIFO task for `(project_id, profile_name)` while preserving
-    /// strict scoped serial execution (RFC 0001 Section 5.3):
+    /// strict scoped serial execution (RFC 0001 Section 5.3) anchored to PG `clock_timestamp()`:
     /// - Acquires a per-`(project_id, profile_name)` PG advisory transaction lock.
     /// - If a `running` task already exists in this scope:
-    ///   - While its lease is live (`lease_expires_at_ms >= now_ms`), returns `Ok(None)` so no
-    ///     subsequent pending task can execute out of order.
+    ///   - While its lease is live (`lease_expires_at_ms >= clock_timestamp()`), returns `Ok(None)`
+    ///     so no subsequent pending task can execute out of order.
     ///   - When its lease has expired and `attempt_count < max_attempts`, reclaims that head task
     ///     in place (`lease_epoch + 1`, `attempt_count + 1`).
     ///   - When its lease has expired and `attempt_count >= max_attempts`, returns `Ok(None)`
@@ -282,7 +281,7 @@ impl PgPluginRegistryStore {
         replica_id: &str,
         lease_ttl_ms: i64,
         max_attempts: i32,
-        now_ms: i64,
+        _now_ms: i64,
     ) -> CoreResult<Option<PluginTaskRecord>> {
         if replica_id.trim().is_empty() || lease_ttl_ms <= 0 || max_attempts <= 0 {
             return Err(CoreError::Plan(
@@ -301,8 +300,11 @@ impl PgPluginRegistryStore {
             .await
             .map_err(|e| CoreError::Storage(format!("pg lock plugin task queue: {e}")))?;
 
-        let running_head: Option<(String, Option<i64>, i32)> = sqlx::query_as(
-            "SELECT task_id, lease_expires_at_ms, attempt_count
+        let running_head: Option<(String, bool, i32)> = sqlx::query_as(
+            "SELECT task_id,
+                    (lease_expires_at_ms IS NOT NULL
+                     AND lease_expires_at_ms >= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT) AS lease_live,
+                    attempt_count
              FROM plugin_tasks
              WHERE project_id = $1 AND profile_name = $2 AND status = 'running'
              ORDER BY created_at_ms ASC, task_id ASC
@@ -316,8 +318,7 @@ impl PgPluginRegistryStore {
         .map_err(|e| CoreError::Storage(format!("pg inspect running task head: {e}")))?;
 
         let target_task_id = match running_head {
-            Some((task_id, lease_expires_at_ms, attempt_count)) => {
-                let lease_live = lease_expires_at_ms.is_some_and(|exp| exp >= now_ms);
+            Some((task_id, lease_live, attempt_count)) => {
                 if lease_live || attempt_count >= max_attempts {
                     tx.commit().await.map_err(|e| {
                         CoreError::Storage(format!("pg close busy task queue tx: {e}"))
@@ -349,22 +350,20 @@ impl PgPluginRegistryStore {
             }
         };
 
-        let expires_at_ms = now_ms.saturating_add(lease_ttl_ms);
         let claimed = sqlx::query(
             "UPDATE plugin_tasks
              SET status = 'running',
                  claimed_by_replica = $2,
                  lease_epoch = lease_epoch + 1,
-                 lease_expires_at_ms = $3,
+                 lease_expires_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $3,
                  attempt_count = attempt_count + 1,
-                 started_at_ms = COALESCE(started_at_ms, $4)
+                 started_at_ms = COALESCE(started_at_ms, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
              WHERE task_id = $1
              RETURNING *",
         )
         .bind(&target_task_id)
         .bind(replica_id.trim())
-        .bind(expires_at_ms)
-        .bind(now_ms)
+        .bind(lease_ttl_ms)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg claim task update: {e}")))?;
@@ -383,12 +382,11 @@ impl PgPluginRegistryStore {
         replica_id: &str,
         expected_epoch: i64,
         lease_ttl_ms: i64,
-        now_ms: i64,
+        _now_ms: i64,
     ) -> CoreResult<bool> {
-        let expires_at_ms = now_ms.saturating_add(lease_ttl_ms.max(1));
         let done = sqlx::query(
             "UPDATE plugin_tasks
-             SET lease_expires_at_ms = $6
+             SET lease_expires_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $6
              WHERE task_id = $1
                AND project_id = $2
                AND profile_name = $3
@@ -401,7 +399,7 @@ impl PgPluginRegistryStore {
         .bind(&self.profile_name)
         .bind(replica_id.trim())
         .bind(expected_epoch)
-        .bind(expires_at_ms)
+        .bind(lease_ttl_ms.max(1))
         .execute(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg renew task lease: {e}")))?;
@@ -479,7 +477,7 @@ impl PgPluginRegistryStore {
                  target_desired_revision = $7,
                  result_json = $8,
                  error_message = $9,
-                 finished_at_ms = $10,
+                 finished_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT,
                  lease_expires_at_ms = NULL
              WHERE task_id = $1
                AND project_id = $2
@@ -498,10 +496,37 @@ impl PgPluginRegistryStore {
         .bind(input.target_desired_revision)
         .bind(input.result_json)
         .bind(input.error_message)
-        .bind(input.now_ms)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg finish plugin task: {e}")))?;
+        row.as_ref().map(map_task_row).transpose()
+    }
+
+    /// Cancel a `pending` task before it is claimed by any worker.
+    pub async fn cancel_task(
+        &self,
+        task_id: &str,
+        reason: &str,
+    ) -> CoreResult<Option<PluginTaskRecord>> {
+        let row = sqlx::query(
+            "UPDATE plugin_tasks
+             SET status = 'cancelled',
+                 error_message = $4,
+                 finished_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT,
+                 lease_expires_at_ms = NULL
+             WHERE task_id = $1
+               AND project_id = $2
+               AND profile_name = $3
+               AND status = 'pending'
+             RETURNING *",
+        )
+        .bind(task_id.trim())
+        .bind(&self.project_id)
+        .bind(&self.profile_name)
+        .bind(reason)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg cancel plugin task: {e}")))?;
         row.as_ref().map(map_task_row).transpose()
     }
 
@@ -509,7 +534,7 @@ impl PgPluginRegistryStore {
     pub async fn fail_exhausted_expired_tasks(
         &self,
         max_attempts: i32,
-        now_ms: i64,
+        _now_ms: i64,
         reason: &str,
     ) -> CoreResult<u64> {
         let mut tx = self
@@ -525,19 +550,18 @@ impl PgPluginRegistryStore {
         let done = sqlx::query(
             "UPDATE plugin_tasks
              SET status = 'failed',
-                 error_message = $5,
-                 finished_at_ms = $4,
+                 error_message = $4,
+                 finished_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT,
                  lease_expires_at_ms = NULL
              WHERE project_id = $1 AND profile_name = $2
                AND status = 'running'
                AND lease_expires_at_ms IS NOT NULL
-               AND lease_expires_at_ms < $4
+               AND lease_expires_at_ms < (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
                AND attempt_count >= $3",
         )
         .bind(&self.project_id)
         .bind(&self.profile_name)
         .bind(max_attempts)
-        .bind(now_ms)
         .bind(reason)
         .execute(&mut *tx)
         .await
@@ -589,7 +613,7 @@ impl PgPluginRegistryStore {
         let inserted = sqlx::query(
             "INSERT INTO plugin_hub_logs
                 (project_id, profile_name, replica_id, plugin_id, action, level, message, created_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
              RETURNING *",
         )
         .bind(&self.project_id)
@@ -599,7 +623,6 @@ impl PgPluginRegistryStore {
         .bind(entry.action.trim())
         .bind(entry.level.trim())
         .bind(&entry.message)
-        .bind(entry.now_ms)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg insert plugin_hub_logs: {e}")))?;

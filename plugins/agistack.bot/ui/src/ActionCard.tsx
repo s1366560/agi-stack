@@ -5,12 +5,11 @@ import { nameFor, type BotClient } from './client';
 import { FileComparison } from './FileComparison';
 import { useBotI18n } from './i18n';
 import { formatWorkspace } from './shared';
-import { DeepView, DeepViewActions, DeepViewOptions } from './ui/DeepView';
+import { DeepView, DeepViewActions } from './ui/DeepView';
 import { DeepViewDiff } from './ui/DeepViewDiff';
 import { parseUnifiedDiffToBeforeAfter } from './ui/diff';
 
 import type { BotDefinition } from '@agistack/bot-contracts/generated/BotDefinition';
-import type { BotOutcome } from '@agistack/bot-contracts/generated/BotOutcome';
 import type { BotTask } from '@agistack/bot-contracts/generated/BotTask';
 
 // Limit the preview to an exact typed write. Other tools and unrecognized
@@ -207,17 +206,10 @@ export interface ActionCardProps {
 
 export function ActionCard({ task, control, bots, settled, settledLabel }: ActionCardProps) {
   const { bt } = useBotI18n();
-  const { text: result, outcome, working, patch, submit } = useDecision(task, control);
-  const choices: [BotOutcome, string][] = [
-    ['verified', bt('bot.action.outcomeVerified')],
-    ['unsatisfactory', bt('bot.action.outcomeUnsatisfactory')],
-    ['not_executed', bt('bot.action.outcomeNotExecuted')],
-    ['uncertain', bt('bot.action.outcomeUncertain')],
-  ];
-  const approval = task.state === 'waiting_approval';
+  const { text: result, working, patch, submit } = useDecision(task, control);
+  if (task.state !== 'waiting_approval') return null;
   const details = task.approval;
   const question =
-    approval &&
     (details ? details.kind === 'question' : task.approval_text.split('\n')[0].trim() === 'ask_user');
   const supported =
     !details ||
@@ -229,9 +221,8 @@ export function ActionCard({ task, control, bots, settled, settledLabel }: Actio
           details.tool &&
           details.arguments &&
           typeof details.workspace === 'string')));
-  if (!approval && task.state !== 'unknown') return null;
 
-  const actions = approval ? (
+  const actions = (
     <DeepViewActions>
       <button
         type="button"
@@ -246,47 +237,26 @@ export function ActionCard({ task, control, bots, settled, settledLabel }: Actio
         {bt('bot.action.deny')}
       </button>
     </DeepViewActions>
-  ) : (
-    <DeepViewActions>
-      {!task.tracking_stopped && (
-        <button
-          type="button"
-          className="btn sm"
-          disabled={working}
-          onClick={() => void submit('stop_tracking')}
-        >
-          {bt('bot.action.stopTracking')}
-        </button>
-      )}
-      <button
-        type="button"
-        className="btn primary sm"
-        disabled={working || !outcome || (outcome !== 'uncertain' && !result.trim())}
-        onClick={() => void submit('resolve')}
-      >
-        {bt('bot.action.confirmOutcome')}
-      </button>
-    </DeepViewActions>
   );
 
   return (
     <DeepView
-      title={approval ? bt('bot.action.approvalNeeded') : bt('bot.action.verifyOutcome')}
+      title={bt('bot.action.approvalNeeded')}
       detail={`${nameFor(task.target, bots)} · ${task.objective}`}
       icon={<ShieldAlert size={16} />}
       dotTone="warn"
       settled={settled}
       settledLabel={settledLabel}
-      error={approval && !supported ? bt('bot.action.cannotVerify') : undefined}
+      error={!supported ? bt('bot.action.cannotVerify') : undefined}
       actions={actions}
     >
-      {approval && task.blocked_tool && task.failure?.effect === 'none' && (
+      {task.blocked_tool && task.failure?.effect === 'none' && (
         <small className="bot-text">
           {task.blocked_tool} · {task.failure.code} · {bt('bot.action.notRun')}
         </small>
       )}
       {working && <small role="status">{bt('bot.action.checkingReceipt')}</small>}
-      {approval ? <ApprovalBody task={task} /> : <pre>{task.result || task.progress}</pre>}
+      <ApprovalBody task={task} />
       {question && (
         <textarea
           className="text-area"
@@ -295,31 +265,6 @@ export function ActionCard({ task, control, bots, settled, settledLabel }: Actio
           disabled={working}
           onChange={(e) => patch({ text: e.target.value })}
         />
-      )}
-      {!approval && (
-        <>
-          {task.tracking_stopped && <small>{bt('bot.action.trackingStopped')}</small>}
-          <DeepViewOptions legend={bt('bot.action.chooseOutcome')} className="bot-outcome">
-            {choices.map(([id, label]) => (
-              <label className="bot-row bot-check" key={id}>
-                <input
-                  type="radio"
-                  disabled={working}
-                  checked={outcome === id}
-                  onChange={() => patch({ outcome: id })}
-                />
-                {label}
-              </label>
-            ))}
-          </DeepViewOptions>
-          <textarea
-            className="text-area"
-            placeholder={bt('bot.action.evidencePlaceholder')}
-            value={result}
-            disabled={working}
-            onChange={(e) => patch({ text: e.target.value })}
-          />
-        </>
       )}
     </DeepView>
   );

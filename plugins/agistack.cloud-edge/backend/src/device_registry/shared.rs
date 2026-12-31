@@ -72,6 +72,50 @@ pub(crate) enum PresenceChange {
 }
 
 impl DeviceRegistry {
+    /// Resolve the current model from a live tunnel, never from stored history.
+    /// A shared lease supersedes local senders, including during connection takeover.
+    pub async fn execution_model(
+        &self,
+        p: &PrincipalContext,
+        journal: Option<&ScopedJournal>,
+        device: &str,
+    ) -> RuntimeResult<Option<agistack_contracts::session::AgentModelStateDto>> {
+        if !valid_id(device) || device.starts_with("web-") {
+            return Ok(None);
+        }
+        let model = if self.shared || journal.is_some_and(ScopedJournal::shared_scheduling) {
+            let j = journal.ok_or_else(unavailable)?;
+            latest(p, j, device)
+                .await?
+                .filter(|lease| {
+                    lease.device.device_id == device
+                        && lease.expires_at > now_ms() as i64
+                        && lease.device.status != DeviceStatus::Offline
+                })
+                .and_then(|lease| lease.device.execution_model)
+        } else {
+            let key = DeviceKey::new(&p.tenant_id, &p.user_id, device);
+            let ttl_ms = self.heartbeat_ttl_secs() * 1000;
+            self.devices
+                .read()
+                .map_err(|_| unavailable())?
+                .get(&key)
+                .filter(|d| {
+                    d.tunnel.as_ref().is_some_and(|t| !t.tx.is_closed())
+                        && now_ms().saturating_sub(d.dto.last_seen_at_ms) < ttl_ms
+                })
+                .and_then(|d| d.dto.execution_model.clone())
+        };
+        Ok(
+            model.map(|m| agistack_contracts::session::AgentModelStateDto {
+                provider: m.provider,
+                model: m.model,
+                llm_intelligence: m.llm_intelligence,
+                context_limit: m.context_limit,
+            }),
+        )
+    }
+
     pub async fn forget_with_journal(
         &self,
         p: &PrincipalContext,
@@ -184,6 +228,7 @@ impl DeviceRegistry {
         for mut d in local {
             if d.kind != DeviceKind::Web {
                 d.status = DeviceStatus::Offline;
+                d.execution_model = None;
                 d.active_tasks = 0;
             }
             all.insert(d.device_id.clone(), d);

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Restricted echo",
+    "description": "Echo text using a signed Linux stdio program."
+  },
+  "ui": {}
+}

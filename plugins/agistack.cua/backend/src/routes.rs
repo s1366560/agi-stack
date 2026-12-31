@@ -6,7 +6,8 @@ use std::sync::Arc;
 mod catalog;
 
 use agistack_adapters_cua::{
-    is_forbidden_app_target, CuaAppDescriptor, CuaConsentChoice, DshCuaEngine,
+    is_forbidden_app_target, valid_application_id as valid_id, CuaAppDescriptor, CuaConsentChoice,
+    DshCuaEngine,
 };
 use agistack_agent_runtime_contracts::validate_session_id;
 use agistack_cua_contracts::{
@@ -27,14 +28,6 @@ fn refusal(status: u16, code: &str) -> PluginHttpResponse {
     let mut failure = FailureInfo::new(FailureDomain::Permission, code);
     failure.effect = EffectStatus::None;
     PluginHttpResponse::json(status, &json!({"error":code,"failure":failure}))
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() <= 255
-        && id.contains('.')
-        && id.split('.').all(|part| {
-            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
 }
 
 async fn save_decision(
@@ -100,7 +93,9 @@ async fn save_decision(
         return err_resp(500, "PERMISSION_STORE_ERROR", &error);
     }
     if choice == CuaConsentChoice::AlwaysDeny {
-        engine.sessions.invalidate_app(&app.id);
+        if let Err(error) = engine.retire_app(&app.id).await {
+            return err_resp(500, error.code, &error.message);
+        }
     }
     PluginHttpResponse::ok_json(&engine.applications())
 }
@@ -114,12 +109,28 @@ pub(crate) fn register_routes(
     catalog::register(host, engine.clone())?;
     {
         let eng = Arc::clone(&engine);
+        let access = host.clone();
         host.routes_register(
             "GET",
             "/status",
-            route_handler(move |_| {
+            route_handler(move |req| {
                 let eng = Arc::clone(&eng);
-                async move { PluginHttpResponse::ok_json(&eng.status().await) }
+                let host = access.clone();
+                async move {
+                    let mut status = eng.status().await;
+                    if let Some(sid) = req.query.get("session_id") {
+                        if desktop
+                            && req.principal.auth_method == "local_ipc"
+                            && host
+                                .check_principal_permission(&req.principal, "agistack.cua:manage")
+                                .is_ok()
+                            && validate_session_id(sid).is_ok()
+                        {
+                            status.input = eng.sessions.input_state(sid);
+                        }
+                    }
+                    PluginHttpResponse::ok_json(&status).with_header("Cache-Control", "no-store")
+                }
             }),
         )?;
     }
@@ -246,12 +257,21 @@ pub(crate) fn register_routes(
     }
     {
         let eng = Arc::clone(&engine);
+        let api = host.clone();
         host.routes_register(
             "POST",
             "/access/request-permission",
             route_handler(move |req| {
                 let eng = Arc::clone(&eng);
+                let host = api.clone();
                 async move {
+                    if req.principal.auth_method != "local_ipc"
+                        || host
+                            .check_principal_permission(&req.principal, "agistack.cua:manage")
+                            .is_err()
+                    {
+                        return refusal(403, "DESKTOP_OWNER_REQUIRED");
+                    }
                     let parsed: CuaPermissionActionRequest = match serde_json::from_slice(&req.body)
                     {
                         Ok(v) => v,
@@ -270,12 +290,21 @@ pub(crate) fn register_routes(
     }
     {
         let eng = Arc::clone(&engine);
+        let api = host.clone();
         host.routes_register(
             "POST",
             "/access/open-settings",
             route_handler(move |req| {
                 let eng = Arc::clone(&eng);
+                let host = api.clone();
                 async move {
+                    if req.principal.auth_method != "local_ipc"
+                        || host
+                            .check_principal_permission(&req.principal, "agistack.cua:manage")
+                            .is_err()
+                    {
+                        return refusal(403, "DESKTOP_OWNER_REQUIRED");
+                    }
                     let parsed: CuaPermissionActionRequest = match serde_json::from_slice(&req.body)
                     {
                         Ok(v) => v,
@@ -319,12 +348,14 @@ pub(crate) fn register_routes(
                             return err_resp(400, "INVALID_BODY", &e.to_string());
                         }
                     };
-                    match eng.revoke(&parsed.id) {
-                        Ok(revoked) => PluginHttpResponse::ok_json(
-                            &json!({ "revoked": revoked, "id": parsed.id }),
-                        ),
-                        Err(err) => err_resp(500, err.code, &err.message),
+                    let revoked = match eng.permissions.revoke(&parsed.id) {
+                        Ok(removed) => removed,
+                        Err(err) => return err_resp(500, "PERMISSION_STORE_ERROR", &err),
+                    };
+                    if let Err(error) = eng.retire_app(&parsed.id).await {
+                        return err_resp(500, error.code, &error.message);
                     }
+                    PluginHttpResponse::ok_json(&json!({"revoked":revoked,"id":parsed.id}))
                 }
             }),
         )?;

@@ -19,6 +19,7 @@ import { UnavailableView } from './notifications/NotificationCenter';
 const LazyPluginsPanel = React.lazy(() =>
   import('@/components/PluginsPanel').then((mod) => ({ default: mod.PluginsPanel })),
 );
+import type { PluginUpdateCandidateDto } from '@/generated/PluginUpdateCandidateDto';
 import type { PrincipalDto } from '@/generated/PrincipalDto';
 import type { UiAssemblyDto } from '@/generated/UiAssemblyDto';
 import type { UiAssemblyViewDto } from '@/generated/UiAssemblyViewDto';
@@ -29,7 +30,10 @@ export interface HostCanvasRendererProps {
   assembly: UiAssemblyDto;
   profile?: string;
   pageUpdates?: readonly string[];
+  discoveredUpdates?: readonly PluginUpdateCandidateDto[];
+  onReloadPage?: () => void;
   navigation?: PluginNavigation;
+  onCheckMarket?: (host?: string) => void;
   onConfigure?: (plugin: InstalledPluginDto) => void;
   principal: PrincipalDto | null;
   hostContext: HostViewContext;
@@ -44,7 +48,7 @@ export function HostCanvasRenderer({
   activeViewId,
   activePluginView,
   assembly,
-  profile, pageUpdates, navigation, onConfigure,
+  profile, pageUpdates, discoveredUpdates, onReloadPage, navigation, onConfigure, onCheckMarket,
   hostContext,
   makeSdk,
   onRefreshAssembly,
@@ -80,10 +84,12 @@ export function HostCanvasRenderer({
             <LazyPluginsPanel
               profile={profile}
               pageUpdates={pageUpdates}
+              discoveredUpdates={discoveredUpdates}
+              onReloadPage={onReloadPage}
               navigation={navigation}
               access={assembly.host_access}
               sections={assembly.settings_sections}
-              onConfigure={onConfigure}
+              onConfigure={onConfigure} onCheckMarket={onCheckMarket}
               onAssemblyChanged={onRefreshAssembly}
             />
           </div>

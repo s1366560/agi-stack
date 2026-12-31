@@ -1,14 +1,14 @@
 //! Durable single-writer receipt per authenticated user and operation.
 //! The input and acceptance share a CAS. No receipt or torn input can
 //! authorize a second dispatch. Only a confirmed finish removes the input.
-use agistack_contracts::recovery::{OperationReceipt, OperationStatus};
+use agistack_contracts::recovery::{OperationReceipt, OperationStatus, RecoveryAction};
 use agistack_plugin_sdk::native::{
     journal::{JournalBatch, JournalEntry, JournalQuery, ScopedJournal},
     PrincipalContext, RuntimeError, RuntimeResult,
 };
 use serde::{Deserialize, Serialize};
 
-pub(super) const RECEIPT: &str = "operation.v1";
+const RECEIPT: &str = "operation.v1";
 const INPUT: &str = "operation.input.v1";
 
 pub(super) fn input_digest(
@@ -60,8 +60,33 @@ fn unavailable() -> RuntimeError {
     RuntimeError::Other("OPERATION_STORAGE".into())
 }
 
+// Read retired holds as failures without rewriting history or re-dispatching.
+fn normalize_legacy_receipt(receipt: &mut OperationReceipt) {
+    let Some(failure) = receipt.failure.as_mut() else {
+        return;
+    };
+    if matches!(
+        (receipt.status, failure.code.as_str()),
+        (OperationStatus::Unknown, "TOOL_OUTCOME_UNKNOWN")
+            | (
+                OperationStatus::AwaitingUser,
+                "LOOP_PAUSED"
+                    | "SUPERVISOR_UNAVAILABLE"
+                    | "REMOTE_LOOP_PAUSED"
+                    | "REMOTE_SUPERVISOR_UNAVAILABLE"
+            )
+    ) {
+        receipt.status = OperationStatus::Failed;
+        failure.original_code = Some(std::mem::replace(
+            &mut failure.code,
+            "AGENT_EXECUTION_FAILED".into(),
+        ));
+        failure.actions = vec![RecoveryAction::CopyDiagnostic];
+    }
+}
+
 impl Store {
-    pub(super) fn channel(&self, id: &str) -> String {
+    fn channel(&self, id: &str) -> String {
         // IDs contain neither colons nor whitespace. The project is host-assigned.
         format!("{}:{id}", self.project)
     }
@@ -90,60 +115,17 @@ impl Store {
             .await?;
         rows.first()
             .map(|row| {
-                let value: Record = serde_json::from_str(&row.body).map_err(|_| unavailable())?;
+                let mut value: Record =
+                    serde_json::from_str(&row.body).map_err(|_| unavailable())?;
                 if value.receipt.operation_id != id
                     || value.receipt.revision != Some(row.seq as u64)
                 {
                     return Err(unavailable());
                 }
+                normalize_legacy_receipt(&mut value.receipt);
                 Ok(value)
             })
             .transpose()
-    }
-
-    /// Only the exact, still-open operation can supply a saved decision. Never
-    /// expose its guidance or model confirmation in a public receipt.
-    pub(super) async fn decision(
-        &self,
-        record: &Record,
-    ) -> RuntimeResult<Option<agistack_contracts::recovery::AgentSupervisionRequest>> {
-        let Some(seq) = record.receipt.revision.and_then(|s| i64::try_from(s).ok()) else {
-            return Err(unavailable());
-        };
-        if record.remote
-            || record.sender.is_some()
-            || record.receipt.status != OperationStatus::Accepted
-            || !record.digest.starts_with("supervision:")
-        {
-            return Ok(None);
-        }
-        let rows = self
-            .journal
-            .page(
-                &self.principal.tenant_id,
-                &self.principal.user_id,
-                JournalQuery {
-                    category: INPUT.into(),
-                    channel: self.channel(&record.receipt.operation_id),
-                    through: seq,
-                    reverse: true,
-                    limit: 1,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let Some(row) = rows.first().filter(|row| row.seq == seq) else {
-            return Ok(None);
-        };
-        let input: agistack_contracts::recovery::AgentSupervisionRequest =
-            serde_json::from_str(&row.body).map_err(|_| unavailable())?;
-        if Some(&input.session_id) != record.receipt.session_id.as_ref()
-            || Some(&input.request_id) != record.receipt.request_id.as_ref()
-            || super::supervision::digest(&input)? != record.digest
-        {
-            return Err(unavailable());
-        }
-        Ok(Some(input))
     }
 
     /// Reservation and terminal writes share the same authenticated storage
@@ -196,9 +178,8 @@ impl Store {
                     // The durable turn may already have exposed a resumable
                     // failure while this terminal CAS was in flight. Preserve
                     // any child reserved against the earlier receipt.
-                    if (record.receipt.status == OperationStatus::Failed
-                        && super::resume::retryable(&record.receipt))
-                        || super::supervision::is_pause(&record.receipt)
+                    if record.receipt.status == OperationStatus::Failed
+                        && super::resume::retryable(&record.receipt)
                     {
                         let child = super::resume::successor(&old.receipt)?;
                         if self
@@ -289,5 +270,65 @@ impl Store {
             }
         }
         Err(unavailable())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agistack_contracts::recovery::{FailureDomain, FailureInfo};
+
+    #[test]
+    fn stale_holds_close_but_approvals_are_preserved() {
+        for code in [
+            "LOOP_PAUSED",
+            "SUPERVISOR_UNAVAILABLE",
+            "REMOTE_LOOP_PAUSED",
+            "REMOTE_SUPERVISOR_UNAVAILABLE",
+            "REMOTE_AWAITING_HUMAN",
+        ] {
+            let mut receipt = OperationReceipt::new("op", OperationStatus::AwaitingUser);
+            receipt.failure = Some(FailureInfo::new(FailureDomain::Coordination, code));
+            let original = receipt.clone();
+            normalize_legacy_receipt(&mut receipt);
+            if code == "REMOTE_AWAITING_HUMAN" {
+                assert_eq!(receipt, original);
+            } else {
+                assert_eq!(receipt.status, OperationStatus::Failed);
+                assert_eq!(
+                    receipt.failure.unwrap().actions,
+                    [RecoveryAction::CopyDiagnostic]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_tool_pause_closes_without_changing_delivery_recovery() {
+        let mut receipt = OperationReceipt::new("op", OperationStatus::Unknown);
+        receipt.revision = Some(27);
+        receipt.failure = Some(FailureInfo::new(
+            FailureDomain::Coordination,
+            "OPERATION_UNCONFIRMED",
+        ));
+        let delivery = receipt.clone();
+        normalize_legacy_receipt(&mut receipt);
+        assert_eq!(receipt, delivery);
+
+        let failure = FailureInfo::new(FailureDomain::Tool, "TOOL_OUTCOME_UNKNOWN");
+        let diagnostic = failure.diagnostic_id.clone();
+        receipt.failure = Some(failure);
+        normalize_legacy_receipt(&mut receipt);
+        normalize_legacy_receipt(&mut receipt);
+        assert_eq!(receipt.status, OperationStatus::Failed);
+        assert_eq!(receipt.revision, Some(27));
+        let failure = receipt.failure.unwrap();
+        assert_eq!(failure.code, "AGENT_EXECUTION_FAILED");
+        assert_eq!(
+            serde_json::to_value(&failure).unwrap()["original_code"],
+            "TOOL_OUTCOME_UNKNOWN"
+        );
+        assert_eq!(failure.diagnostic_id, diagnostic);
+        assert_eq!(failure.actions, [RecoveryAction::CopyDiagnostic]);
     }
 }

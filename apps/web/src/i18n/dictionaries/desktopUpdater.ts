@@ -1,4 +1,6 @@
 export const desktopUpdaterEn = {
+  'update.action.reviewing': 'Checking restart…',
+  'update.status.unchecked': 'Not checked yet',
   'notice.source.host.desktop-updater': 'Desktop Update',
   'update.group.title': 'Desktop Updates',
   'update.version.label': 'Application version',
@@ -44,6 +46,8 @@ export const desktopUpdaterEn = {
 } as const;
 
 export const desktopUpdaterZh = {
+  'update.action.reviewing': '正在核对重启影响…',
+  'update.status.unchecked': '尚未检查',
   'notice.source.host.desktop-updater': '桌面端更新',
   'update.group.title': '桌面端更新',
   'update.version.label': '应用版本',

@@ -2,17 +2,24 @@
 //! checks as ordinary installs. Only the pointer changes at commit.
 use std::{collections::BTreeSet, future::Future};
 
-use agistack_runtime::scoped_api::service::{service_name, stream_service};
 use agistack_runtime::{permission_matches, PluginManifestV2};
+
+#[path = "parallel_checks.rs"]
+pub(crate) mod parallel_checks;
+use parallel_checks::{
+    can_drain_legacy, check_dependencies, classify_replacement, validate_consumers, ReplacementMode,
+};
 
 use super::intent::InstallIntent;
 use super::*;
 use crate::config::transaction::PatchTransaction;
-use crate::lifecycle::ui_contract::same_ui_contract;
-use crate::log_store::ParallelRelease;
+use crate::log_store::{InstalledVersionsLedger, ParallelRelease};
 use crate::market_packs::provides;
 
+mod automation_components;
+
 pub(super) struct Candidate<'a> {
+    pub seed_installation: Option<crate::log_store::SeedInstallation>,
     pub rollback: bool,
     pub repair: Option<&'a PluginManifestV2>,
     pub manifest: PluginManifestV2,
@@ -25,9 +32,22 @@ pub(super) struct Candidate<'a> {
     pub package_binding: Option<String>,
 }
 
+struct Prepared {
+    package: InstalledPackageState,
+    intent: InstallIntent,
+    retain: bool,
+    cutover: bool,
+    retiring: Vec<String>,
+    sha256: String,
+    missing: Vec<String>,
+    _admission: Option<agistack_runtime::host_api::PolicyRunGuard>,
+}
+
 const BUSY: &str =
     "plugin_manager/parallel_slots_busy: prepared, waiting for previous tasks or panels to finish";
 const STALE: &str = "plugin_manager/revision_conflict";
+
+use crate::lifecycle::companion::PostPublishCompanionNotice;
 
 impl PluginManager {
     pub(super) fn check_release_transition(
@@ -79,6 +99,7 @@ impl PluginManager {
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
         }
+        self.check_component_owner(id)?;
         let ledger = self
             .ledger
             .read()
@@ -144,10 +165,40 @@ impl PluginManager {
     pub(super) async fn install_parallel(
         &self,
         ctx: &TaskContext,
-        tx: PatchTransaction,
+        mut tx: PatchTransaction,
         candidate: Candidate<'_>,
-    ) -> Result<(impl Future<Output = ()> + Send + 'static, TaskCompletion), String> {
+    ) -> Result<
+        (
+            impl Future<Output = ()> + Send + 'static,
+            Option<PostPublishCompanionNotice>,
+            TaskCompletion,
+        ),
+        String,
+    > {
+        let mut next = self
+            .ledger
+            .read()
+            .map_err(|_| "package ledger unavailable")?
+            .clone();
+        let mut staged = if candidate.manifest.id == agipkg::automations::ID {
+            self.prepare_components(&candidate, &mut tx, &mut next, ctx)
+                .await?
+        } else {
+            Vec::new()
+        };
+        staged.push(self.prepare_release(ctx, &tx, &mut next, candidate).await?);
+        self.publish_releases(ctx, tx, next, staged).await
+    }
+
+    async fn prepare_release(
+        &self,
+        ctx: &TaskContext,
+        tx: &PatchTransaction,
+        next: &mut InstalledVersionsLedger,
+        candidate: Candidate<'_>,
+    ) -> Result<Prepared, String> {
         let Candidate {
+            seed_installation,
             rollback,
             repair,
             manifest,
@@ -168,42 +219,17 @@ impl PluginManager {
         {
             return Err("parallel release requires additional permissions".into());
         }
-        let missing = if intent.enabled {
-            self.validate_parallel_candidate(&manifest)?
-        } else {
-            // A cascading disable can take both ends of an existing edge
-            // offline. Defer only unchanged required edges without a live
-            // provider. Activation checks the full signed manifest again.
-            let mut candidate = manifest.clone();
-            if let Some(previous) = self.manifest_for(id).as_ref().or(repair) {
-                candidate.dependencies.retain(|dep| {
-                    dep.optional
-                        || !previous.dependencies.contains(dep)
-                        || self.kernel.is_dependency_satisfied(&dep.target)
-                        || provides(&manifest, &dep.target)
-                });
-            }
-            self.validate_parallel_candidate(&candidate)?
-        };
-        let mut next = self
-            .ledger
-            .read()
-            .map_err(|_| "package ledger unavailable")?
-            .clone();
+        let missing = self.validate_release_dependencies(&manifest, intent.enabled, repair)?;
         let current = next.packages.get(id);
         let prior = next.parallel.get(id);
-        if current.is_some() {
-            // Old packages did not declare data generations. Treat them as
-            // readers/writers of generation 1 only. Never infer compatibility
-            // from the package version or from an operator downgrade flag.
-            if let Some(old) = self.disk_package_for(id) {
-                validate_data_transition(&old.manifest, &manifest)?;
-            } else if let Some(before) = repair {
-                validate_data_transition(before, &manifest)?;
-            } else if manifest.delivery.is_some() {
-                return Err("previous data contract unavailable".into());
-            }
-        }
+        let predecessor = self.disk_package_for(id);
+        let cutover = self.requires_cutover(
+            &manifest,
+            current,
+            predecessor.as_ref().map(|p| &p.manifest).or(repair),
+            &trust,
+        )?;
+        self.check_retained_owner(&manifest, &trust, &sha256)?;
         let now = Utc::now().timestamp_millis();
         let record = InstalledVersionRecord {
             plugin_id: id.clone(),
@@ -220,6 +246,7 @@ impl PluginManager {
             updated_at_ms: now,
             sha256: sha256.clone(),
             package_trust: Some(trust),
+            seed_installation,
         };
         ctx.report(60, "preparing", Some("Verifying immutable release".into()));
         if intent.enabled {
@@ -228,7 +255,7 @@ impl PluginManager {
         self.store_artifact(staging_dir, &sha256)?;
         #[cfg(test)]
         crate::config::transaction::parallel_crash::interrupt(&self.profile_dir, "artifact");
-        let package = self.open_artifact(id, &record)?;
+        let package = self.open_artifact_cached(id, &record)?;
         if manifest != package.manifest || package.package_binding != package_binding {
             return Err("package or publisher changed during staging".into());
         }
@@ -236,8 +263,19 @@ impl PluginManager {
         let previous = prior.and_then(|p| p.previous.as_ref());
         let evicted = previous.filter(|r| !same && r.sha256 != sha256);
         // A retiring request can write its first durable checkpoint just
-        // before it exits. Observe the drain before reading persistent pins.
-        if evicted.is_some() && self.kernel.has_retired_executions(id) {
+        // before it exits. Wait briefly (<= 250ms) when retiring executions are
+        // the sole blocker, then observe drain before reading persistent pins.
+        let exec_still_busy = self
+            .wait_retired_executions_if_sole_blocker(
+                id,
+                &manifest,
+                same,
+                prior.is_some(),
+                previous.is_some(),
+                evicted.map(|r| r.sha256.as_str()),
+            )
+            .await?;
+        if exec_still_busy {
             self.collect_unselected(id, Some(&sha256));
             return Err(BUSY.into());
         }
@@ -252,13 +290,6 @@ impl PluginManager {
             } else {
                 false
             };
-        // On the first upgrade a compatible, non-parallel stream can drain
-        // from memory. There is no signed rollback slot for this predecessor.
-        let legacy_busy = !same
-            && prior.is_some()
-            && previous.is_none()
-            && stream_service(&manifest)
-            && self.kernel.has_retired_executions(id);
         let pinned = match evicted {
             Some(old) => self
                 .kernel
@@ -267,8 +298,13 @@ impl PluginManager {
                 .map_err(|e| e.to_string())?,
             None => false,
         };
-        let panel_busy = evicted.is_some_and(|r| self.has_ui_references(id, &r.sha256));
-        if session_busy || pinned || legacy_busy || panel_busy {
+        let mut panel_busy = evicted.is_some_and(|r| self.has_ui_references(id, &r.sha256));
+        if panel_busy && !session_busy && !pinned {
+            if let Some(old) = evicted {
+                panel_busy = self.try_reclaim_evicted_ui_leases_locked(id, &old.sha256);
+            }
+        }
+        if session_busy || pinned || panel_busy {
             self.collect_unselected(id, Some(&sha256));
             if panel_busy
                 && manifest
@@ -285,6 +321,8 @@ impl PluginManager {
             revision: tx.next.revision,
             installation: prior
                 .map(|p| p.installation.clone())
+                .or_else(|| record.seed_installation.as_ref().map(|s| s.id.clone()))
+                .or_else(|| current?.seed_installation.as_ref().map(|s| s.id.clone()))
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             previous: if same {
                 previous.cloned()
@@ -296,64 +334,62 @@ impl PluginManager {
             unavailable_optional: missing.clone(),
         };
         let legacy = prior.is_none() && current.is_some();
-        let predecessor = self.disk_package_for(id);
-        let cutover = predecessor
-            .as_ref()
-            .map(|p| &p.manifest)
-            .or(repair)
-            .is_some_and(|old| adapter_transition(old, &manifest, rollback));
-        if cutover {
-            let prior_record = current.ok_or(STALE)?;
-            let signer = |t: &agipkg::PackageTrust| {
-                if t.trusted && t.portable && !t.risk_accepted {
-                    t.signer_key_id.clone()
-                } else {
-                    None
-                }
-            };
-            let publisher = prior_record
-                .package_trust
-                .as_ref()
-                .and_then(signer)
-                .ok_or(STALE)?;
-            if record.package_trust.as_ref().and_then(signer).as_ref() != Some(&publisher) {
-                return Err("adapter migration requires the same trusted publisher".into());
-            }
-            if self.has_instances(id)
-                || self.kernel.has_retired_executions(id)
-                || self.has_ui_references(id, &prior_record.sha256)
-            {
-                return Err(BUSY.into());
-            }
-        }
-        if !cutover
-            && prior.is_some()
-            && self.disk_package_for(id).is_some_and(|old| {
+        if prior.is_some() {
+            if let Some(old) = self.disk_package_for(id) {
                 let before = &old.manifest;
                 let restoring = rollback && previous.is_some_and(|saved| saved.sha256 == sha256);
-                if restoring && restores_panel(before, &manifest) {
-                    return false;
+                let mode = classify_replacement(before, &manifest, approved, restoring)?;
+                match mode {
+                    ReplacementMode::Normal => {}
+                    ReplacementMode::StreamToStandalone => {
+                        if self.kernel.has_retired_executions(id) {
+                            self.collect_unselected(id, Some(&sha256));
+                            return Err(BUSY.into());
+                        }
+                    }
+                    ReplacementMode::StandaloneToStreamRollback => {
+                        self.kernel
+                            .preflight_guest_service(&manifest)
+                            .map_err(|e| e.to_string())?;
+                        if self.kernel.has_retired_executions(id)
+                            || current.is_some_and(|r| self.has_ui_references(id, &r.sha256))
+                        {
+                            self.collect_unselected(id, Some(&sha256));
+                            return Err(BUSY.into());
+                        }
+                    }
+                    ReplacementMode::ShrinkingRollback => {
+                        let current_sha = current.map(|r| r.sha256.as_str());
+                        let ui_busy =
+                            current_sha.is_some_and(|sha| self.has_ui_references(id, sha));
+                        let exec_busy = self.kernel.has_retired_executions(id);
+                        let session_busy = match current_sha
+                            .filter(|_| agistack_runtime::session_module(&manifest))
+                        {
+                            Some(sha) => self
+                                .kernel
+                                .session_artifacts()
+                                .map_err(|e| e.to_string())?
+                                .in_use(id, sha)
+                                .await
+                                .map_err(|e| e.to_string())?,
+                            None => false,
+                        };
+                        let policy_busy = match current_sha {
+                            Some(sha) => self
+                                .kernel
+                                .policy_in_use(&manifest, sha)
+                                .await
+                                .map_err(|e| e.to_string())?,
+                            None => false,
+                        };
+                        if ui_busy || exec_busy || session_busy || policy_busy {
+                            self.collect_unselected(id, Some(&sha256));
+                            return Err(BUSY.into());
+                        }
+                    }
                 }
-                // A page can call the current command endpoint after cutover.
-                // Preserve its adapter and declared entry points across both slots.
-                agistack_runtime::session_module(before)
-                    != agistack_runtime::session_module(&manifest)
-                    || (before.runtime.kind == agistack_runtime::PluginRuntimeKind::WasmModule
-                        && !stream_service(before)
-                        && !agistack_runtime::session_module(before)
-                        && (!same_ui_contract(&before.ui, &manifest.ui)
-                            || before.routes != manifest.routes
-                            || before.runtime.kind != manifest.runtime.kind))
-                    || ((stream_service(before) || stream_service(&manifest))
-                        && (service_name(before).ok() != service_name(&manifest).ok()
-                            || (!same_ui_contract(&before.ui, &manifest.ui)
-                                && !settings_transition(before, &manifest, approved, restoring))))
-            })
-        {
-            return Err(
-                "cannot change session binding contract or stream interface during replacement"
-                    .into(),
-            );
+            }
         }
         // A prior host can have installed an opt-in build in the old location.
         // Import it only after checking its original record, signer and digest.
@@ -420,76 +456,126 @@ impl PluginManager {
         next.parallel.insert(id.clone(), release);
         next.packages.insert(id.clone(), record);
         ctx.check_cancelled()?;
-        let was_active = self.runtime().plugin_registry().is_active(id);
-        let drain = if cutover && was_active {
-            ctx.report(
-                75,
-                "draining",
-                Some("Waiting for this plugin's active calls".into()),
-            );
-            let guard = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                self.kernel.drain_plugin(id),
+        Ok(Prepared {
+            package,
+            intent,
+            retain,
+            cutover,
+            retiring,
+            sha256,
+            missing,
+            _admission,
+        })
+    }
+
+    // Admissions remain frozen through one durable profile/ledger publication.
+    // Only workflows has a durable policy journal in the automation pair.
+    async fn publish_releases(
+        &self,
+        ctx: &TaskContext,
+        tx: PatchTransaction,
+        next: InstalledVersionsLedger,
+        releases: Vec<Prepared>,
+    ) -> Result<
+        (
+            impl Future<Output = ()> + Send + 'static,
+            Option<PostPublishCompanionNotice>,
+            TaskCompletion,
+        ),
+        String,
+    > {
+        let drains = self
+            .drain_cutovers(
+                ctx,
+                releases
+                    .iter()
+                    .filter(|r| r.cutover)
+                    .map(|r| r.package.manifest.id.as_str()),
             )
-            .await
-            .map_err(|_| BUSY)?
-            .map_err(|e| e.to_string())?;
-            ctx.check_cancelled()?;
-            Some(guard)
-        } else {
-            None
-        };
-        let change = self.stage_lifecycle(std::iter::once(id.as_str()))?;
-        if !cutover && retain && was_active && intent.enabled {
-            change.preserve_executions(id)?
+            .await?;
+        let change =
+            self.stage_lifecycle(releases.iter().map(|r| r.package.manifest.id.as_str()))?;
+        for row in &releases {
+            let id = &row.package.manifest.id;
+            if !row.cutover
+                && row.retain
+                && self.runtime().plugin_registry().is_active(id)
+                && row.intent.enabled
+            {
+                change.preserve_executions(id)?;
+            }
         }
+        // Only standalone installs can attach a native companion. Capture its
+        // previous state before the staged view publishes the replacement.
+        let companion_notice = releases.iter().find_map(|row| {
+            let manifest = &row.package.manifest;
+            manifest
+                .ui
+                .native_companion
+                .as_ref()
+                .map(|_| PostPublishCompanionNotice {
+                    manifest: manifest.clone(),
+                    dir: Some(row.package.dir.clone()),
+                    enabled: row.intent.enabled,
+                    was_active: self.runtime().plugin_registry().is_active(&manifest.id),
+                })
+        });
         let result: Result<(), String> = change
             .view()
             .run(async {
-                if was_active
-                    && retain
-                    && intent.enabled
-                    && !self
-                        .runtime()
-                        .plugin_registry()
-                        .direct_dependents(id)
-                        .is_empty()
-                {
-                    change.retire_provider(&manifest)?;
-                } else if was_active {
-                    self.kernel
-                        .unload_plugin(id, false)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                if intent.enabled {
-                    self.mount_installed_package(&package, Some(intent.grants), was_active)
+                for row in &releases {
+                    let manifest = &row.package.manifest;
+                    let id = &manifest.id;
+                    let registry = self.runtime().plugin_registry();
+                    let was_active = registry.is_active(id);
+                    if was_active
+                        && row.retain
+                        && row.intent.enabled
+                        && !registry.direct_dependents(id).is_empty()
+                    {
+                        change.retire_provider(manifest)?;
+                    } else if was_active {
+                        self.kernel
+                            .unload_plugin(id, false)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if row.intent.enabled {
+                        self.mount_installed_package(
+                            &row.package,
+                            Some(row.intent.grants.clone()),
+                            was_active,
+                        )
                         .await?;
-                } else {
-                    self.kernel.permissions().revoke_plugin_grants(id);
+                    } else {
+                        self.kernel.permissions().revoke_plugin_grants(id);
+                    }
+                    ctx.check_cancelled()?;
+                    self.revalidate_mount(&row.package)?;
                 }
-                ctx.check_cancelled()?;
-                self.revalidate_mount(&package)?;
-                // The initial lookup is advisory. A remote first checkpoint
-                // may have committed while staging this installation.
-                if !self
-                    .prepare_policy_change(&manifest, &retiring, Some(&sha256), &tx, &next)
-                    .await?
-                {
-                    return Err(BUSY.into());
+                for row in &releases {
+                    let manifest = &row.package.manifest;
+                    let sha256 = &next.packages[&manifest.id].sha256;
+                    if !self
+                        .prepare_policy_change(manifest, &row.retiring, Some(sha256), &tx, &next)
+                        .await?
+                    {
+                        return Err(BUSY.into());
+                    }
                 }
                 Ok(())
             })
             .await;
-        // Keep unversioned readers of the release pointer and package table
-        // behind the same synchronous publication as execution admission.
-        // Cleanup and subscribers run only after all guards are released.
         let mut staged = Some(change);
         let committed = result.and_then(|()| {
             let mut publication = self.lock_install_publication()?;
             ctx.begin_commit()?;
             publication.publish(tx, next)?;
-            publication.packages.insert(id.clone(), package);
+            for row in &releases {
+                publication
+                    .packages
+                    .insert(row.package.manifest.id.clone(), row.package.clone());
+            }
             Ok(staged.take().expect("single publication").commit())
         });
         let notify = match committed {
@@ -501,27 +587,38 @@ impl PluginManager {
                 return Err(format!("parallel mount failed (rolled back): {error}"));
             }
         };
-        if let Some(guard) = drain {
-            guard.commit();
+        for drain in drains {
+            drain.commit();
         }
-        self.artifact_cache.invalidate_plugin(id);
-        self.collect_unselected(id, None);
-        let summary = format!(
-            "Installed '{}' v{} ({})",
-            id,
-            manifest.version,
-            if intent.enabled { "active" } else { "disabled" }
-        );
-        self.logs.record(
-            "info",
-            "install",
-            Some(id),
-            Some(ctx.task_id()),
-            summary.clone(),
-            json!({"version":manifest.version,"artifact":sha256,"unavailable_optional":missing}),
-        );
+        let mut summary = String::new();
+        for row in &releases {
+            let manifest = &row.package.manifest;
+            let id = &manifest.id;
+            self.artifact_cache.invalidate_plugin(id);
+            self.collect_unselected(id, None);
+            summary = format!(
+                "Installed '{}' v{} ({})",
+                id,
+                manifest.version,
+                if row.intent.enabled {
+                    "active"
+                } else {
+                    "disabled"
+                }
+            );
+            self.logs.record(
+                "info",
+                "install",
+                Some(id),
+                Some(ctx.task_id()),
+                summary.clone(),
+                json!({"version":manifest.version,"artifact":row.sha256,
+                    "unavailable_optional":row.missing}),
+            );
+        }
         Ok((
             notify,
+            companion_notice,
             TaskCompletion {
                 needs_restart: false,
                 needs_reload: false,
@@ -530,11 +627,40 @@ impl PluginManager {
         ))
     }
 
+    fn validate_release_dependencies(
+        &self,
+        manifest: &PluginManifestV2,
+        enabled: bool,
+        repair: Option<&PluginManifestV2>,
+    ) -> Result<Vec<String>, String> {
+        if enabled {
+            return self.validate_parallel_candidate(manifest);
+        }
+        // A cascade can take both ends of an existing edge offline. Activation
+        // checks the full signed manifest again before granting authority.
+        let mut candidate = manifest.clone();
+        if let Some(previous) = self.manifest_for(&manifest.id).as_ref().or(repair) {
+            candidate.dependencies.retain(|dep| {
+                dep.optional
+                    || !previous.dependencies.contains(dep)
+                    || self.kernel.is_dependency_satisfied(&dep.target)
+                    || provides(manifest, &dep.target)
+            });
+        }
+        self.validate_parallel_candidate(&candidate)
+    }
+
     pub(crate) fn validate_parallel_candidate(
         &self,
         manifest: &PluginManifestV2,
     ) -> Result<Vec<String>, String> {
-        let mut all = self.kernel.active_manifests();
+        Self::validate_parallel_with_providers(manifest, self.kernel.active_manifests())
+    }
+
+    pub(in crate::lifecycle) fn validate_parallel_with_providers(
+        manifest: &PluginManifestV2,
+        mut all: Vec<PluginManifestV2>,
+    ) -> Result<Vec<String>, String> {
         if let Some(old) = all.iter().find(|p| p.id == manifest.id) {
             validate_consumers(old, manifest, &all)?;
         }
@@ -555,242 +681,88 @@ impl PluginManager {
         )?;
         Ok(missing.into_iter().collect())
     }
-}
 
-// An adapter can leave the host without changing the public surface. A
-// return to the host service is allowed only via the retained rollback slot.
-// The usual grant review and publisher checks still apply in both directions.
-pub(super) fn adapter_transition(
-    old: &PluginManifestV2,
-    new: &PluginManifestV2,
-    rollback: bool,
-) -> bool {
-    let (service, guest) = if rollback { (new, old) } else { (old, new) };
-    service.id == guest.id
-        && stream_service(service)
-        && matches!(service_name(guest), Ok(None))
-        && guest.schema_version == agistack_runtime::PLUGIN_SCHEMA_VERSION_V3
-        && guest.delivery.is_some()
-        && guest.runtime.parallel
-        && guest.runtime.kind == agistack_runtime::PluginRuntimeKind::WasmModule
-        && service.runtime.kind == guest.runtime.kind
-        && !service.multi_instance
-        && !guest.multi_instance
-        && !agistack_runtime::session_module(service)
-        && !agistack_runtime::session_module(guest)
-        && service.routes == guest.routes
-        && service.events == guest.events
-        && service.provides == guest.provides
-        && service.dependencies == guest.dependencies
-        && service.settings == guest.settings
-        && service.projections == guest.projections
-        && same_ui_contract(&service.ui, &guest.ui)
-}
-
-fn validate_data_transition(
-    before: &PluginManifestV2,
-    after: &PluginManifestV2,
-) -> Result<(), String> {
-    let compatible = match (&before.delivery, &after.delivery) {
-        (None, None) => true,
-        (Some(spec), None) | (None, Some(spec)) => spec.reads(1) && spec.data_write == 1,
-        (Some(old), Some(new)) => old.can_coexist(new),
-    };
-    if !compatible {
-        return Err("incompatible plugin data generations, migration required".into());
-    }
-    Ok(())
-}
-
-// A provider may keep its callers running only when every existing
-// required edge still resolves to that provider under the new version.
-fn validate_consumers(
-    old: &PluginManifestV2,
-    next: &PluginManifestV2,
-    active: &[PluginManifestV2],
-) -> Result<(), String> {
-    for consumer in active.iter().filter(|m| m.id != old.id) {
-        for dep in consumer
-            .dependencies
-            .iter()
-            .filter(|dep| !dep.optional && provides(old, &dep.target))
-        {
-            if !provides(next, &dep.target)
-                || !consumer.accepts_protocol(&dep.target, next)
-                || dep.version_range.as_ref().is_some_and(|range| {
-                    !crate::semver_matches_range(&next.version, range).unwrap_or(false)
-                })
+    /// Wait up to 250ms (25ms intervals) for retiring executions to drain when
+    /// retiring executions are the sole blocker preventing a parallel release.
+    pub(crate) async fn wait_retired_executions_if_sole_blocker(
+        &self,
+        id: &str,
+        manifest: &PluginManifestV2,
+        same: bool,
+        prior_present: bool,
+        previous_present: bool,
+        evicted_sha: Option<&str>,
+    ) -> Result<bool, String> {
+        let exec_blocked = || {
+            !same
+                && ((evicted_sha.is_some() && self.kernel.has_retired_executions(id))
+                    || self.kernel.retired_generations(id) >= 2
+                    || (prior_present
+                        && !previous_present
+                        && self.kernel.has_retired_executions(id)))
+        };
+        if !exec_blocked() {
+            return Ok(false);
+        }
+        // Only wait when retiring executions are the sole blocker.
+        let panel_busy = evicted_sha.is_some_and(|sha| self.has_ui_references(id, sha));
+        if panel_busy {
+            return Ok(true);
+        }
+        if let Some(sha) = evicted_sha {
+            if agistack_runtime::session_module(manifest)
+                && self
+                    .kernel
+                    .session_artifacts()
+                    .map_err(|e| e.to_string())?
+                    .in_use(id, sha)
+                    .await
+                    .map_err(|e| e.to_string())?
             {
-                return Err(format!(
-                    "{} requires compatible provider for {}",
-                    consumer.id, dep.target
-                ));
+                return Ok(true);
+            }
+            if self
+                .kernel
+                .policy_in_use(manifest, sha)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(true);
             }
         }
-    }
-    Ok(())
-}
-
-fn check_dependencies<'a>(
-    m: &'a PluginManifestV2,
-    all: &'a [PluginManifestV2],
-    visiting: &mut BTreeSet<&'a str>,
-    done: &mut BTreeSet<&'a str>,
-    missing: &mut BTreeSet<String>,
-) -> Result<(), String> {
-    if done.contains(m.id.as_str()) {
-        return Ok(());
-    }
-    if !visiting.insert(&m.id) {
-        return Err(format!("circular dependency on {}", m.id));
-    }
-    for dep in &m.dependencies {
-        let mut found = all.iter().filter(|p| provides(p, &dep.target));
-        let first = found.next();
-        if found.next().is_some() {
-            return Err(format!("conflicting providers for {}", dep.target));
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if !exec_blocked() {
+                return Ok(false);
+            }
         }
-        let selected = first.filter(|p| {
-            m.accepts_protocol(&dep.target, p)
-                && dep
-                    .version_range
-                    .as_ref()
-                    .is_none_or(|v| crate::semver_matches_range(&p.version, v).unwrap_or(false))
-        });
-        if let Some(provider) = selected {
-            check_dependencies(provider, all, visiting, done, missing)?;
-        } else if dep.optional {
-            missing.insert(dep.target.clone());
-        } else {
-            return Err(format!(
-                "required dependency unavailable or incompatible: {}",
-                dep.target
-            ));
-        }
+        Ok(exec_blocked())
     }
-    visiting.remove(m.id.as_str());
-    done.insert(&m.id);
-    Ok(())
+
+    /// Reclaim expired and idle non-session UI leases pinning `evicted_sha`
+    /// while the caller already holds `config_serial` + `ProfileLock`, then
+    /// re-check whether any UI reference still pins `evicted_sha`.
+    pub(crate) fn try_reclaim_evicted_ui_leases_locked(&self, id: &str, evicted_sha: &str) -> bool {
+        let min_idle = self
+            .auto_reclaim_idle_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let _ = self.reclaim_evicted_idle_leases_locked(id, evicted_sha, min_idle);
+        self.has_ui_references(id, evicted_sha)
+    }
 }
 
-// A parallel service can expose its existing client module in Settings
-// after explicit consent. Only rollback to the retained build can remove it.
-// All prior entry points stay identical for pages with outstanding leases.
-fn settings_transition(
-    before: &PluginManifestV2,
-    next: &PluginManifestV2,
-    approved: &[&str],
-    restoring: bool,
-) -> bool {
-    use agistack_runtime::{PluginRuntimeKind, PluginUiRenderer};
-    let (base, extended) = match (&before.ui.settings_view, &next.ui.settings_view) {
-        (None, Some(_)) if approved.contains(&"ui:view") => (before, next),
-        (Some(_), None) if restoring => (next, before),
-        _ => return false,
-    };
-    if base.id != extended.id
-        || !stream_service(base)
-        || !stream_service(extended)
-        || service_name(base).ok() != service_name(extended).ok()
-        || base.runtime.kind != PluginRuntimeKind::WasmModule
-        || base.runtime.kind != extended.runtime.kind
-        || base.assets.ui_dir.is_none()
-        || base.assets.ui_dir != extended.assets.ui_dir
-        || !base.ui.views.is_empty()
-    {
-        return false;
-    }
-    let mut ui = extended.ui.clone();
-    let Some(settings) = ui.settings_view.take() else {
-        return false;
-    };
-    let [slot] = base.ui.slots.as_slice() else {
-        return false;
-    };
-    // Reuse the client module and settings entry checks from UI migration.
-    let declared = |m: &PluginManifestV2| {
-        session_approval::ui_grants(m).is_some_and(|required| {
-            required
-                .iter()
-                .all(|cap| m.permissions.required.iter().any(|p| p == cap))
-        })
-    };
-    ui.same_entries(&base.ui)
-        && slot.renderer == PluginUiRenderer::ClientModule
-        && slot.entry.as_deref().is_some_and(|entry| !entry.is_empty())
-        && settings.id == slot.id
-        && settings.nav_group == "settings"
-        && settings.declarative_spec.is_none()
-        && declared(base)
-        && declared(extended)
-}
-
+#[path = "parallel_routes.rs"]
+mod parallel_routes;
 #[cfg(test)]
 #[path = "parallel_settings_tests.rs"]
 mod parallel_settings_tests;
-
-// A panel may add a read-only layout helper to an otherwise declarative UI.
-// Only a revision-checked rollback to its retained artifact can remove that
-// helper. Existing leases keep their signed UI and cannot call another handler.
-fn restores_panel(current: &PluginManifestV2, previous: &PluginManifestV2) -> bool {
-    use agistack_runtime::PluginRuntimeKind;
-    if current.runtime.kind != PluginRuntimeKind::WasmModule
-        || previous.runtime.kind != PluginRuntimeKind::Declarative
-        || previous.runtime.entry.is_some()
-        || previous.ui.slots.is_empty()
-        || !previous.routes.is_empty()
-        || current.routes.is_empty()
-        || current.routes.iter().any(|r| r.method != "GET")
-        || !previous
-            .permissions
-            .required
-            .iter()
-            .all(|grant| grant.starts_with("ui:"))
-        || !previous.permissions.optional.is_empty()
-    {
-        return false;
-    }
-    let mut panel = current.clone();
-    panel.version.clone_from(&previous.version);
-    panel.description.clone_from(&previous.description);
-    // A retained Schema 2.1 panel predates the worker options. Removing its
-    // read-only helper also removes the execution policy for that helper.
-    if panel.runtime.is_process() && previous.supports_portable_runtime() {
-        panel.schema_version.clone_from(&previous.schema_version);
-        panel.runtime.execution = None;
-        panel.runtime.activation = None;
-    }
-    panel.runtime.kind = PluginRuntimeKind::Declarative;
-    panel.runtime.entry = None;
-    for route in panel.routes.drain(..) {
-        let grant = format!("route:register:{}", route.path);
-        panel.permissions.required.retain(|cap| cap != &grant);
-    }
-    &panel == previous
-}
-
-// A validated service can keep its existing consumers and drain old calls
-// when the only change to its authority is an explicitly approved extension.
-// The retiring generation retains its original grants.
-fn can_drain_legacy(old: &PluginManifestV2, next: &PluginManifestV2, approved: &[&str]) -> bool {
-    if !stream_service(next)
-        || service_name(old).ok() != service_name(next).ok()
-        || old.routes != next.routes
-        || old.events != next.events
-    {
-        return false;
-    }
-    if old.permissions.same_backend_permissions(&next.permissions)
-        || agistack_runtime::scoped_api::service::first_ui_transition(old, next)
-    {
-        return true;
-    }
-    let mut before = next.permissions.clone();
-    before.required.retain(|p| !approved.contains(&p.as_str()));
-    !approved.is_empty()
-        && !old.runtime.parallel
-        && before.same_backend_permissions(&old.permissions)
-}
+#[path = "parallel_ui.rs"]
+mod parallel_ui;
 
 #[cfg(test)]
+#[path = "parallel_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "parallel/tests.rs"]
+mod delivery_tests;

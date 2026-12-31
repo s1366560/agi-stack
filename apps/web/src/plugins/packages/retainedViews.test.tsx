@@ -64,3 +64,17 @@ it('accepts only bounded tab labels belonging to the page lease',()=>{
     'rightbar.tab.other':'Other','notice.error':'Error',
   }})).toEqual({en:{'rightbar.tab.changes':'Changes'}});
 });
+
+it('only sends a review target to the visible changes page',()=>{
+  const sdk = {pluginId:id} as PluginUiSdk;
+  const Frame = ({params}:{params?:Record<string,unknown>}) =>
+    <article>{params && String(params.folderRoot)+'/'+String(params.path)}</article>;
+  const view = retainedView({id:'agistack.deliverables',loaded:{component:Frame},lease},'changes')!;
+  const other = {...view,id:'other',view:'other:changes',key:'other'};
+  const tree = (active:string) => <RetainedViews views={[view,other]} active={active}
+    changesParams={{path:'main.ts',folderRoot:'/second'}} makeSdk={()=>sdk} onReconnect={undefined}/>;
+  const ui = render(tree(view.view));
+  expect(screen.getByText('/second/main.ts')).toBeVisible();
+  ui.rerender(tree(other.view));
+  expect(screen.queryByText('/second/main.ts')).toBeNull();
+});

@@ -105,6 +105,13 @@ pub struct UiNotificationPolicyDto {
 )]
 pub struct UiAssemblyDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(
+        optional,
+        type = "Record<string, import('./PluginUiBindingSpec').PluginUiBindingSpec>"
+    )]
+    pub surface_bindings:
+        Option<std::collections::BTreeMap<String, agistack_runtime::manifest::PluginUiBindingSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sandbox_plugins: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +145,7 @@ pub struct UiAssemblyDto {
 impl From<UiAssemblySnapshot> for UiAssemblyDto {
     fn from(s: UiAssemblySnapshot) -> Self {
         Self {
+            surface_bindings: (!s.surface_bindings.is_empty()).then_some(s.surface_bindings),
             sandbox_plugins: Some(s.sandbox_plugins),
             notification_policies: Some(
                 s.notification_policies
@@ -240,6 +248,75 @@ pub struct UiLeaseBatchRenewResponseDto {
     pub results: Vec<UiLeaseBatchRenewItemDto>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct UiLeaseReclaimRequestDto {
+    #[serde(default)]
+    #[ts(optional)]
+    pub plugin_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub idle_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct UiLeaseReclaimReportDto {
+    pub reclaimed_expired: usize,
+    pub reclaimed_idle: usize,
+    pub remaining: usize,
+}
+
+impl From<agistack_plugins::ui::UiLeaseReclaimReport> for UiLeaseReclaimReportDto {
+    fn from(r: agistack_plugins::ui::UiLeaseReclaimReport) -> Self {
+        Self {
+            reclaimed_expired: r.reclaimed_expired,
+            reclaimed_idle: r.reclaimed_idle,
+            remaining: r.remaining,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct UiLeaseBlockingSummaryDto {
+    pub plugin_id: String,
+    pub previous_artifact_leases: usize,
+    pub current_artifact_leases: usize,
+    pub renderer_leases: usize,
+    pub session_leases: usize,
+    pub durable_leases: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub oldest_idle_ms: Option<u64>,
+    pub has_retired_executions: bool,
+}
+
+impl From<agistack_plugins::ui::UiLeaseBlockingSummary> for UiLeaseBlockingSummaryDto {
+    fn from(s: agistack_plugins::ui::UiLeaseBlockingSummary) -> Self {
+        Self {
+            plugin_id: s.plugin_id,
+            previous_artifact_leases: s.previous_artifact_leases,
+            current_artifact_leases: s.current_artifact_leases,
+            renderer_leases: s.renderer_leases,
+            session_leases: s.session_leases,
+            durable_leases: s.durable_leases,
+            oldest_idle_ms: s.oldest_idle_ms,
+            has_retired_executions: s.has_retired_executions,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,10 +328,19 @@ mod tests {
         assert!(old.get("on_demand_views").is_none());
         let restored: UiAssemblyDto = serde_json::from_value(old).unwrap();
         assert!(restored.on_demand_views.is_none());
+        assert!(restored.surface_bindings.is_none());
+        snapshot.surface_bindings.insert(
+            "example.audit".into(),
+            serde_json::from_value(serde_json::json!({
+                "version": 1, "role": "audit", "target": "view", "key": "records"
+            }))
+            .unwrap(),
+        );
         snapshot
             .on_demand_views
             .push("example.audit:records".into());
         let wire = serde_json::to_value(UiAssemblyDto::from(snapshot)).unwrap();
+        assert_eq!(wire["surface_bindings"]["example.audit"]["key"], "records");
         assert_eq!(
             wire["on_demand_views"],
             serde_json::json!(["example.audit:records"])

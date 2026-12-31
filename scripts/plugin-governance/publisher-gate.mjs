@@ -2,12 +2,13 @@
 // Legacy v1 compatibility protection, Client-First 6-platform signed Desktop
 // release verification, and baseline rollback-coverage auditing.
 import { UNIFIED_MANIFEST_NAMES } from '../desktop-update-manifest.mjs';
+import { AUTOMATIONS, AUTOMATIONS_CAPABILITY } from './automation-bundle.mjs';
 import { findReadyClientRelease, parseDesktopReleaseTag } from './client-readiness.mjs';
 import { auditPluginContractChange, baselineSupportsRequirements } from './contract-audit.mjs';
 import { validatePolicyPackageOverrides } from './contract-continuity.mjs';
 import { validateReleaseStateIntegrity } from './release-state.mjs';
 import { compareSemver, isPrerelease, trySatisfiesRange } from './semver.mjs';
-import { EMPTY_POLICY, hiddenRelease, indexMarketPolicy } from './market-policy.mjs';
+import { assertIndexGeneration, EMPTY_POLICY, hiddenRelease, indexMarketPolicy } from './market-policy.mjs';
 import { computePlanSha256 } from './version-planner.mjs';
 
 export const DEFAULT_DESKTOP_RELEASE_REPO = 's1366560/agi-stack-releases';
@@ -130,14 +131,48 @@ function checkPublishedSelfImmutability({ plugin, selfAsset, audit, policy }) {
   const knownBaselines = Array.isArray(policy?.host_releases) ? policy.host_releases : [];
   const knownById = new Map(knownBaselines.filter((r) => r?.id).map((r) => [r.id, r]));
 
+  const selfCapSet = new Set(selfBase.required_capabilities ?? []);
+  const effCapSet = new Set(audit.requiredCapabilities ?? []);
+  const addedCapabilities = [...effCapSet].filter((c) => !selfCapSet.has(c));
+  const pluginServiceNames = Object.keys(audit.serviceFingerprints ?? plugin?.serviceFingerprints ?? {});
+
   for (const [svc, prevRange] of Object.entries(selfBase.service_contracts ?? {})) {
     const effRange = audit.requiredContracts?.[svc];
     if (!effRange) {
-      return {
-        code: 'BLOCK_DROPPED_SERVICE_CONTRACT',
-        plugin_id: plugin.id,
-        message: `Published ${plugin.id}@${plugin.version} cannot drop service_contracts.${svc} ('${prevRange}')`,
-      };
+      // On dev PRs (where formal version stays at the published version until
+      // the Unified Release PR bumps it), graduating completely off host.service.*
+      // onto a newly required Host capability (e.g. host_port:*) is permitted only
+      // when it strictly tightens constraints and unlocks zero baselines.
+      const graduatedWithStricterGate = !pluginServiceNames.includes(svc)
+        && pluginServiceNames.length === 0
+        && Object.keys(audit.requiredContracts ?? {}).length === 0
+        && addedCapabilities.length > 0;
+      const unlocksBaseline = graduatedWithStricterGate && knownBaselines.some((rel) => (
+        !baselineSupportsRequirements(rel, {
+          hostApi: selfBase.host_api,
+          schemaVersion: selfBase.schema_version,
+          requiredCapabilities: selfBase.required_capabilities ?? [],
+          serviceContracts: selfBase.service_contracts ?? {},
+          minHostVersion: selfBase.min_host_version,
+          minClientVersion: selfBase.min_client_version,
+        })
+        && baselineSupportsRequirements(rel, {
+          hostApi: audit.hostApi,
+          schemaVersion: audit.schemaVersion,
+          requiredCapabilities: audit.requiredCapabilities ?? [],
+          serviceContracts: audit.requiredContracts ?? {},
+          minHostVersion: audit.minHostVersion,
+          minClientVersion: audit.minClientVersion,
+        })
+      ));
+      if (!graduatedWithStricterGate || unlocksBaseline) {
+        return {
+          code: 'BLOCK_DROPPED_SERVICE_CONTRACT',
+          plugin_id: plugin.id,
+          message: `Published ${plugin.id}@${plugin.version} cannot drop service_contracts.${svc} ('${prevRange}')`,
+        };
+      }
+      continue;
     }
     if (effRange !== prevRange) {
       for (const rel of knownBaselines) {
@@ -163,7 +198,6 @@ function checkPublishedSelfImmutability({ plugin, selfAsset, audit, policy }) {
     };
   }
 
-  const effCapSet = new Set(audit.requiredCapabilities ?? []);
   for (const prevCap of selfBase.required_capabilities ?? []) {
     if (!effCapSet.has(prevCap)) {
       return {
@@ -275,6 +309,11 @@ export function evaluatePublisherGate({
   const newReleases = [];
   const deferredInitialPlugins = [];
 
+  try {
+    assertIndexGeneration(releaseState, v2Index?.version);
+  } catch (error) {
+    blockers.push({ code: 'BLOCK_INVALID_LIVE_INDEX', plugin_id: '*', message: error.message });
+  }
   const baselineAudit = auditBaselineRollbackCoverage(policy);
   blockers.push(...baselineAudit.blockers);
   blockers.push(...validatePolicyPackageOverrides(policy));
@@ -321,6 +360,55 @@ export function evaluatePublisherGate({
     ?? (policy?.host_releases ?? [])[0]
     ?? null;
   const legacyCaps = policy?.legacy_v1_caps ?? {};
+  const legacyExcluded = new Set(Array.isArray(policy?.legacy_v1_excluded) ? policy.legacy_v1_excluded : []);
+  for (const excludedId of legacyExcluded) {
+    if (Object.prototype.hasOwnProperty.call(legacyCaps, excludedId)) {
+      blockers.push({
+        code: 'BLOCK_LEGACY_V1_POLICY_CONFLICT',
+        plugin_id: excludedId,
+        message: `${excludedId} cannot appear in both legacy_v1_caps and legacy_v1_excluded in market/host-compatibility.json`,
+      });
+    }
+    const existingV2 = v2ById.get(excludedId);
+    if (legacyBaseline && existingV2 && Array.isArray(existingV2.versions)) {
+      const hasLegacyCompatible = existingV2.versions.some((verEntry) => {
+        const c = verEntry?.contracts ?? {};
+        const serviceNames = c.service_fingerprints && typeof c.service_fingerprints === 'object'
+          ? Object.keys(c.service_fingerprints)
+          : [];
+        const verifiedBaselines = new Set(Array.isArray(c.verified_baselines) ? c.verified_baselines : []);
+        const exactOv = policy?.package_overrides?.[`${excludedId}@${verEntry?.version}`];
+        if (
+          exactOv
+          && Array.isArray(exactOv.verified_baselines)
+          && typeof exactOv.expected_sha256 === 'string'
+          && typeof verEntry?.sha256 === 'string'
+          && exactOv.expected_sha256.trim().toLowerCase() === verEntry.sha256.trim().toLowerCase()
+        ) {
+          for (const bid of exactOv.verified_baselines) {
+            if (typeof bid === 'string' && bid.trim()) verifiedBaselines.add(bid.trim());
+          }
+        }
+        return baselineSupportsRequirements(legacyBaseline, {
+          hostApi: c.host_api ?? verEntry?.engine_range ?? null,
+          schemaVersion: c.schema_version ?? null,
+          requiredCapabilities: c.required_capabilities ?? [],
+          serviceContracts: c.service_contracts ?? {},
+          minHostVersion: c.min_host_version ?? null,
+          minClientVersion: c.min_client_version ?? null,
+          serviceNames,
+          verifiedBaselines,
+        });
+      });
+      if (hasLegacyCompatible) {
+        blockers.push({
+          code: 'BLOCK_LEGACY_V1_EXCLUDED_EXISTING',
+          plugin_id: excludedId,
+          message: `${excludedId} already has published ${legacyBaseline.id}-compatible release(s); pin it with legacy_v1_caps instead of removing it via legacy_v1_excluded`,
+        });
+      }
+    }
+  }
 
   for (const plugin of inventory.officialPlugins) {
     const v2Pkg = v2ById.get(plugin.id) ?? null;
@@ -368,6 +456,13 @@ export function evaluatePublisherGate({
       continue;
     }
 
+    // This ID is omitted entirely from Legacy v1. A missing capability must
+    // never make the envelope appear usable on a pre-component client.
+    if (plugin.id === AUTOMATIONS && !audit.requiredCapabilities.includes(AUTOMATIONS_CAPABILITY)) {
+      blockers.push({ code: 'BLOCK_AUTOMATIONS_CAPABILITY', plugin_id: plugin.id,
+        message: `Automation release requires ${AUTOMATIONS_CAPABILITY}` });
+      continue;
+    }
     if (alreadyPublished) {
       const selfErr = checkPublishedSelfImmutability({ plugin, selfAsset, audit, policy });
       if (selfErr) blockers.push(selfErr);
@@ -397,12 +492,13 @@ export function evaluatePublisherGate({
       })
       : true;
 
-    // Schema 3.0 releases are projected exclusively into v3. Still require a compatible signed client below.
-    if (!legacySupported && audit.schemaVersion !== '3.0' && !Object.prototype.hasOwnProperty.call(legacyCaps, plugin.id)) {
+    const protectedInLegacyV1 = Object.prototype.hasOwnProperty.call(legacyCaps, plugin.id)
+      || legacyExcluded.has(plugin.id);
+    if (!legacySupported && audit.schemaVersion !== '3.0' && !protectedInLegacyV1) {
       blockers.push({
         code: 'BLOCK_LEGACY_V1_UNPROTECTED',
         plugin_id: plugin.id,
-        message: `${plugin.id}@${plugin.version} is incompatible with ${legacyBaseline.id} (schema=${audit.schemaVersion}, host_api=${String(audit.hostApi)}, capabilities=[${audit.requiredCapabilities.join(',')}], contracts=${JSON.stringify(audit.requiredContracts)}, min_client=${String(audit.minClientVersion)}) but has no legacy_v1_caps protection in market/host-compatibility.json`,
+        message: `${plugin.id}@${plugin.version} is incompatible with ${legacyBaseline.id} (schema=${audit.schemaVersion}, host_api=${String(audit.hostApi)}, capabilities=[${audit.requiredCapabilities.join(',')}], contracts=${JSON.stringify(audit.requiredContracts)}, min_client=${String(audit.minClientVersion)}) but has no legacy_v1_caps or legacy_v1_excluded protection in market/host-compatibility.json`,
       });
     }
 

@@ -6,7 +6,7 @@ import { useCopyAction } from '../media';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { scanTopLevelPartialStrings } from './partialJson';
 
-import type { TimelineToolItem } from './timelineExtractors';
+import { changeFolder, type TimelineToolItem } from './timelineExtractors';
 
 function stripAnsi(raw: string): string {
   // eslint-disable-next-line no-control-regex
@@ -203,12 +203,10 @@ export function DiffBlockBody({
   tool,
   filePath,
   onOpenChanges,
-  onOpenFile,
 }: {
   tool: TimelineToolItem;
   filePath: string | null;
-  onOpenChanges?: (path?: string) => void;
-  onOpenFile?: (path: string, line?: number) => void;
+  onOpenChanges?: (path?: string, folderRoot?: string) => void;
 }): React.JSX.Element {
   const { t } = useI18n();
   const [showAll, setShowAll] = useState(false);
@@ -220,11 +218,11 @@ export function DiffBlockBody({
       <div className="tool-block-toolbar">
         <span className="mono tool-block-meta">{filePath ?? tool.name}</span>
         <div className="tool-block-actions">
-          {filePath && (onOpenChanges || onOpenFile) && (
+          {filePath && onOpenChanges && (
             <button
               type="button"
               className="tool-mini-btn"
-              onClick={() => (onOpenChanges ? onOpenChanges(filePath) : onOpenFile?.(filePath))}
+              onClick={() => onOpenChanges(filePath,changeFolder(tool))}
             >
               <span>{t('timeline.reviewInSidebar')}</span>
             </button>

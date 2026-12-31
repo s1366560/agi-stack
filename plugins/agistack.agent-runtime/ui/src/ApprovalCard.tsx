@@ -53,6 +53,22 @@ function formatApprovalArguments(toolName: string, rawArguments: string): string
           return `$ ${cmd.trim()}`;
         }
       }
+      const lines: string[] = [];
+      for (const [key, label] of [
+        ['path', 'Path'],
+        ['file_path', 'File'],
+        ['url', 'URL'],
+        ['pattern', 'Pattern'],
+        ['query', 'Query'],
+        ['action', 'Action'],
+      ] as const) {
+        if (typeof obj[key] === 'string' && obj[key].trim()) {
+          lines.push(`${label}: ${obj[key].trim()}`);
+        }
+      }
+      if (lines.length > 0 && Object.keys(obj).length <= 4) {
+        return lines.join('\n');
+      }
     }
     return JSON.stringify(parsed, null, 2);
   } catch {
@@ -216,7 +232,7 @@ export function ApprovalCard({
       data-testid={`approval-card-${approval.call_id}`}
     >
       <div className="hitl-header">
-        <div className="hitl-title-group">
+        <div className="hitl-title-group" title={approval.call_id}>
           <span className="pill warn caps">
             {isQuestion
               ? t('hitl.agentQuestion')
@@ -235,9 +251,6 @@ export function ApprovalCard({
               style={{ color: 'var(--warning-text)' }}
             />
           )}
-          <span className="mono hitl-call-id" style={{ color: 'var(--text-muted)' }}>
-            {approval.call_id}
-          </span>
         </div>
         <span className="hitl-status">
           <span className="status-dot warn" />

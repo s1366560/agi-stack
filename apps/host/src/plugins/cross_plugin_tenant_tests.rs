@@ -38,8 +38,8 @@ use crate::plugins::skills_workflows::{SkillsRulesFactory, SKILLS_PLUGIN_ID as S
 use crate::plugins::test_support::TestLlmCapabilityFactory;
 use crate::plugins::workflows::{WorkflowsFactory, WORKFLOWS_PLUGIN_ID as WF};
 use crate::wiring::{SqliteScheduleAdapter, SqliteStateAdapter};
-use agistack_guest_adapters::memory_graph::{MemoryGraphFactory, MEMORY_PLUGIN_ID as MEM};
 use agistack_llm_router::LLM_PLUGIN_ID as LLM;
+use agistack_memory_graph_plugin::{MemoryGraphFactory, MEMORY_PLUGIN_ID as MEM};
 use agistack_observability::{ObservabilityFactory, OBSERVABILITY_PLUGIN_ID as OBS};
 use agistack_subagent_team_plugin::{SubagentTeamFactory, TEAM_PLUGIN_ID as TEAM};
 use agistack_tools_workspace::WorkspaceToolsFactory;
@@ -577,6 +577,19 @@ async fn cross_plugin_multi_tenant_isolation_holds_across_all_cloud_plugins() {
         403
     );
     assert_eq!(s.post(WF, "/workflows", &sa, wf_body).await.0, 200);
+    for duplicate in [
+        json!({"id":"wf-test-1","name":"legacy replacement","steps":[]}),
+        json!({"custom_id":"wf-test-1","name":"replacement","steps":[]}),
+    ] {
+        assert_eq!(s.post(WF, "/workflows", &sa, duplicate).await.0, 409);
+    }
+    let generated = json!({"name":"Auto","steps":[]});
+    let (code, saved) = s.post(WF, "/workflows", &sa, generated.clone()).await;
+    assert_eq!(code, 200);
+    let (code, another) = s.post(WF, "/workflows", &sa, generated).await;
+    assert_eq!(code, 200);
+    assert!(!saved["id"].as_str().unwrap().is_empty());
+    assert_ne!(saved["id"], another["id"]);
     assert_eq!(
         s.post(
             WF,
@@ -676,3 +689,6 @@ mod reserved_scopes;
 
 #[path = "plan_todo_authorization_tests.rs"]
 mod plan_todo_authorization_tests;
+
+#[path = "memory_graph_resolver_tests.rs"]
+mod memory_graph_resolver_tests;

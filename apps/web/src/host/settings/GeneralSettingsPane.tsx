@@ -1,7 +1,16 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronRight, Lock, Minus, Plus } from 'lucide-react';
+import {
+  COMMON_TIMEZONES,
+  detectBrowserTimezone,
+  type TimezonePreference,
+} from '@agistack/i18n';
+import { formatShortcut } from '@agistack/ui-primitives';
 
+import { developerModeRuntime, useDeveloperMode } from '@/host/developerMode';
 import { useI18n } from '@/i18n/localeRuntime';
+import { hostApiClient } from '@/services/hostApiClient';
+import { getHostAuthToken, verifiedPrincipal } from '@/services/httpBase';
 import {
   themeRuntime,
   useTheme,
@@ -12,12 +21,38 @@ import { DesktopUpdateCard } from './DesktopUpdateCard';
 import { GeneralSettingsContributions } from './GeneralSettingsContributions';
 
 export function GeneralSettingsPane(): React.JSX.Element {
-  const { locale, setLocale, locales, t } = useI18n();
+  const { locale, setLocale, locales, timezone, setTimezone, t } = useI18n();
   const {
     preference,
     fontSizes,
   } = useTheme();
+  const developerMode = useDeveloperMode();
   const [showExtraFonts, setShowExtraFonts] = useState(false);
+  const browserTimezone = detectBrowserTimezone();
+  const timezoneOptions =
+    timezone !== 'local' && !COMMON_TIMEZONES.includes(timezone)
+      ? [timezone, ...COMMON_TIMEZONES]
+      : COMMON_TIMEZONES;
+
+  function canSyncPreferences(): boolean {
+    return Boolean(getHostAuthToken() || verifiedPrincipal());
+  }
+
+  function handleLocaleChange(next: string): void {
+    setLocale(next);
+    if (canSyncPreferences()) {
+      void hostApiClient.updatePreferences({ preferred_locale: next }).catch(() => {});
+    }
+  }
+
+  function handleTimezoneChange(next: TimezonePreference): void {
+    setTimezone(next);
+    if (canSyncPreferences()) {
+      void hostApiClient
+        .updatePreferences({ preferred_timezone: next === 'local' ? null : next })
+        .catch(() => {});
+    }
+  }
 
   const appearanceCards: { id: ThemePreference; label: string }[] = [
     { id: 'light', label: t('settings.appearance.light') },
@@ -42,12 +77,37 @@ export function GeneralSettingsPane(): React.JSX.Element {
               className="select-input"
               style={{ minWidth: 160 }}
               value={locale}
-              onChange={(e) => setLocale(e.target.value)}
+              onChange={(e) => handleLocaleChange(e.target.value)}
               data-testid="settings-locale-select"
             >
               {locales.map((opt) => (
                 <option key={opt.id} value={opt.id}>
-                  {opt.label}
+                  {opt.nativeLabel ?? opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Timezone row */}
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-row-label">{t('settings.timezone.label')}</span>
+              <span className="settings-row-desc">{t('settings.timezone.desc')}</span>
+            </div>
+            <select
+              aria-label={t('settings.timezone.label')}
+              className="select-input"
+              style={{ minWidth: 180 }}
+              value={timezone}
+              onChange={(e) => handleTimezoneChange(e.target.value as TimezonePreference)}
+              data-testid="settings-timezone-select"
+            >
+              <option value="local">
+                {t('settings.timezone.local', { tz: browserTimezone })}
+              </option>
+              {timezoneOptions.map((tz) => (
+                <option key={tz} value={tz}>
+                  {tz}
                 </option>
               ))}
             </select>
@@ -176,6 +236,23 @@ export function GeneralSettingsPane(): React.JSX.Element {
               </div>
             )}
           </div>
+
+          {/* Developer Mode row */}
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-row-label">{t('settings.developerMode.label')}</span>
+              <span className="settings-row-desc">{t('settings.developerMode.desc')}</span>
+            </div>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={t('settings.developerMode.label')}
+              aria-checked={developerMode}
+              checked={developerMode}
+              onChange={(e) => developerModeRuntime.setEnabled(e.target.checked)}
+              data-testid="settings-developer-mode-toggle"
+            />
+          </div>
         </div>
       </section>
 
@@ -189,15 +266,15 @@ export function GeneralSettingsPane(): React.JSX.Element {
         <div className="settings-card">
           <div className="settings-row">
             <span className="settings-row-label">{t('settings.shortcuts.rightSidebar')}</span>
-            <kbd className="kbd-pill">Cmd/Ctrl + Alt + B</kbd>
+            <kbd className="kbd-pill">{formatShortcut('Mod+Alt+B')}</kbd>
           </div>
           <div className="settings-row">
             <span className="settings-row-label">{t('settings.shortcuts.commandPalette')}</span>
-            <kbd className="kbd-pill">Cmd/Ctrl + K</kbd>
+            <kbd className="kbd-pill">{formatShortcut('Mod+K')}</kbd>
           </div>
           <div className="settings-row">
             <span className="settings-row-label">{t('settings.shortcuts.openSettings')}</span>
-            <kbd className="kbd-pill">Cmd/Ctrl + ,</kbd>
+            <kbd className="kbd-pill">{formatShortcut('Mod+,')}</kbd>
           </div>
           <div className="settings-row">
             <span className="settings-row-label">{t('settings.shortcuts.vault')}</span>

@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::doom_loop::CostBudget;
+use crate::agent::budget::CostBudget;
 use crate::agent::loop_driver::{LoopCancellation, SurfaceModelPort};
 use crate::agent::session::{
     ContentBlock, EpochHeader, SessionLog, SessionSeq, SubagentCatalogEntry,
@@ -121,10 +121,7 @@ pub struct SubagentSettledEvent {
 
 impl SubagentSettledEvent {
     pub fn is_pause(reason: &str) -> bool {
-        matches!(
-            reason,
-            "awaiting_human" | "awaitinghuman" | "SUPERVISOR_UNAVAILABLE" | "LOOP_PAUSED"
-        )
+        matches!(reason, "awaiting_human" | "awaitinghuman")
     }
 
     pub fn waiting(&self) -> bool {

@@ -1,8 +1,9 @@
 import { TenantMemberEditor } from './TenantMemberEditor';
+import { useAdminList, type AdminListState } from './useAdminList';
 import { InlineIssues } from './notifications/InlineIssues';
 import { usePanel } from './notifications/panels';
 import type { Access } from './settings/catalog';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Building2, KeyRound, Plus, RefreshCw, Shield, Trash2, Users } from 'lucide-react';
 
 import { ConfirmDialog } from '@agistack/ui-primitives';
@@ -10,25 +11,38 @@ import { useI18n } from '@/i18n/localeRuntime';
 import { hostApiClient } from '@/services/hostApiClient';
 
 import type { ApiKeySummaryDto } from '@/generated/ApiKeySummaryDto';
-import type { MembershipDto } from '@/generated/MembershipDto';
-import type { PermissionCatalogDto } from '@/generated/PermissionCatalogDto';
 import type { PrincipalDto } from '@/generated/PrincipalDto';
-import type { SecurityAuditDto } from '@/generated/SecurityAuditDto';
-import type { TenantDto } from '@/generated/TenantDto';
-import type { UserDto } from '@/generated/UserDto';
+
+const readAudit = () => hostApiClient.listSecurityAudit(100);
+
+function ListStatus({list,empty}:{list:AdminListState; empty:string}) {
+  const { t,locale } = useI18n();
+  if (list.phase === 'ready') return list.rows.length ? null : <div role="status">{empty}</div>;
+  return <div role="status">
+    {t('security.read.' + list.phase)}
+    {list.checkedAt != null && list.rows.length > 0 && <> {t('security.read.previous', {
+      time: new Date(list.checkedAt).toLocaleString(locale),
+    })}</>}
+  </div>;
+}
 
 type SecuritySubTab = 'tenants' | 'users' | 'keys' | 'permissions' | 'audit';
 
 /**
  * Pure Host Security, Tenant, User, RBAC, and API Key Admin Console (Responsibility #5).
  */
-type AdminProps = { access: Access; principal: PrincipalDto | null };
-export function HostSecurityAdminPanel({access,principal}:AdminProps): React.JSX.Element {
+type AdminProps = {
+  access: Access;
+  principal: PrincipalDto | null;
+  destination?: {field?: string};
+  registerCloseGuard?: (guard: () => boolean | string) => () => void;
+};
+export function HostSecurityAdminPanel({access,principal,...options}:AdminProps): React.JSX.Element {
   // Never reuse a populated directory or a pending assignment for a new authorization scope.
   const scope = [principal?.tenant_id, principal?.project_id, principal?.user_id,
     principal?.auth_method, principal?.role, principal?.permissions,
     access.can_admin_tenants, access.can_manage_users, access.can_inspect_events, access.can_create_tenants];
-  return <SecurityAdmin key={JSON.stringify(scope)} principal={principal} access={access}/>;
+  return <SecurityAdmin {...options} key={JSON.stringify(scope)} principal={principal} access={principal ? access : {}}/>;
 }
 
 // Keep each form independent. A late receipt may clear only the submitted edit.
@@ -58,22 +72,30 @@ function useCreation() {
   };
 }
 
-function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
+function SecurityAdmin({ access, principal, destination, registerCloseGuard }: AdminProps): React.JSX.Element {
   const { t } = useI18n();
-  const [subTab, setSubTab] = useState<SecuritySubTab>(access.can_admin_tenants ? 'tenants' : 'users');
-  const request = useRef(0);
-  const [refreshMembers, setRefreshMembers] = useState(0);
-  const [tenants, setTenants] = useState<TenantDto[]>([]);
+  const [subTab, setSubTab] = useState<SecuritySubTab>(access.can_admin_tenants ? 'tenants' :
+    access.can_manage_users ? 'users' : access.can_inspect_events ? 'audit' : 'permissions');
   const [selectedTenant, setSelectedTenant] = useState(principal?.tenant_id ?? '');
-  const [members, setMembers] = useState<MembershipDto[]>([]);
-  const [users, setUsers] = useState<UserDto[]>([]);
-  const [apiKeys, setApiKeys] = useState<ApiKeySummaryDto[]>([]);
+  const [nextTenant, setNextTenant] = useState<string>();
+  const tenantList = useAdminList(!!access.can_admin_tenants,hostApiClient.listTenants);
+  const userList = useAdminList(!!access.can_manage_users,hostApiClient.listUsers);
+  const keyList = useAdminList(!!access.can_admin_tenants,hostApiClient.listApiKeys);
+  const permissionList = useAdminList(!!principal,hostApiClient.listPermissionCatalog);
+  const auditList = useAdminList(!!access.can_inspect_events,readAudit);
+  const tenants = tenantList.rows;
+  const users = userList.rows;
+  const apiKeys = keyList.rows;
+  const readMembers = useCallback(async () => (await hostApiClient.listTenantMembers(selectedTenant))
+    .filter(item=>item.tenant_id===selectedTenant),[selectedTenant]);
+  const memberList = useAdminList(!!access.can_admin_tenants && !!selectedTenant &&
+    tenants.some(tenant=>tenant.id===selectedTenant),readMembers);
+  const members = memberList.rows;
   const [targetKey, setTargetKey] = useState<ApiKeySummaryDto>();
   const pendingRevokes = useRef(new Set<string>());
   const [revoking, setRevoking] = useState(new Set<string>());
   const [keyStatus, setKeyStatus] = useState('');
-  const [catalog, setCatalog] = useState<PermissionCatalogDto[]>([]);
-  const [audit, setAudit] = useState<SecurityAuditDto[]>([]);
+  const mounted = useRef(false);
 
   const [newTenantId, setNewTenantId] = useState('');
   const [newTenantName, setNewTenantName] = useState('');
@@ -85,52 +107,74 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
   const [mintedSecret, setMintedSecret] = useState<string | null>(null);
   const panel = usePanel('settings:security');
 
-  const loadAll = useCallback(async () => {
-    const id = ++request.current;
-    const results = await Promise.allSettled([
-      !access.can_admin_tenants ? [] : hostApiClient.listTenants(),
-      !access.can_manage_users ? [] : hostApiClient.listUsers(),
-      !access.can_admin_tenants ? [] : hostApiClient.listApiKeys(),
-      hostApiClient.listPermissionCatalog(),
-      !access.can_inspect_events ? [] : hostApiClient.listSecurityAudit(100),
-    ]);
-    if (id !== request.current) return;
-    if (results.some(r => r.status === 'rejected')) panel.report('read','notice.adminRead');
-    else panel.resolve('read');
-    setTenants(results[0].status === 'fulfilled' ? results[0].value : []);
-    setUsers(results[1].status === 'fulfilled' ? results[1].value : []);
-    setApiKeys(results[2].status === 'fulfilled' ? results[2].value : []);
-    setCatalog(results[3].status === 'fulfilled' ? results[3].value : []);
-    setAudit(results[4].status === 'fulfilled' ? results[4].value : []);
-    setRefreshMembers(count => count + 1);
-    if (results[2].status === 'fulfilled') return results[2].value;
-  }, [access, panel]);
+  const regions = {tenants:tenantList,users:userList,keys:keyList,permissions:permissionList,audit:auditList};
+  const root = useRef<HTMLDivElement>(null);
+  const [issuing, setIssuing] = useState(false);
+  useLayoutEffect(() => {
+    const field = destination?.field as SecuritySubTab | undefined;
+    if (field && Object.hasOwn(regions, field) && regions[field].enabled) setSubTab(field);
+  }, [destination]);
+  useLayoutEffect(() => {
+    if (destination?.field !== subTab) return;
+    const node = root.current?.querySelector<HTMLElement>('[data-admin-field]') ??
+      root.current?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    node?.focus();
+  }, [destination, subTab]);
+  useLayoutEffect(() => {
+    if (userList.phase === 'denied') {
+      setNewUserPass('');
+      setNewUserName('');
+      setNewUserEmail('');
+    }
+    if (keyList.phase !== 'ready') setIssuing(false);
+    if (keyList.phase === 'denied') setNewKeyLabel('');
+  }, [userList.phase, keyList.phase]);
+  const lists = Object.values(regions).filter(list=>list.enabled);
+  const failed = lists.some(list=>list.phase==='failed');
+  const retrying = lists.some(list=>list.retrying);
+  const failedMembers = memberList.enabled && memberList.phase==='failed';
+  useEffect(()=>{
+    mounted.current = true;
+    return ()=>{ mounted.current = false; };
+  },[]);
+  useEffect(()=>{
+    if (failed) panel.report('read','notice.adminRead');
+    else if (!retrying) panel.resolve('read');
+  },[panel,failed,retrying]);
+  useEffect(()=>{
+    if (failedMembers) panel.report('members','notice.membersRead');
+    else if (memberList.phase !== 'loading') panel.resolve('members');
+  },[panel,failedMembers,memberList.phase]);
+  useEffect(()=>{
+    if (keyList.phase !== 'ready') setTargetKey(undefined);
+    if (keyList.phase === 'denied') {
+      setKeyStatus('');
+      setMintedSecret(null);
+    }
+  },[keyList.phase]);
+  const retryFailed = () => {
+    for (const list of [...lists,memberList]) if (list.phase === 'failed') void list.reload();
+  };
+  const refresh = () => {
+    if (failed || failedMembers) return retryFailed();
+    for (const list of [...lists,memberList]) if (list.phase !== 'loading') void list.reload();
+  };
 
-  useEffect(() => {
-    void loadAll();
-    return () => { request.current++; };
-  }, [loadAll]);
+  useLayoutEffect(() => {
+    if (tenantList.phase !== 'ready') setNextTenant(undefined);
+  }, [tenantList.phase]);
 
-  useEffect(() => {
-    if (!access.can_admin_tenants || !selectedTenant || !refreshMembers) return;
-    let active = true;
-    void hostApiClient.listTenantMembers(selectedTenant).then(items => {
-      if (!active) return;
-      setMembers(items.filter(item => item.tenant_id === selectedTenant));
-      panel.resolve('members');
-    }).catch(() => { if (active) {
-      setMembers([]);
-      panel.report('members','notice.membersRead');
-    } });
-    return () => { active = false; };
-  }, [access.can_admin_tenants, refreshMembers, selectedTenant, panel]);
-
-  const switchTenant = (id: string) => {
-    if (selectedTenant === id) return;
+  const switchTenant = (id: string, confirmed = false) => {
+    if (selectedTenant === id || userForm.busy || tenantList.phase !== 'ready' ||
+        !tenants.some(tenant => tenant.id === id)) return;
+    if (!confirmed && (newUserEmail || newUserName || newUserPass)) {
+      setNextTenant(id);
+      return;
+    }
+    setNextTenant(undefined);
     panel.resolve('members','removed');
     userForm.edit();
     setSelectedTenant(id);
-    setMembers([]);
     setNewUserEmail('');
     setNewUserName('');
     setNewUserPass('');
@@ -138,7 +182,7 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
 
   const revokeKey = async () => {
     const target = targetKey;
-    if (!access.can_admin_tenants || !target || !apiKeys.includes(target) ||
+    if (keyList.phase !== 'ready' || !access.can_admin_tenants || !target || !apiKeys.includes(target) ||
         target.tenant_id !== principal?.tenant_id || pendingRevokes.current.has(target.id)) return;
     const locks = pendingRevokes.current;
     locks.add(target.id);
@@ -154,7 +198,9 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
       } catch {
         // A lost response is not permission to send a second DELETE.
       }
-      const latest = await loadAll();
+      if (!mounted.current) return;
+      const latest = await keyList.reload();
+      if (!mounted.current) return;
       if (confirmed) setKeyStatus(t('security.revoked', info));
       else if (latest) setKeyStatus(t(latest.some(k => k.id === target.id)
         ? 'security.keyStillActive' : 'security.keyInactive', info));
@@ -169,6 +215,13 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
   const userForm = useCreation();
   const keyForm = useCreation();
 
+  const busy = tenantForm.busy || userForm.busy || keyForm.busy || revoking.size > 0;
+  const dirty = !!(newTenantId || newTenantName || newUserEmail || newUserName ||
+    newUserPass || newKeyLabel || mintedSecret);
+  useLayoutEffect(() => registerCloseGuard?.(() =>
+    busy ? false : mintedSecret ? t('security.discardKey') : dirty ? t('security.discardDraft') : true
+  ), [registerCloseGuard, busy, dirty, mintedSecret, t]);
+
   const handleCreateTenant = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTenantId.trim() || !newTenantName.trim()) return;
@@ -176,7 +229,7 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
       () => hostApiClient.createTenant({ id: newTenantId.trim(), name: newTenantName.trim() }),
       (_, unchanged) => {
         if (unchanged) { setNewTenantId(''); setNewTenantName(''); }
-        return loadAll();
+        return tenantList.reload();
       },
       () => panel.report('tenant','notice.checkChange'),
     );
@@ -195,21 +248,32 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
       }),
       (_, unchanged) => {
         if (unchanged) { setNewUserEmail(''); setNewUserName(''); setNewUserPass(''); }
-        return loadAll();
+        return Promise.all([userList.reload(),memberList.reload()]);
       },
       () => panel.report('user','notice.checkChange'),
     );
   };
 
+  const keyRoles = ['member','viewer','admin',...(access.can_create_tenants || principal?.role === 'owner' ? ['owner'] : [])];
   const handleMintKey = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newKeyLabel.trim()) return;
+    if (keyList.phase === 'ready' && newKeyLabel.trim() && !keyForm.busy && !mintedSecret) setIssuing(true);
+  };
+
+  const issueKey = () => {
+    setIssuing(false);
+    if (!issuing || !keyRoles.includes(newKeyRole) || !access.can_admin_tenants || !principal || keyList.phase !== 'ready' ||
+        !newKeyLabel.trim() || mintedSecret || keyForm.busy) return;
     return keyForm.run(
       () => hostApiClient.mintApiKey({ label: newKeyLabel.trim(), role: newKeyRole }),
       (minted, unchanged) => {
+        if (!minted.key_id || !minted.plaintext_key || minted.label !== newKeyLabel.trim() || minted.role !== newKeyRole) {
+          panel.report('key','notice.checkChange');
+          return keyList.reload();
+        }
         setMintedSecret(minted.plaintext_key);
         if (unchanged) setNewKeyLabel('');
-        return loadAll();
+        return keyList.reload();
       },
       () => panel.report('key','notice.checkChange'),
     );
@@ -217,6 +281,7 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
 
   return (
     <div
+      ref={root}
       data-testid="host-security-admin"
       style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
     >
@@ -239,7 +304,7 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
               {principal.user_id}@{principal.tenant_id} ({principal.role})
             </span>
           )}
-          <button type="button" className="btn ghost sm" onClick={() => void loadAll()}>
+          <button type="button" className="btn ghost sm" onClick={refresh}>
             <RefreshCw size={12} />
             {t('common.refresh')}
           </button>
@@ -247,32 +312,28 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
       </div>
 
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-        {(
-          [
-            ['tenants', t('security.tab.tenants', { count: tenants.length })],
-            ['users', t('security.tab.users', { count: users.length })],
-            ['keys', t('security.tab.keys', { count: apiKeys.length })],
-            ['permissions', t('security.tab.permissions', { count: catalog.length })],
-            ['audit', t('security.tab.audit', { count: audit.length })],
-          ] as const
-        ).filter(([id]) => id === 'permissions' || (id === 'users'
-          ? access.can_manage_users : id === 'audit' ? access.can_inspect_events : access.can_admin_tenants)).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            className={`btn sm ${subTab === id ? 'primary' : 'ghost'}`}
-            onClick={() => setSubTab(id)}
-          >
-            {label}
-          </button>
-        ))}
+        {(Object.keys(regions) as SecuritySubTab[]).filter(id => regions[id].enabled || id==='permissions').map(id => {
+          const list = regions[id];
+          const count = list.phase === 'ready' ? list.rows.length : t('security.state.' + list.phase);
+          return (
+            <button
+              key={id}
+              aria-pressed={subTab === id}
+              type="button"
+              className={`btn sm ${subTab === id ? 'primary' : 'ghost'}`}
+              onClick={() => setSubTab(id)}
+            >
+              {t('security.tab.' + id, {count})}
+            </button>
+          );
+        })}
       </div>
 
-      <InlineIssues panel={panel} reload={() => void loadAll()} />
+      <InlineIssues panel={panel} reload={retryFailed} busy={!failed && !failedMembers} />
 
       {subTab === 'tenants' && access.can_admin_tenants && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {access.can_create_tenants && <form
+          {access.can_create_tenants && tenantList.phase !== 'denied' && <form
             className="card"
             onSubmit={(e) => void handleCreateTenant(e)}
             style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
@@ -300,22 +361,37 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
 
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div className="card-title">{t('security.tenantsTitle')}</div>
+            <ListStatus list={tenantList} empty={t('security.empty.tenants')} />
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {tenants.map((tenant) => (
                 <button
                   key={tenant.id}
                   type="button"
                   className={`btn sm ${selectedTenant === tenant.id ? 'primary' : 'ghost'}`}
+                  disabled={userForm.busy || tenantList.phase !== 'ready'}
                   onClick={() => switchTenant(tenant.id)}
                 >
                   {tenant.name} ({tenant.id})
                 </button>
               ))}
             </div>
+            {nextTenant && tenantList.phase === 'ready' && (
+              <ConfirmDialog open destructive title={t('security.switchTenant')}
+                description={t('security.switchDetails', {current:selectedTenant, next:nextTenant})}
+                confirmLabel={t('security.switchConfirm')} cancelLabel={t('common.cancel')}
+                onCancel={() => setNextTenant(undefined)} onConfirm={() => switchTenant(nextTenant, true)} />
+            )}
             {tenants.filter(tenant => tenant.id === selectedTenant).map(tenant => (
-              <TenantMemberEditor key={JSON.stringify([tenant.id,principal?.tenant_id,principal?.user_id,access.can_manage_users])}
-                tenant={tenant} principal={principal} members={members}
-                users={access.can_manage_users ? users : undefined} refresh={loadAll} />
+              <React.Fragment key={tenant.id}>
+                <ListStatus list={memberList} empty={t('security.empty.members')} />
+                {memberList.phase !== 'denied' && (!access.can_manage_users || userList.phase !== 'denied') &&
+                  <fieldset style={{margin:0,padding:0,border:0,minWidth:0}}
+                    disabled={tenantList.phase !== 'ready' || memberList.phase !== 'ready' ||
+                      (!!access.can_manage_users && userList.phase !== 'ready')}>
+                    <TenantMemberEditor tenant={tenant} principal={principal} members={members}
+                      users={access.can_manage_users ? users : undefined} refresh={memberList.reload} />
+                  </fieldset>}
+              </React.Fragment>
             ))}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               {members.map((m) => (
@@ -334,16 +410,16 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
         </div>
       )}
 
-      {subTab === 'users' && (
+      {subTab === 'users' && access.can_manage_users && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <form
+          {userList.phase !== 'denied' && <form
             className="card"
             onSubmit={(e) => void handleCreateUser(e)}
             style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
           >
             <Users size={14} /><span className="mono">{selectedTenant}</span>
             <input
-              aria-label={t('security.userEmail')}
+              data-admin-field="users" aria-label={t('security.userEmail')}
               className="text-input"
               placeholder="alice@example.com"
               value={newUserEmail}
@@ -368,9 +444,10 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
               <Plus size={12} />
               {t('security.createUser')}
             </button>
-          </form>
+          </form>}
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div className="card-title">{t('security.registeredUsers')}</div>
+            <ListStatus list={userList} empty={t('security.empty.users')} />
             {users.map((u) => (
               <div
                 key={u.id}
@@ -389,16 +466,17 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
         </div>
       )}
 
-      {subTab === 'keys' && (
+      {subTab === 'keys' && access.can_admin_tenants && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <form
+          {keyList.phase !== 'denied' && <form
             className="card"
             onSubmit={(e) => void handleMintKey(e)}
             style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
           >
             <KeyRound size={14} />
+            <span>{t('security.currentTenant', {tenant: principal?.tenant_id ?? ''})}</span>
             <input
-              aria-label={t('security.apiKeyLabel')}
+              data-admin-field="keys" aria-label={t('security.apiKeyLabel')}
               className="text-input"
               placeholder={t('security.apiKeyPlaceholder')}
               value={newKeyLabel}
@@ -410,27 +488,50 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
               value={newKeyRole}
               onChange={(e) => { keyForm.edit(); setNewKeyRole(e.target.value); }}
             >
-              {(access.can_create_tenants || principal?.role === 'owner') && <option value="owner">owner</option>}
-              <option value="admin">admin</option>
-              <option value="member">member</option>
-              <option value="viewer">viewer</option>
+              {keyRoles.map(role => <option key={role} value={role}>{t('security.role.' + role)}</option>)}
             </select>
-            <button type="submit" className="btn primary sm" disabled={keyForm.busy}>
+            <button type="submit" className="btn primary sm" disabled={keyForm.busy || !!mintedSecret || !newKeyLabel.trim() || keyList.phase !== 'ready'}>
               {t('security.mintKey')}
             </button>
-          </form>
-          {mintedSecret && (
+          </form>}
+          <ConfirmDialog open={issuing && keyList.phase === 'ready'} destructive
+            title={t('security.issueTitle')}
+            description={t('security.issueDetails', {
+              tenant: principal?.tenant_id ?? '', label: newKeyLabel.trim(), role: t('security.role.' + newKeyRole),
+            })}
+            confirmLabel={t('security.issueConfirm')} cancelLabel={t('common.cancel')}
+            onCancel={() => setIssuing(false)} onConfirm={() => void issueKey()} />
+          {mintedSecret && keyList.phase !== 'denied' && (
             <div className="card" data-testid="minted-api-key">
               <div className="card-title">{t('security.copyOnce')}</div>
               <code className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>
                 {mintedSecret}
               </code>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  data-testid="copy-minted-api-key"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(mintedSecret).then(
+                      () => setKeyStatus(t('security.secretCopied')),
+                      () => setKeyStatus(t('notice.failed')),
+                    );
+                  }}
+                >
+                  {t('security.copySecret')}
+                </button>
+                <button type="button" className="btn ghost sm" onClick={() => setMintedSecret(null)}>
+                  {t('security.hideSecret')}
+                </button>
+              </div>
             </div>
           )}
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div className="card-title">{t('security.activeKeys')}</div>
+            <ListStatus list={keyList} empty={t('security.empty.keys')} />
             {keyStatus && <div role="status">{keyStatus}</div>}
-            {targetKey && apiKeys.includes(targetKey) && targetKey.tenant_id === principal?.tenant_id && (
+            {keyList.phase === 'ready' && targetKey && apiKeys.includes(targetKey) && targetKey.tenant_id === principal?.tenant_id && (
               <ConfirmDialog open destructive
                 title={t('security.revokeTitle')}
                 description={t('security.revokeDescription', { label: targetKey.label, prefix: targetKey.key_prefix })}
@@ -456,7 +557,7 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
                 <button
                   type="button"
                   className="btn ghost sm"
-                  disabled={revoking.has(k.id) || k.tenant_id !== principal?.tenant_id}
+                  disabled={keyList.phase !== 'ready' || revoking.has(k.id) || k.tenant_id !== principal?.tenant_id}
                   aria-busy={revoking.has(k.id)}
                   onClick={() => setTargetKey(k)}
                 >
@@ -472,7 +573,8 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
       {subTab === 'permissions' && (
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div className="card-title">{t('security.catalogTitle')}</div>
-          {catalog.map((p) => (
+          <ListStatus list={permissionList} empty={t('security.empty.permissions')} />
+          {permissionList.rows.map((p) => (
             <div
               key={p.id}
               style={{
@@ -504,15 +606,11 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
         </div>
       )}
 
-      {subTab === 'audit' && (
+      {subTab === 'audit' && access.can_inspect_events && (
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div className="card-title">{t('security.auditTitle')}</div>
-          {audit.length === 0 ? (
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              {t('security.auditEmpty')}
-            </div>
-          ) : (
-            audit.map((a) => (
+          <ListStatus list={auditList} empty={t('security.auditEmpty')} />
+          {auditList.rows.map((a) => (
               <div
                 key={a.seq}
                 style={{
@@ -531,8 +629,7 @@ function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
                   {a.allowed ? t('security.allow') : t('security.deny', { reason: a.reason })}
                 </span>
               </div>
-            ))
-          )}
+          ))}
         </div>
       )}
     </div>

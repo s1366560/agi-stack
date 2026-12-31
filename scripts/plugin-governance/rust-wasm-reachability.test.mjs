@@ -229,7 +229,13 @@ test('real workspace: all 23 wasm_module plugins resolve complete=true with exac
 
   const orch = byId.get('agistack.orchestration');
   assert.deepEqual([...orch.reachableRsFiles].sort(), [
-    'plugins/agistack.orchestration/backend/src/guest.rs',
+    'plugins/agistack.orchestration/backend/src/guest/events.rs',
+    'plugins/agistack.orchestration/backend/src/guest/goals_jobs.rs',
+    'plugins/agistack.orchestration/backend/src/guest/mod.rs',
+    'plugins/agistack.orchestration/backend/src/guest/planning.rs',
+    'plugins/agistack.orchestration/backend/src/guest/routes.rs',
+    'plugins/agistack.orchestration/backend/src/guest/state.rs',
+    'plugins/agistack.orchestration/backend/src/guest/timer.rs',
     'plugins/agistack.orchestration/backend/src/lib.rs',
     'plugins/agistack.orchestration/backend/src/policy.rs',
   ]);
@@ -264,12 +270,13 @@ test('real workspace: all 23 wasm_module plugins resolve complete=true with exac
   assert.equal(botAcp.excludedRsFiles.has('plugins/agistack.bot-acp/backend/src/plugin/acp/cursor.rs'), false);
   assert.equal(botAcp.excludedRsFiles.has('plugins/agistack.bot-acp/backend/src/plugin/acp/agi.rs'), true);
 
-  // Real-repo nested submodule in guest.rs: agistack.deliverables -> guest/records.rs
+  // Real-repo nested submodule in guest.rs: agistack.deliverables -> guest/records.rs + remote_fs.rs
   const deliv = byId.get('agistack.deliverables');
   assert.deepEqual([...deliv.reachableRsFiles].sort(), [
     'plugins/agistack.deliverables/backend/src/guest.rs',
     'plugins/agistack.deliverables/backend/src/guest/records.rs',
     'plugins/agistack.deliverables/backend/src/lib.rs',
+    'plugins/agistack.deliverables/backend/src/remote_fs.rs',
   ]);
 
   // Real-repo unconditional wasm32 plugins must retain all runtime modules

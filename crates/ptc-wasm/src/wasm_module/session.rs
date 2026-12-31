@@ -10,9 +10,6 @@ impl WasmModuleHost {
         previous: Option<SessionModule>,
     ) -> Result<Self> {
         fn compile(input: SessionModule) -> Result<WasmModuleHost> {
-            if script::enabled(&input.manifest) {
-                return Err(Error::msg("script tools cannot hold session state"));
-            }
             let mut module = WasmModuleHost::compile(&input.bytes, input.manifest)?;
             module.artifact = Some(input.artifact);
             Ok(module)
@@ -27,9 +24,11 @@ impl Mount {
     pub(super) async fn session_call<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         principal: PrincipalContext,
+        journal_caller: agistack_runtime::journal::JournalCaller,
         sid: &str,
         kind: u32,
         input: &T,
+        source_env: Option<&agistack_runtime::EventEnvelope>,
     ) -> RuntimeResult<R> {
         let (incarnation, pinned) = self.host.session_binding(&principal, sid).await?;
         // A second window may submit the same decision after the first one
@@ -74,14 +73,36 @@ impl Mount {
             .map_err(|_| RuntimeError::Other("session guest busy".into()))?;
         let invoke = async {
             let mut guest = code.start(code.guest_config(&self.host)).await?;
-            let value = guest.invoke(&self.host, principal, kind, input).await?;
+            let ctx = instance::LocalImportContext {
+                host: self.host.clone(),
+                principal,
+                journal_caller,
+                policy: self.policy_host(),
+            };
+            let value = guest.invoke(ctx, false, kind, input).await?;
             guest.dispose().await;
             Result::<R>::Ok(value)
         };
-        tokio::time::timeout(code.limits.wall(), selection.run(Box::pin(invoke)))
+        tokio::time::timeout(code.limits.outer_wall(), selection.run(Box::pin(invoke)))
             .await
             .map_err(|_| RuntimeError::Other("session guest timed out".into()))?
-            .map_err(|_| RuntimeError::Other("session guest failed".into()))
+            .map_err(|err| {
+                if let Some(env) = source_env {
+                    map_guest_event_error(&self.host, env, &err)
+                } else if let Some(g) = err.downcast_ref::<GuestCallError>() {
+                    if g.code == "permission_denied" {
+                        RuntimeError::PermissionDenied {
+                            plugin: self.host.plugin_id().to_owned(),
+                            capability: "route".into(),
+                            reason: g.message.clone(),
+                        }
+                    } else {
+                        RuntimeError::Other("session guest failed".into())
+                    }
+                } else {
+                    RuntimeError::Other("session guest failed".into())
+                }
+            })
     }
     pub(super) async fn session_route(
         &self,
@@ -96,8 +117,16 @@ impl Mount {
         else {
             return PluginHttpResponse::error(400, "session required");
         };
+        let journal_caller = self.host.journal_caller_from_route(&principal);
         match self
-            .session_call::<_, abi::PluginHttpResponse>(principal, sid, 2, request)
+            .session_call::<_, abi::PluginHttpResponse>(
+                principal,
+                journal_caller,
+                sid,
+                2,
+                request,
+                None,
+            )
             .await
         {
             Ok(response) => response.into(),

@@ -5,4 +5,4 @@ import type { BotGroupGoal } from "./BotGroupGoal";
 import type { BotGroupTodo } from "./BotGroupTodo";
 import type { BotRoomMode } from "./BotRoomMode";
 
-export type BotRoom = { id: string, name: string, host_id: string, members: Array<string>, version: number, archived: boolean, notice?: string, mode?: BotRoomMode, workspace?: string, approval_mode?: BotApprovalMode, section_id?: string, pinned?: boolean, pin_order?: number, todos?: Array<BotGroupTodo>, board_tasks?: Array<BotBoardTask>, goal?: BotGroupGoal, past_goals?: Array<BotGroupGoal>, idle_paused?: boolean, idle_pause_reason?: string, part_cutoffs?: Record<string, number>, };
+export type BotRoom = { id: string, name: string, host_id: string, members: Array<string>, version: number, archived: boolean, notice?: string, mode?: BotRoomMode, workspace?: string, approval_mode?: BotApprovalMode, section_id?: string, pinned?: boolean, pin_order?: number, todos?: Array<BotGroupTodo>, board_tasks?: Array<BotBoardTask>, goal?: BotGroupGoal, past_goals?: Array<BotGroupGoal>, part_cutoffs?: Record<string, number>, };

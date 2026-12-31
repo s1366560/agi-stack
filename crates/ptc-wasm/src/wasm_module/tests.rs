@@ -49,11 +49,6 @@ pub(crate) fn fixture_with_import(
     operation: &str,
     request: Value,
 ) -> Vec<u8> {
-    let export = if script::enabled(manifest) {
-        r#"(export "__agistack_script_v1")"#
-    } else {
-        ""
-    };
     let manifest = serde_json::to_string(manifest).unwrap();
     let request = request.to_string();
     let wat = format!(
@@ -78,7 +73,7 @@ pub(crate) fn fixture_with_import(
           i32.const 128 i32.const {op_len} i32.const 160 i32.const {length} call $host)
       (func (export "__agistack_activate") (param i32 i32) (result i64)
           {activation} i64.const {ok})
-      (func (export "__agistack_invoke") {export} (param i32 i32 i32) (result i64)
+      (func (export "__agistack_invoke") (param i32 i32 i32) (result i64)
           {invocation})
       (func (export "__agistack_dispose")))
     "#,
@@ -125,6 +120,61 @@ async fn activation_checks_manifest_and_does_not_expose_caller_or_unbounded_memo
         assert_eq!(code.limits.max_memory_bytes, MIB);
         assert!(code.start(json!({})).await.is_err(), "{activation}");
     }
+}
+
+#[test]
+fn check_manifest_allows_packaged_native_companion_variants_and_rejects_forgery() {
+    use agistack_runtime::{PluginNativeCompanionSpec, ProgramVariantSpec};
+    use std::collections::BTreeMap;
+
+    let mut guest_manifest = manifest();
+    guest_manifest.schema_version = agistack_runtime::PLUGIN_SCHEMA_VERSION_V2_1.into();
+    guest_manifest.compatibility.platforms = vec!["desktop".into()];
+    guest_manifest.runtime.parallel = true;
+    guest_manifest.permissions.required = vec!["desktop:surface".into()];
+    guest_manifest.ui.native_companion = Some(PluginNativeCompanionSpec {
+        program: "agistack-opensky-ui".into(),
+        program_variants: BTreeMap::new(),
+    });
+
+    let mut packaged = guest_manifest.clone();
+    packaged
+        .ui
+        .native_companion
+        .as_mut()
+        .unwrap()
+        .program_variants
+        .insert(
+            "linux-x86_64".into(),
+            ProgramVariantSpec {
+                sha256: "a".repeat(64),
+                size: 4096,
+                chunks: 1,
+            },
+        );
+
+    let guest_bytes = serde_json::to_vec(&guest_manifest).unwrap();
+    super::instance::check_manifest(&guest_bytes, &packaged, None)
+        .expect("packaged program_variants must match guest source manifest");
+
+    // Guest forging program_variants must fail closed.
+    let forged_bytes = serde_json::to_vec(&packaged).unwrap();
+    let forged_err = super::instance::check_manifest(&forged_bytes, &packaged, None).unwrap_err();
+    assert!(forged_err.to_string().contains("manifest mismatch"));
+
+    // Guest declaring a different companion program name must fail closed.
+    let mut wrong_program = guest_manifest.clone();
+    wrong_program.ui.native_companion.as_mut().unwrap().program = "agistack-other-ui".into();
+    let wrong_bytes = serde_json::to_vec(&wrong_program).unwrap();
+    let wrong_err = super::instance::check_manifest(&wrong_bytes, &packaged, None).unwrap_err();
+    assert!(wrong_err.to_string().contains("manifest mismatch"));
+
+    // Guest omitting native_companion when packaged manifest declares it must fail closed.
+    let mut omitted = guest_manifest;
+    omitted.ui.native_companion = None;
+    let omitted_bytes = serde_json::to_vec(&omitted).unwrap();
+    let omitted_err = super::instance::check_manifest(&omitted_bytes, &packaged, None).unwrap_err();
+    assert!(omitted_err.to_string().contains("manifest mismatch"));
 }
 
 #[tokio::test]
@@ -425,137 +475,286 @@ async fn projection_folds_use_abi_four_without_host_authority() {
     }
 }
 
-fn script_manifest() -> PluginManifestV2 {
-    let mut expected = manifest();
-    expected.schema_version = abi::PLUGIN_SCHEMA_VERSION_V3.into();
-    expected.delivery = Some(
-        serde_json::from_value(json!({
-            "abi_major":3,"data_read_min":1,"data_read_max":1,"data_write":1
-        }))
-        .unwrap(),
-    );
-    expected.runtime.parallel = true;
-    expected.permissions.required.extend([
-        abi::script::EXECUTE.into(),
-        "event:request:ptc.callback.*".into(),
-        "event:handle:tools.invoke.demo".into(),
-    ]);
-    expected.provides.push("tool:demo".into());
-    expected
-        .events
-        .handles
-        .push(serde_json::from_value(json!({"topic":"tools.invoke.demo"})).unwrap());
-    expected
-}
+#[tokio::test]
+async fn wasm_guest_sandbox_fs_read_file_enforces_scope_and_reads_remote_workspace() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-async fn script_kernel(tools: &[&str]) -> HostKernel {
-    let expected = script_manifest();
-    let plan = json!({"Ok":{"input":{"path":"guest"},"tools":tools}});
-    let invocation = format!(
-        r#"
-        local.get 0 i32.const 6 i32.eq if i64.const {} return end
-        local.get 0 i32.const 7 i32.ne if unreachable end
-        i64.const {}"#,
-        packed(160, plan.to_string().len()),
-        packed(64, 8)
+    struct StubSandbox {
+        stat_size: u64,
+        stat_calls: Arc<AtomicUsize>,
+        read_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl agistack_runtime::ScopedSandboxPort for StubSandbox {
+        async fn exec(
+            &self,
+            _: &agistack_runtime::PrincipalContext,
+            _: &str,
+            _: agistack_runtime::SandboxExecRequest,
+        ) -> agistack_runtime::RuntimeResult<agistack_runtime::SandboxExecResult> {
+            Err(agistack_runtime::RuntimeError::Other("unused".into()))
+        }
+        async fn fs_op(
+            &self,
+            _: &agistack_runtime::PrincipalContext,
+            _: &str,
+            req: agistack_runtime::SandboxFsRequest,
+        ) -> agistack_runtime::RuntimeResult<agistack_runtime::SandboxFsResult> {
+            assert!(
+                req.no_auto_provision,
+                "sandbox_fs_read_file MUST set no_auto_provision=true"
+            );
+            assert_eq!(req.path, "reports/cloud.md");
+            match req.op {
+                agistack_runtime::SandboxFsOp::Stat => {
+                    self.stat_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(agistack_runtime::SandboxFsResult {
+                        ok: true,
+                        exists: true,
+                        is_dir: false,
+                        size_bytes: self.stat_size,
+                        ..Default::default()
+                    })
+                }
+                agistack_runtime::SandboxFsOp::ReadFile => {
+                    self.read_calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(req.max_bytes, Some(768 * 1024));
+                    Ok(agistack_runtime::SandboxFsResult {
+                        ok: true,
+                        exists: true,
+                        size_bytes: 10,
+                        content_base64: Some("aGVsbG8td2FzbQ==".into()),
+                        ..Default::default()
+                    })
+                }
+                other => panic!("unexpected op {other:?}"),
+            }
+        }
+        fn uses_remote_fs(&self, _session_id: Option<&str>) -> bool {
+            true
+        }
+    }
+
+    fn session_principal(tenant: &str, sid: &str) -> PrincipalContext {
+        PrincipalContext {
+            tenant_id: tenant.into(),
+            user_id: format!("session:{sid}"),
+            email: String::new(),
+            role: "member".into(),
+            permissions: std::collections::BTreeSet::new(),
+            auth_method: "session_tool".into(),
+        }
+    }
+
+    async fn invoke_as(kernel: &HostKernel, principal: &PrincipalContext) -> RuntimeResult<Value> {
+        kernel
+            .events()
+            .request(EventEnvelope::new("test.run", "test", principal, json!({})))
+            .await
+    }
+
+    // 1. Authorized Wasm guest invoked by matching session:s1 reads `/workspace/reports/cloud.md`.
+    let mut allowed = manifest();
+    allowed
+        .permissions
+        .required
+        .push("event:request:workspace.snapshot".into());
+    let stat_calls = Arc::new(AtomicUsize::new(0));
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let read_bytes = fixture_with_import(
+        &allowed,
+        "",
+        "call $request",
+        "sandbox_fs_read_file",
+        json!({"session_id":"s1","path":"/workspace/reports/cloud.md"}),
     );
-    let bytes = fixture_for(&expected, "", &invocation, plan);
-    let module = WasmModuleHost::compile(&bytes, expected).unwrap();
-    let kernel = HostKernel::new("test");
+    let kernel = HostKernel::new("cloud");
+    kernel.attach_sandbox_port(Arc::new(StubSandbox {
+        stat_size: 10,
+        stat_calls: Arc::clone(&stat_calls),
+        read_calls: Arc::clone(&read_calls),
+    }));
     kernel
-        .mount_plugin(Arc::new(module), None, None)
+        .mount_plugin(
+            Arc::new(WasmModuleHost::compile(&read_bytes, allowed.clone()).unwrap()),
+            None,
+            None,
+        )
         .await
         .unwrap();
-    kernel
-}
-
-#[tokio::test]
-async fn script_binds_only_the_current_private_callback_and_preserves_records() {
-    let kernel = script_kernel(&["read"]).await;
-    let principal = PrincipalContext::anonymous("tenant");
-    let bus = kernel.events();
-    let binding = bus
-        .bind_execution(&agistack_runtime::ScopePath::Global, &principal)
+    let out = invoke_as(&kernel, &session_principal("t1", "s1"))
+        .await
         .unwrap();
-    let topic = "ptc.callback.00112233445566778899aabbccddeeff";
-    let guard = binding.register_callback("caller", topic, Arc::new(|env| {
-        Box::pin(async move {
-            assert_eq!(env.source_plugin,"test.module");
-            assert_eq!(env.tenant_id,"tenant");
-            assert_eq!(env.payload["tool"],"read");
-            assert_eq!(env.payload["arguments"]["path"],"guest");
-            Ok(json!({
-                "call_id":env.payload["call_id"],"tool":"read","arguments":env.payload["arguments"],
-                "output":42,"is_error":false,"result_preview":"42"
-            }))
-        })
-    })).unwrap();
-    let request = |owner: &str, tools: Value| {
-        EventEnvelope::new(
-            "tools.invoke.demo",
-            owner,
-            &principal,
-            json!({
-                "arguments":{"source":"return await tools.read(input);","allowed_tools":tools},
-                "callback_topic":topic,"host_allowed_tools":["read","demo"],"max_tool_calls":1,
-            }),
-        )
-    };
-    // Even an ordinary handler with the correct owner cannot receive private data.
-    bus.handle(
-        "caller",
-        topic,
-        Arc::new(|_| panic!("forged callback reached a public handler")),
-        kernel.context().effects(),
-    )
-    .unwrap();
-    assert!(bus.request(request("caller", Value::Null)).await.is_err());
-    binding
-        .run(async {
-            assert!(bus.request(request("stranger", Value::Null)).await.is_err());
-            for invalid in [json!([]), json!(true), json!(["demo"])] {
-                let error = bus.request(request("caller", invalid)).await.unwrap_err();
-                assert!(error.to_string().contains("allowlist"), "{error}");
-            }
-            let response = bus
-                .request(request("caller", json!(["read", "demo", "read"])))
-                .await
-                .unwrap();
-            assert_eq!(response["output"], 1);
-            assert_eq!(response["tool_calls_used"], 1);
-            assert_eq!(response["tool_records"][0]["output"], 42);
-            assert_eq!(response["ptc_records"], response["tool_records"]);
-            drop(guard);
-            assert!(bus.request(request("caller", Value::Null)).await.is_err());
-        })
-        .await;
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["exists"], true);
+    assert_eq!(out["content_base64"], "aGVsbG8td2FzbQ==");
+    assert_eq!(stat_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Cross-session caller (`session:s2` requesting `s1`) and unbound anonymous caller
+    //    MUST fail closed at Host boundary with ZERO sandbox fs calls (NEW-C1).
+    assert!(invoke_as(&kernel, &session_principal("t1", "s2"))
+        .await
+        .is_err());
+    assert!(invoke_as(&kernel, &PrincipalContext::anonymous("t1"))
+        .await
+        .is_err());
+    assert_eq!(stat_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read_calls.load(Ordering::SeqCst), 1);
     kernel.dispose().await;
+
+    // 3. Adversarial raw-WAT escape paths & empty session_id MUST fail closed BEFORE fs_op!
+    for bad_req in [
+        json!({"session_id":"s1","path":"/etc/passwd"}),
+        json!({"session_id":"s1","path":"../../etc/passwd"}),
+        json!({"session_id":"s1","path":"/workspace/../etc/passwd"}),
+        json!({"session_id":"s1","path":"/workspace"}),
+        json!({"session_id":"","path":"reports/cloud.md"}),
+        json!({"path":"reports/cloud.md"}),
+    ] {
+        let sc = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::new(AtomicUsize::new(0));
+        let bytes = fixture_with_import(
+            &allowed,
+            "",
+            "call $request",
+            "sandbox_fs_read_file",
+            bad_req.clone(),
+        );
+        let k = HostKernel::new("cloud");
+        k.attach_sandbox_port(Arc::new(StubSandbox {
+            stat_size: 10,
+            stat_calls: Arc::clone(&sc),
+            read_calls: Arc::clone(&rc),
+        }));
+        k.mount_plugin(
+            Arc::new(WasmModuleHost::compile(&bytes, allowed.clone()).unwrap()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            invoke_as(&k, &session_principal("t1", "s1")).await.is_err(),
+            "expected Fail-Closed denial for req={bad_req}"
+        );
+        assert_eq!(sc.load(Ordering::SeqCst), 0);
+        assert_eq!(rc.load(Ordering::SeqCst), 0);
+        k.dispose().await;
+    }
+
+    // 4. Oversized file (>768 KiB) is rejected at Stat pre-check BEFORE ReadFile (NEW-I3).
+    let sc_big = Arc::new(AtomicUsize::new(0));
+    let rc_big = Arc::new(AtomicUsize::new(0));
+    let k_big = HostKernel::new("cloud");
+    k_big.attach_sandbox_port(Arc::new(StubSandbox {
+        stat_size: 768 * 1024 + 1,
+        stat_calls: Arc::clone(&sc_big),
+        read_calls: Arc::clone(&rc_big),
+    }));
+    k_big
+        .mount_plugin(
+            Arc::new(WasmModuleHost::compile(&read_bytes, allowed).unwrap()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(invoke_as(&k_big, &session_principal("t1", "s1"))
+        .await
+        .is_err());
+    assert_eq!(sc_big.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rc_big.load(Ordering::SeqCst),
+        0,
+        "ReadFile must NEVER be called when Stat exceeds 768 KiB"
+    );
+    k_big.dispose().await;
+
+    // 5. Unauthorized Wasm guest (lacking sandbox:exec and workspace.snapshot) fails closed.
+    let denied = manifest();
+    let denied_bytes = fixture_with_import(
+        &denied,
+        "",
+        "call $request",
+        "sandbox_fs_read_file",
+        json!({"session_id":"s1","path":"reports/cloud.md"}),
+    );
+    let kernel_denied = HostKernel::new("cloud");
+    kernel_denied.attach_sandbox_port(Arc::new(StubSandbox {
+        stat_size: 10,
+        stat_calls: Arc::new(AtomicUsize::new(0)),
+        read_calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    kernel_denied
+        .mount_plugin(
+            Arc::new(WasmModuleHost::compile(&denied_bytes, denied).unwrap()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(invoke_as(&kernel_denied, &session_principal("t1", "s1"))
+        .await
+        .is_err());
+    kernel_denied.dispose().await;
 }
 
-#[tokio::test]
-async fn script_requires_export_declared_handler_and_live_grant() {
-    let mut expected = script_manifest();
-    assert!(
-        WasmModuleHost::compile(&fixture("", "unreachable", Value::Null), expected.clone())
-            .is_err()
+#[test]
+fn shared_module_lru_caches_on_shared_engine_and_evicts_oldest() {
+    let bytes = fixture(
+        "",
+        "i64.const 0",
+        json!({"topic":"service.read","payload":{"tag":"lru-hit"}}),
     );
-    expected.provides.clear();
-    let bytes = fixture_for(&expected, "", "unreachable", Value::Null);
-    assert!(WasmModuleHost::compile(&bytes, expected).is_err());
-    let kernel = script_kernel(&[]).await;
-    let request = || {
-        EventEnvelope::new(
-            "tools.invoke.demo",
-            "caller",
-            &PrincipalContext::anonymous("a"),
-            json!({"source":"return 42;"}),
-        )
+    let expected = manifest();
+    let limits = WasmModuleLimits {
+        max_wall_ms: 4_321,
+        ..Default::default()
     };
-    assert_eq!(
-        kernel.events().request(request()).await.unwrap()["output"],
-        1
+    let checked = WasmModuleHost::checked_limits(&bytes, &expected, limits).unwrap();
+    let raw_hash: [u8; 32] = Sha256::digest(&bytes).into();
+    let key = (raw_hash, checked);
+
+    let _first = WasmModuleHost::compile_with_limits(&bytes, expected.clone(), limits).unwrap();
+    assert!(
+        shared_module_cache().lock().unwrap().get(&key).is_some(),
+        "shared_engine compile must populate shared_module_cache"
     );
-    kernel.permissions().revoke_plugin_grants("test.module");
-    assert!(kernel.events().request(request()).await.is_err());
-    kernel.dispose().await;
+    let _second = WasmModuleHost::compile_with_limits(&bytes, expected.clone(), limits).unwrap();
+
+    // A dedicated engine must respect the process-wide trap handler on macOS
+    // while remaining independent of the shared module cache.
+    let other_bytes = fixture(
+        "",
+        "i64.const 0",
+        json!({"topic":"service.read","payload":{"tag":"non-shared-engine"}}),
+    );
+    let other_hash: [u8; 32] = Sha256::digest(&other_bytes).into();
+    let other_key = (other_hash, checked);
+    let dedicated = wasmtime::Engine::new(&crate::ptc::base_config()).unwrap();
+    let _ = WasmModuleHost::compile_on(&other_bytes, expected, limits, &dedicated).unwrap();
+    assert!(
+        shared_module_cache()
+            .lock()
+            .unwrap()
+            .get(&other_key)
+            .is_none(),
+        "non-shared engines must never touch shared_module_cache"
+    );
+
+    // Bounded LRU eviction test (cap = 64).
+    let module = shared_module_cache().lock().unwrap().get(&key).unwrap();
+    let mut lru = super::instance::SharedModuleLru::new();
+    for i in 0..(SHARED_MODULE_LRU_CAP + 4) {
+        let mut hash = [0u8; 32];
+        hash[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        lru.insert((hash, checked), module.clone());
+    }
+    assert_eq!(lru.entries.len(), SHARED_MODULE_LRU_CAP);
+    let oldest = ([0u8; 32], checked);
+    assert!(lru.get(&oldest).is_none());
+    let mut newest = [0u8; 32];
+    newest[..8].copy_from_slice(&((SHARED_MODULE_LRU_CAP + 3) as u64).to_le_bytes());
+    assert!(lru.get(&(newest, checked)).is_some());
 }

@@ -64,3 +64,23 @@ it('discards a destructive confirmation after a change of administrator', async 
     act(() => setHostAuthToken(null));
   }
 });
+
+it('names the cluster-wide scope before deleting, including every tenant in the shared database', async () => {
+  vi.spyOn(hostApiClient, 'pluginRetirements')
+    .mockResolvedValueOnce([{ ...row, data_scope: 'plugin_kv_all_cluster_tenants' }])
+    .mockResolvedValue([]);
+  const remove = vi.spyOn(hostApiClient, 'deletePluginData').mockResolvedValue(true);
+  render(<PluginRetirements />);
+  fireEvent.click(screen.getByText('Review retained data and cleanup'));
+  expect(await screen.findByText('4 keys across 2 tenants in the cluster database')).toBeVisible();
+  fireEvent.click(screen.getByText('Delete retained data'));
+  const dialog = screen.getByRole('dialog');
+  expect(dialog).toHaveTextContent('shared database for the entire cluster');
+  expect(dialog).toHaveTextContent('all 4 stored keys for demo.metrics across 2 tenants');
+  expect(remove).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByText('Delete retained data'));
+  expect(await screen.findByText('No retained data or pending cleanup.')).toBeVisible();
+  expect(remove).toHaveBeenCalledWith('demo.metrics', {
+    confirm_plugin_id: 'demo.metrics', generation: 'first', expected_tenants: 2, expected_keys: 4,
+  });
+});

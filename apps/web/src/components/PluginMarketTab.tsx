@@ -1,10 +1,13 @@
+import { incompatibleProfile } from './pluginRequirements';
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, ExternalLink, Eye, Puzzle, RotateCcw, Star } from 'lucide-react';
+import { MarkdownBody } from '@agistack/ui-primitives';
 
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import type { RenderTask } from './PluginListNavigation';
 import { LocalBuildInfo, LocalMarketEmpty } from './LocalMarketInfo';
 import { MarketPluginIcon } from './MarketPluginIcon';
+import { formatPluginGrant } from './pluginGrantLabels';
 import {
   PluginInstallReview,
   PluginPublisher,
@@ -14,7 +17,8 @@ import {
 } from './PluginInstallReview';
 import { PluginMarketPacks, type PluginMarketPacksProps } from './PluginMarketPacks';
 import { PluginMarketSearch, type PluginMarketSearchProps } from './PluginMarketSearch';
-import { marketIssueText, safeMarketText } from './marketIssues';
+import { MarketConnection } from './MarketConnection';
+import { marketIssue, marketIssueText, safeMarketText } from './marketIssues';
 import { compatibilityLabel, marketWarning, pluginKindLabel, type PluginTranslate } from './pluginLabels';
 import { catalogDefault } from '@/i18n/dictionaries/pluginMarket';
 import { useI18n } from '@/i18n/localeRuntime';
@@ -28,6 +32,7 @@ import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import './PluginMarket.css';
 
 export interface PluginMarketTabProps extends PluginMarketSearchProps {
+  onCheckMarket?: (host?: string) => void;
   progress?: RenderTask;
   submitted?: PluginTaskDto[];
   market: MarketSearchResponseDto | null;
@@ -40,6 +45,7 @@ export interface PluginMarketTabProps extends PluginMarketSearchProps {
   onInstall: InstallPlugin;
   profile?: string;
   canManageGrants?: boolean;
+  writesPaused?: boolean;
   installedPlugins?: readonly InstalledPluginDto[];
   onUpdate: UpdatePlugin;
   onInspect: (spec: string) => Promise<PluginInspectDto | null>;
@@ -67,10 +73,11 @@ function catalogText(item: MarketPluginSummaryDto, locale: string, t: PluginTran
 }
 
 export function PluginMarketTab({
-  market,
+  market, onCheckMarket,
   packs = [],
   profile,
   canManageGrants,
+  writesPaused = false,
   installedPlugins, progress, submitted,
   page = 1,
   onPageChange,
@@ -92,6 +99,7 @@ export function PluginMarketTab({
   const local = indexId === localIndex?.id;
   const onlineIndexes = indexes.filter(i => i.kind !== 'local_dir' && i.enabled);
   const [refreshing, setRefreshing] = useState(false);
+  const [showSystem, setShowSystem] = useState(false);
   const filtered = !!query.trim() || category !== 'all' || kind !== 'all' || (!local && !!indexId) || updatesOnly;
   const resetSearch = () => {
     search.onQueryChange('');
@@ -183,6 +191,18 @@ export function PluginMarketTab({
 
   const totalPages = market ? Math.max(1, Math.ceil(market.total / Math.max(1, market.page_size))) : 1;
 
+  const allItems = market?.items ?? [];
+  const isHiddenSystemItem = (item: MarketPluginSummaryDto) => {
+    if (item.installed || item.update_available) return false;
+    if (profile === 'desktop' && item.id === 'agistack.cloud-sandbox') return true;
+    return item.listed_by_default === false || incompatibleProfile(item.platforms, profile) !== null;
+  };
+  const filteringBySystem = !showSystem && !query.trim() && !updatesOnly;
+  const visibleItems = filteringBySystem ? allItems.filter(item => !isHiddenSystemItem(item)) : allItems;
+  const hiddenSystemCount = allItems.length - visibleItems.length;
+  const hasSystemItems = allItems.some(isHiddenSystemItem);
+  const displayTotal = market ? Math.max(0, market.total - hiddenSystemCount) : 0;
+
   return (
     <div className="plugin-market">
       {localIndex && onIndexIdChange && (
@@ -225,6 +245,7 @@ export function PluginMarketTab({
       {!local && packs.length > 0 && onPlanInstall && onBatchInstall && !filtered && (
         <PluginMarketPacks
           canManageGrants={canManageGrants}
+          writesPaused={writesPaused}
           packs={packs}
           onPlanInstall={onPlanInstall}
           onBatchInstall={onBatchInstall}
@@ -236,6 +257,7 @@ export function PluginMarketTab({
           {market?.warnings.map((w) => (
             <div key={w} title={marketIssueText(t, w) ?? safeMarketText(w)} style={{ fontSize: 12, color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>
               {t('plugin.marketNotice', { warning: marketWarning(t, w) })}
+              <MarketConnection issue={marketIssue(w)} check={onCheckMarket}/>
             </div>
           ))}
         </div>
@@ -243,7 +265,7 @@ export function PluginMarketTab({
 
       {local && market?.total === 0 && !filtered && !refreshing && <LocalMarketEmpty />}
 
-      {pending && (
+      {pending && !writesPaused && (
         <div className="card" data-testid="plugin-install-review-card">
           <div className="card-title">
             {t(`plugin.action.${pending.mode}`)} {pending.report.name} (
@@ -257,6 +279,7 @@ export function PluginMarketTab({
             installedPlugins={installedPlugins}
             profile={profile}
             canManageGrants={canManageGrants}
+            writesPaused={writesPaused}
             mode={pending.mode}
             onInstall={onInstall}
             onUpdate={onUpdate}
@@ -269,8 +292,20 @@ export function PluginMarketTab({
         <div className="market-results-heading">
           <Puzzle size={15} aria-hidden />
           <span role="status" aria-busy={loading}>
-            {market.total ? t('plugin.marketResults', { count: market.total }) : t(local ? 'plugin.localNoMatch' : 'plugin.noMatches')}
+            {displayTotal ? t('plugin.marketResults', { count: displayTotal }) : t(local ? 'plugin.localNoMatch' : 'plugin.noMatches')}
           </span>
+          {(hiddenSystemCount > 0 || (showSystem && hasSystemItems && !query.trim() && !updatesOnly)) && (
+            <button
+              type="button"
+              className="btn ghost sm"
+              data-testid="market-show-system"
+              onClick={() => setShowSystem((v) => !v)}
+            >
+              {showSystem
+                ? t('plugin.marketHideSystem')
+                : t('plugin.marketShowSystem', { count: hiddenSystemCount })}
+            </button>
+          )}
           {(filtered || sort !== 'relevance') && (
             <button type="button" className="btn ghost sm" onClick={resetSearch}>
               <RotateCcw size={13} aria-hidden />
@@ -280,13 +315,14 @@ export function PluginMarketTab({
         </div>
       )}
       <div className="panel-grid" data-testid="plugin-market-grid">
-        {(market?.items ?? []).map((item) => {
+        {visibleItems.map((item) => {
           const compatState = item.compatibility?.state ?? 'compatible';
           const resolution = item.resolution;
           const resStatus = resolution?.status;
           const upgradeVersion = resolution?.latest_visible_requires_upgrade_version;
           const minRequired = resolution?.min_client_version ?? resolution?.min_host_version;
-          const cardBlocked =
+          const profileBlock = incompatibleProfile(item.platforms, profile);
+          const cardBlocked = profileBlock !== null ||
             resStatus === 'upgrade_required' ||
             resStatus === 'update_requires_upgrade' ||
             resStatus === 'unsupported_or_unknown';
@@ -424,18 +460,22 @@ export function PluginMarketTab({
                     data-testid={`market-install-${item.id}`}
                     disabled
                   >
-                    {resStatus === 'unsupported_or_unknown'
-                      ? t('plugin.marketUnsupported')
-                      : minRequired
-                        ? t('plugin.marketUpgradeRequired', { minVersion: minRequired })
-                        : t('plugin.marketUpgradeNoticeGeneric', { version: upgradeVersion ?? item.version })}
+                    {profileBlock === 'desktop'
+                      ? t('plugin.review.desktop')
+                      : profileBlock === 'cloud'
+                        ? t('plugin.review.cloud')
+                        : resStatus === 'unsupported_or_unknown'
+                          ? t('plugin.marketUnsupported')
+                          : minRequired
+                            ? t('plugin.marketUpgradeRequired', { minVersion: minRequired })
+                            : t('plugin.marketUpgradeNoticeGeneric', { version: upgradeVersion ?? item.version })}
                   </button>
                 ) : item.installed && item.update_available ? (
                   <button
                     type="button"
                     className="btn primary sm"
                     data-testid={`market-install-${item.id}`}
-                    disabled={busyId !== null || refreshing}
+                    disabled={writesPaused || busyId !== null || refreshing}
                     onClick={() => void handleInspect(local ? item.install_spec : `${item.id}@${item.version}`, 'update')}
                   >
                     {t('plugin.marketUpdate', { version: item.version })}
@@ -445,7 +485,7 @@ export function PluginMarketTab({
                     type="button"
                     className={item.installed ? 'btn sm' : 'btn primary sm'}
                     data-testid={`market-install-${item.id}`}
-                    disabled={olderLocal || busyId !== null || refreshing}
+                    disabled={writesPaused || olderLocal || busyId !== null || refreshing}
                     onClick={() => void handleInspect(installableTarget, local && item.installed ? 'update' : 'install')}
                   >
                     {!olderLocal && <Download size={12} />}
@@ -569,7 +609,7 @@ export function PluginMarketTab({
                     {detail.permissions_required.map((perm) => (
                       <li key={`detail-req-${perm}`}>
                         <code className="pill mono" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
-                          {perm}
+                          {formatPluginGrant(perm, t)}
                         </code>
                       </li>
                     ))}
@@ -596,7 +636,7 @@ export function PluginMarketTab({
                       {(detail.permissions_optional ?? []).map((perm) => (
                         <li key={`detail-opt-${perm}`}>
                           <code className="pill mono" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
-                            {perm}
+                            {formatPluginGrant(perm, t)}
                           </code>
                         </li>
                       ))}
@@ -658,6 +698,7 @@ export function PluginMarketTab({
                       className="btn sm"
                       data-testid={`market-version-action-${ver.version}`}
                       disabled={
+                        writesPaused ||
                         busyId !== null ||
                         (local && !ver.install_spec) ||
                         (!local && detail.installed && detail.installed_version === ver.version) ||
@@ -688,9 +729,9 @@ export function PluginMarketTab({
             </div>
           )}
           {detail.readme_markdown && (
-            <pre className="mono plugin-detail-readme">
-              {detail.readme_markdown}
-            </pre>
+            <div className="plugin-detail-readme">
+              <MarkdownBody text={detail.readme_markdown} />
+            </div>
           )}
         </section>
       )}

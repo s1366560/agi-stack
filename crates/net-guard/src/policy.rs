@@ -141,9 +141,17 @@ pub struct PolicyTestOutcome {
     pub resolved_addresses: Vec<String>,
 }
 
+static GLOBAL_POLICY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 fn global_store() -> &'static RwLock<GlobalNetworkPolicyConfig> {
     static STORE: OnceLock<RwLock<GlobalNetworkPolicyConfig>> = OnceLock::new();
     STORE.get_or_init(|| RwLock::new(GlobalNetworkPolicyConfig::unrestricted()))
+}
+
+/// Monotonic generation counter incremented every time [`set_global_policy`] updates
+/// the active process-wide network security policy.
+pub fn global_policy_revision() -> u64 {
+    GLOBAL_POLICY_REVISION.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Read a snapshot of the active global network security policy configuration.
@@ -161,6 +169,7 @@ pub fn set_global_policy(mut config: GlobalNetworkPolicyConfig) {
     }
     let mut guard = global_store().write().unwrap_or_else(|e| e.into_inner());
     *guard = config;
+    GLOBAL_POLICY_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// Reset the global network security policy back to the unrestricted default.

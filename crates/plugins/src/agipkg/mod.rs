@@ -1,5 +1,6 @@
 //! Portable, deterministic plugin artifacts. Verification and indexing are
 //! data-only operations. No guest execution or compiler runs here.
+pub mod automations;
 mod binding;
 pub(crate) use binding::{process_module, InstallBinding};
 mod codec;
@@ -125,6 +126,22 @@ fn normalize_map(bytes: &[u8], base: &str) -> Result<Vec<u8>, String> {
     canonical(&value)
 }
 
+fn check_native_contract(
+    manifest: &PluginManifestV2,
+    contracts: &agistack_runtime::CompatibilityContracts,
+) -> Result<(), String> {
+    if manifest.delivery.is_some()
+        && manifest.runtime.kind == PluginRuntimeKind::Mcp
+        && !contracts
+            .required_capabilities
+            .iter()
+            .any(|s| s == agistack_runtime::manifest::CAP_RESTRICTED_STDIO)
+    {
+        return Err("v3 MCP requires host_port:restricted_stdio".into());
+    }
+    Ok(())
+}
+
 fn validate_manifest(manifest: &PluginManifestV2, files: &Files) -> Result<(), String> {
     manifest.validate()?;
     crate::program::validate(manifest, files)?;
@@ -178,8 +195,8 @@ pub fn pack(stage: &Path, output: &Path) -> Result<(), String> {
     if manifest.schema_version == agistack_runtime::PLUGIN_SCHEMA_VERSION_V2 {
         manifest.schema_version = PLUGIN_SCHEMA_VERSION_V2_1.into();
     }
+    check_native_contract(&manifest, &contracts)?;
     validate_manifest(&manifest, &files)?;
-    crate::manifest::check_script_contract(&manifest, &contracts)?;
     crate::manifest::check_package_transport(&manifest)?;
     crate::verify_package_entries(stage, &manifest)?;
     let source_root = format!("agistack-plugin://{}@{}/", manifest.id, manifest.version);
@@ -210,6 +227,7 @@ pub fn verify(bytes: &[u8], trusted_keys: Option<&Path>) -> Result<VerifiedPacka
 
 fn verify_files(files: Files, trusted_keys: Option<&Path>) -> Result<VerifiedPackage, String> {
     let verified = verify_envelope(files, trusted_keys)?;
+    automations::verify(&verified, trusted_keys)?;
     crate::manifest::check_package_transport(&verified.manifest)?;
     Ok(verified)
 }
@@ -222,6 +240,7 @@ pub(crate) fn verify_index_release(
     trusted_keys: Option<&Path>,
 ) -> Result<VerifiedPackage, String> {
     let verified = verify_envelope(codec::decode(bytes)?, trusted_keys)?;
+    automations::verify(&verified, trusted_keys)?;
     if verified.signer_key_id.is_none() {
         return Err("unsigned agipkg".into());
     }
@@ -264,8 +283,8 @@ fn verify_envelope(files: Files, trusted_keys: Option<&Path>) -> Result<Verified
     }
     let contracts = agistack_runtime::CompatibilityContracts::from_manifest_value(&document)?;
     let manifest: PluginManifestV2 = serde_json::from_value(document).map_err(err)?;
+    check_native_contract(&manifest, &contracts)?;
     validate_manifest(&manifest, &files)?;
-    crate::manifest::check_script_contract(&manifest, &contracts)?;
     let (signer_key_id, trusted) = signature::check(&files, trusted_keys)?;
     Ok(VerifiedPackage {
         manifest,
@@ -311,6 +330,12 @@ pub fn stage_prebuilt(source: &Path, stage: &Path) -> Result<PluginManifestV2, S
         || files.contains_key(SIGNATURE)
         || files.keys().any(|path| path.ends_with(".qjsc"))
         || !value["runtime"]["bytecode_entry"].is_null()
+        || value
+            .pointer("/runtime/desktop_helper/program_variants")
+            .is_some()
+        || value
+            .pointer("/ui/native_companion/program_variants")
+            .is_some()
     {
         return Err("prebuilt package contains reserved metadata or bytecode".into());
     }

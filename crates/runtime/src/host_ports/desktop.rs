@@ -23,105 +23,12 @@ pub struct DesktopLeaseScope {
     pub lease_id: String,
 }
 
-/// Global hotkey binding descriptor submitted through [`DesktopSurfaceRequest::BindHotkeys`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesktopHotkeyBinding {
-    pub id: String,
-    pub accelerator: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-}
-
-/// Desktop surface & chrome control request (`desktop:surface`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum DesktopSurfaceRequest {
-    BindHotkeys {
-        bindings: Vec<DesktopHotkeyBinding>,
-    },
-    UnbindHotkeys {
-        #[serde(default)]
-        ids: Vec<String>,
-    },
-    OpenFloatingBar {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        route: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        width: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        height: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        payload: Option<Value>,
-    },
-    CloseFloatingBar,
-    ResizeFloatingBar {
-        width: u32,
-        height: u32,
-    },
-    OverlayMark {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mark_id: Option<String>,
-        x: f64,
-        y: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        width: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        height: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        label: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration_ms: Option<u64>,
-    },
-    OverlayClear {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mark_id: Option<String>,
-    },
-    SetTrayStatus {
-        status: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tooltip: Option<String>,
-    },
-    SetLoginItem {
-        enabled: bool,
-    },
-    QueryState,
-}
-
-impl DesktopSurfaceRequest {
-    /// Returns `true` strictly for non-mutating surface queries allowed during
-    /// parallel candidate preparation.
-    pub fn is_read_only(&self) -> bool {
-        matches!(self, Self::QueryState)
-    }
-}
-
-/// Structured response returned by [`ScopedDesktopPort::surface_call`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct DesktopSurfaceResponse {
-    pub ok: bool,
-    #[serde(default)]
-    pub data: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-impl DesktopSurfaceResponse {
-    pub fn ok(data: Value) -> Self {
-        Self {
-            ok: true,
-            data,
-            error: None,
-        }
-    }
-
-    pub fn err(error: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            data: Value::Null,
-            error: Some(error.into()),
-        }
-    }
-}
+mod surface;
+pub use surface::{
+    DesktopHotkeyBinding, DesktopOverlayBadge, DesktopOverlayPrimitive, DesktopSurfaceRequest,
+    DesktopSurfaceResponse, MAX_DESKTOP_HUD_TRANSCRIPT_CHARS, MAX_DESKTOP_OVERLAY_BADGES,
+    MAX_DESKTOP_OVERLAY_PRIMITIVES,
+};
 
 /// Host-rendered user consent proposal (`desktop:consent`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +222,14 @@ pub enum DesktopInspectRequest {
     RecordStop {
         recording_id: String,
     },
+    /// Permission checks must never prompt, sample media or activate a portal.
+    PermissionStatus,
+    RequestPermission {
+        permission: String,
+    },
+    OpenPermissionSettings {
+        permission: String,
+    },
     Diagnostics,
 }
 
@@ -327,6 +242,8 @@ impl DesktopInspectRequest {
                 | Self::WindowLock { .. }
                 | Self::RecordStart { .. }
                 | Self::RecordStop { .. }
+                | Self::RequestPermission { .. }
+                | Self::OpenPermissionSettings { .. }
         )
     }
 
@@ -335,7 +252,7 @@ impl DesktopInspectRequest {
     pub fn is_preparation_probe(&self) -> bool {
         matches!(
             self,
-            Self::Capabilities | Self::Displays | Self::Diagnostics
+            Self::Capabilities | Self::Displays | Self::Diagnostics | Self::PermissionStatus
         )
     }
 }
@@ -652,5 +569,35 @@ impl HostRealtimeModelBinding {
 
     pub fn downcast<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         Arc::clone(&self.handle).downcast::<T>().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DesktopInspectRequest;
+
+    #[test]
+    fn permission_prompts_are_never_preparation_probes() {
+        let check = DesktopInspectRequest::PermissionStatus;
+        let prompt = DesktopInspectRequest::RequestPermission {
+            permission: "microphone".into(),
+        };
+        assert!(check.is_preparation_probe() && !check.is_mutating());
+        assert!(prompt.is_mutating() && !prompt.is_preparation_probe());
+    }
+
+    #[test]
+    fn open_permission_settings_is_mutating_and_not_preparation_probe() {
+        let req = DesktopInspectRequest::OpenPermissionSettings {
+            permission: "screen".into(),
+        };
+        assert!(req.is_mutating());
+        assert!(!req.is_preparation_probe());
+        let json = serde_json::to_value(&req).expect("serialize OpenPermissionSettings");
+        assert_eq!(json["kind"], "open_permission_settings");
+        assert_eq!(json["permission"], "screen");
+        let parsed: DesktopInspectRequest =
+            serde_json::from_value(json).expect("deserialize OpenPermissionSettings");
+        assert_eq!(parsed, req);
     }
 }

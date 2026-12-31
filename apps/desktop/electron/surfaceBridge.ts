@@ -8,12 +8,24 @@ const LEASE_LIFECYCLE_METHODS: ReadonlySet<string> = new Set([
   'lease.release_generation',
   'lease.revoke_plugin',
 ]);
+export const SYSTEM_LIFECYCLE_METHODS: ReadonlySet<string> = new Set([
+  'companion.lifecycle',
+  'window.focus_main',
+  'window.open_view',
+  'app.quit',
+]);
 
 export interface SurfaceLeaseTag {
   readonly plugin_id: string;
   readonly generation: number;
   readonly lease_id: string;
 }
+
+const SYSTEM_LEASE_TAG: SurfaceLeaseTag = Object.freeze({
+  plugin_id: '__host__',
+  generation: 0,
+  lease_id: 'system',
+});
 
 export interface SurfaceRpcContext {
   readonly lease: SurfaceLeaseTag;
@@ -292,7 +304,9 @@ export class SurfaceBridgeServer {
       return { id, error: { code: -32601, message: `Method '${method}' not found` } };
     }
 
-    const lease = extractLeaseTag(rpc.scope, params);
+    const lease = SYSTEM_LIFECYCLE_METHODS.has(method)
+      ? (extractLeaseTag(rpc.scope, params) ?? SYSTEM_LEASE_TAG)
+      : extractLeaseTag(rpc.scope, params);
     if (!lease) {
       return {
         id,

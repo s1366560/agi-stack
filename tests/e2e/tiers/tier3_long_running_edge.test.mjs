@@ -201,9 +201,9 @@ test('T3-PCOMB-02: F2.2a-F2.2d mid-turn SIGKILL recovery + lock-releasing durabl
   assert.equal(JSON.stringify(await getEvents(host3, sidA, 150)).includes('PCOMB02_DURABLE_STEER') || JSON.stringify(mockLlm.requests.slice(reqIdx)).includes('PCOMB02_DURABLE_STEER'), true);
   const finalSnap = await host3.json('GET', `${AGENT}/sessions/${sidA}`);
   assert.ok((finalSnap.total_usage?.input_tokens || finalSnap.total_usage?.prompt_tokens || 0) > 0);
-  const doomSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/doom_loop.rs'));
-  assert.match(doomSrc, /\bmax_cost_micros\b/);
-  assert.match(doomSrc, /\bmax_wall_ms\b/);
+  const budgetSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/budget.rs'));
+  assert.match(budgetSrc, /\bmax_cost_micros\b/);
+  assert.match(budgetSrc, /\bmax_wall_ms\b/);
   assert.match(readRustNonTestDir(path.join(REPO_ROOT, 'crates/storage-pg/src')).combined, /PgDurableInboxAdapter|durable_inbox/);
 });
 

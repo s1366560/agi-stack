@@ -3,8 +3,11 @@ import { useState } from 'react';
 import { ShieldCheck } from 'lucide-react';
 
 import type { PluginUpdateCandidateDto } from '@/generated/PluginUpdateCandidateDto';
+import type { PluginUpdatePreviewErrorDto } from '@/generated/PluginUpdatePreviewErrorDto';
 import type { PluginUpdateReviewDto } from '@/generated/PluginUpdateReviewDto';
 import { useI18n } from '@/i18n/localeRuntime';
+import { displayText } from '@/host/notifications/displayText';
+import { marketIssueText } from './marketIssues';
 
 export function needsApproval(review: PluginUpdateReviewDto): boolean {
   return review.missing_permissions.length > 0 || review.previous_signer_key_id !== review.signer_key_id;
@@ -19,12 +22,29 @@ export function validReview(review: PluginUpdateReviewDto): boolean {
 
 // Never apply a partial preview or silently add a newly discovered release.
 export function matchesSelection(updates: PluginUpdateCandidateDto[], reviews: PluginUpdateReviewDto[]) {
+  return matchesBatchSelection(updates, reviews, []);
+}
+
+// Validate every review and error returned by preview-batch against the exact
+// requested update selection so stale or unexpected candidates are never applied.
+export function matchesBatchSelection(
+  updates: PluginUpdateCandidateDto[],
+  reviews: PluginUpdateReviewDto[],
+  errors: readonly PluginUpdatePreviewErrorDto[] = [],
+) {
   const selected = new Map(updates.map(row => [row.plugin_id, row]));
-  return updates.length > 0 && reviews.length === updates.length && reviews.every(review => {
+  if (updates.length === 0 || reviews.length + errors.length !== updates.length) return false;
+  const reviewsOk = reviews.every(review => {
     const item = selected.get(review.plugin_id);
     selected.delete(review.plugin_id);
-    return item && item.current_version === review.current_version && item.latest_version === review.target_version
-      && validReview(review);
+    return Boolean(item) && item!.current_version === review.current_version
+      && item!.latest_version === review.target_version && validReview(review);
+  });
+  if (!reviewsOk) return false;
+  return errors.every(err => {
+    const item = selected.get(err.plugin_id);
+    selected.delete(err.plugin_id);
+    return Boolean(item) && typeof err.error === 'string' && err.error.trim().length > 0;
   });
 }
 
@@ -51,45 +71,90 @@ export function PluginUpdateChanges({ review }: { review: PluginUpdateReviewDto 
 }
 
 export function PluginBatchUpdateReview({
-  reviews, canManageGrants, onConfirm, onCancel,
+  reviews, errors = [], canManageGrants, writesPaused = false, onConfirm, onCancel,
 }: {
   reviews: PluginUpdateReviewDto[];
+  errors?: readonly PluginUpdatePreviewErrorDto[];
   canManageGrants: boolean;
+  writesPaused?: boolean;
   onConfirm: (reviews: PluginUpdateReviewDto[]) => void;
   onCancel: () => void;
 }) {
   const { t } = useI18n();
   const [choices, setChoices] = useState<Record<string, boolean>>({});
-  const changes = reviews.filter(row => needsApproval(row) || declaresNotifications(row));
-  const blocked = !canManageGrants && reviews.some(needsApproval);
-  const confirm = () => onConfirm(reviews.map(row =>
-    canManageGrants && declaresNotifications(row) && Object.hasOwn(choices, row.review_token)
-      ? { ...row, allow_notifications: choices[row.review_token] } : row));
+  const [excluded, setExcluded] = useState<ReadonlySet<string>>(() => new Set());
+  const selectedReviews = reviews.filter(row => !excluded.has(row.plugin_id));
+  const changes = selectedReviews.filter(row => needsApproval(row) || declaresNotifications(row));
+  const blocked = selectedReviews.length === 0 || (!canManageGrants && selectedReviews.some(needsApproval));
+  const confirmDisabled = blocked || writesPaused;
+  const toggleIncluded = (pluginId: string, included: boolean) => {
+    setExcluded(prev => {
+      const next = new Set(prev);
+      if (included) next.delete(pluginId);
+      else next.add(pluginId);
+      return next;
+    });
+  };
+  const confirm = () => {
+    if (confirmDisabled) return;
+    onConfirm(selectedReviews.map(row =>
+      canManageGrants && declaresNotifications(row) && Object.hasOwn(choices, row.review_token)
+        ? { ...row, allow_notifications: choices[row.review_token] } : row));
+  };
+  const formatErr = (raw: string) => marketIssueText(t, raw) || displayText(raw) || t('plugin.update.reviewFailed');
   return (
     <section className="card" data-testid="plugin-batch-update-review" style={{ display: 'grid', gap: 10 }}>
       <strong>{t('plugin.update.review')}</strong>
-      <div>{t('plugin.update.summary', { count: changes.length, total: reviews.length })}</div>
-      <div style={{ maxHeight: '38vh', overflowY: 'auto' }}>
-        {changes.map(review => (
-          <div key={review.plugin_id} style={{
-            display: 'grid', gap: 6, padding: '10px 0', borderTop: '1px solid var(--border-subtle)',
-          }}>
-            <div style={{ overflowWrap: 'anywhere' }}>
-              <strong>{review.plugin_id}</strong>{' '}
-              <span className="mono">v{review.current_version} → v{review.target_version}</span>
+      <div>{t('plugin.update.summary', { count: changes.length, total: selectedReviews.length })}</div>
+      {errors.length > 0 && (
+        <div role="alert" data-testid="plugin-batch-preview-errors" style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+          <strong>{t('plugin.update.partialErrors', { count: errors.length })}</strong>
+          {errors.map(err => (
+            <div key={err.plugin_id} style={{ overflowWrap: 'anywhere' }}>
+              <code className="mono">{err.plugin_id}</code>: {formatErr(err.error)}
             </div>
-            <PluginUpdateChanges review={review} />
-            {declaresNotifications(review) && <NotificationGrant disabled={!canManageGrants}
-              checked={choices[review.review_token] ?? review.notification_granted ?? false}
-              onChange={value => setChoices(previous => ({ ...previous, [review.review_token]:value }))} />}
-          </div>
-        ))}
+          ))}
+        </div>
+      )}
+      <div style={{ maxHeight: '38vh', overflowY: 'auto' }}>
+        {reviews.map(review => {
+          const included = !excluded.has(review.plugin_id);
+          return (
+            <div key={review.plugin_id} style={{
+              display: 'grid', gap: 6, padding: '10px 0', borderTop: '1px solid var(--border-subtle)',
+              opacity: included ? 1 : 0.55,
+            }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', overflowWrap: 'anywhere' }}>
+                <input
+                  type="checkbox"
+                  checked={included}
+                  disabled={writesPaused}
+                  data-testid={`plugin-batch-select-${review.plugin_id}`}
+                  aria-label={t('plugin.update.includePlugin', { plugin: review.plugin_id })}
+                  onChange={e => toggleIncluded(review.plugin_id, e.target.checked)}
+                />
+                <strong>{review.plugin_id}</strong>{' '}
+                <span className="mono">v{review.current_version} → v{review.target_version}</span>
+              </label>
+              {included && (
+                <>
+                  <PluginUpdateChanges review={review} />
+                  {declaresNotifications(review) && <NotificationGrant disabled={!canManageGrants || writesPaused}
+                    checked={choices[review.review_token] ?? review.notification_granted ?? false}
+                    onChange={value => setChoices(previous => ({ ...previous, [review.review_token]: value }))} />}
+                </>
+              )}
+            </div>
+          );
+        })}
       </div>
-      {blocked && <div role="alert">{t('plugin.update.noGrantAccess')}</div>}
+      {!canManageGrants && selectedReviews.some(needsApproval) && (
+        <div role="alert">{t('plugin.update.noGrantAccess')}</div>
+      )}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <button type="button" className="btn primary" data-testid="plugin-batch-update-confirm"
-          disabled={blocked} onClick={confirm}>
-          <ShieldCheck size={14} /> {t('plugin.update.confirm', { count: reviews.length })}
+          disabled={confirmDisabled} onClick={confirm}>
+          <ShieldCheck size={14} /> {t('plugin.update.confirm', { count: selectedReviews.length })}
         </button>
         <button type="button" className="btn ghost" data-testid="plugin-batch-update-cancel" onClick={onCancel}>
           {t('common.cancel')}

@@ -22,6 +22,8 @@ pub mod error;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod http_guard;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod media_permission;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod models_dev;
 #[cfg(not(target_arch = "wasm32"))]
 mod network;

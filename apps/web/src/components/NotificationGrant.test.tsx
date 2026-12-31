@@ -16,7 +16,7 @@ it('binds optional grant decisions to each inspected package without mutating th
   const reviews = [review('a'),review('b',true)];
   const submit = vi.fn();
   render(<PluginBatchUpdateReview reviews={reviews} canManageGrants onCancel={vi.fn()} onConfirm={submit}/>);
-  const [first,second] = screen.getAllByRole('checkbox') as HTMLInputElement[];
+  const [first,second] = screen.getAllByTestId('notification-grant') as HTMLInputElement[];
   expect(first.checked).toBe(false);
   expect(second.checked).toBe(true);
   fireEvent.click(first);

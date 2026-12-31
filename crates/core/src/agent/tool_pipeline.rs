@@ -263,14 +263,13 @@ impl ToolExecutionPipeline {
 
         if let Some(code) = blocked {
             let reason = match code {
-                "TOOL_CALL_INTERRUPTED" => {
-                    "Previous call was interrupted. Verify the result before repeating."
-                }
+                "TOOL_CALL_INTERRUPTED" => "Previous tool call was interrupted.",
                 "TOOL_ALREADY_COMPLETED" => "This action succeeded before resumption. Use the original result and continue without repeating it.",
+                "TOOL_REPLAY_BLOCKED" => "The previous action may have taken effect. This duplicate was not dispatched. Verify the original effect with a read and report any remaining uncertainty before requesting a new operation.",
                 "TOOL_PROVIDER_CHANGED" => "The original tool provider cannot be verified. No action was taken.",
                 "TOOL_CANCELLED" => "Tool execution cancelled before dispatch.",
                 "TOOL_BATCH_SKIPPED" => "Tool batch stopped before dispatch.",
-                _ => "Previous tool outcome is unknown. Check its result before repeating.",
+                _ => "Tool was not dispatched.",
             };
             let mut out = self.err_outcome(call, "ToolCallRecovery", code, reason.into());
             if code == "TOOL_CALL_INTERRUPTED" {
@@ -425,7 +424,23 @@ impl ToolExecutionPipeline {
                     )
                 };
                 let mut out = self.err_outcome(call, err_name, code, err_text.clone());
-                if !verified_read && !matches!(err, CoreError::ToolRejected(_)) {
+                if let CoreError::DesktopPermission {
+                    code,
+                    target,
+                    progress,
+                } = &err
+                {
+                    if let Some(e) = out.error.as_mut() {
+                        e.code = (*code).to_owned();
+                        e.name = "DesktopPermission".into();
+                        if *progress {
+                            e.effect = None;
+                        }
+                    }
+                    out.meta = Some(
+                        serde_json::json!({"desktop_permission":{"target":target,"progress":progress}}),
+                    );
+                } else if !verified_read && !matches!(err, CoreError::ToolRejected(_)) {
                     if let Some(e) = out.error.as_mut() {
                         e.effect = Some(ToolEffect::Unknown);
                     }
@@ -434,8 +449,11 @@ impl ToolExecutionPipeline {
             }
         };
 
-        self.settle_outcome(&view, ctx.step, outcome, &present_text)
-            .await
+        let mut settled = self
+            .settle_outcome(&view, ctx.step, outcome, &present_text)
+            .await;
+        super::screenshot_history::record(&ctx, &view, &mut settled);
+        settled
     }
 
     async fn finalize_success(
@@ -571,6 +589,13 @@ pub(crate) fn extract_structured_tool_error_code(err_text: &str) -> Option<&'sta
     }
     let prefix = trimmed.split(':').next()?.trim();
     match prefix {
+        "CUA_HELPER_UNAVAILABLE" => Some("CUA_HELPER_UNAVAILABLE"),
+        "WEB_FETCH_FAILED" => Some("WEB_FETCH_FAILED"),
+        "SSRF_DENIED" => Some("SSRF_DENIED"),
+        "SPILL_INVALID_ARGUMENT" => Some("SPILL_INVALID_ARGUMENT"),
+        "PTC_TIMEOUT" => Some("PTC_TIMEOUT"),
+        "PTC_FUEL_EXHAUSTED" => Some("PTC_FUEL_EXHAUSTED"),
+        "PTC_READ_BATCH_LIMIT" => Some("PTC_READ_BATCH_LIMIT"),
         "FS_NOT_OBSERVED" => Some("FS_NOT_OBSERVED"),
         "FS_STALE_VERSION" => Some("FS_STALE_VERSION"),
         "FS_NOT_FOUND" => Some("FS_NOT_FOUND"),

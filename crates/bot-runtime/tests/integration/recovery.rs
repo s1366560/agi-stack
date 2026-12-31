@@ -13,7 +13,9 @@ impl Ports for Failure {
             "tools.catalog" => Ok(json!({"tools":[]})),
             "llm.bot.generate" => {
                 let prompt: Value = serde_json::from_str(data["prompt"].as_str().unwrap()).unwrap();
-                if prompt["request"] == "delegate" {
+                if prompt["request"] == "delegate"
+                    && prompt["reviews"].as_array().is_none_or(Vec::is_empty)
+                {
                     Ok(
                         json!({"arguments":{"action":"delegate","text":"Checking","assignments":[{"target":"acp:check","objective":"verify"}]}}),
                     )
@@ -73,7 +75,7 @@ async fn run(store: Store, request: &str, state: BotState) -> (Runtime, BotTask)
                 .unwrap()
                 .tasks
                 .into_iter()
-                .find(|t| t.state == state)
+                .find(|t| t.state == state && (request != "delegate" || t.parent_task_id.is_some()))
             {
                 return task;
             }
@@ -87,33 +89,37 @@ async fn run(store: Store, request: &str, state: BotState) -> (Runtime, BotTask)
     (r, task)
 }
 #[tokio::test]
-async fn legacy_free_text_cannot_turn_unknown_into_success() {
+async fn lost_delegation_fails_without_manual_resolution_or_redelivery() {
     let (r, child) = run(
         sqlite::open(":memory:".as_ref()).unwrap(),
         "delegate",
-        BotState::Unknown,
+        BotState::Failed,
     )
     .await;
     let c = caller();
-    r.control(
-        &c,
-        BotControl {
-            task_id: child.task_id.clone(),
-            action: "resolve".into(),
-            text: Some("未执行".into()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    assert!(child.parent_task_id.is_some());
+    assert_eq!(child.side_effects_possible, Some(true));
+    for action in ["resolve", "stop_tracking"] {
+        assert!(r
+            .control(
+                &c,
+                BotControl {
+                    task_id: child.task_id.clone(),
+                    action: action.into(),
+                    text: Some("verified".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
+    }
     let snap = r.snapshot(&c.owner, 0).await.unwrap();
     assert_eq!(
         snap.tasks
             .iter()
-            .find(|j| j.task_id == child.task_id)
-            .unwrap()
-            .state,
-        BotState::Unknown
+            .filter(|t| t.parent_task_id.is_some())
+            .count(),
+        1
     );
     assert!(!snap.messages.iter().any(|e| e.kind == BotKind::Result));
 }
@@ -193,59 +199,4 @@ async fn receipt_is_scoped_idempotent_and_survives_restart() {
         r.operation(&other, "input").await.unwrap().status,
         OperationStatus::NotFound
     );
-}
-
-#[tokio::test]
-async fn stop_tracking_is_not_success_and_evidence_wakes_review() {
-    let (r, child) = run(
-        sqlite::open(":memory:".as_ref()).unwrap(),
-        "delegate",
-        BotState::Unknown,
-    )
-    .await;
-    let c = caller();
-    let request = BotControl {
-        task_id: child.task_id.clone(),
-        action: "stop_tracking".into(),
-        expected_revision: child.revision,
-        ..Default::default()
-    };
-    r.control(&c, request.clone()).await.unwrap();
-    assert!(r.control(&c, request).await.unwrap_err().contains("stale"));
-    let snap = r.snapshot(&c.owner, 0).await.unwrap();
-    let task = snap
-        .tasks
-        .iter()
-        .find(|j| j.task_id == child.task_id)
-        .unwrap();
-    assert_eq!(task.tracking_stopped, Some(true));
-    assert_eq!(task.state, BotState::Unknown);
-    let mut resolve = BotControl {
-        task_id: task.task_id.clone(),
-        action: "resolve".into(),
-        expected_revision: task.revision,
-        outcome: Some(BotOutcome::NotExecuted),
-        ..Default::default()
-    };
-    assert!(r.control(&c, resolve.clone()).await.is_err());
-    resolve.text = Some("Never reached dispatch".into());
-    r.control(&c, resolve).await.unwrap();
-    let snap = r.snapshot(&c.owner, 0).await.unwrap();
-    assert_eq!(
-        snap.tasks
-            .iter()
-            .find(|j| j.task_id == child.task_id)
-            .unwrap()
-            .state,
-        BotState::Failed
-    );
-    assert_eq!(
-        snap.tasks
-            .iter()
-            .find(|j| j.task_id == child.root_task_id)
-            .unwrap()
-            .state,
-        BotState::Reviewing
-    );
-    assert!(!snap.messages.iter().any(|e| e.kind == BotKind::Result));
 }

@@ -18,13 +18,18 @@ function isBenignSocketError(req, res, err) {
   );
 }
 
-function readHttpBody(req) {
+function readHttpBody(req, binary = false) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const chunks = [];
     const fail = (err) => { if (!settled) { settled = true; reject(err); } };
     req.on('data', (c) => chunks.push(c));
-    req.once('end', () => { if (!settled) { settled = true; resolve(Buffer.concat(chunks).toString('utf8')); } });
+    req.once('end', () => {
+      if (settled) return;
+      settled = true;
+      const bytes = Buffer.concat(chunks);
+      resolve(binary ? bytes : bytes.toString('utf8'));
+    });
     req.once('aborted', () => fail(Object.assign(new Error('Request aborted'), { aborted: true, code: 'ECONNRESET' })));
     req.once('error', fail);
   });
@@ -356,7 +361,23 @@ export async function startMockCubeSandboxServer(options = {}) {
   const server = http.createServer(async (req, res) => {
     try {
       const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
-      const body = parseJsonSafe(await readHttpBody(req));
+      const start = req.method === 'POST' && pathname === '/process.Process/Start';
+      const raw = await readHttpBody(req, true);
+      if (start) {
+        if (req.headers['content-type']?.split(';')[0] !== 'application/connect+json') {
+          sendJson(res, 415, { error: 'expected Connect JSON' });
+          return;
+        }
+        if (raw.length < 5 || raw[0] !== 0 || raw.readUInt32BE(1) !== raw.length - 5) {
+          sendJson(res, 400, { error: 'invalid Start envelope' });
+          return;
+        }
+      }
+      const body = parseJsonSafe(raw.toString('utf8', start ? 5 : 0));
+      if (start && typeof body?.process?.cmd !== 'string') {
+        sendJson(res, 400, { error: 'invalid Start message' });
+        return;
+      }
       requests.push({ method: req.method, path: pathname, headers: { ...req.headers }, body, timestampMs: Date.now() });
 
       if (req.method === 'GET' && pathname === '/health') { res.writeHead(204); res.end(); return; }
@@ -409,7 +430,7 @@ export async function startMockCubeSandboxServer(options = {}) {
           return;
         }
       }
-      if (req.method === 'POST' && pathname.includes('process.Process/Start')) {
+      if (start) {
         if (mode === 'execution_error') { sendJson(res, 500, { error: 'script execution error in sandbox' }); return; }
         if (mode === 'timeout_kill') {
           await waitDelay(res, options.timeoutDelayMs || 12_000, tracker?.activeTimers, tracker?.signal);

@@ -29,6 +29,7 @@ use crate::waterfall::{Next, Waterfall, WaterfallTerminal};
 use crate::{DispatchMode, ScopePath, ScopedLayers};
 
 mod bail;
+mod caller;
 mod catalog;
 pub(crate) mod execution;
 pub use execution::{ExecutionBinding, ExecutionIdentity};
@@ -132,6 +133,10 @@ impl EventEnvelope {
             timestamp_ms: 0,
             payload,
         }
+    }
+
+    pub fn request_scope(&self) -> Option<&ScopePath> {
+        self.request_scope.as_ref()
     }
 
     /// Reconstruct a caller [`PrincipalContext`] from this event envelope while
@@ -477,6 +482,12 @@ impl HostEventBus {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Inspect the Host-attested immediate outer `(source_plugin, topic)` that
+    /// invoked `handler_plugin` before `handler_plugin` called into `"host"`.
+    pub fn active_caller_for(&self, handler_plugin: &str) -> Option<(String, String)> {
+        caller::active_caller_for(handler_plugin)
     }
 
     fn record_audit(

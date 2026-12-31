@@ -398,6 +398,10 @@ export function checkCssHygiene(repoRoot) {
   }
 
   const scanRoots = [srcRoot, path.join(repoRoot, 'packages/ui-primitives/src')];
+  const adminWebSrc = path.join(repoRoot, 'apps/admin-web/src');
+  if (fs.existsSync(adminWebSrc)) {
+    scanRoots.push(adminWebSrc);
+  }
   const pluginsRoot = path.join(repoRoot, 'plugins');
   if (fs.existsSync(pluginsRoot)) {
     for (const entry of fs.readdirSync(pluginsRoot, { withFileTypes: true })) {
@@ -419,7 +423,10 @@ export function checkCssHygiene(repoRoot) {
   if (fs.existsSync(indexHtml)) codeFiles.push(indexHtml);
 
   const relRepo = (f) => path.relative(repoRoot, f).split(path.sep).join('/');
-  const tokensRel = 'apps/web/src/styles/tokens.css';
+  const tokenFiles = new Set([
+    'apps/web/src/styles/tokens.css',
+    'apps/admin-web/src/styles/tokens.css',
+  ]);
 
   const parsedMap = new Map();
   const definedVars = new Set();
@@ -451,7 +458,7 @@ export function checkCssHygiene(repoRoot) {
     const { decls } = parsedMap.get(file);
 
     // 1. Raw color ban outside tokens.css
-    if (rpath !== tokensRel) {
+    if (!tokenFiles.has(rpath)) {
       for (const d of decls) {
         const val = stripStrings(d.value);
         if (rawColorHexRe.test(val) || rawColorFnRe.test(val)) {

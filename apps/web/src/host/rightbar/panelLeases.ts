@@ -8,6 +8,7 @@ import { API_BASE, getHostAuthToken, HttpError, onHostAuthTokenChange, requestJs
 import { disposePluginUiSdk, type PluginUiSdk } from '../PluginUiSdk';
 import { resolveClientEntry } from '../clientBootGraph';
 import { isTransientLeaseError, leaseCoordinator } from '../leaseCoordinator';
+import { broadcastHostSignal } from '../crossTab';
 
 export type SdkFactory = (id: string, lease?: UiLeaseDto) => PluginUiSdk;
 type Ready = { lease: UiLeaseDto; sdk: PluginUiSdk };
@@ -337,6 +338,14 @@ export function usePanelLease(slot: UiAssemblySlotDto, session: string | null, t
   };
 }
 
+export function clearLocalAuthSession(): void {
+  try {
+    for (const key of Object.keys(sessionStorage)) if (key.startsWith(marker)) sessionStorage.removeItem(key);
+  } catch { /* Storage disabled. */ }
+  setHostAuthToken(null);
+  window.dispatchEvent(new Event('agistack:login-required'));
+}
+
 export async function signOut() {
   const owner = getHostAuthToken();
   if (!owner) return;
@@ -344,11 +353,8 @@ export async function signOut() {
     await requestJson(root + '/logout', { ...options, method: 'POST', signal: AbortSignal.timeout(5000) });
   } finally {
     if (owner === getHostAuthToken()) {
-      try {
-        for (const key of Object.keys(sessionStorage)) if (key.startsWith(marker)) sessionStorage.removeItem(key);
-      } catch { /* Storage disabled. */ }
-      setHostAuthToken(null);
-      window.dispatchEvent(new Event('agistack:login-required'));
+      clearLocalAuthSession();
+      broadcastHostSignal({ type: 'auth:logout', at: Date.now() });
     }
   }
 }

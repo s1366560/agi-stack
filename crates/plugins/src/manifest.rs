@@ -26,7 +26,7 @@ const MAX_PLUGIN_ASSET_BYTES: u64 = 2 * 1024 * 1024;
 const PLUGIN_MANIFEST_FILENAME: &str = "agistack-plugin.json";
 
 mod transport;
-pub use transport::{check_package_transport, check_script_contract};
+pub use transport::check_package_transport;
 
 /// Parse a plugin package directory into canonical Schema v2 [`PluginManifestV2`].
 pub fn load_package_manifest(package_dir: &Path) -> Result<PluginManifestV2, String> {
@@ -193,6 +193,7 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
     let mut handles = Vec::new();
     let mut intercepts = Vec::new();
     let mut runtime = PluginRuntimeSpec {
+        desktop_helper: None,
         execution: None,
         activation: None,
         parallel: false,
@@ -203,6 +204,8 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
         allowed_host_tools: Vec::new(),
         mcp_servers: v1.mcp_servers,
         limits: PluginRuntimeLimits::default(),
+        intervals: Vec::new(),
+        policy_retention: None,
     };
 
     if let Some(wasm) = v1.wasm_js {
@@ -217,6 +220,7 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
             required_perms.push("event:intercept:tools.catalog".into());
             intercepts.push(EventInterceptSpec {
                 short_circuit: false,
+                phase: Default::default(),
                 topic: "tools.catalog".into(),
                 priority: 50,
                 description: "Advertise plugin WASM tools".into(),
@@ -327,8 +331,10 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
             ..Default::default()
         },
         ui: PluginUiSpec {
+            binding: None,
             isolation: None,
             notifications: None,
+            native_companion: None,
             views: Vec::new(),
             slots: ui_slots,
             external_imports: Vec::new(),

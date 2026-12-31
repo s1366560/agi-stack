@@ -4,21 +4,19 @@
 
 同一仓库可以单独编译、验签和发布一个插件。宿主已经支持包要求的能力、协议和运行方式时，更新该插件无需重新发布宿主。引入新的宿主能力时，先交付支持该能力的客户端。市场发布任务会核对已发布的签名客户端，未满足的版本继续延期。
 
-首个迁移对象是 [agistack.ptc-wasm](../plugins/agistack.ptc-wasm/agistack-plugin.toml)。工具发现、参数处理和结果转换随 Wasm 包发布。宿主提供受限的脚本执行能力并检查本次调用可用的回调。旧包使用的服务适配器由 `legacy-ptc` 特性保留。默认构建仍包含其他业务适配器，[适配器列表](../apps/guest-adapters/Cargo.toml)和 [Web 组合代码](../apps/web/src/plugins/packages/composition.ts)可用于核对尚未迁出的功能。
+[PTC](../plugins/agistack.ptc-wasm/agistack-plugin.toml) 和 [Bot Agent Bridge](../plugins/agistack.bot-agent-bridge/agistack-plugin.toml) 采用 v3 契约。PTC 在隔离的 Wasm 进程里完成工具发现、参数处理和结果转换，由宿主的 `host.ptc.eval` 验证脚本执行及回调。Bridge 的委派状态机、审批、进度和结果随 Wasm 发布，宿主校验原始身份、权限和任务归属。
 
-### 现状和剩余约束
+### 代码边界与发布影响
 
-首批迁移后的 25 份第一方清单中，23 个为 Wasm 模块、2 个为 MCP。16 个 Wasm 模块仍请求宿主业务服务，只有 PTC 使用新契约。统计运行方式时应同时检查权限和 Cargo 特性。只看 `runtime.kind` 会低估更新宿主的频率。
+当前第一方目录的 26 份清单中有 23 个 Wasm、2 个 MCP 和 1 个声明式包。11 个 Wasm 仍请求编译在宿主里的业务服务。判断一次变更是否需要重发宿主时，应同时核对 [适配器列表](../apps/guest-adapters/Cargo.toml)、清单权限和客户端已公布的能力。清单标记为 Wasm 只说明入口的执行格式。
 
-| 发现的问题 | 本次处理 | 仍需注意 |
+| 变更 | 负责校验的代码 | 发布影响 |
 | --- | --- | --- |
-| 打包工具依赖完整宿主，发布范围受整个变更文件影响 | [独立 CLI](../apps/plugin-cli) 和 [发布范围选择](../scripts/plugin-governance/changesets.mjs) 允许按插件或组处理 | 官方包仍经统一版本分配和串行发布。增加宿主能力须先发布支持它的客户端 |
-| 28 条依赖中 25 条指向能力，旧声明均未限制提供方包版本 | [运行时](../crates/runtime/src/plugin.rs) 和 [发布规划](../scripts/plugin-governance/release-dependencies.mjs) 校验提供方版本与协议 | 旧依赖不会被自动赋予协议版本。应先迁出提供方并发布协议，再让消费者声明协议要求 |
-| 原有热替换要求前后服务相同 | [切换事务](../crates/plugins/src/lifecycle/install/parallel.rs) 识别受支持的首次迁移，按实例排空并复查签名与权限 | Bot Agent Bridge 仍依赖私有会话、审批和持久化委派，须先把这些能力拆成受控接口，不能直接删掉服务权限 |
-| Web 组合中有 11 个指定插件的入口 | [视图 Provider](../apps/web/src/host/frame/guestProvider.tsx) 支持包内绑定 | 原有会话、独立页面和工作流等专用桥仍由宿主控制 |
-| 发布历史、市场展示、运行时加载和卸载语义不同 | [市场策略校验](../crates/plugins/src/market_index/release_policy.rs) 和 [本地清理](../crates/plugins/src/lifecycle/uninstall/retirement.rs) 分开执行 | 清理本地凭据不能替代外部系统的令牌吊销。集群控制面见 [RFC 0001](rfcs/0001-cloud-multi-replica-plugin-persistence-and-sync.md) |
-
-原生辅助程序沿用签名包内的平台程序和受限 MCP 启动路径。`rust-process` 运行的是隔离进程内的 Wasm。当前没有开放任意本地可执行文件作为 v3 后端。
+| 单插件后端、UI 或包内程序 | [独立 CLI](../apps/plugin-cli) 和 [发布范围选择](../scripts/plugin-governance/changesets.mjs) | 单独分配版本、构建和签名。统一市场索引串行更新 |
+| 依赖关系和能力协议 | [运行时](../crates/runtime/src/plugin.rs) 和 [发布规划](../scripts/plugin-governance/release-dependencies.mjs) | 先发布提供方，再由消费者要求协议。旧提供方可用明确的插件 ID 和包版本范围过渡 |
+| 首次去掉宿主服务依赖 | [切换事务](../crates/plugins/src/lifecycle/install/parallel.rs) 和 [集群规则](../crates/plugins/src/cluster_sync/delivery.rs) | 只对该插件排空。新宿主接口先行，旧适配器保留到回退窗口结束 |
+| Web 中 11 种专用入口 | [签名绑定](../crates/plugin-abi/src/manifest/ui/binding.rs) 和 [Web 权限边界](../apps/web/src/plugins/packages/surfacePolicy.ts) | 现有角色内更换包内入口可独立发版，新增特权角色涉及宿主 |
+| 市场下架、停用及删除 | [签名策略](../crates/plugins/src/market_index/release_policy.rs)、[本地退役](../crates/plugins/src/lifecycle/uninstall/retirement.rs) 和 [PG 事务](../crates/storage-pg/src/plugin_registry/retirement.rs) | 分开控制新装、运行及数据保留。策略变更不重写历史包 |
 
 ### 单包构建
 
@@ -97,7 +95,28 @@ requires = { "capability:search" = 2 }
 
 旧包按数据版本 1 处理。升级存储格式时，先发布同时读 1 和 2、仍写 1 的版本。确认存量读者和回退目标均兼容后才写 2。超出范围的迁移会被拒绝，系统不会自动转换业务数据。
 
+### Wasm 异步委派
+
+有长时操作的插件可以声明 `execution = "process"` 和 `activation = "on_request"`。Bridge 的签名清单用 `delivery.delegations."bot.agent.v1"` 约束来源、直接依赖、受保护权限及请求主题。宿主核对原始执行身份、Bot 调用权、Agent 写权限和插件日志权限。普通路由、其他事件及没有匹配授权的插件无法借用该日志权限。
+
+同时声明 `host_port:task`、`host_port:task_request:v1` 及实际使用的权限。通过 `host.task` 的 `request_start` 提交请求，`request_poll` 取结果，`request_call` 向同一服务发出跟进请求，`request_ack` 释放终态。父请求已完成但尚未确认时，子请求可用 `parent_task_id` 继承原执行上下文。先拿到子请求的启动确认，再释放父请求。相同任务号不能改变请求内容。超时上限为一小时，终态最多保留五分钟。取消通知只用于请求停止，最终状态取自原请求。宿主重启后用业务日志恢复，不能凭内存中缺少任务就再次发送消息。
+
+### 受限原生进程
+
+[原生示例](../scripts/examples/restricted-mcp) 使用 Linux 桌面端签名 MCP stdio。需要已启用 MCP、可用的 `/usr/bin/bwrap`、用户命名空间和 `host_port:restricted_stdio`。下例构建 Linux x86_64 变体，正式发布还要构建 AArch64。构建脚本检查目标架构与静态 ELF，程序按目标写入签名包。
+
+```bash
+work=$(mktemp -d)
+cp -R scripts/examples/restricted-mcp "$work/echo"
+node scripts/build-restricted-mcp.mjs "$work/echo" --target linux-x86_64 --install
+./target/debug/agistack-plugin pack "$work/echo" --locked --out-dir "$work/releases"
+```
+
+签名和验证沿用单包流程。宿主对每次启动读取的程序字节重新验摘要，只向受限进程提供只读可执行映像和标准输入输出。它没有工作区挂载、网络、环境变量透传或程序路径覆盖，禁止派生进程并限制内存、CPU 时间和响应大小。隔离失败则停止启动。现有需访问浏览器或工作区的 v2 程序仍使用原有契约。
+
 ### UI 组合
+
+包可以在 `[ui]` 中声明 `binding = { version = 1, role = "standalone", target = "view", key = "workspace", provider = "StandaloneProvider" }`。示例角色归 Bot 包所有。宿主按已授权清单组装视图，Web 校验角色归属和导出，固定版本租约只读取其自己的绑定。旧包没有绑定时使用原有入口。改动旧客户端不认识的入口时，需在 `compatibility.required_capabilities` 加入 `ui:binding:v1`。
 
 普通视图可以在包自己的 ESM 入口声明局部 Provider，键是清单里的视图 ID。宿主只解析当前授权视图对应的本地导出。该绑定在沙箱内取得当前插件的 SDK 和重新连接通知，不会取得专用页面桥或其他插件的导出。已有宿主指定的专用适配器和包级 provider 优先。
 
@@ -120,7 +139,13 @@ export const agistackUi = {
 1. 核对当前版本、可信发布者、变更权限、依赖、数据读写和保留槽。首次从宿主服务迁到独立 Wasm 时，要求同一可信发布者，且公开路由、事件、依赖、设置、投影和 UI 入口保持兼容。
 2. 宿主仅关闭被替换实例的调用入口，等待正在运行的调用结束。默认最多等待 30 秒。失败、取消或超时会重新开放旧实例。已经提交的操作不能再报告为取消。
 3. 常规兼容更新沿用双版本机制。旧任务和界面仍持有旧版时，不能回收被占用的槽位。回退绑定当前发布修订号，重新检查旧包、发布者、权限和数据契约。普通安装请求不能绕过降级限制。
-4. 已迁移 PTC 的部署可用 `cargo build --locked -p agistack-host --no-default-features --features native-ports,legacy-plans` 验证移除适配器后的构建。仍需回退到 2.1 的环境保留 `legacy-ptc`。退出前先排查活动、禁用、待修复及回退槽中对旧服务的引用。
+4. 集群把升级审批和版本一起入队。执行副本验证签名及解包后的目录绑定，按当前安装和已授予权限重建预览，检查通过后用期望修订号提交目标配置。普通下载校验使用归档摘要。各副本独立验证并排空，切换期间可能短时运行不同版本，因此数据契约仍须双向可读。
+
+### 宿主适配器退出
+
+默认宿主启用 `legacy-bot-agent-bridge`，支持旧签名包和首次回退。迁移到 v3 后，下一次兼容升级会推进回退槽。检查每个部署和副本上的 `GET /api/v1/plugins/adapter-usage`，要求平台超级管理员和插件检查权限。核对当前槽、回退槽、禁用项目、活动服务、UI 引用及旧执行数。遇到 `complete=false`、未验证槽或还有旧服务调用时保留适配器。也要检查部署用的种子包、离线恢复包和待执行安装任务。此接口只报告当前副本，不代替其他环境的清点。
+
+服务退出后可构建 `cargo build --locked -p agistack-host --no-default-features --features native-ports`。确认客户端导出的服务契约不再包含旧适配器，市场候选解析应排除要求该服务的旧包。若发现遗漏的旧部署，恢复带原特性的宿主，再按可信回退流程处理。
 
 ### 在本机验证切换
 
@@ -130,12 +155,12 @@ export const agistackUi = {
 cargo build --locked -p agistack-host -p agistack-plugin-host
 AGISTACK_HOST_BIN="$PWD/target/debug/agistack-host" \
 AGISTACK_PLUGIN_WASM_TARGET_DIR="$PWD/target/plugin-wasm" \
-node --test tests/e2e/plugin_workspace_upgrade.mjs
+node --test tests/e2e/plugin_workspace_upgrade.mjs tests/e2e/plugin_bot_agent_upgrade.mjs
 ```
 
 [工作区用例](../tests/e2e/plugin_workspace_upgrade.mjs)会先验证未审批的安装被拒绝，再检查升级和回退后授予及撤销的权限、实际脚本输出、终端和宿主进程。排空期间的流式响应、取消等待和并发访问由[运行时测试](../crates/runtime/src/upgrade/drain.rs)覆盖。可以单独执行 `cargo test --locked -p agistack-runtime --lib drain`。
 
-## 市场与本地退役
+## 市场与数据退役
 
 [市场策略](../plugins/market-policy.json)按 plugin_id、version 和 archive_sha256 指定归档，另需 state 和非空 reason。发布历史保留。v1 继续应用兼容上限，v2 仅包含旧格式，v3 同时包含旧格式和新格式，携带签名策略。官方源首次获取 v3 遇到 404 或 410 可读取签名 v2。见过有效 v3 后保留已签名的原文并拒绝回退到旧索引。自定义源不能撤销其他发布者的本地包。
 
@@ -144,7 +169,7 @@ node --test tests/e2e/plugin_workspace_upgrade.mjs
 | 未列入策略 | 展示 | 正常安装和加载 |
 | deprecated | 展示 | 仍可使用 |
 | withdrawn | 隐藏 | 阻止安装及再安装，已装版本可继续加载 |
-| revoked 或 retired | 隐藏 | 阻止新安装和重新加载。已运行实例需要单独停用或卸载 |
+| revoked 或 retired | 隐藏 | 阻止新安装和重新加载。签名策略同步后停用受影响的执行和界面，保留安装记录与业务数据 |
 
 卸载默认保留业务数据，清除凭据和授权。清理未完成时记为 cleanup_pending，重启会重试。完成后记为 retained，重装需要核对数据所有者与可读范围。删除保留数据是独立操作。删除中断时记为 deletion_pending，继续按原代次重试。
 
@@ -156,4 +181,8 @@ node --test tests/e2e/plugin_workspace_upgrade.mjs
 | POST /plugins/{id}/retirement/{generation}/retry | 重试该代次的清理 |
 | DELETE /plugins/{id}/data | 请求体必须包含 confirm_plugin_id、generation、expected_tenants、expected_keys。预览过期则重新读取 |
 
-受管理数据的边界以 API 返回的 data_scope 为准。外部 SaaS 数据、手工创建的文件、共享数据库和备份不因本地删除自动销毁。多副本共享持久层尚未接入集群级退役协调时，管理器拒绝本地单方面退役。不得通过多台机器分别删除来规避这项检查。
+受管理数据的边界以 API 返回的 data_scope 为准。外部 SaaS 数据、手工创建的文件、共享数据库和备份不因本地删除自动销毁。清理宿主凭据后，外部平台签发的长期令牌仍可能需要在签发方吊销。
+
+### 集群数据保留
+
+动态 Cloud 使用 [PG 0021](../crates/storage-pg/migrations/0021_plugin_data_retirement.sql) 与共享凭据库。卸载只撤销本项目和配置实例的授权与配置密钥。仍有其他所有者时保留共享凭据和 KV。最后一个所有者退出后，在同一个事务内撤销共享凭据并登记数据代次。重装和彻底删除都会检查归属、数据版本及副本进度。存在会话、UI 引用、未退役策略、队列任务或过期的删除预览时拒绝删除。PG 路径不使用本地清理重试接口。只读种子部署无权清除共享数据。部署细节见 [Kubernetes 说明](kubernetes-operator.md)。

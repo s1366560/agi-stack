@@ -75,10 +75,12 @@ impl PluginManager {
         update_req: PluginUpdateRequest,
         mut options: UpdateExecutionOptions,
     ) -> Result<PreparedTask, String> {
+        self.ensure_writes_allowed()?;
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
         }
         let pid = plugin_id.trim().to_string();
+        self.check_component_owner(&pid)?;
         if !self
             .packages
             .read()
@@ -151,16 +153,18 @@ impl PluginManager {
     }
 
     /// Queue updates for all (or a selected subset of) installed plugins that have
-    /// newer versions available in enabled market indexes.
+    /// newer versions available in enabled market indexes, ordered providers first.
     pub async fn enqueue_batch_update(
         self: &Arc<Self>,
         plugin_ids: Option<Vec<String>>,
     ) -> Result<Vec<PluginTaskSnapshot>, String> {
+        self.ensure_writes_allowed()?;
         let candidates = self.check_updates(false).await?;
         let filter: Option<std::collections::BTreeSet<String>> =
             plugin_ids.map(|ids| ids.into_iter().map(|s| s.trim().to_owned()).collect());
-        let mut tasks = Vec::new();
-        for cand in candidates {
+        let mut eligible = std::collections::BTreeMap::new();
+        let mut nodes = Vec::new();
+        for (order, cand) in candidates.into_iter().enumerate() {
             if cand.requires_client_upgrade || cand.latest_version == cand.current_version {
                 continue;
             }
@@ -169,6 +173,32 @@ impl PluginManager {
                     continue;
                 }
             }
+            if let Some(current) = self.manifest_for(&cand.plugin_id) {
+                nodes.push(super::batch_group::BatchNode {
+                    id: cand.plugin_id.clone(),
+                    order,
+                    current,
+                    candidate: None,
+                });
+            }
+            eligible.insert(cand.plugin_id.clone(), cand);
+        }
+        let ordered_ids: Vec<String> = if nodes.len() == eligible.len() && nodes.len() > 1 {
+            super::batch_group::plan_update_batch(&nodes)
+                .into_iter()
+                .flat_map(|unit| match unit {
+                    super::batch_group::PlannedUnit::Single(id) => vec![id],
+                    super::batch_group::PlannedUnit::AtomicGroup(ids) => ids,
+                })
+                .collect()
+        } else {
+            eligible.keys().cloned().collect()
+        };
+        let mut tasks = Vec::with_capacity(ordered_ids.len());
+        for id in ordered_ids {
+            let Some(cand) = eligible.remove(&id) else {
+                continue;
+            };
             let task = self.prepare_update(
                 &cand.plugin_id,
                 PluginUpdateRequest {

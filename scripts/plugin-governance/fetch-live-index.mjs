@@ -10,7 +10,7 @@ export async function fetchLiveIndex(request = fetch) {
     const url = `${base}/v${version}/index.json`;
     const response = await get(url);
     // Bootstrap existing markets only. Never retry an invalid v3 payload or signature as v2.
-    if (version === 3 && response.status === 404) continue;
+    if (version === 3 && [404, 410].includes(response.status)) continue;
     if (!response.ok) throw new Error(`${url} returned ${response.status}`);
     const index = Buffer.from(await response.arrayBuffer());
     if (JSON.parse(index.toString('utf8')).version !== version) throw new Error(`Wrong version at ${url}`);

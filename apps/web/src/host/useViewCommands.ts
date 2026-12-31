@@ -1,3 +1,4 @@
+import {runMenuUpdate,setMenuView} from './desktopMenu';
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import type { UiAssemblyViewDto } from '@/generated/UiAssemblyViewDto';
 
@@ -13,17 +14,27 @@ export function useViewCommands(
 ) {
   const listeners = useRef(new Map<string, Handler>());
   const active = useRef({ canvas, overlay, settingsOpen });
+  const publish=useCallback(()=>{
+    const {canvas,overlay,settingsOpen}=active.current;
+    const target=overlay ?? canvas;
+    setMenuView({view:!overlay && !settingsOpen,settings:settingsOpen,
+      session:!settingsOpen && !!target && listeners.current.has(target.plugin_id)});
+  },[]);
   useLayoutEffect(() => {
     active.current = { canvas, overlay, settingsOpen };
-  }, [canvas, overlay, settingsOpen]);
+    publish();
+  }, [canvas, overlay, settingsOpen,publish]);
+  useEffect(()=>()=>setMenuView(),[]);
   const isViewActive = useCallback(() => !active.current.overlay && !active.current.settingsOpen, []);
   const register = useCallback((id: string, handler: Handler) => {
     listeners.current.set(id, handler);
+    publish();
     return () => {
-      if (listeners.current.get(id) === handler) listeners.current.delete(id);
+      if (listeners.current.get(id) === handler) {listeners.current.delete(id);publish();}
     };
-  }, []);
+  }, [publish]);
   const dispatch = useCallback((command: string) => {
+    if (command.startsWith('update-')) return runMenuUpdate(command);
     if (command === 'open-update-settings') return settings();
     if (active.current.settingsOpen) return;
     const { canvas, overlay } = active.current;

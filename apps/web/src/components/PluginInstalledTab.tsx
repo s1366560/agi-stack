@@ -54,6 +54,9 @@ function stateLabel(t: PluginTranslate, state: string): string {
   }
 }
 
+const automationBundle = 'agistack.automations';
+const component = (plugin:InstalledPluginDto) => plugin.source === 'component:' + automationBundle;
+
 function sourceLabel(t: PluginTranslate, source: string): string {
   if (source === 'packaged') return t('plugin.installedTab.packaged');
   if (source === 'local') return t('plugin.installedTab.local');
@@ -82,6 +85,7 @@ export function PluginInstalledTab({
     if (location) location.current = { filter, expanded };
   }, [location,filter,expanded]);
 
+  const [showSystem, setShowSystem] = useState(false);
   const [editingPermsId, setEditingPermsId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<{
@@ -92,7 +96,18 @@ export function PluginInstalledTab({
   } | null>(null);
 
   const listId = React.useId();
-  const visible = plugins.filter(p => filter === 'all' || p.kind === filter);
+  const allVersions = new Map(plugins.map(p => [p.id, p.version]));
+  const allUpdatesById = new Map(
+    candidates
+      .filter(u => allVersions.get(u.plugin_id) === u.current_version)
+      .map(u => [u.plugin_id, u]),
+  );
+  const isHiddenSystem = (p: InstalledPluginDto) =>
+    p.listed_by_default === false && !allUpdatesById.has(p.id) && p.state !== 'failed';
+  const hiddenSystemCount = plugins.filter(isHiddenSystem).length;
+  const hasSystemComponents = plugins.some(p => p.listed_by_default === false);
+  const listedPlugins = showSystem ? plugins : plugins.filter(p => !isHiddenSystem(p));
+  const visible = listedPlugins.filter(p => filter === 'all' || p.kind === filter);
   const names = new Map<string, number>();
   for (const plugin of plugins) {
     const name = plugin.name.trim();
@@ -105,10 +120,11 @@ export function PluginInstalledTab({
   const versions = new Map(visible.map(p => [p.id, p.version]));
   // The host can verify a signed predecessor even when it cannot be loaded.
   // Show those candidates explicitly and revalidate them in the batch preview.
-  const updates = candidates.filter(u => versions.get(u.plugin_id) === u.current_version
-    || (filter === 'all' && !versions.has(u.plugin_id)));
+  const managed = new Set(plugins.filter(component).map(p=>p.id));
+  const updates = candidates.filter(u => !managed.has(u.plugin_id) &&
+    (versions.get(u.plugin_id) === u.current_version || (filter === 'all' && !allVersions.has(u.plugin_id))));
   const actionableUpdates = updates.filter(u => !u.requires_client_upgrade);
-  const unloaded = actionableUpdates.filter(u => !versions.has(u.plugin_id));
+  const unloaded = actionableUpdates.filter(u => !allVersions.has(u.plugin_id));
   const updatesById = new Map(updates.map((u) => [u.plugin_id, u]));
   const updatesBusy = !!batchState || checkingUpdates || refreshing || busyId !== null;
   const desktopUpdater = typeof window !== 'undefined' ? window.agistackDesktop?.updater : undefined;
@@ -131,12 +147,12 @@ export function PluginInstalledTab({
   const filterButtons = filters.map(({ id, label }) => ({
     id,
     label,
-    count: id === 'all' ? plugins.length : plugins.filter((p) => p.kind === id).length,
+    count: id === 'all' ? listedPlugins.length : listedPlugins.filter((p) => p.kind === id).length,
   }));
 
   const pending = pendingAction && access.can_manage_plugins && pendingAction.revision === patchRevision
     ? visible.find(p => p.id === pendingAction.pluginId && p.version === pendingAction.version &&
-      (pendingAction.kind === 'uninstall' ? p.can_uninstall : p.enabled))
+      (pendingAction.kind === 'uninstall' ? p.can_uninstall && !component(p) : p.id!==automationBundle && p.enabled))
     : undefined;
   React.useLayoutEffect(() => {
     if (pendingAction && !pending) setPendingAction(null);
@@ -149,7 +165,12 @@ export function PluginInstalledTab({
   const action = pendingAction?.kind ?? 'disable';
   const target = pending ? targetName(pending) : '';
   const count = pending?.dependents.length ?? 0;
-  const confirmLabel = action === 'cascade' ? t('plugin.installedTab.cascadeDisable', {count})
+  const affectsTerminals = pending && plugins.some(plugin =>
+    plugin.enabled && plugin.provides.includes('capability:terminals') &&
+    (plugin.id === pending.id || (action === 'cascade' && pending.dependents.includes(plugin.id)))
+  );
+  const detach = pending?.id === automationBundle && action === 'uninstall';
+  const confirmLabel = detach ? t('plugin.bundle.detach') : action === 'cascade' ? t('plugin.installedTab.cascadeDisable', {count})
     : t(action === 'disable' ? 'plugin.disable' : 'plugin.installedTab.uninstall');
   const runConfirmed = () => {
     if (!pending || busyId !== null) return;
@@ -174,6 +195,19 @@ export function PluginInstalledTab({
               {t('plugin.installedTab.filter', { kind: btn.label, count: btn.count })}
             </button>
           ))}
+          {(hiddenSystemCount > 0 || (showSystem && hasSystemComponents)) && (
+            <button
+              type="button"
+              className="btn ghost sm"
+              data-testid="installed-show-system"
+              disabled={!!batchState}
+              onClick={() => setShowSystem((v) => !v)}
+            >
+              {showSystem
+                ? t('plugin.installedHideSystem')
+                : t('plugin.installedShowSystem', { count: hiddenSystemCount })}
+            </button>
+          )}
         </div>
         {access.can_manage_plugins && (onCheckUpdates || (onUpdateAll && actionableUpdates.length > 0)) && (
           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -237,11 +271,12 @@ export function PluginInstalledTab({
           const permissions = new Set([
             ...plugin.permissions_required, ...(plugin.permissions_optional ?? []), ...plugin.permissions_granted,
           ]);
+          const bundle = plugin.id === automationBundle;
           const release = plugin.release;
           const section = sections.find(s => s.plugin_id === plugin.id);
           const preconfigure = !plugin.enabled && access.can_manage_plugins && plugin.config_schema &&
             plugin.config_revision !== 0;
-          const canConfigure = !!onConfigure && (section || preconfigure);
+          const canConfigure = !bundle && !!onConfigure && (section || preconfigure);
           const pendingUpdate = updatesById.get(plugin.id);
           return (
             <div key={plugin.id} data-plugin-item={plugin.id} className="card installed-plugin" data-testid={`installed-plugin-${plugin.id}`}>
@@ -252,7 +287,8 @@ export function PluginInstalledTab({
                     setEditingPermsId(null);
                   }}>
                   <strong id={labelId}>{targetName(plugin)}</strong>
-                  <span>{plugin.description}</span>
+                  <span>{bundle ? t('plugin.bundle.help') : plugin.description}</span>
+                  {component(plugin) && <span>{t('plugin.bundle.component')}</span>}
                 </button>
                 {progress?.(plugin.id)}
                 {pendingUpdate && access.can_manage_plugins && (pendingUpdate.requires_client_upgrade ? (
@@ -311,10 +347,11 @@ export function PluginInstalledTab({
                     })}
                   </button>
                 ))}
-                <span className={'pill ' + (!plugin.enabled ? '' : plugin.state === 'active' ? 'ok' : 'err')}>
-                  {plugin.enabled ? stateLabel(t, plugin.state) : t('common.disabled')}
-                </span>
-                {access.can_manage_plugins && <button
+                {bundle ? <span className="pill">{t('plugin.installed')}</span> :
+                  <span className={'pill ' + (!plugin.enabled ? '' : plugin.state === 'active' ? 'ok' : 'err')}>
+                    {plugin.enabled ? stateLabel(t, plugin.state) : t('common.disabled')}
+                  </span>}
+                {!bundle && access.can_manage_plugins && <button
                   type="button"
                   className="btn sm"
                   {...labelled('toggle')}
@@ -332,6 +369,17 @@ export function PluginInstalledTab({
                   <Power size={12} />
                   {plugin.enabled ? t('plugin.disable') : t('plugin.enable')}
                 </button>}
+                {!component(plugin) && release && access.can_manage_plugins && access.can_inspect_plugins && onRollback && release.previous_artifact && (
+                  <PluginRollback
+                    pluginId={plugin.id} labelId={labelId} version={plugin.version} release={release}
+                    canManageGrants={!!access.can_manage_grants} disabled={!!updatesBusy}
+                    patchRevision={patchRevision}
+                    onRollback={(id, ...args) => {
+                      setBusyId(id);
+                      return onRollback(id, ...args).finally(() => setBusyId(null));
+                    }}
+                  />
+                )}
               </div>
               {open && <div className="plugin-details">
                 <div className="plugin-summary">
@@ -352,17 +400,6 @@ export function PluginInstalledTab({
                       {release.artifact.length > 12 ? `${release.artifact.slice(0, 12)}…` : release.artifact}
                     </code>
                   </span>
-                  {access.can_manage_plugins && access.can_inspect_plugins && onRollback && release.previous_artifact && (
-                    <PluginRollback
-                      pluginId={plugin.id} labelId={labelId} version={plugin.version} release={release}
-                      canManageGrants={!!access.can_manage_grants} disabled={!!updatesBusy}
-                      patchRevision={patchRevision}
-                      onRollback={(id, ...args) => {
-                        setBusyId(id);
-                        return onRollback(id, ...args).finally(() => setBusyId(null));
-                      }}
-                    />
-                  )}
                   {release.unavailable_optional.length > 0 && <small>
                     {t('plugin.optionalMissing', { names: release.unavailable_optional.join(', ') })}
                   </small>}
@@ -370,7 +407,7 @@ export function PluginInstalledTab({
                 {!!preconfigure && <small>{t('settings.inactive')}</small>}
                 {!plugin.enabled && plugin.has_settings_view && !preconfigure && <small>{t('plugin.needsActive')}</small>}
                 {plugin.last_error && <div role="alert" className="host-issue">{t('notice.pluginIssue')}</div>}
-                <div className="plugin-summary">
+                {!bundle && <div className="plugin-summary">
                   <strong>{t('settings.privileges')}</strong>
                   <span>{plugin.permissions_granted.length}/{permissions.size}</span>
                   {plugin.dependencies.map(dep => <span key={dep} className="pill mono">← {dep}</span>)}
@@ -407,10 +444,10 @@ export function PluginInstalledTab({
                   <ShieldCheck size={12} />
                   {t('settings.permissions')}
                 </button>}
-                </div>
-                <small className="mono">{plugin.permissions_granted.join(' · ')}</small>
+                </div>}
+                {!bundle && <small className="mono">{plugin.permissions_granted.join(' · ')}</small>}
 
-                {access.can_manage_grants && editingPermsId === plugin.id && patchRevision != null &&
+                {!bundle && access.can_manage_grants && editingPermsId === plugin.id && patchRevision != null &&
                   <PluginGrantsEditor plugin={plugin} revision={patchRevision}
                     onSave={onUpdatePermissions} close={() => setEditingPermsId(current => current === plugin.id ? null : current)} />}
                 <details>
@@ -423,7 +460,7 @@ export function PluginInstalledTab({
                     {plugin.ui_commands.map(cmd => cmd.event_topic && <div key={cmd.id}>{cmd.event_topic}</div>)}
                   </div>
                   <div className="plugin-summary">
-                {access.can_manage_plugins && plugin.source !== 'packaged' && (
+                {!component(plugin) && access.can_manage_plugins && plugin.source !== 'packaged' && (
                   <button
                     type="button"
                     className="btn ghost sm"
@@ -446,7 +483,7 @@ export function PluginInstalledTab({
                   </button>
                 )}
 
-                {access.can_manage_plugins && plugin.can_uninstall && (
+                {!component(plugin) && access.can_manage_plugins && plugin.can_uninstall && (
                   <button
                     type="button"
                     className="btn ghost sm"
@@ -457,7 +494,7 @@ export function PluginInstalledTab({
                     }}
                   >
                     <Trash2 size={12} />
-                    {t('plugin.installedTab.uninstall')}
+                    {t(bundle ? 'plugin.bundle.detach' : 'plugin.installedTab.uninstall')}
                   </button>
                 )}
               </div>
@@ -474,8 +511,11 @@ export function PluginInstalledTab({
       <ConfirmDialog
         open={!!pending}
         tone="danger"
-        title={t(`plugin.confirm.${action}Title`, { name: target })}
-        description={pending && t(`plugin.confirm.${action}Desc`, {id: pending.id, count, deps: pending.dependents.join(', ')})}
+        title={detach ? t('plugin.bundle.detach') : t(`plugin.confirm.${action}Title`, { name: target })}
+        description={detach ? t('plugin.bundle.keep') : pending && [
+          t(`plugin.confirm.${action}Desc`, {id: pending.id, count, deps: pending.dependents.join(', ')}),
+          affectsTerminals && t('plugin.confirm.terminalImpact'),
+        ].filter(Boolean).join(' ')}
         confirmLabel={confirmLabel}
         confirmAriaLabel={confirmLabel + ' · ' + target}
         cancelLabel={t('common.cancel')}

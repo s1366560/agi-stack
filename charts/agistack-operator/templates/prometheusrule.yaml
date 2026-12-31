@@ -1,0 +1,82 @@
+{{- if .Values.monitoring.prometheusRule.enabled -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "agistack-operator.fullname" . }}
+  namespace: {{ default .Release.Namespace .Values.monitoring.prometheusRule.namespace }}
+  labels:
+    {{- include "agistack-operator.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: agistack.host.availability
+      rules:
+        - alert: AgiStackHostDown
+          expr: agistack_up == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: AGI Stack host pod is down
+            description: An agistack-host instance has reported agistack_up == 0 for more than 2 minutes.
+        - alert: AgiStackHostNotReady
+          expr: agistack_ready == 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: AGI Stack host pod is not ready
+            description: An agistack-host instance has reported agistack_ready == 0 for more than 5 minutes.
+        - alert: AgiStackHostHighHttp5xxRate
+          expr: (sum by (namespace, pod) (rate(agistack_http_requests_by_class_total{status_class="5xx"}[5m])) / (sum by (namespace, pod) (rate(agistack_http_requests_by_class_total[5m])) > 0)) > {{ .Values.monitoring.prometheusRule.http5xxRateThreshold }}
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: AGI Stack host HTTP 5xx error ratio exceeded threshold
+            description: An agistack-host pod is serving HTTP 5xx responses above the configured error-rate threshold over 5 minutes.
+        - alert: AgiStackHostPgPoolExhausted
+          expr: (sum by (namespace, pod, pool) (agistack_pg_pool_connections{state="active"}) / (sum by (namespace, pod, pool) (agistack_pg_pool_max_connections) > 0)) > {{ .Values.monitoring.prometheusRule.pgPoolSaturationThreshold }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: AGI Stack host PostgreSQL connection pool near exhaustion
+            description: An agistack-host PostgreSQL pool (main or lease) has exceeded the configured active connection saturation ratio for 5 minutes.
+    - name: agistack.operator.lifecycle
+      rules:
+        - alert: AgiStackBackupStaleRpo
+          expr: ((time() - agistack_backup_last_success_timestamp_seconds) > {{ .Values.monitoring.prometheusRule.backupMaxRpoSeconds }}) and (agistack_backup_last_success_timestamp_seconds > 0)
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: AGI Stack cluster backup RPO breached
+            description: Time since the last succeeded AgiStackBackup exceeds monitoring.prometheusRule.backupMaxRpoSeconds.
+        - alert: AgiStackBackupFailed
+          expr: increase(agistack_backups_total{outcome="failed"}[15m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: AGI Stack cluster backup failed
+            description: One or more AgiStackBackup resources transitioned to Failed phase within the last 15 minutes.
+        - alert: AgiStackClusterMaintenanceLockedTooLong
+          expr: agistack_cluster_maintenance_locked == 1
+          for: {{ .Values.monitoring.prometheusRule.maintenanceLockMinutes }}m
+          labels:
+            severity: warning
+          annotations:
+            summary: AGI Stack cluster maintenance or restore lock held too long
+            description: An AgiStackCluster has held maintenanceOwner or activeRestoreOwner continuously past monitoring.prometheusRule.maintenanceLockMinutes.
+        - alert: AgiStackOperatorLeaseRenewErrors
+          expr: (increase(agistack_operator_lease_renew_errors_total[5m]) > 0) or (increase(agistack_operator_reconcile_errors_total[15m]) > 5)
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: AGI Stack operator experiencing lease renewal or reconciliation errors
+            description: The agistack-operator leader recorded Kubernetes Lease renewal errors or repeated controller reconciliation errors.
+{{- end }}

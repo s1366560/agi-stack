@@ -1,6 +1,8 @@
 use super::*;
 use agistack_runtime::{RuntimeResult, ScopedHostApi};
 
+mod process;
+
 const ADDED: &str = "storage:kv:self";
 
 #[derive(Clone)]
@@ -217,49 +219,11 @@ fn package_with_service_contract(
     range: &str,
     signer: &Path,
 ) -> PluginInstallRequest {
-    let stage = tempfile::tempdir().unwrap();
-    fs::create_dir(stage.path().join("backend")).unwrap();
-    let contract = serde_json::to_string(manifest).unwrap();
-    let module = wat::parse_str(format!(
-        r#"(module (memory (export "memory") 1)
-        (data (i32.const 32) "{{\"Ok\":null}}")
-        (data (i32.const 64) "{{\"Ok\":\"notes\"}}")
-        (data (i32.const 1024) {contract:?})
-        (func (export "__agistack_abi_version") (result i32) i32.const 1)
-        (func (export "__agistack_manifest") (result i64) i64.const {manifest_ptr})
-        (func (export "__agistack_alloc") (param i32) (result i32) i32.const 8192)
-        (func (export "__agistack_dealloc") (param i32 i32))
-        (func (export "__agistack_activate") (param i32 i32) (result i64) i64.const {ok})
-        (func (export "__agistack_invoke") (param i32 i32 i32) (result i64) i64.const {selected})
-        (func (export "__agistack_dispose"))
-        (func (export "__agistack_stream_v1_notes"))
-        (func (export "__agistack_service_v1_notes")))"#,
-        manifest_ptr = (1024_u64 << 32) | contract.len() as u64,
-        ok = (32_u64 << 32) | 11,
-        selected = (64_u64 << 32) | 14,
-    ))
-    .unwrap();
-    fs::write(stage.path().join("backend/plugin.wasm"), module).unwrap();
-    let mut manifest_val = serde_json::to_value(manifest).unwrap();
     let mut contracts = agistack_runtime::CompatibilityContracts::default();
     contracts
         .service_contracts
         .insert("notes".into(), range.into());
-    contracts.merge_into_manifest_value(&mut manifest_val);
-    fs::write(
-        stage.path().join("agistack-plugin.json"),
-        serde_json::to_vec(&manifest_val).unwrap(),
-    )
-    .unwrap();
-    let path = root.join("notes.agipkg");
-    agipkg::pack(stage.path(), &path).unwrap();
-    agipkg::sign(&path, signer).unwrap();
-    PluginInstallRequest {
-        spec: path.display().to_string(),
-        allow_incompatible: false,
-        accept_risk: false,
-        risk_reason: None,
-    }
+    package_with_contracts(root, manifest, signer, &contracts)
 }
 
 #[tokio::test]

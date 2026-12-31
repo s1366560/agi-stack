@@ -88,6 +88,38 @@ fn bot_manifest_v1_0_serial(version: &str) -> PluginManifestV2 {
 }
 
 #[test]
+fn desktop_helper_name_is_contract_bound_but_target_digests_are_release_specific() {
+    let original = bot_manifest_v2_0("0.3.6");
+    let mut service = original.clone();
+    service.runtime.desktop_helper = Some(crate::PluginNativeCompanionSpec {
+        program: "demo-helper".into(),
+        program_variants: Default::default(),
+    });
+    let mut release = service.clone();
+    release
+        .runtime
+        .desktop_helper
+        .as_mut()
+        .unwrap()
+        .program_variants
+        .insert(
+            "linux-x86_64".into(),
+            crate::ProgramVariantSpec {
+                sha256: "a".repeat(64),
+                size: 100,
+                chunks: 1,
+            },
+        );
+    let fingerprint = authorization_contract_fingerprint(&service);
+    assert_ne!(fingerprint, authorization_contract_fingerprint(&original));
+    assert_eq!(fingerprint, authorization_contract_fingerprint(&release));
+    assert!(crate::host_capabilities::canonical_non_permission_surface_eq(&service, &release));
+    release.runtime.desktop_helper.as_mut().unwrap().program = "other-helper".into();
+    assert_ne!(fingerprint, authorization_contract_fingerprint(&release));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&service, &release));
+}
+
+#[test]
 fn fingerprint_is_deterministic_and_ignores_non_contract_fields() {
     let v036 = bot_manifest_v2_0("0.3.6");
     let mut v037 = bot_manifest_v2_0("0.3.7");
@@ -112,6 +144,56 @@ fn fingerprint_is_deterministic_and_ignores_non_contract_fields() {
     let mut tampered = v037.clone();
     tampered.permissions.required.push("sandbox:exec".into());
     assert_ne!(fp_036, authorization_contract_fingerprint(&tampered));
+}
+
+#[test]
+fn fingerprint_conditional_track_b_fields_preserve_legacy_digests() {
+    let mut base = PluginManifestV2::new(
+        "agistack.demo-track-b",
+        "Demo Track B",
+        "0.6.0",
+        PluginRuntimeKind::WasmModule,
+    );
+    base.schema_version = "2.1".into();
+    base.runtime.parallel = true;
+    base.compatibility.host_api = Some("^0.2.0".into());
+    base.events.intercepts.push(crate::EventInterceptSpec {
+        topic: "agent.pre_step".into(),
+        priority: 10,
+        short_circuit: false,
+        phase: crate::InterceptPhase::Pre,
+        description: String::new(),
+    });
+    let base_fp = authorization_contract_fingerprint(&base);
+
+    // Explicit `post` phase mutates fingerprint and non-permission surface.
+    let mut post_phase = base.clone();
+    post_phase.events.intercepts[0].phase = crate::InterceptPhase::Post;
+    assert_ne!(base_fp, authorization_contract_fingerprint(&post_phase));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&base, &post_phase));
+
+    // Non-empty runtime.intervals mutates fingerprint and non-permission surface.
+    let mut with_interval = base.clone();
+    with_interval
+        .runtime
+        .intervals
+        .push(crate::PluginIntervalSpec {
+            id: "tick".into(),
+            topic: "demo.tick".into(),
+            interval_ms: 1000,
+        });
+    assert_ne!(base_fp, authorization_contract_fingerprint(&with_interval));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&base, &with_interval));
+
+    // Present runtime.policy_retention mutates fingerprint and non-permission surface.
+    let mut with_retention = base.clone();
+    with_retention.runtime.policy_retention = Some(crate::PolicyRetentionSpec {
+        journal_category: "workflow.run.v1".into(),
+        active_states: vec!["running".into()],
+        terminal_states: vec!["completed".into()],
+    });
+    assert_ne!(base_fp, authorization_contract_fingerprint(&with_retention));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&base, &with_retention));
 }
 
 #[test]

@@ -48,10 +48,10 @@ function fakeGithub(t) {
     const item = targets.find((t) => t.pkg_file === path.basename(args[2]));
     return JSON.stringify({
       ...item, signer_key_id: TRUSTED_KEY_ID, trusted: true, checksums_sha256: '1'.repeat(64),
-      program_variants: { 'agistack-lsp-mcp': faults.partial ? ['linux-x86_64'] : fx.MULTI_PLATFORM_TARGETS },
+      program_variants: { 'agistack-lsp-mcp': faults.partial ? ['linux-x86_64'] : faults.targets ?? fx.MULTI_PLATFORM_TARGETS },
     });
   };
-  return { remote, targets, creates, verified, metadata, faults, run: () => publishGithubBatch({
+  return { remote, targets, creates, verified, metadata, inventory, faults, run: () => publishGithubBatch({
     dispatch: { status: 'READY', publish_targets: targets },
     scratch: path.join(fx.root, 'readback'), dist: path.join(fx.root, 'dist'),
     inventory, execute, githubSha: sha, repo: 'test/fixture',
@@ -86,4 +86,18 @@ test('GitHub adapter blocks index generation if a successful create cannot be ve
   const service = fakeGithub(t);
   service.faults.hidden = true;
   assert.throws(service.run, /unavailable on read-back/);
+});
+
+test('publisher requires exactly the Linux pair for restricted MCP and still checks every signed variant', (t) => {
+  const service = fakeGithub(t);
+  const pkg = service.inventory.byId.get('agistack.lsp');
+  pkg.manifest.schema_version = '3.0';
+  service.faults.partial = true;
+  assert.throws(service.run, /Missing native target/);
+  service.faults.partial = false;
+  assert.throws(service.run, /Missing native target/);
+  assert.deepEqual(service.creates, []);
+  service.faults.targets = ['linux-x86_64', 'linux-aarch64'];
+  service.run();
+  assert.deepEqual(service.creates, service.targets.map((item) => item.tag));
 });

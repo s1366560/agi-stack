@@ -66,7 +66,7 @@ impl HotkeySyncHandle {
         let (hotkey, want_escape, synced_hotkey, synced_escape) = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             st.lessons.retain(|_, lesson| !lesson.is_expired());
-            let want_escape = st.active_escape_scopes > 0 || !st.lessons.is_empty();
+            let want_escape = st.active_escape_scopes > 0;
             (
                 st.hotkey.clone(),
                 want_escape,
@@ -213,8 +213,8 @@ impl OpenskyState {
         }
     }
 
-    /// Reconciles OS hotkeys immediately (binding only `opensky.toggle_bar` when idle,
-    /// and adding `"Escape"` strictly while active scopes or learning sessions exist).
+    /// Reconciles OS hotkeys immediately (binding only `opensky.toggle_bar` when idle
+    /// or passively teaching, and adding `"Escape"` strictly while active execution scopes exist).
     pub async fn sync_hotkeys_now(&self) {
         self.hotkey_sync_handle().sync_hotkeys_now().await;
     }
@@ -564,5 +564,24 @@ mod tests {
                     .and_then(Value::as_array)
                     .is_some_and(|arr| arr.iter().any(|b| b["id"] == HOTKEY_TOGGLE_BAR_ID))
         }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn passive_learning_does_not_hijack_global_escape() {
+        let (_kernel, bridge, state) = setup_state_with_bridge().await;
+
+        state.start_lesson_inner("default", "demo-lesson".into());
+        state.sync_hotkeys_now().await;
+
+        let bound_escape = bridge.calls().iter().any(|(m, p)| {
+            m == "surface.bind_hotkeys"
+                && p.get("bindings")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|b| b["id"] == HOTKEY_EMERGENCY_STOP_ID))
+        });
+        assert!(
+            !bound_escape,
+            "passive workflow learning must not hijack global bare Escape"
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! Pure helper routines for `AgentLoopDriver`: inbox draining, orphaned tool recovery,
-//! partial stream reconstruction, canonical call fingerprinting, and supervisor transcript building.
+//! partial stream reconstruction, and canonical call fingerprinting.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -7,11 +7,33 @@ use std::num::NonZeroU64;
 use crate::agent::inbox::{AgentInbox, InboxDisposition, InboxLane};
 use crate::agent::projections::enqueue_session_input;
 use crate::agent::session::{
-    CompactStreamFrame, ContentBlock, DerivedRole, InboxTarget, MessageSource, QueuedInput,
-    SessionEventPayload, SessionLog, SurfaceOp, ToolErrorInfo,
+    CompactStreamFrame, ContentBlock, InboxTarget, MessageSource, QueuedInput, SessionEventPayload,
+    SessionLog, SurfaceOp, ToolErrorInfo,
 };
-use crate::agent::types::{Role, TranscriptEntry};
 use crate::ports::{CoreError, CoreResult};
+
+pub(super) fn model_code(code: &str) -> bool {
+    matches!(
+        code,
+        "FIRST_TOKEN_TIMEOUT"
+            | "STREAM_IDLE_TIMEOUT"
+            | "STREAM_INTERRUPTED"
+            | "PARTIAL_RESPONSE"
+            | "INVALID_STREAM"
+            | "INCOMPLETE_TOOL_CALL"
+            | "OUTPUT_LIMIT"
+            | "ABORTED"
+            | "INSUFFICIENT_QUOTA"
+            | "RATE_LIMITED"
+            | "AUTH_ERROR"
+            | "EMPTY_RESPONSE"
+            | "CONTEXT_WINDOW_EXCEEDED"
+            | "IMAGE_OFFLOAD_REQUIRED"
+            | "TLS_FAILED"
+            | "CONNECT_FAILED"
+            | "TRANSPORT_FAILED"
+    )
+}
 
 /// Never store arbitrary model or plugin prose in a diagnostic code. The ID
 /// is immutable across history reads, including replay from another process.
@@ -26,30 +48,11 @@ pub(super) fn attempt_diagnostic(
     let code = match error {
         CoreError::ModelNetwork(e) => return ("SSRF_DENIED".into(), e.diagnostic_id.clone()),
         CoreError::Cancelled(_) => "ABORTED",
+        CoreError::Harness(message) if message.starts_with("QUOTA_EXCEEDED:") => "QUOTA_EXCEEDED",
         CoreError::Llm(message) => message
             .split(':')
             .next()
-            .filter(|code| {
-                matches!(
-                    *code,
-                    "FIRST_TOKEN_TIMEOUT"
-                        | "STREAM_IDLE_TIMEOUT"
-                        | "STREAM_INTERRUPTED"
-                        | "INVALID_STREAM"
-                        | "INCOMPLETE_TOOL_CALL"
-                        | "OUTPUT_LIMIT"
-                        | "ABORTED"
-                        | "INSUFFICIENT_QUOTA"
-                        | "RATE_LIMITED"
-                        | "AUTH_ERROR"
-                        | "EMPTY_RESPONSE"
-                        | "CONTEXT_WINDOW_EXCEEDED"
-                        | "IMAGE_OFFLOAD_REQUIRED"
-                        | "TLS_FAILED"
-                        | "CONNECT_FAILED"
-                        | "TRANSPORT_FAILED"
-                )
-            })
+            .filter(|code| model_code(code))
             .unwrap_or("PROVIDER_FAILURE"),
         _ => "UNCLASSIFIED",
     };
@@ -139,7 +142,7 @@ pub(super) fn pending_calls(
 
 /// Synthesize error `ToolResult` events for any active surface `AssistantMessage`
 /// tool calls that lack a matching `ToolResult`, preventing HTTP 400 protocol
-/// corruption after aborts, supervisor halts, or process crashes.
+/// corruption after aborts or process crashes.
 pub fn recover_orphaned_tool_calls(
     session: &mut SessionLog,
     turn: u32,
@@ -221,64 +224,6 @@ pub(crate) fn canonical_call_fingerprint(name: &str, raw_arguments: &str) -> Str
         .and_then(|v| serde_jcs::to_string(&v).ok())
         .unwrap_or_else(|| raw_arguments.trim().to_string());
     format!("{name} {normalized}")
-}
-
-pub(crate) fn build_supervisor_transcript(
-    session: &mut SessionLog,
-    max_entries: usize,
-    through: Option<u64>,
-) -> Vec<TranscriptEntry> {
-    let mut derived = session.derive_messages();
-    if let Some(seq) = through {
-        let Some(index) = derived.iter().rposition(|message| message.seq == seq) else {
-            return Vec::new();
-        };
-        derived.truncate(index + 1);
-    }
-    let start = derived.len().saturating_sub(max_entries);
-    derived[start..]
-        .iter()
-        .enumerate()
-        .map(|(idx, msg)| {
-            let role = match msg.role {
-                DerivedRole::System => Role::Thought,
-                DerivedRole::User => Role::Human,
-                DerivedRole::Assistant => {
-                    if msg.tool_calls.is_empty() {
-                        Role::Answer
-                    } else {
-                        Role::Action
-                    }
-                }
-                DerivedRole::Tool => Role::Observation,
-            };
-            let mut parts = Vec::new();
-            for call in msg.tool_calls.iter().take(8) {
-                let name = call.name.chars().take(96).collect::<String>();
-                let arguments = call.raw_arguments.chars().take(200).collect::<String>();
-                parts.push(format!("call {name}({arguments})"));
-            }
-            if msg.is_error {
-                parts.push("[error]".to_string());
-            }
-            for block in msg.content.iter().take(8) {
-                let snippet = match block {
-                    ContentBlock::Text { text } => text.chars().take(400).collect(),
-                    ContentBlock::SpillPreview { preview, .. } => {
-                        preview.chars().take(200).collect()
-                    }
-                    ContentBlock::ImageRef { .. } => "[image]".into(),
-                    ContentBlock::Thinking { .. } => continue,
-                };
-                parts.push(snippet);
-            }
-            TranscriptEntry::new(
-                (start + idx + 1) as u64,
-                role,
-                parts.join(" | ").chars().take(1024).collect::<String>(),
-            )
-        })
-        .collect()
 }
 
 pub(crate) fn maybe_emit_request_header(

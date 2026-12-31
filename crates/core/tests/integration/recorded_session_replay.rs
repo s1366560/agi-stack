@@ -2,7 +2,7 @@
 //! SessionSurface, AgentInbox, AgentLoopDriver, ToolGuard + parallel batching,
 //! SpillStore + spill_read/grep, ToolPtcDispatch + audit recording, two-stage CompactionSeam,
 //! SubagentTree zero-copy fork + cold resume + SubagentSettled, CAS TeamTaskBoard
-//! + SupervisorPort, SessionProjectionRegistry, and ws_compat (ADR-0012..0018).
+//! + SessionProjectionRegistry, and ws_compat (ADR-0012..0018).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,15 +18,13 @@ use agistack_core::ports::{Clock, CoreResult};
 use agistack_core::tool_definition::ToolDefinition;
 use agistack_core::{
     enqueue_session_input, record_ptc_dispatches, spill_find, spill_read, AssistantStreamFrame,
-    CompactStreamFrame, ContentBlock, CostBudget, DerivedModelMessage, EpochHeader, Health,
-    InboxTarget, MessageSource, NextAction, PreExecutePolicy, PreToolDecision, PtcToolInvoker,
-    QueuedInput, SessionEventPayload, SessionLog, SessionPersistencePort,
-    SessionProjectionRegistry, SpillPolicyConfig, SpillStorePort, SubagentActivationSpec,
-    SubagentCapabilities, SubagentMode, SubagentStatus, SubagentTree, SupervisorPort,
-    SupervisorVerdict, SurfaceOp, TeamTaskBoard, TeamTaskSnapshot, TeamTaskStatus, TokenUsage,
-    ToolCallSpec, ToolCardStatus, ToolExecutionPipeline, ToolExecutionView, ToolGuard,
-    ToolGuardDenial, ToolHost, ToolPtcDispatch, ToolStep, TranscriptEntry, TriggerReason,
-    TurnEndReason,
+    CompactStreamFrame, ContentBlock, CostBudget, DerivedModelMessage, EpochHeader, InboxTarget,
+    MessageSource, PreExecutePolicy, PreToolDecision, PtcToolInvoker, QueuedInput,
+    SessionEventPayload, SessionLog, SessionPersistencePort, SessionProjectionRegistry,
+    SpillPolicyConfig, SpillStorePort, SubagentActivationSpec, SubagentCapabilities, SubagentMode,
+    SubagentStatus, SubagentTree, SurfaceOp, TeamTaskBoard, TeamTaskSnapshot, TeamTaskStatus,
+    TokenUsage, ToolCallSpec, ToolCardStatus, ToolExecutionPipeline, ToolExecutionView, ToolGuard,
+    ToolGuardDenial, ToolHost, ToolPtcDispatch, ToolStep, TurnEndReason,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -179,23 +177,6 @@ impl CompactionSummarizerPort for DeterministicSummary {
     }
 }
 
-struct FixedSupervisor;
-#[async_trait]
-impl SupervisorPort for FixedSupervisor {
-    async fn review(
-        &self,
-        _reason: TriggerReason,
-        _round: u64,
-        _transcript: &[TranscriptEntry],
-    ) -> CoreResult<SupervisorVerdict> {
-        Ok(SupervisorVerdict::new(
-            Health::Healthy,
-            NextAction::Continue,
-            "approved by test supervisor",
-        ))
-    }
-}
-
 #[derive(Default)]
 struct InMemoryPersistence {
     events: Mutex<BTreeMap<String, Vec<agistack_core::SessionEventEnvelope>>>,
@@ -306,14 +287,12 @@ fn canonical_recorded_session_replays_deterministically_without_keys() {
     let model = ScriptedModel {
         step_num: AtomicUsize::new(0),
     };
-    let supervisor = FixedSupervisor;
     let clock = ReplayClock;
     let driver = AgentLoopDriver {
         model: &model,
         tools: &ReplayToolHost,
         pipeline: &pipeline,
         spill: Some(&spill),
-        supervisor: Some(&supervisor),
         hooks: &NoopLoopHook,
         clock: &clock,
         max_steps_per_turn: 6,
@@ -504,8 +483,6 @@ fn canonical_recorded_session_replays_deterministically_without_keys() {
         )
         .unwrap_err();
     assert!(conflict.to_string().contains("stale expected revision"));
-    let _verdict =
-        futures::executor::block_on(supervisor.review(TriggerReason::CostCeiling, 1, &[])).unwrap();
     session
         .append(
             SessionEventPayload::TeamTaskUpdated { snapshot: t1 },

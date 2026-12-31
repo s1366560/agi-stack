@@ -22,7 +22,6 @@ pub struct InputFence<'a> {
 }
 
 pub struct ResumeCheckpoint<'a> {
-    pub intervention: Option<super::SupervisionIntervention>,
     pub parent_message: &'a str,
     pub tail: u64,
     pub turn: u32,
@@ -64,6 +63,70 @@ impl ResumeCheckpoint<'_> {
         }
     }
 
+    /// Validate both at reservation and under the session lease. Older
+    /// malformed batches may contain colliding IDs. Only a skip result for
+    /// every call proves that none of those calls reached dispatch.
+    pub fn turn_settled(session: &SessionLog, turn: u32, tail: u64) -> bool {
+        if super::stopped_turn::retired_pause(session) {
+            return false;
+        }
+        let mut pending = std::collections::BTreeMap::new();
+        for ev in session.iter_events() {
+            match &ev.payload {
+                Event::TurnEnd { turn: t, reason }
+                    if *t == turn
+                        && (!matches!(reason, TurnEndReason::Error | TurnEndReason::MaxTokens)
+                            || ev.seq + 1 != tail) =>
+                {
+                    return false;
+                }
+                Event::TurnStart { turn: t } if *t > turn => return false,
+                Event::ToolCall {
+                    turn: t,
+                    step,
+                    call_id,
+                    ..
+                } => {
+                    let (count, duplicate) =
+                        pending.entry((t, step, call_id)).or_insert((0usize, false));
+                    if *count > 0 {
+                        if *t == turn {
+                            return false;
+                        }
+                        *duplicate = true;
+                    }
+                    *count += 1;
+                }
+                Event::ToolResult {
+                    turn,
+                    step,
+                    call_id,
+                    is_error,
+                    error,
+                    ..
+                } => {
+                    let key = (turn, step, call_id);
+                    if let Some((count, duplicate)) = pending.get_mut(&key) {
+                        if *duplicate
+                            && (!is_error
+                                || error
+                                    .as_ref()
+                                    .is_none_or(|err| err.code != "TOOL_BATCH_SKIPPED"))
+                        {
+                            return false;
+                        }
+                        *count -= 1;
+                        if *count == 0 {
+                            pending.remove(&key);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        pending.is_empty()
+    }
+
     /// The operation journal reserves one successor. Only this comparison
     /// against the leased log authorizes it to enter the model loop.
     pub(super) fn remaining_steps(
@@ -92,57 +155,9 @@ impl ResumeCheckpoint<'_> {
             })
             .ok_or_else(stale)?;
         let tail = session.last_event().map(|e| &e.payload);
-        let mut consumed = self.step.saturating_sub(1);
-        let mut checked_tail = session.next_seq();
+        let consumed = self.step.saturating_sub(1);
         let eligible = match self.upgrade {
-            None if self.intervention.is_some() => {
-                let pause = super::SupervisionPause::read(session, self.parent_message)
-                    .ok_or_else(stale)?;
-                // Only a supervision checkpoint can tolerate late input.
-                // Its reader has verified every event after the paused turn.
-                checked_tail = pause.tail;
-                consumed = pause.consumed;
-                self.intervention.as_ref().is_some_and(|i| {
-                    i.pause == pause
-                        && pause.turn == self.turn
-                        && pause.step == self.step
-                        && pause.permits(i.action)
-                })
-            }
-            None => {
-                if matches!(tail, Some(Event::TurnEnd { turn, reason: TurnEndReason::Error }) if *turn == self.turn)
-                {
-                    true
-                } else {
-                    // Clean mid-turn crash recovery: allow resuming when no TurnEnd was
-                    // written for `self.turn`, every ToolCall in the log has a confirmed
-                    // non-unknown ToolResult, and no subsequent turn was started.
-                    let mut saw_turn_end = false;
-                    let mut pending_calls = std::collections::BTreeSet::new();
-                    let mut has_unknown_tool = false;
-                    for ev in session.iter_events() {
-                        match &ev.payload {
-                            Event::TurnEnd { turn, .. } if *turn == self.turn => {
-                                saw_turn_end = true;
-                            }
-                            Event::TurnStart { turn } if *turn > self.turn => {
-                                saw_turn_end = true;
-                            }
-                            Event::ToolCall { call_id, .. } => {
-                                pending_calls.insert(call_id.as_str());
-                            }
-                            Event::ToolResult { call_id, error, .. } => {
-                                if error.as_ref().is_some_and(|e| e.outcome_unknown()) {
-                                    has_unknown_tool = true;
-                                }
-                                pending_calls.remove(call_id.as_str());
-                            }
-                            _ => {}
-                        }
-                    }
-                    !saw_turn_end && pending_calls.is_empty() && !has_unknown_tool
-                }
-            }
+            None => Self::turn_settled(session, self.turn, self.tail),
             Some(id) => {
                 operation.is_some_and(|f| f.message_id == self.parent_message)
                     && matches!(tail,Some(Event::PluginCustom{plugin_id,event_type,payload})
@@ -152,7 +167,7 @@ impl ResumeCheckpoint<'_> {
                     && payload["tail"].as_u64().and_then(|n|n.checked_add(1))==Some(self.tail))
             }
         };
-        if checked_tail != self.tail
+        if session.next_seq() != self.tail
             || previous["message"] != self.parent_message
             || previous["policy"] != policy
             || previous["turn"] != self.turn
@@ -185,7 +200,153 @@ mod tests {
         HarnessRuntime,
     };
     use agistack_adapters_mem::InMemorySessionPersistence;
+    use agistack_core::agent::session::{SurfaceOp, ToolEffect, ToolErrorInfo};
     use std::sync::Arc;
+
+    #[test]
+    fn resume_accepts_failed_results_but_rejects_missing_or_ambiguous_results() {
+        let mut log = SessionLog::new("resume");
+        let header: SessionHeader = serde_json::from_value(serde_json::json!({
+            "session_id":"resume", "format_version":1, "created_at_ms":1, "updated_at_ms":1
+        }))
+        .unwrap();
+        let fence = InputFence {
+            answer_only: false,
+            follow_up: None,
+            operation_attempt: None,
+            sender: None,
+            admission: None,
+            message_id: "op-next",
+            session_created_at_ms: 1,
+            authorized: &|| true,
+        };
+        let remaining = |log: &SessionLog| {
+            ResumeCheckpoint {
+                parent_message: "op-parent",
+                tail: log.next_seq(),
+                turn: 1,
+                step: 2,
+                revision: 1,
+                upgrade: None,
+            }
+            .remaining_steps(
+                log,
+                "policy",
+                &header,
+                Some(&fence),
+                &LoopCancellation::new(),
+            )
+        };
+        // A previous malformed batch was rejected before dispatch and each
+        // duplicate call has its own skip result. It cannot veto this turn.
+        for _ in 0..2 {
+            log.append(
+                Event::ToolCall {
+                    turn: 0,
+                    step: 1,
+                    call_id: "id".into(),
+                    name: "write".into(),
+                    raw_arguments: "{}".into(),
+                },
+                0,
+                None,
+                vec![],
+                "test",
+                false,
+            )
+            .unwrap();
+        }
+        for _ in 0..2 {
+            assert!(!ResumeCheckpoint::turn_settled(&log, 1, log.next_seq()));
+            log.append(
+                Event::ToolResult {
+                    turn: 0,
+                    step: 1,
+                    call_id: "id".into(),
+                    content: vec![],
+                    is_error: true,
+                    error: Some(ToolErrorInfo {
+                        name: "ToolCallRecovery".into(),
+                        code: "TOOL_BATCH_SKIPPED".into(),
+                        reason: None,
+                        effect: Some(ToolEffect::None),
+                    }),
+                    meta: None,
+                },
+                0,
+                Some(SurfaceOp::Append),
+                vec![],
+                "test",
+                false,
+            )
+            .unwrap();
+        }
+        assert!(!ResumeCheckpoint::turn_settled(&log, 0, log.next_seq()));
+        assert!(ResumeCheckpoint::turn_settled(&log, 1, log.next_seq()));
+        for event in [
+            Event::PluginCustom {
+                plugin_id: agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID.into(),
+                event_type: "operation.bound.v1".into(),
+                payload: serde_json::json!({"turn":1,"message":"op-parent","policy":"policy","limit":5}),
+            },
+            Event::TurnStart { turn: 1 },
+            Event::ToolCall {
+                turn: 1,
+                step: 1,
+                call_id: "id".into(),
+                name: "write".into(),
+                raw_arguments: "{}".into(),
+            },
+        ] {
+            log.append(event, 1, None, vec![], "test", false).unwrap();
+        }
+        assert!(remaining(&log).is_err());
+        let mut duplicate = log.clone();
+        let call = log.last_event().unwrap().payload.clone();
+        duplicate
+            .append(call, 1, None, vec![], "test", false)
+            .unwrap();
+        for (history, valid) in [(&mut log, true), (&mut duplicate, false)] {
+            history
+                .append(
+                    Event::ToolResult {
+                        turn: 1,
+                        step: 1,
+                        call_id: "id".into(),
+                        content: vec![],
+                        is_error: true,
+                        error: Some(ToolErrorInfo {
+                            name: "ToolError".into(),
+                            code: "EXECUTION_FAILED".into(),
+                            reason: None,
+                            effect: Some(ToolEffect::Unknown),
+                        }),
+                        meta: None,
+                    },
+                    2,
+                    Some(SurfaceOp::Append),
+                    vec![],
+                    "test",
+                    false,
+                )
+                .unwrap();
+            assert_eq!(remaining(history).ok(), valid.then_some(4));
+            history
+                .append(
+                    Event::TurnEnd {
+                        turn: 1,
+                        reason: TurnEndReason::Error,
+                    },
+                    3,
+                    None,
+                    vec![],
+                    "test",
+                    false,
+                )
+                .unwrap();
+            assert_eq!(remaining(history).ok(), valid.then_some(4));
+        }
+    }
 
     #[tokio::test]
     async fn stale_resume_preserves_other_pending_approval() {
@@ -221,7 +382,6 @@ mod tests {
             authorized: &|| true,
         };
         let checkpoint = ResumeCheckpoint {
-            intervention: None,
             parent_message: "op-parent",
             tail: 1,
             turn: 1,

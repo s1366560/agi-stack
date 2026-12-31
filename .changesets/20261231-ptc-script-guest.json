@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "id": "20261231-ptc-script-guest",
-  "summary": "Move run_code discovery, input policy and output handling into a standalone Schema 3.0 Wasm guest.",
+  "summary": "Declare a signed Schema 3.0 delivery contract for the isolated run_code guest.",
   "changes": [
     {
       "plugin_id": "agistack.ptc-wasm",
       "bump": "minor",
       "prerelease_tag": null,
-      "reason": "Require sandbox:script:execute for bounded asynchronous JavaScript with execution-scoped tool callbacks. Legacy host.service.ptc-wasm packages retain their optional compatibility adapter."
+      "reason": "Version the ptc-wasm capability and data contract while retaining the host.ptc.eval port and process v2 isolation."
     }
   ]
 }

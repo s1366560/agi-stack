@@ -1,17 +1,19 @@
+import { applicationMenu } from './appMenu';
+import { bindRestartReview } from './restartReview';
 import {
   app,
   BrowserWindow,
   dialog,
   ipcMain,
   Menu,
-  type MenuItemConstructorOptions,
   nativeTheme,
+  Notification,
   powerMonitor,
+  screen,
   session,
   shell,
 } from 'electron';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 
 import {
@@ -41,12 +43,31 @@ import {
   shouldInjectIpcSecret,
   stripHeaderCaseInsensitive,
   validateOpenInAppPath,
+  validatePluginDataFilePath,
   validateRevealPath,
 } from './securityGuards';
 import { resolvePackagedInitialWorkspace } from './updaterConfig';
 import { bindDesktopUpdateIpc } from './updateIpc';
 import { DesktopUpdateManager } from './updateManager';
-import { startDesktopSurfaceRuntime, SurfaceRuntimeSlot } from './surfaceWindows';
+import {
+  AuxBridgeSlot,
+  type AuxOpenViewTarget,
+  shouldKeepResidentOnWindowClose,
+  startElectronAuxBridge,
+} from './electronAuxBridge';
+import {
+  buildStartupSplashDataUrl,
+  loadPersistedThemeSource,
+  loadWindowBounds,
+  markResidentNoticeShown,
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  persistThemeSource,
+  residentNoticeCopy,
+  resolveWindowBackgroundColor,
+  saveWindowBounds,
+  shouldShowResidentNotice,
+} from './windowBounds';
 
 interface DesktopInfo {
   platform: NodeJS.Platform;
@@ -59,8 +80,9 @@ interface DesktopInfo {
 let activeBridge: { token: string; close(): Promise<void> } | null = null;
 let pendingBridgeClose: Promise<void> | null = null;
 let activeBridgeToken = '';
-const surfaceSlot = new SurfaceRuntimeSlot();
+const auxBridgeSlot = new AuxBridgeSlot();
 let mainWindow: BrowserWindow | null = null;
+const mainWindowRef = { get current(): BrowserWindow | null { return mainWindow; } };
 let activeHandshake: HostHandshake | null = null;
 let activeIpcSecret = '';
 let activeTrustedOrigins = new Set<string>();
@@ -75,10 +97,10 @@ const hostManager = new DesktopHostProcessManager({
   logBuffer: hostLogBuffer,
   isAppQuitting: () => appQuitting,
   onUnexpectedExit: (info) => {
-    void surfaceSlot.close();
+    void auxBridgeSlot.close();
     const secretsToRedact = [...info.secretsToRedact];
     if (activeBridgeToken) secretsToRedact.push(activeBridgeToken);
-    if (surfaceSlot.currentToken) secretsToRedact.push(surfaceSlot.currentToken);
+    if (auxBridgeSlot.currentToken) secretsToRedact.push(auxBridgeSlot.currentToken);
     void getRecoveryController().handleFailure({
       phase: 'runtime',
       safeMode: info.safeMode,
@@ -160,12 +182,6 @@ function getMainWindowLike(): MainWindowLike | null {
   };
 }
 
-function getTrustedIpcWindows(): MainWindowLike[] {
-  return [getMainWindowLike(), surfaceSlot.getFloatingBarWindowLike()].filter(
-    (win): win is MainWindowLike => win !== null,
-  );
-}
-
 function assertTrustedSender(event: Electron.IpcMainInvokeEvent): void {
   assertTrustedIpcSender(event, getMainWindowLike(), activeTrustedOrigins);
 }
@@ -206,7 +222,7 @@ function closeActiveBridge(): Promise<void> {
 }
 
 function stopHost(): Promise<void> {
-  return Promise.all([hostManager.stop(), closeActiveBridge(), surfaceSlot.close()]).then(() => {});
+  return Promise.all([hostManager.stop(), closeActiveBridge(), auxBridgeSlot.close()]).then(() => {});
 }
 
 function attachIpcSecretInjector(
@@ -220,7 +236,7 @@ function attachIpcSecretInjector(
       details.requestHeaders,
       'x-agistack-ipc-secret',
     );
-    if (shouldInjectIpcSecret(details, getTrustedIpcWindows(), trustedOrigins)) {
+    if (shouldInjectIpcSecret(details, getMainWindowLike(), trustedOrigins)) {
       callback({
         requestHeaders: {
           ...cleanedHeaders,
@@ -240,9 +256,10 @@ function windowTitleForSafeMode(safeMode: boolean): string {
 
 const pageRecovery = new PageRecovery(Date.now, stage => hostLogBuffer.pushLine(stage));
 bindRestoreReports(ipcMain, assertTrustedSender, hostLogBuffer);
-function loadPage(win: BrowserWindow, handshake: HostHandshake): void {
+function loadPage(win: BrowserWindow, handshake: HostHandshake, initialHash?: string): void {
   if (win.isDestroyed() || activeHandshake !== handshake || hostManager.stopping || appQuitting) return;
-  const url = process.env.AGISTACK_WEB_DEV_URL || handshake.url;
+  const baseUrl = process.env.AGISTACK_WEB_DEV_URL || handshake.url;
+  const url = initialHash ? `${baseUrl.replace(/\/$/, '')}/${initialHash}` : baseUrl;
   hostLogBuffer.pushLine('PAGE_LOADING');
   pageRecovery.watch(() => win.loadURL(url), stage => recoverPage(win, handshake, stage));
 }
@@ -259,54 +276,24 @@ function recoverPage(win: BrowserWindow, handshake: HostHandshake, stage: string
     errorMessage:stage, recentLogs:hostLogBuffer.snapshot(),appVersion:app.getVersion()});
 }
 
-type ThemeSource = 'light' | 'dark' | 'system';
-
-function themePreferencePath(): string {
-  return path.join(resolveDataDir(), 'theme-source.json');
-}
-
-function loadPersistedThemeSource(): ThemeSource {
-  try {
-    const raw = fs.readFileSync(themePreferencePath(), 'utf8');
-    const parsed = JSON.parse(raw) as { themeSource?: unknown };
-    if (
-      parsed.themeSource === 'light' ||
-      parsed.themeSource === 'dark' ||
-      parsed.themeSource === 'system'
-    ) {
-      return parsed.themeSource;
-    }
-  } catch {
-    // Missing or unreadable preference falls back to OS system theme.
-  }
-  return 'system';
-}
-
-function persistThemeSource(source: ThemeSource): void {
-  try {
-    const target = themePreferencePath();
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, JSON.stringify({ themeSource: source }), 'utf8');
-  } catch {
-    // Ignore disk persistence errors so theme switching never fails interactively.
-  }
-}
-
-function resolveWindowBackgroundColor(source: ThemeSource): string {
-  const isDark = source === 'dark' || (source === 'system' && nativeTheme.shouldUseDarkColors);
-  return isDark ? '#212121' : '#ffffff';
-}
-
-function createWindow(handshake: HostHandshake): void {
-  const initialTheme = loadPersistedThemeSource();
+function createWindow(handshake?: HostHandshake, initialHash?: string, safeMode = false): void {
+  const dataDir = resolveDataDir();
+  const initialTheme = loadPersistedThemeSource(dataDir);
   nativeTheme.themeSource = initialTheme;
+  const savedBounds = loadWindowBounds(
+    dataDir,
+    screen.getAllDisplays().map((d) => d.workArea),
+  );
   const win = new BrowserWindow({
-    width: 1360,
-    height: 860,
-    minWidth: 960,
-    minHeight: 620,
-    title: windowTitleForSafeMode(Boolean(handshake.safe_mode)),
-    backgroundColor: resolveWindowBackgroundColor(initialTheme),
+    ...(savedBounds.x !== undefined && savedBounds.y !== undefined
+      ? { x: savedBounds.x, y: savedBounds.y }
+      : {}),
+    width: savedBounds.width,
+    height: savedBounds.height,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
+    title: windowTitleForSafeMode(Boolean(handshake?.safe_mode ?? safeMode)),
+    backgroundColor: resolveWindowBackgroundColor(initialTheme, nativeTheme.shouldUseDarkColors),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -314,12 +301,43 @@ function createWindow(handshake: HostHandshake): void {
       sandbox: true,
     },
   });
+  if (savedBounds.isMaximized) {
+    win.maximize();
+  }
+
+  let boundsTimer: NodeJS.Timeout | null = null;
+  const scheduleBoundsSave = () => {
+    if (win.isDestroyed()) return;
+    if (boundsTimer) clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(() => {
+      boundsTimer = null;
+      if (win.isDestroyed()) return;
+      const normal = win.isMaximized() ? win.getNormalBounds() : win.getBounds();
+      saveWindowBounds(dataDir, { ...normal, isMaximized: win.isMaximized() });
+    }, 250);
+    boundsTimer.unref();
+  };
+  win.on('resize', scheduleBoundsSave);
+  win.on('move', scheduleBoundsSave);
+  win.on('maximize', scheduleBoundsSave);
+  win.on('unmaximize', scheduleBoundsSave);
 
   mainWindow = win;
+  win.webContents.on('did-start-navigation',(_event,_url,inPlace,mainFrame)=>{
+    if (mainFrame && !inPlace) invalidatePage();
+  });
   win.webContents.on('render-process-gone', () => {
+    invalidatePage();
     if (activeHandshake) recoverPage(win, activeHandshake, 'RENDERER_EXIT');
   });
-  loadPage(win, handshake);
+  if (handshake) {
+    loadPage(win, handshake, initialHash);
+  } else {
+    const isDark =
+      initialTheme === 'dark' || (initialTheme === 'system' && nativeTheme.shouldUseDarkColors);
+    const isChinese = menu.chinese() || /^zh\b/i.test(app.getLocale());
+    void win.loadURL(buildStartupSplashDataUrl(isDark, isChinese)).catch(() => undefined);
+  }
 
   // Read live activeTrustedOrigins so Retry / Safe Mode restarts on new ephemeral ports work cleanly.
   win.webContents.on('will-navigate', (event, navigationUrl) => {
@@ -338,12 +356,23 @@ function createWindow(handshake: HostHandshake): void {
   win.on('session-end', () => updateManager?.notifyOsShutdown());
 
   win.on('closed', () => {
+    if (boundsTimer) clearTimeout(boundsTimer);
+    invalidatePage();
     pageRecovery.reset();
     mainWindow = null;
-    if (!appQuitting && process.platform !== 'darwin' && !surfaceSlot.hasActiveTray()) {
-      void surfaceSlot.close();
-      app.quit();
+    if (appQuitting) return;
+    if (shouldKeepResidentOnWindowClose(process.platform, auxBridgeSlot.hasActiveCompanion())) {
+      if (process.platform !== 'darwin' && shouldShowResidentNotice(dataDir)) {
+        markResidentNoticeShown(dataDir);
+        if (Notification.isSupported()) {
+          const isChinese = menu.chinese() || /^zh\b/i.test(app.getLocale());
+          new Notification(residentNoticeCopy(isChinese)).show();
+        }
+      }
+      return;
     }
+    void auxBridgeSlot.close();
+    app.quit();
   });
 }
 
@@ -375,91 +404,64 @@ async function pickWorkspaceFolders(title = 'Add Folder(s) to AGI Stack Workspac
   return result.filePaths;
 }
 
-function installAppMenu(locale = 'en'): void {
-  const isMac = process.platform === 'darwin';
-  const isZh = locale.toLowerCase().startsWith('zh');
-  const template: MenuItemConstructorOptions[] = [
-    ...(isMac ? [{ role: 'appMenu' as const }] : []),
-    {
-      label: isZh ? '文件' : 'File',
-      submenu: [
-        {
-          label: isZh ? '打开工作区...' : 'Open Workspace...',
-          accelerator: 'CmdOrCtrl+O',
-          click: () => {
-            void pickWorkspaceFolders(isZh ? '打开工作区' : 'Open AGI Stack Workspace').then((chosen) => {
-              if (chosen.length > 0 && mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('desktop:workspace-picked', chosen);
-              }
-            });
-          },
-        },
-        {
-          label: isZh ? '向工作区添加文件夹...' : 'Add Folder to Workspace...',
-          accelerator: 'CmdOrCtrl+Shift+O',
-          click: () => {
-            void pickWorkspaceFolders(isZh ? '向工作区添加文件夹' : 'Add Folders to Workspace').then((chosen) => {
-              if (chosen.length > 0 && mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('desktop:folders-added', chosen);
-              }
-            });
-          },
-        },
-        {
-          label: isZh ? '新建会话' : 'New Session',
-          accelerator: 'CmdOrCtrl+N',
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('desktop:menu-command', 'new-session');
-            }
-          },
-        },
-        {
-          label: isZh ? '命令面板' : 'Command Palette',
-          accelerator: 'CmdOrCtrl+K',
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('desktop:menu-command', 'command-palette');
-            }
-          },
-        },
-        {
-          label: isZh ? '设置...' : 'Settings...',
-          accelerator: 'CmdOrCtrl+,',
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('desktop:menu-command', 'open-settings');
-            }
-          },
-        },
-        {
-          label: isZh ? '检查更新...' : 'Check for Updates...',
-          click: () => {
-            void updateManager?.checkForUpdates('manual');
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('desktop:menu-command', 'open-update-settings');
-            }
-          },
-        },
-        { type: 'separator' },
-        isMac ? { role: 'close' } : { role: 'quit' },
-      ],
-    },
-    { role: 'editMenu' },
-    { role: 'viewMenu' },
-    { role: 'windowMenu' },
-  ];
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+const menu=applicationMenu(
+  template=>Menu.setApplicationMenu(Menu.buildFromTemplate(template)),
+  ()=>mainWindow,
+  pickWorkspaceFolders,
+  () => {
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) return;
+    void restartReview
+      .inspect(win, async (opts) => (await dialog.showMessageBox(win, opts)).response, menu.chinese(), 'page-reload')
+      .then((accepted) => {
+        if (accepted && mainWindow === win && !win.isDestroyed()) win.webContents.reload();
+      })
+      .catch(() => undefined);
+  },
+);
+const restartReview=bindRestartReview(ipcMain,assertTrustedSender);
+function invalidatePage() {
+  restartReview.reset();
+  menu.reset();
+}
+ipcMain.handle('desktop:menu-commands',(event,commands:unknown)=>{
+  assertTrustedSender(event);
+  return menu.update(commands);
+});
+let restartingHost = false;
+ipcMain.handle('desktop:restart-host', async (event) => {
+  assertTrustedSender(event);
+  const win = mainWindow; const host = activeHandshake;
+  if (restartingHost || !win || !host || !hostManager.child || !isProcessAlive(hostManager.child) || hostManager.stopping || appQuitting) return false;
+  restartingHost = true;
+  try {
+    const accepted = await restartReview.inspect(win, async (opts) => (await dialog.showMessageBox(win, opts)).response, menu.chinese(), 'host-restart');
+    if (!accepted || mainWindow !== win || activeHandshake !== host || hostManager.stopping || appQuitting) return false;
+    await stopHost();
+    await startAndConnectHost({ disableExternalPlugins: activeSafeMode });
+    return true;
+  } finally { restartingHost = false; }
+});
+
+function navigateMainWindow(hash: string): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const baseUrl = process.env.AGISTACK_WEB_DEV_URL || activeHandshake?.url;
+  if (!baseUrl) return;
+  const targetUrl = `${baseUrl.replace(/\/$/, '')}/${hash}`;
+  if (isTrustedNavigationUrl(targetUrl, activeTrustedOrigins)) {
+    void mainWindow.loadURL(targetUrl).catch(() => undefined);
+  }
 }
 
-function focusOrCreateMainWindow(): void {
+function focusOrCreateMainWindow(view?: AuxOpenViewTarget): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
-    if (activeHandshake) createWindow(activeHandshake);
+    if (activeHandshake) createWindow(activeHandshake, view?.hash);
     return;
   }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
+  if (view) navigateMainWindow(view.hash);
 }
 
 async function startAndConnectHost(opts: { disableExternalPlugins: boolean }): Promise<void> {
@@ -468,7 +470,7 @@ async function startAndConnectHost(opts: { disableExternalPlugins: boolean }): P
   session.defaultSession.webRequest.onBeforeSendHeaders(null);
   hostLogBuffer.clear();
   activeBridgeToken = '';
-  surfaceSlot.resetToken();
+  auxBridgeSlot.resetToken();
 
   const baseEnv = await ensureHostEnv();
   const dataDir = resolveDataDir();
@@ -496,28 +498,30 @@ async function startAndConnectHost(opts: { disableExternalPlugins: boolean }): P
   }
   activeBridge = bridge;
 
-  const surfaceRuntime = opts.disableExternalPlugins
+  let allowHeadlessQuit = false;
+  const auxRuntime = opts.disableExternalPlugins
     ? null
-    : await startDesktopSurfaceRuntime({
+    : await startElectronAuxBridge({
+        mainWindowRef,
+        recreateMainWindow: (view) => {
+          if (activeHandshake) createWindow(activeHandshake, view?.hash);
+          return mainWindow;
+        },
+        onOpenView: (view) => navigateMainWindow(view.hash),
+        quitApp: () => app.quit(),
         getBaseUrl: () => process.env.AGISTACK_WEB_DEV_URL || activeHandshake?.url || null,
         getTrustedOrigins: () => activeTrustedOrigins,
-        focusMainWindow: focusOrCreateMainWindow,
-        openSettingsInMain: () => {
-          focusOrCreateMainWindow();
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('desktop:menu-command', 'open-settings');
-          }
-        },
-        quitApp: () => app.quit(),
+        isAppQuitting: () => appQuitting,
+        canQuitHeadless: () => allowHeadlessQuit,
       }).catch(() => {
-        hostLogBuffer.pushLine('DESKTOP_SURFACE_BRIDGE_UNAVAILABLE');
+        hostLogBuffer.pushLine('DESKTOP_AUX_BRIDGE_UNAVAILABLE');
         return null;
       });
-  if (surfaceRuntime) {
-    hostEnv.AGISTACK_DESKTOP_SURFACE_TOKEN = surfaceRuntime.token;
-    hostEnv.AGISTACK_DESKTOP_SURFACE_PORT = String(surfaceRuntime.port);
+  if (auxRuntime) {
+    hostEnv.AGISTACK_DESKTOP_SURFACE_TOKEN = auxRuntime.token;
+    hostEnv.AGISTACK_DESKTOP_SURFACE_PORT = String(auxRuntime.port);
   }
-  surfaceSlot.set(surfaceRuntime);
+  auxBridgeSlot.set(auxRuntime);
 
   const readyTimeoutMs = app.isPackaged ? 15_000 : 60_000;
   let handshake: HostHandshake;
@@ -530,16 +534,16 @@ async function startAndConnectHost(opts: { disableExternalPlugins: boolean }): P
       readyTimeoutMs,
     });
     const spawnedChild = hostManager.child;
-    if (spawnedChild && (bridge || surfaceRuntime)) {
+    if (spawnedChild && (bridge || auxRuntime)) {
       spawnedChild.once('close', () => {
         if (bridge) void (activeBridge === bridge ? closeActiveBridge() : bridge.close().catch(() => undefined));
-        if (surfaceRuntime) void surfaceSlot.closeRuntime(surfaceRuntime);
+        if (auxRuntime) void auxBridgeSlot.closeRuntime(auxRuntime);
       });
     }
     handshake = await spawnPromise;
   } catch (err) {
     if (bridge) await (activeBridge === bridge ? closeActiveBridge() : bridge.close().catch(() => undefined));
-    if (surfaceRuntime) await surfaceSlot.closeRuntime(surfaceRuntime);
+    if (auxRuntime) await auxBridgeSlot.closeRuntime(auxRuntime);
     throw err;
   }
 
@@ -553,9 +557,10 @@ async function startAndConnectHost(opts: { disableExternalPlugins: boolean }): P
     mainWindow.setTitle(windowTitleForSafeMode(activeSafeMode));
     loadPage(mainWindow, handshake);
   } else {
-    installAppMenu();
+    menu.reset();
     createWindow(handshake);
   }
+  allowHeadlessQuit = true;
 }
 
 let recoveryController: HostRecoveryController | null = null;
@@ -578,6 +583,8 @@ function getRecoveryController(): HostRecoveryController {
         app.exit(exitCode);
       },
       getRecentLogs: () => hostLogBuffer.snapshot(),
+      locale: () => (menu.chinese() ? 'zh-CN' : app.getLocale()),
+      autoRetryRuntimeOnce: true,
     });
   }
   return recoveryController;
@@ -621,9 +628,9 @@ ipcMain.handle('desktop:set-theme-source', (event, rawSource: unknown): boolean 
     return false;
   }
   nativeTheme.themeSource = rawSource;
-  persistThemeSource(rawSource);
+  persistThemeSource(resolveDataDir(), rawSource);
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.setBackgroundColor(resolveWindowBackgroundColor(rawSource));
+    mainWindow.setBackgroundColor(resolveWindowBackgroundColor(rawSource, nativeTheme.shouldUseDarkColors));
   }
   return true;
 });
@@ -633,7 +640,7 @@ ipcMain.handle('desktop:set-locale', (event, rawLocale: unknown): boolean => {
   if (typeof rawLocale !== 'string' || rawLocale.trim().length === 0) {
     return false;
   }
-  installAppMenu(rawLocale.trim());
+  menu.locale(rawLocale.trim());
   return true;
 });
 
@@ -642,36 +649,32 @@ ipcMain.handle('desktop:reveal-path', async (event, rawPath: unknown): Promise<b
   const allowedWorkspaceRoots = await readActiveWorkspaceRoots();
   assertTrustedSender(event);
   const safePath = validateRevealPath(rawPath, allowedWorkspaceRoots, [resolveDataDir()]);
-  if (!safePath) {
-    return false;
-  }
+  if (!safePath) return false;
   shell.showItemInFolder(safePath);
   return true;
 });
 
-ipcMain.handle(
-  'desktop:open-in-app',
-  async (event, rawPath: unknown, rawAppName: unknown): Promise<boolean> => {
-    assertTrustedSender(event);
-    if (!isSupportedOpenInAppTarget(rawAppName)) {
-      return false;
-    }
-    const allowedWorkspaceRoots = await readActiveWorkspaceRoots();
-    assertTrustedSender(event);
-    const safePath = validateOpenInAppPath(rawPath, allowedWorkspaceRoots);
-    if (!safePath) {
-      return false;
-    }
-    const err = await shell.openPath(safePath);
-    return err === '';
-  },
-);
+ipcMain.handle('desktop:reveal-plugin-file', async (event, rawPluginId: unknown, rawPath: unknown): Promise<boolean> => {
+  assertTrustedSender(event);
+  const safePath = validatePluginDataFilePath(rawPluginId, rawPath, resolveDataDir());
+  if (!safePath) return false;
+  shell.showItemInFolder(safePath);
+  return true;
+});
+
+ipcMain.handle('desktop:open-in-app', async (event, rawPath: unknown, rawAppName: unknown): Promise<boolean> => {
+  assertTrustedSender(event);
+  if (!isSupportedOpenInAppTarget(rawAppName)) return false;
+  const allowedWorkspaceRoots = await readActiveWorkspaceRoots();
+  assertTrustedSender(event);
+  const safePath = validateOpenInAppPath(rawPath, allowedWorkspaceRoots);
+  if (!safePath) return false;
+  return (await shell.openPath(safePath)) === '';
+});
 
 ipcMain.handle('desktop:open-external', async (event, rawUrl: unknown) => {
   assertTrustedSender(event);
-  if (!isSafeExternalUrl(rawUrl)) {
-    return false;
-  }
+  if (!isSafeExternalUrl(rawUrl)) return false;
   await shell.openExternal(rawUrl);
   return true;
 });
@@ -685,6 +688,13 @@ function initUpdater(): void {
     currentVersion: app.getVersion(), platform: process.platform, arch: process.arch,
     isPackaged: app.isPackaged, execPath: process.execPath, resourcesPath: process.resourcesPath ?? '',
     dataDir: resolveDataDir(), env: process.env, argv: process.argv, logBuffer: hostLogBuffer,
+    reviewRestart: async () => {
+      const win=mainWindow;
+      const host=activeHandshake;
+      if (restartingHost || !win || !host || !hostManager.child || !isProcessAlive(hostManager.child) || hostManager.stopping || appQuitting) return false;
+      const accepted=await restartReview.inspect(win, async opts=>(await dialog.showMessageBox(win,opts)).response,menu.chinese(),'desktop-update');
+      return accepted && !restartingHost && mainWindow===win && activeHandshake===host && !hostManager.stopping && !appQuitting;
+    },
     stopHost, restartHost: () => startAndConnectHost({ disableExternalPlugins: activeSafeMode }),
     beginUpdateQuit: () => { appQuitting = true; }, endUpdateQuit: () => { appQuitting = false; },
     openExternal: (url) => shell.openExternal(url), feedBaseUrlOverride: feedOverride,
@@ -704,17 +714,14 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    focusOrCreateMainWindow();
-  });
+  app.on('second-instance', () => focusOrCreateMainWindow());
 
   app.whenReady().then(async () => {
     const initialSafeMode = process.argv.includes(SAFE_MODE_HOST_FLAG);
     initUpdater();
 
-    // The shell owns cross-surface UI. Neither plugins nor the main renderer
-    // may use the OS notification API or mic/screen media APIs in place of the
-    // host's scoped channels. Only sanitized clipboard writes on mainWindow are allowed.
+    // Neither plugins nor the main renderer may use OS notifications or mic/screen
+    // media APIs in place of host channels. Only sanitized clipboard writes on mainWindow are allowed.
     function permits(contents: Electron.WebContents | null, permission: string,
       details: {isMainFrame:boolean; requestingUrl?:string}) {
       return permission === 'clipboard-sanitized-write' && details.isMainFrame &&
@@ -727,7 +734,8 @@ if (!gotSingleInstanceLock) {
       respond(permits(contents,permission,details)));
     session.defaultSession.setDisplayMediaRequestHandler((_req, callback) => callback({}));
 
-    app.on('activate', focusOrCreateMainWindow);
+    app.on('activate', () => focusOrCreateMainWindow());
+    createWindow(undefined, undefined, initialSafeMode);
 
     try {
       await startAndConnectHost({ disableExternalPlugins: initialSafeMode });
@@ -736,7 +744,7 @@ if (!gotSingleInstanceLock) {
         ...hostManager.activeSecrets,
         activeIpcSecret,
         activeBridgeToken,
-        surfaceSlot.currentToken,
+        auxBridgeSlot.currentToken,
       ].filter(Boolean);
       await getRecoveryController().handleFailure({
         phase: 'startup',
@@ -767,19 +775,17 @@ app.on('before-quit', (event) => {
     hostManager.hasPendingStop ||
     activeBridge !== null ||
     pendingBridgeClose !== null ||
-    surfaceSlot.hasPendingWork
+    auxBridgeSlot.hasPendingWork
   ) {
     event.preventDefault();
     appQuitting = true;
-    void stopHost().finally(() => {
-      app.exit(0);
-    });
+    void stopHost().finally(() => app.exit(0));
   }
 });
 
 app.on('will-quit', disposeUpdater);
 
 app.on('window-all-closed', () => {
-  if (process.platform === 'darwin' || surfaceSlot.hasActiveTray()) return;
+  if (shouldKeepResidentOnWindowClose(process.platform, auxBridgeSlot.hasActiveCompanion())) return;
   app.quit();
 });

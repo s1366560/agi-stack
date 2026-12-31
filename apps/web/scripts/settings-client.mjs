@@ -1,7 +1,7 @@
 // Shared production-client checks. The caller supplies a disposable Host and browser profile.
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { assertGuestBoundary, botSurfaces, chat, guest } from '../../../tests/e2e/lib/plugin_frames.mjs';
+import { assertGuestBoundary, botSurfaces, chat, clickGuestControl, guest } from '../../../tests/e2e/lib/plugin_frames.mjs';
 import { waitUntil } from '../../../tests/e2e/lib/env.mjs';
 import { mkdir } from 'node:fs/promises';
 
@@ -80,6 +80,19 @@ export async function exerciseSettings(page, app) {
     assert.equal(await modal.getByTestId('settings-cat-skills-mcp').count(), 0);
     assert.ok(await modal.evaluate(el => el.clientWidth >= el.scrollWidth && el.getBoundingClientRect().left >= 0));
     await capture(page, profile + '-' + width + '-' + theme);
+    if (width === 1100 || width === 1280) {
+      const term = locale === 'en' ? '插件市场连接' : 'marketplace';
+      await search.fill(term);
+      await modal.getByRole('button', {name: /Test marketplace connection|测试插件市场连接/}).click();
+      const url = modal.getByTestId('network-test-url');
+      await url.waitFor();
+      assert.ok(await url.evaluate(el => el === document.activeElement));
+      assert.equal(await modal.getByTestId('network-test-purpose').inputValue(), 'market');
+      await modal.getByRole('button', { name: /Back to search|返回搜索结果/ }).click();
+      assert.equal(await search.inputValue(), term);
+      assert.ok(await search.evaluate(el => el === document.activeElement));
+      await search.fill('');
+    }
     await modal.getByTestId('settings-cat-notifications').click();
     const notices = modal.getByTestId('notification-settings');
     await notices.waitFor();
@@ -115,7 +128,17 @@ export async function exerciseSettings(page, app) {
   assert.equal(await modal.getByTestId('settings-cat-workspace').getAttribute('aria-current'), 'page');
   assert.equal(await modal.getByTestId('unified-settings-assembler').count(), 1);
   assert.deepEqual(configReads, ['GET', 'GET']);
-  assert.ok(await schema.locator('[data-setting=docker_image]').evaluate(el => el === document.activeElement));
+  const image = schema.locator('[data-setting=docker_image]');
+  if (app) {
+    // Search should explain the hidden Docker field without changing the local backend.
+    const backend = schema.locator('[data-setting=backend]');
+    assert.equal(await backend.inputValue(), 'local');
+    assert.ok(await backend.evaluate(el => el === document.activeElement));
+    assert.equal(await image.count(), 0);
+    await schema.getByRole('status').filter({hasText: /Docker container.*Docker image/}).waitFor();
+  } else {
+    assert.ok(await image.evaluate(el => el === document.activeElement));
+  }
   page.off('request', observe);
   await capture(page, profile + '-plugin');
   await search.fill('catalog_url');
@@ -134,7 +157,7 @@ export async function exerciseSettings(page, app) {
   await chat(page).getByTestId('composer-plus-btn').click({timeout:5000});
   const options = chat(page).getByLabel('Agent preset for subsequent messages');
   await options.waitFor({timeout:5000});
-  assert.equal(await options.locator('option').count(), 3, 'Host default and two discoverable presets');
+  assert.equal(await options.locator('option').count(), 2, 'Host default and primary discoverable preset');
   await exerciseModeMenu(page);
   await page.keyboard.press('Escape');
   await chat(page).getByTestId('plus-command-popover').waitFor({state:'detached'});
@@ -157,6 +180,11 @@ export async function exerciseSettings(page, app) {
   await model.click({timeout:5000});
   await selectorFrame.getByTestId('composer-model-manage-btn').click({timeout:5000});
   await modal.getByTestId('unified-settings-assembler').waitFor({timeout:5000});
+  if (app) {
+    // The desktop workspace already has a provider, so the editor starts collapsed.
+    assert.equal(await editorFrame.getByTestId('llm-active-model').innerText(), 'mock-gpt-4');
+    await editorFrame.getByTestId('llm-add-provider').click({timeout:5000});
+  }
   await editorFrame.getByTestId('llm-provider-select').waitFor({timeout:5000});
   assert.equal(await editorFrame.getByTestId('llm-tab-network').count(),0);
   await capture(page, profile + '-model');
@@ -188,7 +216,8 @@ export async function exerciseSettings(page, app) {
   await modal.waitFor({state:'hidden',timeout:4000});
   assert.equal(await draft.inputValue(), 'Keep this draft');
   await bot.locator('.bot-composer textarea:focus').waitFor({timeout:3000});
-  await bot.getByRole('button',{name:'Bot settings',exact:true}).click();
+  await clickGuestControl(bot.getByRole('button',{name:'Bot settings',exact:true}));
+  await editor.getByRole('navigation').waitFor();
   assert.equal(await editor.getByRole('navigation').getByRole('button').count(), 6);
   await editor.getByRole('button',{name:'Connections & collaboration'}).click();
   await editor.getByRole('checkbox',{name:'agent:default',exact:true}).waitFor({timeout:5000});

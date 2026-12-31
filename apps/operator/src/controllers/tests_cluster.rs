@@ -398,12 +398,24 @@ async fn cluster_scheduled_backup_fires_on_cron_and_prunes_by_retention() {
             .await
             .expect("retention GC reconcile");
 
-        // Finalize any backups marked for deletion by retention GC
+        // Finalize any backups marked for deletion by retention GC (creates + completes cleanup-exec Job)
         for b in api.all_backups(TEST_NS) {
             if b.metadata.deletion_timestamp.is_some() {
                 reconcile_backup(&b, &api, &cfg, &clock)
                     .await
-                    .expect("finalize pruned backup");
+                    .expect("spawn cleanup job for pruned backup");
+                if let Some(updated) = api.backup(TEST_NS, &b.name_any()) {
+                    if let Some(cleanup_job) = updated
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.cleanup_job_name.clone())
+                    {
+                        api.mark_job_succeeded(TEST_NS, &cleanup_job, None);
+                        reconcile_backup(&updated, &api, &cfg, &clock)
+                            .await
+                            .expect("finalize pruned backup after cleanup job");
+                    }
+                }
             }
         }
     }
@@ -421,10 +433,21 @@ async fn cluster_scheduled_backup_fires_on_cron_and_prunes_by_retention() {
     );
     assert!(remaining.contains(&created_names[2]));
     assert!(remaining.contains(&created_names[3]));
+    let cleanup_jobs = api
+        .all_jobs(TEST_NS)
+        .into_iter()
+        .filter(|j| {
+            j.metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("app.kubernetes.io/component"))
+                .map(String::as_str)
+                == Some("cleanup")
+        })
+        .count();
     assert_eq!(
-        api.remote_cleanups().len(),
-        2,
-        "pruned scheduled backups must delete their remote S3 objects via finalizer"
+        cleanup_jobs, 2,
+        "pruned scheduled backups must delete their remote S3 objects via cleanup-exec Jobs"
     );
 }
 

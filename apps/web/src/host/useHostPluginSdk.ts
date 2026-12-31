@@ -1,3 +1,6 @@
+import { FileReview } from '@/plugins/packages/fileReview';
+import { AutomationNavigation } from '@/plugins/packages/automationNavigation';
+import { MemoryReview } from '@/plugins/packages/memoryReview';
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { createPluginUiSdk, disposePluginUiSdk, type PluginUiSdk } from './PluginUiSdk';
 import type { PackageMessages } from '@/plugins/packages/translations';
@@ -14,12 +17,24 @@ export function useHostPluginSdk(
   pages?: ReadonlyMap<string,UiLeaseDto>, messages?: PackageMessages,
   notices?: import('./notifications/store').NotificationStore,
   viewPages?: ReadonlyMap<string, UiLeaseDto>,
+  recordViews?: readonly string[],
 ) {
   const state = useRef({ active, principal, navigate, notify, refresh, messages });
   state.current = { active, principal, navigate, notify, refresh, messages };
   // Old subscriptions and cached permissions must not survive a change in authority.
   const authority = JSON.stringify([principal?.tenant_id, principal?.project_id, principal?.user_id,
     principal?.role, principal?.permissions.slice().sort()]);
+  const automation = useMemo(() => new AutomationNavigation(), [authority]);
+  useLayoutEffect(() => automation.update(recordViews ?? []), [automation, recordViews]);
+  const fileReviews = useMemo(() => new Map<string,FileReview>(), [authority,sources,notices]);
+  useLayoutEffect(() => {
+    if (!active.includes('agistack.deliverables') || !active.includes('agistack.dev-workspace')) {
+      fileReviews.forEach(review => review.reset());
+    }
+  },[active,fileReviews]);
+  const memoryReview = useMemo(() => new MemoryReview(), [authority]);
+  useLayoutEffect(() => memoryReview.update(recordViews ?? []), [recordViews,memoryReview]);
+  useLayoutEffect(() => memoryReview.refresh(), [active,memoryReview]);
   const cache = useMemo(() => new Map<string, PluginUiSdk>(), [authority, sources, notices]);
 
   const keyFor = useCallback((id: string, page: UiLeaseDto | null | undefined = pages?.get(id)) => {
@@ -62,10 +77,17 @@ export function useHostPluginSdk(
     const existing = !surface && cache.get(key);
     if (existing) return existing;
     const lease = surface ?? page;
+    let fileReview: FileReview | undefined;
+    if (pluginId === 'agistack.deliverables') {
+      const rev = lease?.graph.plugins.find(item => item.plugin_id === pluginId)?.rev ?? versions?.[pluginId] ?? '';
+      fileReview = fileReviews.get(rev) ?? new FileReview();
+      fileReviews.set(rev,fileReview);
+    }
     const sdk = createPluginUiSdk(pluginId, {
+      fileReview,
       // A panel of a streaming package may open its own PTY. Use that
       // panel's lease, never the page's generation or the current release.
-      sources, readNavigation, lease,
+      sources, readNavigation, lease, memoryReview, automation,
       pageLease: !!lease && target !== null && (!!pages?.has(pluginId) || (typeof target === 'string' && !!viewPages?.has(target))),
       pendingOwner: !surface,
       notificationGeneration: versions?.[pluginId],
@@ -80,5 +102,5 @@ export function useHostPluginSdk(
     });
     if (!surface) cache.set(key, sdk);
     return sdk;
-  }, [cache, keyFor, versions, sources, readNavigation, pages, notices, viewPages]);
+  }, [cache, keyFor, versions, sources, readNavigation, pages, notices, viewPages, memoryReview, automation, fileReviews]);
 }

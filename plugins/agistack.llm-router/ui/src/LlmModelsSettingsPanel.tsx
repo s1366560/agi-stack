@@ -293,18 +293,23 @@ function BoundModelSettings(props: PluginSettingsViewProps) {
         hasVaultKey={vault?.has(draft.id)}
         busy={blocked} choose={choose} update={next => { update(next); setNotice(undefined); }} revoke={revoke}
         save={payload => void write('configure', payload)} remove={() => void write('remove')} />}
-      <RealtimeModelCard
-        sdk={sdk}
-        canConfigure={canConfigure}
-        disabled={blocked}
-        refreshKey={realtimeRefreshKey}
-        onDenied={revoke}
-      />
+      <details className="llm-disclosure" data-testid="llm-realtime-disclosure">
+        <summary className="llm-disclosure-summary">{t('models.realtime.disclosureTitle')}</summary>
+        <RealtimeModelCard
+          sdk={sdk}
+          canConfigure={canConfigure}
+          disabled={blocked}
+          refreshKey={realtimeRefreshKey}
+          onDenied={revoke}
+        />
+      </details>
     </>}
     {catalog && tab === 'models' && <CanonicalModelsTab sdk={sdk} revokeRead={revokeRead}
       onJumpToProvider={canConfigure && !blocked ? choose : undefined} />}
     {catalog && tab === 'runtime' && <RuntimeModesTab catalog={source} status={catalog.status}
-      busy={blocked} canConfigure={canConfigure} sync={() => void write('sync')}
+      busy={blocked} canConfigure={canConfigure}
+      defaultExpandCatalog={initialTarget?.params?.field === 'catalog_url' || initialTarget?.params?.field === 'auto_sync_catalog'}
+      sync={() => void write('sync')}
       configure={payload => void write('configure', payload)} />}
     <ConfirmDialog
       open={pendingConfirm !== null}

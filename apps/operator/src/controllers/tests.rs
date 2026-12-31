@@ -40,6 +40,7 @@ pub fn sample_backup_dest() -> S3BackupDestination {
             secret_access_key_key: "secretAccessKey".to_string(),
             session_token_key: None,
         },
+        ca_bundle_config_map_ref: None,
     }
 }
 
@@ -97,6 +98,7 @@ pub fn sample_cluster(tag: &str) -> AgiStackCluster {
                         secret_access_key_key: "secretAccessKey".to_string(),
                         session_token_key: None,
                     },
+                    ca_bundle_config_map_ref: None,
                 },
                 neo4j: None,
             },
@@ -111,6 +113,9 @@ pub fn sample_cluster(tag: &str) -> AgiStackCluster {
                 schedule: None,
                 include_s3_artifacts: true,
                 retention: BackupRetentionSpec::default(),
+                failed_backups_history_limit: Some(3),
+                active_deadline_seconds: Some(3600),
+                time_zone: None,
             }),
             maintenance: None,
             ingress: Some(IngressSpec {
@@ -119,6 +124,7 @@ pub fn sample_cluster(tag: &str) -> AgiStackCluster {
                 hosts: vec!["agi.example.com".to_string()],
                 tls: Vec::new(),
                 annotations: Default::default(),
+                max_body_size: None,
             }),
             pdb: Some(PdbSpec::default()),
             network_policy: NetworkPolicySpec::default(),
@@ -166,6 +172,7 @@ pub fn sample_restore_cr(name: &str, backup_ref: &str) -> AgiStackRestore {
             restore_s3_artifacts: true,
             purge_s3_prefix_before_restore: false,
             ignore_vault_key_mismatch: false,
+            ignore_s3_prefix_mismatch: false,
             suspend_cluster_during_restore: true,
             run_post_restore_migration: true,
             tools_image: None,
@@ -252,6 +259,7 @@ async fn backup_lifecycle_parses_termination_summary_and_finalizer_cleans_remote
     let api = FakeK8sApiPort::new();
     let cfg = ControllerConfig {
         default_backup_tools_image: DEFAULT_BACKUP_TOOLS_IMAGE.to_string(),
+        ..ControllerConfig::default()
     };
     let now = t0();
     let clock = || now;
@@ -304,12 +312,51 @@ async fn backup_lifecycle_parses_termination_summary_and_finalizer_cleans_remote
         Some("b".repeat(64).as_str())
     );
 
-    // 3. Delete backup while remote S3 cleanup fails -> finalizer MUST remain!
+    // 3. Delete backup -> spawns cleanup-exec Job; failure retains finalizer!
     api.mark_backup_deleting(TEST_NS, "bk-001", now);
-    api.set_remote_cleanup_error(Some("transient S3 timeout".to_string()));
     let bk = api
         .backup(TEST_NS, "bk-001")
         .expect("backup still terminating");
+    let dec = reconcile_backup(&bk, &api, &cfg, &clock)
+        .await
+        .expect("creates cleanup job");
+    assert!(matches!(dec, ReconcileDecision::RequeueAfter(_)));
+    let bk = api
+        .backup(TEST_NS, "bk-001")
+        .expect("finalizer retained while cleanup job runs");
+    let cleanup_job_name = bk
+        .status
+        .as_ref()
+        .and_then(|s| s.cleanup_job_name.clone())
+        .expect("cleanup_job_name recorded");
+    let cleanup_job = api
+        .job(TEST_NS, &cleanup_job_name)
+        .expect("cleanup job created");
+    let cleanup_env = |name: &str| {
+        cleanup_job
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.spec.as_ref())
+            .and_then(|p| p.containers.first())
+            .and_then(|c| c.env.as_ref())
+            .and_then(|envs| envs.iter().find(|e| e.name == name))
+            .and_then(|e| e.value.clone())
+    };
+    assert_eq!(
+        cleanup_env("AGISTACK_CLEANUP_PREFIX").as_deref(),
+        Some("nightly/bk-001")
+    );
+    assert_eq!(
+        cleanup_env("AGISTACK_BACKUP_S3_BUCKET").as_deref(),
+        Some("agistack-backups")
+    );
+
+    api.mark_job_failed(
+        TEST_NS,
+        &cleanup_job_name,
+        "BackoffLimitExceeded",
+        Some(r#"{"operation":"cleanup","ok":false,"message":"transient S3 timeout"}"#.to_string()),
+    );
     let err = reconcile_backup(&bk, &api, &cfg, &clock)
         .await
         .expect_err("transient S3 failure must error so controller retries");
@@ -324,8 +371,14 @@ async fn backup_lifecycle_parses_termination_summary_and_finalizer_cleans_remote
         .unwrap_or_default()
         .contains(&BACKUP_CLEANUP_FINALIZER.to_string()));
 
-    // 4. Remote cleanup recovers -> cleans prefix and removes finalizer (object deleted)
-    api.set_remote_cleanup_error(None);
+    // 4. Operator deletes failed cleanup job -> controller retries; job succeeds -> finalizer removed
+    api.remove_job(TEST_NS, &cleanup_job_name);
+    let dec = reconcile_backup(&still_there, &api, &cfg, &clock)
+        .await
+        .expect("recreates cleanup job");
+    assert!(matches!(dec, ReconcileDecision::RequeueAfter(_)));
+    api.mark_job_succeeded(TEST_NS, &cleanup_job_name, None);
+    let still_there = api.backup(TEST_NS, "bk-001").unwrap();
     let dec = reconcile_backup(&still_there, &api, &cfg, &clock)
         .await
         .expect("remote cleanup succeeds");
@@ -334,12 +387,9 @@ async fn backup_lifecycle_parses_termination_summary_and_finalizer_cleans_remote
         api.backup(TEST_NS, "bk-001").is_none(),
         "backup removed after finalizer cleared"
     );
-    let cleanups = api.remote_cleanups();
-    assert_eq!(cleanups.len(), 1);
-    assert_eq!(cleanups[0].prefix, "nightly/bk-001");
-    assert_eq!(cleanups[0].destination.bucket, "agistack-backups");
 
-    // 5. Backup with deleteRemoteOnDelete = false MUST NOT delete remote objects on CR deletion
+    // 5. Backup with deleteRemoteOnDelete = false MUST NOT create a cleanup Job on CR deletion
+    let jobs_before = api.all_jobs(TEST_NS).len();
     let bk2 = api.put_backup(sample_backup_cr("bk-keep", false));
     reconcile_backup(&bk2, &api, &cfg, &clock)
         .await
@@ -352,16 +402,16 @@ async fn backup_lifecycle_parses_termination_summary_and_finalizer_cleans_remote
         .expect("finalize bk-keep without S3 delete");
     assert!(api.backup(TEST_NS, "bk-keep").is_none());
     assert_eq!(
-        api.remote_cleanups().len(),
-        1,
-        "deleteRemoteOnDelete=false must not invoke remote S3 cleanup"
+        api.all_jobs(TEST_NS).len(),
+        jobs_before + 1,
+        "deleteRemoteOnDelete=false must only have backup job, zero cleanup jobs"
     );
 }
 
 #[tokio::test]
 async fn backup_rejects_recursive_self_backup_and_helpers_enforce_safety_bounds() {
     use super::make_k8s_name;
-    use super::remote_cleaner::validate_remote_cleanup_prefix;
+    use crate::backup_exec::validate_remote_cleanup_prefix;
 
     let api = FakeK8sApiPort::new();
     let cfg = ControllerConfig::default();
@@ -392,15 +442,17 @@ async fn backup_rejects_recursive_self_backup_and_helpers_enforce_safety_bounds(
     assert_eq!(st.job_name, None);
 
     // Deleting an unstarted failed backup with deleteRemoteOnDelete=true must remove finalizer cleanly
+    let jobs_before = api.all_jobs(TEST_NS).len();
     api.mark_backup_deleting(TEST_NS, "bk-recursive", now);
     let bk = api.backup(TEST_NS, "bk-recursive").unwrap();
     reconcile_backup(&bk, &api, &cfg, &clock)
         .await
         .expect("unstarted backup deletion removes finalizer cleanly");
     assert!(api.backup(TEST_NS, "bk-recursive").is_none());
-    assert!(
-        api.remote_cleanups().is_empty(),
-        "unstarted failed backup must not invoke remote S3 deletion"
+    assert_eq!(
+        api.all_jobs(TEST_NS).len(),
+        jobs_before,
+        "unstarted failed backup must not spawn a cleanup job"
     );
 
     // Remote cleanup prefix guard rejects empty, traversal, and escaping prefixes

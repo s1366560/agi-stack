@@ -1,7 +1,7 @@
-schema_version = "2.1"
+schema_version = "2.2"
 id = "agistack.subagent-team"
 name = "Subagent & Team Task Board"
-version = "0.3.10"
+version = "0.6.0"
 description = "Delegate work to subagents, follow child sessions and coordinate tasks on a shared team board."
 category = "collaboration"
 keywords = ["subagent", "team", "tasks", "orchestration"]
@@ -21,16 +21,20 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+required_capabilities = ["execution:process:v2"]
 
 [runtime]
 parallel = true
 kind = "wasm_module"
+execution = "process"
+activation = "on_request"
 entry = "backend/plugin.wasm"
 tools = []
 allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+max_wall_ms = 15000
 
 [[dependencies]]
 target = "capability:agent-runtime"
@@ -127,6 +131,7 @@ secret_fields = []
 [settings.ui_schema]
 
 [ui]
+binding = { version = 1, role = "team", target = "view", key = "team", provider = "TeamProvider" }
 isolation = "sandbox"
 slots = []
 external_imports = []
@@ -136,7 +141,7 @@ id = "team"
 title = "Team"
 description = "Subagent hierarchy and collaborative team task board"
 icon = "git-branch"
-nav_group = "automations"
+nav_group = "work"
 order = 40
 chrome = "standard"
 renderer = "client_module"

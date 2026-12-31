@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::fiber_bridge::InstalledPackageState;
-use crate::ui::{UiAssemblySlot, UiAssemblyView};
+use crate::ui::{ClientModules, UiAssemblySlot, UiAssemblyView};
+use crate::UiAssemblySnapshot;
 
 pub(super) struct ResolvedGraph {
     pub(super) modules: Vec<(String, ClientModules)>,
@@ -46,26 +47,41 @@ impl PluginManager {
     }
 
     pub(super) fn current_ui_pin(&self, id: &str) -> Option<Pin> {
-        if let Some((artifact, revision)) = self.parallel_entry(id) {
+        let ledger = self.ledger.read().ok()?;
+        let record = ledger.packages.get(id)?;
+        // Initial signed packages may be installed in a different order on
+        // each replica. Pin their shared incarnation and digest, not the
+        // replica's patch counter or wall clock. A subsequent local release
+        // uses its own revision again, even when rolling back to these bytes.
+        if let Some(release) = ledger.parallel.get(id) {
             return Some(Pin {
-                installation: self.parallel_installation(id)?,
-                artifact,
-                revision,
+                installation: release.installation.clone(),
+                artifact: record.sha256.clone(),
+                revision: if record.seed_installation.is_some() {
+                    0
+                } else {
+                    release.revision
+                },
                 parallel: true,
             });
         }
         // Single-version dependencies are usable only while their exact
         // signed installation is current. No historical remount is allowed.
-        let ledger = self.ledger.read().ok()?;
-        let record = ledger.packages.get(id)?;
         let trust = record.package_trust.as_ref()?;
         if !trust.portable || !trust.trusted || trust.signer_key_id.is_none() {
             return None;
         }
         Some(Pin {
-            installation: record.installed_at_ms.to_string(),
+            installation: record
+                .seed_installation
+                .as_ref()
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| record.installed_at_ms.to_string()),
             artifact: record.sha256.clone(),
-            revision: u64::try_from(record.updated_at_ms).ok()?,
+            revision: match &record.seed_installation {
+                Some(seed) => seed.revision,
+                None => u64::try_from(record.updated_at_ms).ok()?,
+            },
             parallel: false,
         })
     }
@@ -251,6 +267,13 @@ impl PluginManager {
             active_plugins: vec![id.clone()],
             ..Default::default()
         };
+        // A held page must resolve its binding from the release it acquired.
+        // The binding cannot supply a module URL or override the lease's scope.
+        if let Some(binding) = &manifest.ui.binding {
+            assembly
+                .surface_bindings
+                .insert(id.clone(), binding.clone());
+        }
         // Leases pin code for continuity, never notification rights. Only the
         // active signed artifact may publish through the current host.
         if self

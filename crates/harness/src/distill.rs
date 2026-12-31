@@ -176,7 +176,11 @@ impl HarnessRuntime {
                     verdict: "skipped_empty".into(),
                     rationale: outcome.rationale.clone(),
                     latency_ms: outcome.latency_ms,
-                    payload: json!({ "memories_saved": 0, "graph_edges_upserted": 0 }),
+                    payload: json!({
+                        "tenant_id": session_tenant,
+                        "memories_saved": 0,
+                        "graph_edges_upserted": 0,
+                    }),
                 });
                 return Ok(outcome);
             }
@@ -358,8 +362,9 @@ impl HarnessRuntime {
             rationale: rationale.clone(),
             latency_ms,
             payload: json!({
+                "tenant_id": session_tenant,
                 "memories_saved": memories_saved,
-                "index_failures":index_failures,
+                "index_failures": index_failures,
                 "graph_edges_upserted": graph_edges_upserted,
                 "skipped": skipped,
             }),
@@ -503,4 +508,73 @@ fn flatten_text(blocks: &[ContentBlock]) -> String {
         .join("\n")
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agistack_adapters_mem::InMemorySessionPersistence;
+    use agistack_core::agent::loop_driver::{ModelStepOutput, SurfaceModelPort};
+    use agistack_core::agent::session::{DerivedModelMessage, EpochHeader};
+
+    struct NoopModel;
+
+    #[async_trait::async_trait]
+    impl SurfaceModelPort for NoopModel {
+        async fn generate_step(
+            &self,
+            _header: &EpochHeader,
+            _messages: &[DerivedModelMessage],
+        ) -> CoreResult<ModelStepOutput> {
+            Ok(ModelStepOutput {
+                content: vec![ContentBlock::Text {
+                    text: "nothing to distill".into(),
+                }],
+                tool_calls: vec![],
+                stream: vec![],
+                usage: None,
+                stop_reason: None,
+                resolved_route: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn distill_audit_payload_records_explicit_session_tenant_id() {
+        let persistence = Arc::new(InMemorySessionPersistence::new());
+        let rt = HarnessRuntime::new(
+            crate::HarnessConfig::default(),
+            persistence,
+            Arc::new(NoopModel),
+        );
+        rt.create_session_header_if_absent_for_tenant(
+            "sess-distill-tenant",
+            "tenant-alpha",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let outcome = rt
+            .distill_session_memory_with_plan(
+                "sess-distill-tenant",
+                "tenant-alpha",
+                DistillPlan::default(),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.skipped);
+
+        let entries = rt
+            .audit
+            .list(Some("memory_distill"), Some("sess-distill-tenant"), 10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].payload["tenant_id"].as_str(),
+            Some("tenant-alpha"),
+            "distill audit payload must include explicit session tenant_id"
+        );
+    }
 }

@@ -4,14 +4,15 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use agistack_core::agent::budget::CostBudget;
 use agistack_core::agent::compaction::CompactionSummarizerPort;
 use agistack_core::agent::compaction_seam::{
     CompactionLoopHook, CompactionSeam, ExtractiveCompactionSummarizer, PrefixReusingLlmSummarizer,
     SyncedSessionJournal,
 };
-use agistack_core::agent::doom_loop::CostBudget;
 use agistack_core::agent::loop_driver::{
     AgentLoopDriver, LoopCancellation, LoopTurnResult, ToolStepProvider, TurnRunOptions,
+    WebFetchBudget,
 };
 use agistack_core::agent::projections::enqueue_session_input;
 use agistack_core::agent::session::{
@@ -95,6 +96,16 @@ impl HarnessRuntime {
             max_steps_override,
             parked_ask_user,
         } = req;
+        // A saved, read-only preset must never fall back to the default tool grant.
+        if matches!(
+            preset_id.unwrap_or(&self.config.default_preset_id),
+            "builtin:workspace-supervisor" | "workspace-supervisor"
+        ) {
+            return Err(TurnDispatchError(
+                CoreError::Harness("Retired agent preset".into()),
+                rejection,
+            ));
+        }
         let execution = match operation.as_mut().and_then(|f| f.admission.take()) {
             Some(ticket) => Some(ticket),
             None => self
@@ -125,6 +136,16 @@ impl HarnessRuntime {
             guard.cancel_on_loss(cancel);
         }
         let attempt_id = operation.as_ref().and_then(|f| f.operation_attempt);
+        let is_continuation =
+            !enqueue_user_prompt || resume.is_some() || !matches!(source, MessageSource::User);
+        self.check_monthly_token_budget_with_lease(&session_tenant_id, &mut turn_lease)
+            .await
+            .map_err(|error| match error {
+                CoreError::TurnQuotaExceeded(message) if is_continuation => {
+                    CoreError::Harness(format!("QUOTA_EXCEEDED: {message}"))
+                }
+                other => other,
+            })?;
         let turn_quota = self
             .acquire_turn_quota_with_lease(
                 &session_tenant_id,
@@ -134,7 +155,15 @@ impl HarnessRuntime {
                 cancel,
                 &mut turn_lease,
             )
-            .await?;
+            .await
+            .map_err(|error| match error {
+                // An approval continuation may already have consumed the
+                // pending decision or executed its approved tool.
+                CoreError::TurnQuotaExceeded(message) if is_continuation => {
+                    CoreError::Harness(format!("QUOTA_EXCEEDED: {message}"))
+                }
+                other => other,
+            })?;
         let outcome: Result<_, TurnDispatchError> = super::turn_quota::run_with_turn_guards(
             turn_lease,
             turn_quota,
@@ -143,12 +172,6 @@ impl HarnessRuntime {
         let selected = self.admitted_model(operation.is_some()).map_err(|e| {
             if same_session { TurnDispatchError(e, rejection) } else { e.into() }
         })?;
-        let model_binding = operation.as_ref().and_then(|_|selected.supervision_target()).map(|t|t.binding);
-        if let Some(i) = resume.as_ref().and_then(|cp| cp.intervention.as_ref()) {
-            if selected.supervisor.is_none() || Some(&i.binding) != model_binding.as_ref() {
-                return Err(CoreError::Storage("supervision target changed".into()).into());
-            }
-        }
         let turn_spill = self.spill_for_tenant(&session_tenant_id)?;
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         let mut preset = preset_id
@@ -225,15 +248,18 @@ impl HarnessRuntime {
             }
             for id in attachment_ids {
                 let store = self.attachments.as_ref().ok_or(CoreError::NotFound)?;
-                if store.read_bytes(id)?.is_none_or(|(meta, _)| meta.session_id != session_id) {
+                if store
+                    .read_bytes_for_tenant(&session_tenant_id, id)?
+                    .is_none_or(|(meta, _)| meta.session_id != session_id)
+                {
                     return Err(CoreError::Checkpoint("STALE_FOLLOW_UP".into()).into());
                 }
             }
         }
         // A different host may have committed a pause between the local
         // wakeup check and acquisition of this session's write lease.
-        if !enqueue_user_prompt && resume.is_none() && super::SupervisionPause::blocks_idle_wakeup(&session) {
-            return Err(CoreError::Checkpoint("SUPERVISOR_DECISION_REQUIRED".into()).into());
+        if !enqueue_user_prompt && resume.is_none() && super::stopped_turn::retired_pause(&session) {
+            return Err(CoreError::Checkpoint("STALE_OPERATION".into()).into());
         }
         let pinned = session.fold_workspace_root(header_workspace_root);
         let roots = self.resolve_turn_workspace(&session_tenant_id, pinned, workspace_binding).await?;
@@ -271,7 +297,15 @@ impl HarnessRuntime {
             max_steps = max_steps.min(cp.remaining_steps(&session, &policy_digest, &current, operation.as_ref(), cancel)?);
         }
         let user_blocks = enqueue_user_prompt
-            .then(|| self.build_user_content_blocks(session_id, prompt, attachment_ids)).transpose()?;
+            .then(|| {
+                self.build_user_content_blocks(
+                    &session_tenant_id,
+                    session_id,
+                    prompt,
+                    attachment_ids,
+                )
+            })
+            .transpose()?;
         let clear_pending = resume.is_none() && !matches!(&source,
             MessageSource::Injected { producer, .. } if producer.starts_with("hitl_resolution|"));
         self.fs_observations.set_session_tenant(session_id, &session_tenant_id);
@@ -327,7 +361,7 @@ impl HarnessRuntime {
         }
 
         if let Some(user_blocks) = user_blocks {
-            super::SupervisionPause::discard_paused_steering(&mut session, now_ms)?;
+            super::stopped_turn::discard_steering(&mut session, now_ms)?;
             slot.inbox.live.open(operation.as_ref(), cancel);
             enqueue_session_input(
                 &mut session,
@@ -386,8 +420,10 @@ impl HarnessRuntime {
         let allowed_patterns =
             (!answer_only && (allowed_tools_override.is_none() || !narrowed_patterns.is_empty()))
                 .then_some(narrowed_patterns);
+        let retrieval = Arc::new(WebFetchBudget::new(Arc::new(SystemClock)));
+        let nested_pipeline = Arc::new(retrieval.guard_pipeline(&self.pipeline));
         let initial_composite = Arc::new(
-            CompositeToolHost::new(session_id, session.clone(), Arc::clone(&self.pipeline))
+            CompositeToolHost::new(session_id, session.clone(), Arc::clone(&nested_pipeline))
                 .with_turn_tools(allowed_patterns.clone()),
         );
         let journal = SyncedSessionJournal::new(Arc::clone(&turn_persistence), persisted_len);
@@ -408,7 +444,7 @@ impl HarnessRuntime {
         };
         let tool_step_provider = DynamicEventBusToolStepProvider {
             session_id: session_id.to_string(),
-            session_tenant_id,
+            session_tenant_id: session_tenant_id.clone(),
             tool_principal: tool_principal.clone(),
             effective_workspace_root,
             workspace_snapshot,
@@ -418,7 +454,7 @@ impl HarnessRuntime {
             concurrency_safe_tools: self.config.concurrency_safe_tools.clone(),
             event_bus: self.event_bus.clone(),
             persistence: Arc::clone(&self.persistence),
-            pipeline: Arc::clone(&self.pipeline),
+            pipeline: nested_pipeline,
             spill: turn_spill.clone(),
             ptc: self.ptc.clone(),
             fs_observations: self.fs_observations.clone(),
@@ -432,11 +468,20 @@ impl HarnessRuntime {
         let initial_step = tool_step_provider
             .discover_with_cancel(&session, turn, 1, Some(cancel)).await?.unwrap_or_default();
 
-        let current_model = super::turn_overrides::wrap_system_prompt_override(
-            super::workspace_model::WorkspaceModel::for_turn(
-                selected.port, &tool_step_provider, &session,
+        let current_model = super::token_quota_model::QuotaMeteredModel::wrap(
+            super::turn_overrides::wrap_system_prompt_override(
+                super::workspace_model::WorkspaceModel::for_turn(
+                    selected.port,
+                    &tool_step_provider,
+                    &session,
+                    self.attachments.clone(),
+                ),
+                prompt_override.clone(),
             ),
-            prompt_override.clone(),
+            self.turn_quota.clone(),
+            tool_step_provider.session_tenant_id.clone(),
+            session_id.to_string(),
+            turn,
         );
 
         let model_name = if preset.model == "inherit" || preset.model.trim().is_empty() {
@@ -467,8 +512,10 @@ impl HarnessRuntime {
         };
 
         let image_authority = self.attachments.as_ref().map(|store| {
-            Arc::new(LocalImageOffloadAuthority::new(Arc::clone(store)))
-                as Arc<dyn agistack_core::agent::image_offload::ImageOffloadAuthority>
+            Arc::new(LocalImageOffloadAuthority::for_tenant(
+                Arc::clone(store),
+                session_tenant_id.clone(),
+            )) as Arc<dyn agistack_core::agent::image_offload::ImageOffloadAuthority>
         });
 
         let compaction_seam = Arc::new(CompactionSeam {
@@ -535,7 +582,6 @@ impl HarnessRuntime {
                 "limit": max_steps,
                 "parent": parent,
                 "operation_attempt": operation_attempt,
-                "model_binding": model_binding,
                 "preset_id": preset.id,
             });
             if !effective_overrides.is_empty() {
@@ -546,9 +592,6 @@ impl HarnessRuntime {
                 plugin_id:agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID.into(),event_type:"operation.bound.v1".into(),
                 payload:bound_payload
             },now_ms,None,vec![],"harness-v2",true)?;
-            if let Some(i)=resume.as_ref().and_then(|cp|cp.intervention.as_ref()) {
-                i.record(&mut session,turn,now_ms)?;
-            }
         }
 
         let driver = AgentLoopDriver {
@@ -558,7 +601,6 @@ impl HarnessRuntime {
             spill: turn_spill.as_deref(),
             hooks: &hook,
             clock: &SystemClock,
-            supervisor: selected.supervisor.as_deref(),
             max_steps_per_turn: max_steps,
         };
 
@@ -579,7 +621,7 @@ impl HarnessRuntime {
             self.approvals.clear_pending(session_id);
         }
         let turn_res = driver
-            .run_admitted_turn(
+            .run_with_retrieval(
                 &mut session,
                 TurnRunOptions {
                     turn,
@@ -590,7 +632,7 @@ impl HarnessRuntime {
                     max_parallel_tool_calls: self.config.max_parallel_tool_calls,
                     generation_digest: "harness-v2",
                     context_window: selected.limit,
-                }, resume.is_some(),
+                }, resume.is_some(), retrieval,
             )
             .await;
 
@@ -628,9 +670,9 @@ impl HarnessRuntime {
                 break;
             }
 
-            if turn_res.as_ref().is_ok_and(|r| matches!(r.reason, TurnEndReason::Aborted | TurnEndReason::MaxSteps)) {
+            if turn_res.as_ref().is_ok_and(|r| matches!(r.reason, TurnEndReason::Aborted | TurnEndReason::MaxSteps | TurnEndReason::MaxTokens)) {
                 let end_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                super::SupervisionPause::discard_paused_steering(&mut session, end_ms)?;
+                super::stopped_turn::discard_steering(&mut session, end_ms)?;
             }
 
             let already_persisted = if !flushed_first {

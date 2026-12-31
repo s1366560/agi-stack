@@ -8,7 +8,7 @@ use agistack_core::{
     },
     ports::ToolHost,
 };
-use agistack_cua_plugin::{CuaFactory, CuaPlugin};
+use agistack_cua_plugin::CuaFactory;
 use agistack_harness::event_bridge::{session_tool_principal, EventBusToolHost};
 use agistack_ptc_wasm::WasmtimePtcRuntime;
 use agistack_runtime::{
@@ -18,7 +18,7 @@ use agistack_runtime::{
 };
 use serde_json::json;
 
-// Substitute only the guest's service selection. The kernel still checks
+// Substitute the guest's service selection and listing policy. The kernel still checks
 // the complete manifest and all operation grants before native dispatch.
 struct Guest;
 
@@ -27,12 +27,23 @@ impl GuestServiceGate for Guest {
     async fn select(&self, _: PrincipalContext, _: &str) -> RuntimeResult<String> {
         Ok("cua".into())
     }
+
+    async fn policy(
+        &self,
+        _: PrincipalContext,
+        op: &str,
+        input: serde_json::Value,
+    ) -> RuntimeResult<serde_json::Value> {
+        assert_eq!(op, "cua.list_order");
+        assert!(input.is_null());
+        Ok(json!("id"))
+    }
 }
 
 #[async_trait::async_trait]
 impl ZeroPrivilegePlugin for Guest {
     fn manifest(&self) -> PluginManifestV2 {
-        CuaPlugin::build_manifest()
+        agistack_cua_plugin::manifest()
     }
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         host.activate_guest_service(Arc::new(Self)).await
@@ -149,7 +160,7 @@ async fn rejected_operations_remain_visible_errors_without_stopping_the_turn() {
         (
             "cua",
             json!({"method":"getApp","params":{"selector":"com.example.Demo"}}),
-            "APP_CONSENT_REQUIRED",
+            "CUA_HELPER_UNAVAILABLE",
         ),
         ("cua", json!({"params":{}}), "INVALID_PARAMS"),
         ("cua_run_code", json!({"code":""}), "INVALID_PARAMS"),
@@ -176,6 +187,9 @@ async fn rejected_operations_remain_visible_errors_without_stopping_the_turn() {
             .unwrap()
             .contains(reason));
         let error = result.error.unwrap();
+        if reason == "CUA_HELPER_UNAVAILABLE" {
+            assert_eq!(error.code, reason);
+        }
         assert_eq!(error.effect, Some(ToolEffect::None), "{error:?}");
         assert!(!error.outcome_unknown());
     }
@@ -250,7 +264,16 @@ while True:
     for (snapshot, kind, reason, unknown) in [
         ("old", "ignored", "STALE_SNAPSHOT", false),
         ("snap", "not_pressable", "not_pressable", false),
-        ("snap", "permission_required", "permission_required", false),
+        (
+            "snap",
+            "permission_required",
+            if cfg!(target_os = "macos") {
+                "CUA_ACCESSIBILITY_REQUIRED"
+            } else {
+                "permission_required"
+            },
+            false,
+        ),
         ("snap", "ax_press_failed", "ax_press_failed", true),
         ("snap", "ax_write_failed", "ax_write_failed", true),
     ] {
@@ -269,6 +292,10 @@ while True:
         let error = result.error.unwrap();
         assert!(error.reason.as_ref().unwrap().contains(reason), "{error:?}");
         assert_eq!(error.outcome_unknown(), unknown, "{error:?}");
+        assert_eq!(
+            error.desktop_permission(),
+            cfg!(target_os = "macos") && kind == "permission_required"
+        );
     }
     let setup = r#"
         const app = await cua.getApp("com.example.Demo");
@@ -361,6 +388,41 @@ while True:
             "{program}: {error:?}"
         );
         assert_eq!(error.outcome_unknown(), unknown, "{program}: {error:?}");
+    }
+    kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn only_an_accepted_desktop_call_can_project_screenshot_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, host) = desktop(&dir).await;
+    let step = ToolStep::from_definitions(host.tool_definitions().unwrap(), &[]);
+    let pipeline = ToolExecutionPipeline::default();
+    let history = json!({"release":["fixture"]});
+    for (index, code) in ["return null", "throw new Error('cancelled')"]
+        .into_iter()
+        .enumerate()
+    {
+        let call = ToolCallSpec {
+            call_id: format!("history-{index}"),
+            name: "cua_run_code".into(),
+            raw_arguments: json!({"code":code,"screenshotHistory":history}).to_string(),
+        };
+        let result = pipeline
+            .execute_call("session", &call, &step, &host, None, None)
+            .await;
+        assert_eq!(result.is_error, index == 1, "{:?}", result.content);
+        let meta = result.meta.unwrap_or_default();
+        if result.is_error {
+            assert!(meta.get("screenshot_history").is_none());
+        } else {
+            assert_eq!(meta["screenshot_history"]["session"], "session");
+            assert_eq!(meta["screenshot_history"]["change"], history);
+            assert_eq!(
+                meta["screenshot_history"]["provider"],
+                host.dispatch_provider("cua_run_code")
+            );
+        }
     }
     kernel.dispose().await;
 }

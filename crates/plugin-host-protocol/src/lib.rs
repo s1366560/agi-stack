@@ -11,6 +11,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const VERSION: u32 = 1;
 pub const MAX_IN_FLIGHT: usize = 16;
+pub const SESSION_SLOTS: usize = MAX_IN_FLIGHT;
+pub const MAX_WORKER_IN_FLIGHT: usize = MAX_IN_FLIGHT + SESSION_SLOTS;
 pub const MAX_HOST_CALLS: u32 = 128;
 const MIB: usize = 1024 * 1024;
 pub const MAX_WASM_BYTES: usize = 32 * MIB;
@@ -79,6 +81,11 @@ pub enum HostCall {
         topic: String,
         payload: Value,
     },
+    EventsRequestTo {
+        target_plugin_id: String,
+        topic: String,
+        payload: Value,
+    },
     EventsRequestBound {
         target_plugin_id: String,
         topic: String,
@@ -88,6 +95,88 @@ pub enum HostCall {
         capability: String,
         topic: String,
         payload: Value,
+    },
+    EventsPublish {
+        topic: String,
+        payload: Value,
+    },
+    StorageGet {
+        key: String,
+    },
+    StorageSet {
+        key: String,
+        value: Value,
+    },
+    StorageDelete {
+        key: String,
+    },
+    StorageDeleteMany {
+        keys: Vec<String>,
+    },
+    StorageList {
+        prefix: String,
+    },
+    StorageAppendOnce {
+        prefix: String,
+        item: String,
+        value: Value,
+    },
+    RuntimeProfile,
+    ClockNowMs,
+    CheckPrincipalPermission {
+        permission: String,
+    },
+    JournalLoad {
+        permission: String,
+    },
+    JournalPage {
+        permission: String,
+        query: agistack_plugin_abi::AbiJournalPageQuery,
+    },
+    JournalCompareAndAppend {
+        permission: String,
+        batch: agistack_plugin_abi::AbiJournalAppendBatch,
+    },
+    TimerArm {
+        request: agistack_plugin_abi::AbiTimerArmRequest,
+    },
+    TimerCancel {
+        timer_id: String,
+    },
+    TimerCancelBySession {
+        session_id: String,
+    },
+    TimerList,
+    TimerMintId,
+    SharedCatalogGet {
+        key: String,
+    },
+    SharedCatalogList {
+        prefix: String,
+    },
+    SharedCatalogCreateIfAbsent {
+        key: String,
+        value: Value,
+    },
+    SharedCatalogPut {
+        key: String,
+        value: Value,
+    },
+    SharedCatalogDelete {
+        key: String,
+    },
+    HostRuntimeInfo,
+    EvalPinnedPolicy {
+        request: agistack_plugin_abi::AbiEvalPinnedPolicyRequest,
+    },
+    SandboxUsesRemoteFs {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    SandboxFsReadFile {
+        #[serde(default)]
+        session_id: Option<String>,
+        path: String,
     },
 }
 

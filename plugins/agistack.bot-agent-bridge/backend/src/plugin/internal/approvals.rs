@@ -1,6 +1,12 @@
 //! Owner-scoped approval channel for inline and suspended Agent turns.
+use super::activity::Tracker;
 use super::*;
 use std::collections::BTreeSet;
+
+/// Server-side long-poll budget for running-turn activity.
+const WAIT_MS: u64 = 10_000;
+/// Snapshot interval for Agent runtimes that do not support `wait_ms`.
+const LEGACY_POLL: Duration = Duration::from_millis(250);
 
 pub(super) struct Pump<'a> {
     host: &'a ScopedHostApi,
@@ -8,6 +14,8 @@ pub(super) struct Pump<'a> {
     sid: &'a str,
     worker: &'a mut Worker,
     reviewed: BTreeSet<[u8; 32]>,
+    tracker: Tracker,
+    legacy: bool,
 }
 
 impl<'a> Pump<'a> {
@@ -23,6 +31,8 @@ impl<'a> Pump<'a> {
             sid,
             worker,
             reviewed: BTreeSet::new(),
+            tracker: Tracker::default(),
+            legacy: false,
         }
     }
 
@@ -44,10 +54,32 @@ impl<'a> Pump<'a> {
             .await
     }
 
+    /// Wait for new activity after the cursor. Falls back to the original
+    /// approval-only snapshot once the provider shows it ignores `wait_ms`.
+    async fn next(&mut self) -> RuntimeResult<Value> {
+        if self.legacy {
+            tokio::time::sleep(LEGACY_POLL).await;
+            return self.snapshot().await;
+        }
+        let query = self.tracker.query(self.sid, WAIT_MS);
+        let reply = self
+            .host
+            .events_request_to(self.principal, PROVIDER, EVENTS, query)
+            .await?;
+        if reply["waited"] == true {
+            let events = reply["events"].as_array().map_or(&[][..], Vec::as_slice);
+            if let Some(progress) = self.tracker.absorb(events) {
+                self.worker.progress.send_replace(progress);
+            }
+        } else {
+            self.legacy = true;
+        }
+        Ok(reply)
+    }
+
     pub async fn watch_inline(&mut self) -> Value {
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let Ok(snapshot) = self.snapshot().await else {
+            let Ok(snapshot) = self.next().await else {
                 return update("unknown", "Agent approval unavailable");
             };
             let pending = &snapshot["pending_approvals"][0];
@@ -74,13 +106,13 @@ impl<'a> Pump<'a> {
             .await
             .map_err(|_| update("unknown", "Agent approval unavailable"))?;
         let Some([pending]) = snapshot["pending_approvals"].as_array().map(Vec::as_slice) else {
-            return Err(agistack_bot_bridge::intervention(None, false));
+            return Err(agistack_bot_bridge::missing_approval());
         };
         if pending["call_id"]
             .as_str()
             .is_none_or(|id| id.trim().is_empty())
         {
-            return Err(agistack_bot_bridge::intervention(None, false));
+            return Err(agistack_bot_bridge::missing_approval());
         }
         self.review(pending).await
     }

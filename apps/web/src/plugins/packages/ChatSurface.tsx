@@ -10,10 +10,11 @@ import { TurnTails, useTurnTails } from '@/host/frame/agentTurnTails';
 import { SlotHost } from '@/slots/SlotRegistry';
 import { usePackageBindings } from './composition';
 import { ModelSelector } from './AgentProvider';
+import { useModelSetup } from './useModelSetup';
 import { useSkillsCommands } from './SkillsCommands';
 import { PlanBridge, useSessionExtensions, type PlanPorts } from './sessionExtensions';
 
-type Props = ClientPluginViewProps & {chat:Chat;session:string|null;active:boolean;covered:boolean};
+type Props = ClientPluginViewProps & {chat:Chat;session:string|null;active:boolean;covered:boolean;modelSettingsView?:string};
 const anchors = ['storage','workspace','mode','model','todos','review','toolbar','conversation'] as const;
 
 export function placement(input:unknown):Placement {
@@ -47,6 +48,9 @@ function Slot({name,box,chat,children}:{name:Anchor;box:Placement;chat:Chat;chil
   const clipPath=menuClip(name,box);
   const hidden=clipPath==='inset(100%)';
   useLayoutEffect(()=>{
+    // The chat document sizes the model slot against its own composer.
+    // Echoing a previous frame's width can shrink it again after a resize.
+    if (name==='model') return;
     const element=ref.current!;
     const observer=new ResizeObserver(()=>{
       chat.send('resize',name,{width:element.offsetWidth,height:element.offsetHeight});
@@ -70,11 +74,26 @@ function draft(value:unknown):value is WorkspaceDraft {
     d.folders.length>0 && d.folders.every(f=>typeof f?.path==='string' && typeof f.source_root==='string');
 }
 
-export function ChatSurface({chat,session,sdk,host,active,covered}:Props) {
-  const {plan,workspace,deliverables,runtimes,pages,skillsSdk}=usePackageBindings();
+// An older agent route returns its own model even for remote sessions. Only
+// confirm locality for the active session. No Cloud Edge response, authority
+// or device identity is forwarded to the agent document.
+export async function confirmLocalTarget(sdk:ClientPluginViewProps['sdk']|undefined,active:string|null,id:unknown) {
+  if (typeof id!=='string' || !id || id!==active) return false;
+  if (!sdk) return true;
+  const value=await sdk.routes.fetch<unknown>('/sessions/'+encodeURIComponent(id)+'/target',{cache:'no-store'});
+  if (!value || typeof value!=='object' || !('session_id' in value) || value.session_id!==id ||
+      !('target' in value)) return false;
+  const target=value.target;
+  return !!target && typeof target==='object' && 'mode' in target && target.mode==='local';
+}
+
+export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsView}:Props) {
+  const {plan,workspace,deliverables,runtimes,pages,skillsSdk,cloudEdgeSdk,embedded}=usePackageBindings();
   const [current,publish]=useState<PlanPorts>();
   const [boxes,place]=useState<Partial<Record<Anchor,Placement>>>({});
   const runtime=runtimes?.get(sdk.pluginId);
+  const setup=useModelSetup(active && !covered ? embedded?.sdk : undefined,modelSettingsView,
+    host.onOpenSettings,runtime?.onReconnect);
   const extensions=current?.module===plan ? current : undefined;
   const refresh=useSessionExtensions(extensions,deliverables);
   const {listSkills,skillsRevision}=useSkillsCommands(skillsSdk,pages?.get('agistack.skills-rules'));
@@ -96,12 +115,13 @@ export function ChatSurface({chat,session,sdk,host,active,covered}:Props) {
     return ()=>observer.disconnect();
   },[active]);
   const state=useMemo<AgentState>(()=>({
-    session,headerWidth,active,covered,sidebar:host.sidebarOpen,rightbar:host.rightbarOpen,canBottom:!!host.onToggleBottom,canRight:!!host.onToggleRightbar,
+    canConfigureModel:setup.allowed,
+    session,headerWidth,active,covered,sidebar:host.sidebarOpen,rightbar:host.rightbarOpen,canChanges:!!host.onOpenChanges,canBottom:!!host.onToggleBottom,canRight:!!host.onToggleRightbar,
     workspaceInfo,workspaceRevision:selection?.workspaceRevision,skillsRevision,timeline,turnTail:tails?.ticket,
     plan:!!extensions?.applyDraftMode,mode:extensions?.mode??'unknown',todoCount:extensions?.todoCount??0,
     pendingApproval:!!extensions?.pendingApproval,planGate:extensions?.planGate,
-  }),[session,headerWidth,active,covered,host.sidebarOpen,host.rightbarOpen,host.onToggleBottom,host.onToggleRightbar,workspaceInfo,
-    selection?.workspaceRevision,skillsRevision,timeline,extensions,tails]);
+  }),[session,headerWidth,active,covered,host.sidebarOpen,host.rightbarOpen,host.onOpenChanges,host.onToggleBottom,host.onToggleRightbar,workspaceInfo,
+    selection?.workspaceRevision,skillsRevision,timeline,extensions,tails,setup.allowed]);
   useLayoutEffect(()=>runtime?.onMenuCommand?.(command=>chat.send('command',command)),[chat,runtime]);
   useLayoutEffect(()=>runtime?.onReconnect?.(()=>chat.send('reconnect')),[chat,runtime]);
   useLayoutEffect(()=>extensions?.onResume(id=>chat.send('resume',id)),[chat,extensions?.onResume]);
@@ -119,7 +139,7 @@ export function ChatSurface({chat,session,sdk,host,active,covered}:Props) {
         disabled={!!box.selection.disabled} value={draft(box.selection.value)?box.selection.value:null}
         onCopy={d=>chat.send('copy',d)} onChange={d=>chat.send('change',d)}/>;
       case 'mode':return plan && <plan.ModeToggle draftMode={box.draftMode} onChangeExecutionMode={mode=>chat.send('selectMode',mode)}/>;
-      case 'model':return <ModelSelector onOpenModelsSettings={()=>host.onOpenSettings('models')}/>;
+      case 'model':return <ModelSelector onOpenModelsSettings={setup.configure}/>;
       case 'todos':return plan && <plan.TodoDock/>;
       case 'review':return plan && <plan.PlanReviewCard/>;
     }
@@ -128,7 +148,7 @@ export function ChatSurface({chat,session,sdk,host,active,covered}:Props) {
     {plan && <PlanBridge module={plan} publish={publish}/>}
     <div data-chat-surface="" style={{display:active?'flex':'none',flex:'1 1 auto',minWidth:0,minHeight:0,
       position:'relative',overflow:'clip',isolation:'isolate'}}>
-      <chat.Frame sdk={sdk} channel={{kind:'agent',state,connect(post,signal) {
+      <chat.Frame sdk={sdk} visible={active && !covered} channel={{kind:'agent',state,connect(post,signal) {
         chat.connect(post,signal);
         signal.addEventListener('abort',()=>{place({});connectedTails.current?.clear();runtime?.setRuntimeError(null);runtime?.setActiveScopeKey(null);},{once:true});
       },request(method,args,gesture) {
@@ -141,6 +161,7 @@ export function ChatSurface({chat,session,sdk,host,active,covered}:Props) {
           case 'error':return runtime?.setRuntimeError(a===true?'agent':null);
           case 'navigate':if(a===sdk.pluginId+':chat') return runtime?.navigate(a);break;
           case 'recovery':return agentRecovery(sdk,args,active && !covered);
+          case 'confirmLocalTarget':return confirmLocalTarget(cloudEdgeSdk,chat.activeSession.getSnapshot().sessionId,a);
           case 'tail':
             if (tails && chat.activeSession.getSnapshot().sessionId===tails.session) tails.place(a,b,c);
             return;
@@ -173,9 +194,14 @@ export function ChatSurface({chat,session,sdk,host,active,covered}:Props) {
           case 'sidebar':return host.onToggleSidebar();
           case 'palette':return host.onOpenCommandPalette();
           case 'file':if(typeof a==='string' && (b===undefined||typeof b==='number')) return host.onOpenFile(a,b);break;
-          case 'changes':if(a===undefined||typeof a==='string') return host.onOpenChanges(a);break;
+          case 'changes':
+            if (session === sdk.scope.getSnapshot().sessionId && host.onOpenChanges &&
+              (a===undefined || typeof a==='string') && (b===undefined || typeof b==='string')) return host.onOpenChanges(a,b);
+            break;
           case 'settings':
-            if(a==='models'||a==='network'||a==='general') return host.onOpenSettings(a);
+            if(a==='models') return setup.configure?.();
+            if(a==='network'||a==='general') return host.onOpenSettings(a);
+            if(a==='checkModels') return setup.refresh();
             if(a==='agent-loop') return host.onOpenSettings(a,{viewId:sdk.pluginId+':permissions-config',tab:'permissions'});
         }
         throw Error('Invalid chat action');

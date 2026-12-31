@@ -17,6 +17,7 @@ const AMBIENT_ENV_TO_SCRUB = [
   'AGISTACK_ALLOW_INSECURE_NO_AUTH',
   'AGISTACK_REQUIRE_AUTH',
   'AGISTACK_ALLOWED_WORKSPACE_ROOTS',
+  'AGISTACK_E2E_PG_BOOTSTRAP',
   'AGISTACK_BOOTSTRAP_ADMIN_EMAIL',
   'AGISTACK_BOOTSTRAP_ADMIN_PASSWORD',
   'LLM_PROVIDER',
@@ -373,17 +374,27 @@ export async function startHost(opts = {}) {
         json: { provider_id, base_url, model, api_key, activate },
       });
     },
-    pollPluginTask: (taskId, { auth, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) =>
-      waitUntil(
+    pollPluginTask: async (taskId, { auth, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) => {
+      const result = await waitUntil(
         async () => {
           const task = await json('GET', `/api/v1/plugins/tasks/${taskId}`, { auth });
-          if (['done', 'failed', 'cancelled'].includes(task.status)) {
-            return task;
-          }
-          return null;
+          if (!['done', 'failed', 'cancelled'].includes(task.status)) return null;
+          // RFC 0001 commits a successful task before replicas apply its target revision.
+          const sync = task.cluster_sync;
+          if (task.status !== 'done' || !sync) return task;
+          // The aggregate may predate the task read, including an older degraded state.
+          if (sync.desired_revision < (task.target_desired_revision ?? 0)) return null;
+          return ['synced', 'degraded'].includes(sync.status) ? task : null;
         },
         { timeoutMs, intervalMs: 50, label: `plugin task ${taskId}` },
-      ),
+      );
+      if (result.status === 'done' && result.cluster_sync?.status === 'degraded') {
+        const sync = result.cluster_sync;
+        throw new Error(`Plugin task ${taskId} committed but cluster sync degraded: ` +
+          `${sync.degraded_replicas}/${sync.active_replicas} replicas at revision ${sync.desired_revision}`);
+      }
+      return result;
+    },
     stop,
     cleanupDirs: async () => {
       if (ownedDirs) await ownedDirs.cleanup();

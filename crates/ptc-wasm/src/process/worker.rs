@@ -156,7 +156,8 @@ pub(super) async fn serve_ready(
         Ok::<_, io::Error>(frame.map(|frame| (frame, reader)))
     });
     futures::pin_mut!(requests);
-    let (calls, mut callbacks) = mpsc::channel::<PendingCall>(MAX_IN_FLIGHT);
+    let (calls, mut callbacks) =
+        mpsc::channel::<PendingCall>(agistack_plugin_host_protocol::MAX_WORKER_IN_FLIGHT);
     let mut tasks = JoinSet::<(u64, Reply)>::new();
     let mut active = HashMap::<u64, Invocation>::new();
     loop {
@@ -181,15 +182,15 @@ pub(super) async fn serve_ready(
                     return Ok(());
                 }
                 Some(HostFrame::Invoke { id, kind, request, config }) => {
-                    if active.contains_key(&id) || kind != 2 {
+                    if active.contains_key(&id) || !matches!(kind, 1..=3) {
                         return Err(invalid_frame());
                     }
-                    if tasks.len() >= MAX_IN_FLIGHT {
+                    if tasks.len() >= agistack_plugin_host_protocol::MAX_WORKER_IN_FLIGHT {
                         WorkerFrame::Response { id, result: Err(PluginError::new("busy", "plugin host busy")) }
                     } else {
                         let channel = Callbacks { id, call_id: 0, calls: calls.clone() };
                         let allow_prefetch = served && module.matches_settings(&config);
-                        let invoke = module.invoke(config, request, channel);
+                        let invoke = module.invoke(kind, config, request, channel);
                         let handle = tasks.spawn(async move { (id, invoke.await) });
                         active.insert(id, Invocation { handle, allow_prefetch, waiting: None });
                         continue;

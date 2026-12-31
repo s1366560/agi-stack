@@ -328,7 +328,7 @@ async fn fallback_degradation_updates_status_and_publishes_degraded_event() {
 
 #[tokio::test]
 async fn configure_preserves_live_cubesandbox_session_and_docker_provider_instance() {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -346,13 +346,23 @@ async fn configure_preserves_live_cubesandbox_session_and_docker_provider_instan
             };
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            if n == 0 {
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
                 continue;
             }
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let req_line = req.lines().next().unwrap_or("");
+            let mut len = 0;
+            for line in reader.by_ref().lines().map_while(Result::ok) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            assert!(len <= 8192);
+            let mut request_body = vec![0u8; len];
+            reader.read_exact(&mut request_body).unwrap();
             let (status, body) = if req_line.starts_with("POST /sandboxes ") {
                 (
                     "201 Created",
@@ -377,8 +387,14 @@ async fn configure_preserves_live_cubesandbox_session_and_docker_provider_instan
             } else if req_line.starts_with("GET /health ") {
                 ("204 No Content", String::new())
             } else if req_line.starts_with("POST /process.Process/Start ") {
-                let body_str = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                // Streaming Start has a binary Connect envelope before the JSON message.
+                assert!(request_body.len() >= 5);
+                assert_eq!(request_body[0], 0);
+                assert_eq!(
+                    u32::from_be_bytes(request_body[1..5].try_into().unwrap()) as usize,
+                    request_body.len() - 5
+                );
+                let parsed: Value = serde_json::from_slice(&request_body[5..]).unwrap();
                 let cmd = parsed["process"]["args"][2].as_str().unwrap_or("");
                 (
                     "200 OK",
@@ -603,5 +619,125 @@ async fn draft_tests_are_isolated_and_do_not_fall_back_or_expose_endpoints() {
                 .status,
             400
         );
+    }
+}
+
+async fn call_route_as(
+    kernel: &HostKernel,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    principal: PrincipalContext,
+) -> agistack_plugin_sdk::native::PluginHttpResponse {
+    let matched = kernel
+        .routes()
+        .match_route("agistack.cloud-sandbox", method, path)
+        .unwrap_or_else(|| panic!("route {method} {path} must exist"));
+    (matched.handler)(PluginHttpRequest {
+        method: method.into(),
+        plugin_id: "agistack.cloud-sandbox".into(),
+        relative_path: path.into(),
+        full_path: format!("/api/v1/p/agistack.cloud-sandbox{path}"),
+        query: Default::default(),
+        headers: Default::default(),
+        body: body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default(),
+        path_params: Default::default(),
+        principal,
+        trace_id: String::new(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn status_redacts_infrastructure_topology_for_authenticated_non_superadmins() {
+    let kernel = HostKernel::new("cloud");
+    let factory =
+        CloudSandboxFactory::new("agistack/execd:latest", DockerHardeningPolicy::default());
+    kernel
+        .mount_plugin(factory.build(), None, None)
+        .await
+        .unwrap();
+
+    let cfg_resp = call_route(
+        &kernel,
+        "POST",
+        "/configure",
+        Some(json!({
+            "active_provider": "cubesandbox",
+            "cubesandbox_api_url": "http://10.20.30.40:3000",
+            "cubesandbox_domain": "cube.vpc.example",
+            "cubesandbox_proxy_node_ip": "10.20.30.41",
+            "cubesandbox_proxy_port": 8443
+        })),
+    )
+    .await;
+    assert_eq!(cfg_resp.status, 200);
+
+    // Authenticated non-superadmin tenant roles must receive redacted topology fields
+    // while keeping non-sensitive capability/provider status intact.
+    for role in ["viewer", "member", "admin", "owner"] {
+        let principal = PrincipalContext {
+            tenant_id: "tenant-alpha".into(),
+            user_id: format!("usr-{role}"),
+            email: format!("{role}@alpha.test"),
+            role: role.into(),
+            permissions: Default::default(),
+            auth_method: "jwt".into(),
+        };
+        let resp = call_route_as(&kernel, "GET", "/status", None, principal).await;
+        assert_eq!(resp.status, 200);
+        let status: CloudSandboxStatusDto = serde_json::from_slice(&body_bytes(resp)).unwrap();
+        assert_eq!(status.active_provider, "cubesandbox");
+        assert!(!status.persistence_mode.is_empty());
+        assert!(status.capabilities.hardware_isolated);
+        assert!(
+            status.cubesandbox_api_url.is_empty(),
+            "role '{role}' must not receive cubesandbox_api_url"
+        );
+        assert!(
+            status.cubesandbox_domain.is_empty(),
+            "role '{role}' must not receive cubesandbox_domain"
+        );
+        assert!(
+            status.cubesandbox_proxy_node_ip.is_empty(),
+            "role '{role}' must not receive cubesandbox_proxy_node_ip"
+        );
+        assert_eq!(
+            status.cubesandbox_proxy_port, 0,
+            "role '{role}' must not receive cubesandbox_proxy_port"
+        );
+        assert!(
+            !status.cubesandbox_has_api_key,
+            "role '{role}' must not receive cubesandbox_has_api_key"
+        );
+        assert!(
+            status.fallback_reason.is_none(),
+            "role '{role}' must not receive raw fallback_reason"
+        );
+    }
+
+    // Platform superadmin, local desktop IPC, and local non-authenticated mode retain full details.
+    let privileged_principals = [
+        PrincipalContext {
+            tenant_id: "tenant-alpha".into(),
+            user_id: "usr-super".into(),
+            email: "super@cloud.test".into(),
+            role: "superadmin".into(),
+            permissions: Default::default(),
+            auth_method: "jwt".into(),
+        },
+        PrincipalContext::local_desktop(),
+        PrincipalContext::anonymous("default"),
+    ];
+    for principal in privileged_principals {
+        let resp = call_route_as(&kernel, "GET", "/status", None, principal.clone()).await;
+        assert_eq!(resp.status, 200);
+        let status: CloudSandboxStatusDto = serde_json::from_slice(&body_bytes(resp)).unwrap();
+        assert_eq!(status.cubesandbox_api_url, "http://10.20.30.40:3000");
+        assert_eq!(status.cubesandbox_domain, "cube.vpc.example");
+        assert_eq!(status.cubesandbox_proxy_node_ip, "10.20.30.41");
+        assert_eq!(status.cubesandbox_proxy_port, 8443);
     }
 }

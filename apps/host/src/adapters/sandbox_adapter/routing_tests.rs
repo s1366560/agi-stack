@@ -64,6 +64,8 @@ fn check_probe() -> SandboxFsRequest {
         provider: None,
         content_base64: None,
         recursive: false,
+        no_auto_provision: false,
+        max_bytes: None,
     }
 }
 

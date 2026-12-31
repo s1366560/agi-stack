@@ -27,6 +27,7 @@ pub(super) struct WorkspaceModel {
     digest: Option<String>,
     binding: Option<Arc<agistack_core::agent::session::SessionWorkspaceBinding>>,
     legacy_reminders: BTreeSet<SessionSeq>,
+    attachments: Option<Arc<dyn crate::attachments::AttachmentStorePort>>,
 }
 
 impl WorkspaceModel {
@@ -34,10 +35,13 @@ impl WorkspaceModel {
         inner: Arc<dyn SurfaceModelPort>,
         step: &DynamicEventBusToolStepProvider,
         session: &SessionLog,
+        attachments: Option<Arc<dyn crate::attachments::AttachmentStorePort>>,
     ) -> Arc<dyn SurfaceModelPort> {
-        let Some(bus) = step.event_bus.clone() else {
+        if step.event_bus.is_none() && attachments.is_none() {
             return inner;
-        };
+        }
+        // An unavailable plugin bus cannot authorize a persisted capture.
+        let bus = step.event_bus.clone().unwrap_or_default();
         let legacy_reminders = session
             .surface()
             .nodes()
@@ -61,6 +65,7 @@ impl WorkspaceModel {
             digest: step.workspace_snapshot.clone(),
             binding: step.workspace_binding.clone(),
             legacy_reminders,
+            attachments,
         })
     }
 
@@ -69,7 +74,10 @@ impl WorkspaceModel {
         history: &[DerivedModelMessage],
         turn: u32,
         step: u32,
-    ) -> Vec<DerivedModelMessage> {
+    ) -> (
+        Vec<DerivedModelMessage>,
+        Option<super::shared_screen::ScreenPermit>,
+    ) {
         let mut messages = history.to_vec();
         for message in &mut messages {
             for block in &mut message.content {
@@ -96,43 +104,50 @@ impl WorkspaceModel {
                 }
             }
         }
-        let Some(root) = self.root.as_deref() else {
-            return messages;
-        };
-        let sections = collect_bound_prompt_sections(
-            &self.bus,
-            &self.session_id,
-            &self.principal,
-            "workspace",
-            turn,
-            step,
-            (Some(root), self.digest.as_deref(), self.binding.as_ref()),
-        )
-        .await;
-        if !sections.is_empty() {
-            let block = ContentBlock::Text {
-                text: sections.join("\n\n"),
-            };
-            if let Some(first) = messages
-                .first_mut()
-                .filter(|m| m.role == DerivedRole::System)
-            {
-                first.content.push(block);
-            } else {
-                messages.insert(
-                    0,
-                    DerivedModelMessage {
-                        seq: 0,
-                        role: DerivedRole::System,
-                        content: vec![block],
-                        tool_calls: vec![],
-                        call_id: None,
-                        is_error: false,
-                    },
-                );
+        if let Some(root) = self.root.as_deref() {
+            let sections = collect_bound_prompt_sections(
+                &self.bus,
+                &self.session_id,
+                &self.principal,
+                "workspace",
+                turn,
+                step,
+                (Some(root), self.digest.as_deref(), self.binding.as_ref()),
+            )
+            .await;
+            if !sections.is_empty() {
+                let block = ContentBlock::Text {
+                    text: sections.join("\n\n"),
+                };
+                if let Some(first) = messages
+                    .first_mut()
+                    .filter(|m| m.role == DerivedRole::System)
+                {
+                    first.content.push(block);
+                } else {
+                    messages.insert(
+                        0,
+                        DerivedModelMessage {
+                            seq: 0,
+                            role: DerivedRole::System,
+                            content: vec![block],
+                            tool_calls: vec![],
+                            call_id: None,
+                            is_error: false,
+                        },
+                    );
+                }
             }
         }
-        messages
+        let permit = super::shared_screen::filter(
+            &mut messages,
+            self.attachments.as_deref(),
+            &self.session_id,
+            &self.bus,
+            &self.principal,
+        )
+        .await;
+        (messages, permit)
     }
 }
 
@@ -147,16 +162,23 @@ fn strip_legacy_rules(text: &mut String) {
 
 #[async_trait]
 impl SurfaceModelPort for WorkspaceModel {
-    fn supervision_binding(&self) -> Option<String> {
-        self.inner.supervision_binding()
-    }
-
     async fn generate_step(
         &self,
         header: &EpochHeader,
         messages: &[DerivedModelMessage],
     ) -> CoreResult<ModelStepOutput> {
-        let view = self.scoped(messages, 0, 0).await;
+        let (mut view, permit) = self.scoped(messages, 0, 0).await;
+        if let Some(permit) = permit {
+            if let Some(result) = agistack_llm::media_permission::with_permit(
+                permit.check(),
+                self.inner.generate_step(header, &view),
+            )
+            .await
+            {
+                return result;
+            }
+            permit.remove(&mut view);
+        }
         self.inner.generate_step(header, &view).await
     }
     async fn stream_step(
@@ -176,17 +198,28 @@ impl SurfaceModelPort for WorkspaceModel {
         cancel: Option<&LoopCancellation>,
         route: &StepRoute,
     ) -> CoreResult<ModelStepOutput> {
-        if route.supervisor_target.is_some() {
-            // Supervision receives only the bounded transcript, even if this
-            // adapter wraps a supervised port at the time of a rebind.
-            return self
-                .inner
-                .stream_attempt(request, on_frame, cancel, route)
-                .await;
-        }
-        let view = self
+        let (mut view, permit) = self
             .scoped(request.messages, request.turn, request.step)
             .await;
+        if let Some(permit) = permit {
+            if let Some(result) = agistack_llm::media_permission::with_permit(
+                permit.check(),
+                self.inner.stream_attempt(
+                    &ModelStepRequest {
+                        messages: &view,
+                        ..request.clone()
+                    },
+                    on_frame,
+                    cancel,
+                    route,
+                ),
+            )
+            .await
+            {
+                return result;
+            }
+            permit.remove(&mut view);
+        }
         self.inner
             .stream_attempt(
                 &ModelStepRequest {

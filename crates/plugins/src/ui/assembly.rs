@@ -136,6 +136,11 @@ impl PluginManager {
             let pid = manifest.id.clone();
             snapshot.active_plugins.push(pid.clone());
             self.project_ui_policy(&mut snapshot, &manifest);
+            if let Some(binding) = &manifest.ui.binding {
+                snapshot
+                    .surface_bindings
+                    .insert(pid.clone(), binding.clone());
+            }
 
             for view in &manifest.ui.views {
                 let asset_url = if view.renderer == PluginUiRenderer::SandboxIframe {

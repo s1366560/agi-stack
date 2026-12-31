@@ -313,6 +313,16 @@ pub struct InstalledVersionRecord {
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_trust: Option<crate::agipkg::PackageTrust>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_installation: Option<SeedInstallation>,
+}
+
+/// A Cloud bootstrap starts at a common UI revision regardless of the local
+/// install order. Serial updates retain the identity for eventual retirement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedInstallation {
+    pub id: String,
+    pub revision: u64,
 }
 
 /// The default remains in packages for compatibility with existing readers.
@@ -363,6 +373,16 @@ pub struct InstalledVersionsLedger {
     pub parallel: BTreeMap<String, ParallelRelease>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired: BTreeMap<String, RetiredInstallation>,
+    /// Published atomically with a seed uninstall. The next profile writer
+    /// must finish this exact retirement before it can claim a replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_seed_retirement: Option<PendingSeedRetirement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingSeedRetirement {
+    pub plugin_id: String,
+    pub installation: String,
 }
 
 impl InstalledVersionsLedger {

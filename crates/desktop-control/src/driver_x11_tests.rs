@@ -13,11 +13,14 @@ use crate::port::DesktopControlPort;
 
 #[tokio::test]
 async fn x11_clipboard_ownership_correlation_and_capabilities_are_honest() {
+    #[cfg(target_os = "linux")]
+    let _xvfb_guard = super::lock_xvfb_display().await;
     let driver = X11DesktopDriver::new();
     let caps = driver.capabilities().await.unwrap();
-    assert!(
-        !caps.accessibility_available,
-        "X11 driver must report accessibility_available = false until AT-SPI is wired"
+    let expected_atspi = driver.atspi.probe_available().await;
+    assert_eq!(
+        caps.accessibility_available, expected_atspi,
+        "X11 driver must report real AT-SPI2 bus probe availability"
     );
 
     // Recording ownership correlates iff live clipboard text still matches written text.
@@ -355,33 +358,99 @@ async fn cancelled_native_helper_is_killed_and_reaped_before_arbiter_releases_lo
     assert!(res2.is_err());
 }
 
-#[cfg(unix)]
+struct RecordingBlockingInputSink {
+    events: StdMutex<Vec<String>>,
+    pause_on_move_x: Option<f64>,
+    pause_on_click: bool,
+    reached: tokio::sync::Notify,
+    release_gate: tokio::sync::Notify,
+}
+
+impl RecordingBlockingInputSink {
+    fn new(pause_on_move_x: Option<f64>, pause_on_click: bool) -> Self {
+        Self {
+            events: StdMutex::new(Vec::new()),
+            pause_on_move_x,
+            pause_on_click,
+            reached: tokio::sync::Notify::new(),
+            release_gate: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn clear_events(&self) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn push(&self, entry: impl Into<String>) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(entry.into());
+    }
+}
+
+#[async_trait]
+impl X11TestInputSink for RecordingBlockingInputSink {
+    async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String> {
+        self.push(format!("mousemove {x:.0} {y:.0}"));
+        if self
+            .pause_on_move_x
+            .is_some_and(|target| (x - target).abs() < 0.5)
+        {
+            self.reached.notify_one();
+            self.release_gate.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn button_down(&self, btn: u8) -> Result<(), String> {
+        self.push(format!("mousedown -- {btn}"));
+        Ok(())
+    }
+
+    async fn button_up(&self, btn: u8) -> Result<(), String> {
+        self.push(format!("mouseup -- {btn}"));
+        Ok(())
+    }
+
+    async fn button_click(&self, btn: u8, clicks: u8) -> Result<(), String> {
+        self.push(format!("click --repeat {clicks} -- {btn}"));
+        if self.pause_on_click {
+            self.reached.notify_one();
+            self.release_gate.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn key_down(&self, token: &str) -> Result<(), String> {
+        self.push(format!("keydown -- {token}"));
+        Ok(())
+    }
+
+    async fn key_up(&self, token: &str) -> Result<(), String> {
+        self.push(format!("keyup -- {token}"));
+        Ok(())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x11_cancelled_mouse_drag_releases_pressed_mouse_button_before_arbiter_unlock() {
-    use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
-    let tmp =
-        std::env::temp_dir().join(format!("agistack-x11-drag-cancel-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&tmp).unwrap();
-    let log_file = tmp.join("xdotool.log");
-    let move_started = tmp.join("second-move.started");
-    let fake_xdotool = tmp.join("fake-xdotool");
-
-    let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .expect("unix sleep binary required for drag cancel test");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"mousemove\" ] && [ \"$4\" = \"200\" ]; then\n  printf '1' > '{}'\n  exec '{sleep_bin}' 30\nfi\nexit 0\n",
-        log_file.display(),
-        move_started.display(),
-    );
-    fs::write(&fake_xdotool, script).unwrap();
-    fs::set_permissions(&fake_xdotool, Permissions::from_mode(0o755)).unwrap();
-
-    let driver = Arc::new(X11DesktopDriver::with_xdotool_override(fake_xdotool));
+    let sink = Arc::new(RecordingBlockingInputSink::new(Some(200.0), false));
+    let driver = Arc::new(X11DesktopDriver::with_test_input_sink(
+        Arc::clone(&sink) as Arc<dyn X11TestInputSink>
+    ));
     let arbiter = Arc::new(DesktopHardwareArbiter::new());
 
     let drv_op = Arc::clone(&driver);
@@ -402,14 +471,9 @@ async fn x11_cancelled_mouse_drag_releases_pressed_mouse_button_before_arbiter_u
             .await
     });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !move_started.is_file() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "fake xdotool should reach second mousemove after mousedown"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), sink.reached.notified())
+        .await
+        .expect("input sink should reach second mousemove after mousedown");
 
     arbiter.bump_epoch();
     let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
@@ -421,11 +485,7 @@ async fn x11_cancelled_mouse_drag_releases_pressed_mouse_button_before_arbiter_u
         "epoch bump must cancel in-flight X11 drag"
     );
 
-    let lines: Vec<String> = fs::read_to_string(&log_file)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let lines = sink.events();
     assert!(
         lines.iter().any(|l| l == "mousedown -- 1"),
         "drag must have pressed mouse button 1; log={lines:?}"
@@ -435,55 +495,29 @@ async fn x11_cancelled_mouse_drag_releases_pressed_mouse_button_before_arbiter_u
         "cancelled X11 drag must release mouse button 1 during cleanup; log={lines:?}"
     );
 
-    // Subsequent release_all_modifiers after drain must not emit duplicate mouseup,
-    // and a normal completed drag must clear held_buttons so cleanup emits no extra mouseup.
-    fs::write(&log_file, "").unwrap();
+    // Normal completed drag must clear held_buttons so cleanup emits no duplicate mouseup.
+    sink.clear_events();
     driver
         .mouse_drag(10.0, 20.0, 50.0, 60.0, DesktopMouseButton::Right, None)
         .await
         .expect("normal drag completes");
     driver.release_all_modifiers().await.unwrap();
-    let post_lines: Vec<String> = fs::read_to_string(&log_file)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let post_lines = sink.events();
     assert_eq!(
         post_lines.iter().filter(|l| l.as_str() == "mouseup -- 3").count(),
         1,
         "completed drag must clear held button so subsequent release_all_modifiers does not double-release; log={post_lines:?}"
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x11_aborted_mouse_drag_releases_pressed_mouse_button_before_arbiter_unlock() {
-    use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
-    let tmp =
-        std::env::temp_dir().join(format!("agistack-x11-drag-abort-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&tmp).unwrap();
-    let log_file = tmp.join("xdotool.log");
-    let move_started = tmp.join("second-move.started");
-    let fake_xdotool = tmp.join("fake-xdotool");
-
-    let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .expect("unix sleep binary required for drag abort test");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"mousemove\" ] && [ \"$4\" = \"200\" ]; then\n  printf '1' > '{}'\n  exec '{sleep_bin}' 30\nfi\nexit 0\n",
-        log_file.display(),
-        move_started.display(),
-    );
-    fs::write(&fake_xdotool, script).unwrap();
-    fs::set_permissions(&fake_xdotool, Permissions::from_mode(0o755)).unwrap();
-
-    let driver = Arc::new(X11DesktopDriver::with_xdotool_override(fake_xdotool));
+    let sink = Arc::new(RecordingBlockingInputSink::new(Some(200.0), false));
+    let driver = Arc::new(X11DesktopDriver::with_test_input_sink(
+        Arc::clone(&sink) as Arc<dyn X11TestInputSink>
+    ));
     let arbiter = Arc::new(DesktopHardwareArbiter::new());
 
     let drv_op = Arc::clone(&driver);
@@ -504,30 +538,19 @@ async fn x11_aborted_mouse_drag_releases_pressed_mouse_button_before_arbiter_unl
             .await
     });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !move_started.is_file() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "fake xdotool should reach second mousemove after mousedown"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), sink.reached.notified())
+        .await
+        .expect("input sink should reach second mousemove after mousedown");
 
-    // Abort directly (simulating voice_loop ToolCallCancellation without epoch bump).
     handle.abort();
     let join_err = handle.await.expect_err("drag task should be cancelled");
     assert!(join_err.is_cancelled());
 
-    // Waiting for the next physical-input lock MUST block until mouseup cleanup finishes.
     let _next_guard = tokio::time::timeout(Duration::from_secs(5), arbiter.lock_physical_input())
         .await
         .expect("arbiter must unlock after drag drop cleanup completes");
 
-    let lines: Vec<String> = fs::read_to_string(&log_file)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let lines = sink.events();
     assert!(
         lines.iter().any(|l| l == "mousedown -- 1"),
         "drag must have pressed mouse button 1; log={lines:?}"
@@ -536,37 +559,16 @@ async fn x11_aborted_mouse_drag_releases_pressed_mouse_button_before_arbiter_unl
         lines.iter().any(|l| l == "mouseup -- 1"),
         "aborted X11 drag must release mouse button 1 BEFORE physical-input mutex unlocks; log={lines:?}"
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x11_aborted_mouse_click_releases_pressed_mouse_button_before_arbiter_unlock() {
-    use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
-    let tmp =
-        std::env::temp_dir().join(format!("agistack-x11-click-abort-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&tmp).unwrap();
-    let log_file = tmp.join("xdotool.log");
-    let click_started = tmp.join("click.started");
-    let fake_xdotool = tmp.join("fake-xdotool");
-
-    let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .expect("unix sleep binary required for click abort test");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"click\" ]; then\n  printf '1' > '{}'\n  exec '{sleep_bin}' 30\nfi\nexit 0\n",
-        log_file.display(),
-        click_started.display(),
-    );
-    fs::write(&fake_xdotool, script).unwrap();
-    fs::set_permissions(&fake_xdotool, Permissions::from_mode(0o755)).unwrap();
-
-    let driver = Arc::new(X11DesktopDriver::with_xdotool_override(fake_xdotool));
+    let sink = Arc::new(RecordingBlockingInputSink::new(None, true));
+    let driver = Arc::new(X11DesktopDriver::with_test_input_sink(
+        Arc::clone(&sink) as Arc<dyn X11TestInputSink>
+    ));
     let arbiter = Arc::new(DesktopHardwareArbiter::new());
 
     let drv_op = Arc::clone(&driver);
@@ -587,14 +589,9 @@ async fn x11_aborted_mouse_click_releases_pressed_mouse_button_before_arbiter_un
             .await
     });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !click_started.is_file() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "fake xdotool should reach click invocation"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), sink.reached.notified())
+        .await
+        .expect("input sink should reach click invocation");
 
     handle.abort();
     let join_err = handle.await.expect_err("click task should be cancelled");
@@ -604,19 +601,13 @@ async fn x11_aborted_mouse_click_releases_pressed_mouse_button_before_arbiter_un
         .await
         .expect("arbiter must unlock after click abort cleanup completes");
 
-    let lines: Vec<String> = fs::read_to_string(&log_file)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let lines = sink.events();
     assert!(
         lines.iter().any(|l| l == "click --repeat 1 -- 1"),
-        "click must have invoked xdotool click for button 1; log={lines:?}"
+        "click must have invoked button 1 click; log={lines:?}"
     );
     assert!(
         lines.iter().any(|l| l == "mouseup -- 1"),
         "aborted X11 click must release mouse button 1 BEFORE physical-input mutex unlocks; log={lines:?}"
     );
-
-    let _ = fs::remove_dir_all(&tmp);
 }

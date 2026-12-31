@@ -21,6 +21,7 @@ pub fn format_turn_end_reason(r: TurnEndReason) -> String {
         TurnEndReason::Aborted => "aborted",
         TurnEndReason::Error => "error",
         TurnEndReason::MaxSteps => "max_steps",
+        TurnEndReason::MaxTokens => "max_tokens",
         TurnEndReason::Refusal => "refusal",
         TurnEndReason::AwaitingHuman => "awaiting_human",
     }

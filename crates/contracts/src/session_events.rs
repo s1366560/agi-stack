@@ -184,7 +184,7 @@ pub enum SessionEventPayloadDto {
     TurnEnd {
         turn: u32,
         #[ts(
-            type = "\"completed\" | \"aborted\" | \"error\" | \"max_steps\" | \"refusal\" | \"awaiting_human\""
+            type = "\"completed\" | \"aborted\" | \"error\" | \"max_steps\" | \"max_tokens\" | \"refusal\" | \"awaiting_human\""
         )]
         reason: String,
     },

@@ -694,7 +694,6 @@ async fn fenced_turn_with_overrides_resumes_from_checkpoint_preserving_prompt_an
 
     let log_after_err = harness.load_session(sid).await.unwrap();
     let cp = ResumeCheckpoint {
-        intervention: None,
         parent_message: "op-overrides-1",
         tail: log_after_err.next_seq(),
         turn: 1,

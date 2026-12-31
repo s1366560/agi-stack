@@ -29,6 +29,9 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   const caps = await call('return await cua.getCapabilities()');
   t.diagnostic(`First getCapabilities after MCP initialization: ${Math.round(performance.now() - cold)} ms`);
   assert.equal(caps.systemInput, false);
+  assert.equal(caps.rootElementId, true);
+  assert.equal(caps.captureRegion, true);
+  assert.ok(['getText', 'scroll', 'show'].every((name) => caps.methods.includes(name)));
   assert.ok(caps.accessibility && caps.screenRecording, 'macOS Accessibility and Screen Recording required');
   const { id, state, select, child, change } = await fixture(t);
   const apps = await call(`return await cua.findApps("${id}")`);
@@ -52,12 +55,80 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   );
   assert.deepEqual(listed, { same: true, fields: 1, methodsEnumerated: false, fromGetWindows: 'function' });
   const shot = await call(select + 'return await win.getScreenshot()');
-  // A second JS program reselecting the same running app may reuse the
-  // observed window identity. It does not inherit a previous click mapping.
+  // A second JS program may use the same session's original window once.
   const windowId = await call(select + 'return win.windowId');
   const resume = `const app = await cua.getApp("${id}"); const win = await app.getWindow("${windowId}");`;
   assert.equal(await call(resume + 'return (await win.getScreenshot()).width'), shot.width);
+  const inputCapabilities = await call(resume + 'return await win.getInputCapabilities()');
+  assert.equal(inputCapabilities.coordinateSpace, 'screenshot');
+  assert.equal(inputCapabilities.screenshot, true);
+  assert.ok(
+    inputCapabilities.overlay &&
+      inputCapabilities.keyboard.press &&
+      inputCapabilities.keyboard.hold &&
+      inputCapabilities.pointer.drag,
+  );
+  assert.deepEqual(inputCapabilities.pointer.buttons, ['left', 'right', 'middle']);
+  const before = state();
+  async function waitForInput(predicate, label) {
+    try {
+      await waitUntil(() => predicate(state()), { label, timeoutMs: 5000 });
+    } catch (error) {
+      const { pointerEvents, downs, clicks, drags, wheels, shortcuts } = state();
+      t.diagnostic(JSON.stringify({ pointerEvents, downs, clicks, drags, wheels, shortcuts }));
+      throw error;
+    }
+  }
+  const canvas = `[120,${shot.height - 80}]`;
+  const move = await call(resume + `return await win.mouseMove(${canvas})`);
+  assert.equal(move.systemPointerMoved, false);
+  assert.equal(move.effect, 'unverified');
+  t.diagnostic(`Canvas before move: ${before.canvasSurface}. Helper reported overlay: ${move.overlayVisible}`);
+  assert.deepEqual(move.virtualCursor, {
+    x: 120,
+    y: shot.height - 80,
+    width: shot.width,
+    height: shot.height,
+  });
+  await call(resume + `return await win.click(${canvas})`);
+  await waitForInput((s) => s.downs === 1 && s.clicks === 1, 'background canvas click');
   await call(resume + 'return await win.click([280,165])', /screenshot_required/);
+  const capture = resume + 'await win.getScreenshot();';
+  await call(capture + `return await win.drag(${canvas}, [192,${shot.height - 80}])`);
+  await waitForInput((s) => s.drags > 0 && s.clicks === 2, 'background canvas drag');
+  await call(capture + `return await win.scroll({x:120,y:${shot.height - 80},deltaLinesY:1})`);
+  await waitForInput((s) => s.wheels === 1, 'background wheel');
+  await call(
+    capture +
+      `await win.mouseMove(${canvas}); await win.toggleMouse("left","down");
+    await win.mouseMove([135,${shot.height - 80}]); return await win.toggleMouse("left","up")`,
+  );
+  await waitForInput((s) => s.downs === 3 && s.clicks === 3, 'released canvas drag');
+  await call(resume + 'return await win.pressKey("F5", ["shift"])');
+  await waitForInput((s) => s.shortcuts === 1, 'window-scoped shortcut');
+  const held = await call(
+    resume + 'await win.sendKeyEvent("Shift","down"); return await tools.cua({method:"getHeldInputs"})',
+  );
+  assert.equal(held.held.length, 1);
+  assert.equal(held.held[0].windowId, windowId);
+  assert.equal(held.held[0].code, 'Shift');
+  assert.deepEqual(await call('return await tools.cua({method:"releaseHeldInputs"})'), { released: 1 });
+  assert.deepEqual(await call('return await tools.cua({method:"getHeldInputs"})'), { held: [] });
+  await call(resume + 'return await win.sendKeyEvent("Shift","down")');
+  await call(resume + 'return await win.sendKeyEvent("Shift","up")');
+  await call(resume + 'await win.sendKeyEvent("Shift","down"); throw new Error("aborted");', /aborted/i);
+  assert.deepEqual(await call('return await tools.cua({method:"getHeldInputs"})'), { held: [] });
+  // Run this opt-in test on an idle desktop.
+  for (const key of ['pointerX', 'pointerY', 'frontmost']) assert.equal(state()[key], before[key], key);
+  assert.equal(move.overlayVisible, true, 'unobscured AppKit fixture should display the virtual pointer');
+  assert.equal(state().cursorSeen, true, 'WindowServer should show the cursor panel above the canvas');
+  await change('secureFocus');
+  const secure = await call(resume + 'return await win.getInputCapabilities()');
+  assert.ok(!secure.keyboard.press && !secure.keyboard.hold && !secure.keyboard.text);
+  await call(resume + 'return await win.pressKey("F5",["shift"])', /no_focus|invalid_element/i);
+  await call(resume + 'return await win.typeText("blocked")', /no_focus|invalid_element/i);
+  assert.equal(state().shortcuts, 1);
+  await change('inputFocus');
   const image = Buffer.from(shot.dataUrl.split(',')[1], 'base64');
   assert.ok(shot.width >= 370 && shot.height >= 180 && image.length > 500);
   assert.equal(image.readUInt16BE(0), 0xffd8);
@@ -68,7 +139,38 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   assert.equal(inline.mimeType, 'image/jpeg');
   assert.equal(JSON.parse(metadata.text).output.inspected[0].contentIndex, 1);
   assert.ok(!metadata.text.includes('data:image'));
+  const region = { x: 25, y: shot.height - 126, width: 300, height: 64 };
+  const crop = JSON.stringify({ region });
+  const partial = await call(select + `return await win.getScreenshot(${crop})`);
+  assert.equal(partial.width, region.width);
+  assert.equal(partial.height, region.height);
+  const ocr = await call(select + `return await win.getText(${crop})`);
+  assert.equal(ocr.width, shot.width);
+  assert.equal(ocr.height, shot.height);
+  assert.equal(ocr.truncated, false);
+  assert.ok(ocr.lines.some((line) => line.text.includes('LANTERN')));
+  for (const { bounds, confidence, elementId } of ocr.lines) {
+    assert.equal(elementId, undefined);
+    assert.ok(confidence >= 0 && confidence <= 1);
+    assert.ok(bounds.x >= region.x && bounds.y >= region.y);
+    assert.ok(bounds.width > 0 && bounds.x + bounds.width <= region.x + region.width);
+    assert.ok(bounds.height > 0 && bounds.y + bounds.height <= region.y + region.height);
+  }
+  const full = await call(select + 'return await win.getText()');
+  assert.ok(full.lines.some((line) => line.text.includes('LANTERN')));
+  assert.doesNotMatch(JSON.stringify(full), /private-fixture-sentinel|SENSITIVE|data:image|elementId/i);
+  for (const operation of [`win.getScreenshot(${crop})`, 'win.getText()']) {
+    await call(
+      select + `await win.getScreenshot(); await ${operation}; return await win.click([280,165])`,
+      /screenshot_required/,
+    );
+  }
+  await call(
+    select + 'return await win.getText({region:{x:5000,y:0,width:100,height:100}})',
+    /out_of_bounds|INVALID_PARAMS/i,
+  );
   const tree = await call(select + 'return await win.getAccessibilityTree()');
+  assert.doesNotMatch(tree, /LANTERN/);
   const observed = await call(
     select +
       `
@@ -84,6 +186,29 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   const fields = await call(select + 'return await win.getElements()');
   const input = fields.find((el) => el.role === 'AXTextField' && el.description === 'CUA Input');
   assert.ok(input?.elementId && input.canSetValue);
+  assert.ok(fields.some((row) => row.elementId === input.parentId));
+  const subtree = await call(
+    select +
+      `const first = await win.getSnapshot();
+       const root = first.elements.find(e => e.canSetValue);
+       const next = await win.getSnapshot({rootElementId:root.elementId});
+       return { fresh: next.snapshotId !== first.snapshotId, rows:next.elements };`,
+  );
+  assert.ok(subtree.fresh && subtree.rows[0]?.canSetValue);
+  assert.equal(subtree.rows[0].parentId, undefined);
+  assert.ok(!subtree.rows.some((row) => row.title === 'CUA Apply'));
+  const unchanged = await call(
+    select + 'await win.getSnapshot(); return await win.getSnapshot({showDiff:true})',
+  );
+  assert.equal(unchanged.unchanged, true);
+  assert.deepEqual(unchanged.delta, { added: [], updated: [], removed: [] });
+  const wait = await call(select + 'return await win.waitForElement({title:"CUA Apply"})');
+  assert.equal(wait.status, 'matched');
+  assert.equal(wait.element.canPress, true);
+  const incomplete = await call(
+    select + 'return await win.waitForElement({title:"CUA Apply"},{maxElements:1})',
+  );
+  assert.equal(incomplete.status, 'incomplete');
   assert.ok(fields.some((el) => el.title === 'CUA Apply' && el.canPress));
   assert.ok(!fields.some((el) => el.role === 'AXSecureTextField'));
   assert.doesNotMatch(JSON.stringify(fields), /private-fixture-sentinel/);
@@ -101,18 +226,46 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   assert.equal(clipped.value, long.slice(0, 256));
   assert.equal(clipped.valueTruncated, true);
   assert.match(await call(select + 'return await win.getAccessibilityTree()'), /value truncated/);
-  await call(select + find + 'return await win.setValue(el("CUA Input"),"中文 + Café 42")');
+  const setValue = select + find + 'return await win.setValue(el("CUA Input"),"中文 + Café 42")';
+  assert.equal((await call(setValue)).effect, 'matched');
   await waitUntil(() => state().text === '中文 + Café 42', { label: 'AX value readback' });
+  assert.equal((await call(setValue)).effect, 'unchanged');
   const actions = await call(select + find + 'return await win.listActions(el("CUA Apply"))');
   assert.ok(actions.includes('AXPress'));
   await call(
     select + find + 'await win.selectText(el("CUA Input"),"Café"); return await win.typeText("测试")',
   );
   await waitUntil(() => state().text === '中文 + 测试 42', { label: 'AX selection replacement' });
-  await call(select + find + 'return await win.invoke(el("CUA Apply"))');
+  const issued = await call(
+    select +
+      find +
+      `const receipt = await win.invoke(el("CUA Apply"));
+       const pending = await win.waitForElement({title:"Does not exist"},{timeoutMs:400});
+       return {effect:receipt.effect,status:pending.status};`,
+  );
+  assert.deepEqual(issued, { effect: 'unverified', status: 'timeout' });
   await waitUntil(() => state().presses === 1, { label: 'AX button feedback' });
   await call(select + find + 'return await win.click(el("CUA check"))');
   await waitUntil(() => state().checked, { label: 'AX checkbox feedback' });
+  const bar =
+    select +
+    'const bar=(await win.getElements()).find(el=>el.role==="AXScrollBar" && [el.title,el.description].includes("CUA scroll"));';
+  const inspectBar = bar + 'return {bar,actions:await win.listActions(bar.elementId)}';
+  const offered = await call(inspectBar);
+  assert.equal(offered.bar.orientation, 'AXVerticalOrientation');
+  assert.ok(offered.bar.canIncrement && offered.bar.canDecrement && offered.bar.canShowMenu);
+  const expected = ['AXDecrement', 'AXIncrement', 'AXShowMenu'];
+  if (offered.bar.canPress) expected.push('AXPress');
+  assert.deepEqual(offered.actions.sort(), expected.sort());
+  await call(bar + 'return await win.performAction(bar.elementId,"AXConfirm")', /unsupported/i);
+  const step = await call(bar + 'return await win.scroll({elementId:bar.elementId,deltaLinesY:1})');
+  assert.equal(step.effect, 'matched');
+  await waitUntil(() => state().position === 1, { label: 'AX vertical scroll feedback' });
+  await call(bar + 'return await win.scroll({elementId:bar.elementId,deltaLinesX:1})', /unsupported/i);
+  await call(bar + 'return await win.scroll({elementId:bar.elementId,deltaLinesY:-1})');
+  await waitUntil(() => state().position === 0, { label: 'AX reverse scroll feedback' });
+  await call(bar + 'return await win.performAction(bar.elementId,"AXShowMenu")');
+  await waitUntil(() => state().menus === 1, { label: 'AX menu feedback' });
   const screenshots = process.env.AGISTACK_CUA_UI_SCREENSHOTS;
   if (screenshots) {
     const frame = await call(select + 'return await win.getScreenshot()');
@@ -128,16 +281,12 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   const unsupported = [
     'app.launch()',
     'app.activate()',
-    'win.show()',
+    'app.show()',
     'win.getActionSchema("AXPress")',
     'win.performAction(el("CUA Apply"),"AXPress")',
-    'win.mouseMove([5,5])',
-    'win.toggleMouse("left","up")',
-    'win.scroll({deltaLinesY:1})',
-    'win.drag([1,1],[2,2])',
+    'win.scroll({elementId:el("CUA Apply"),deltaLinesY:1})',
     'win.paste("not pasted")',
-    'win.pressKey("A")',
-    'win.sendKeyEvent("A","up")',
+    'app.pressKey("A")',
   ];
   for (const operation of unsupported) {
     try {
@@ -146,7 +295,18 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
       throw new Error(operation + ' did not report unsupported', { cause: error });
     }
   }
-  assert.equal(caps.methods.length, 16);
+  assert.ok(caps.methods.includes('waitForElement'));
+  for (const method of [
+    'getInputCapabilities',
+    'mouseMove',
+    'toggleMouse',
+    'drag',
+    'pressKey',
+    'sendKeyEvent',
+  ]) {
+    assert.ok(caps.methods.includes(method), method);
+  }
+  await call(select + 'return await win.sendKeyEvent("A","up")', /not held|unsupported/i);
   t.diagnostic(
     `Advertised methods: ${caps.methods.join(', ')}. Rejected ${unsupported.length} unsupported operations.`,
   );
@@ -157,7 +317,10 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   await waitUntil(() => state().presses === 3, { label: 'relative coordinate press' });
   await call(click + 'return await win.click([5000,5000])', /out_of_bounds/i);
   await call(select + 'return await win.click([280,165])', /screenshot_required/);
-  await call(click + 'return await win.click([180,92])', /ambiguous_hit/);
+  await call(select + 'return await win.mouseMove([5,5])', /screenshot_required/i);
+  await call(select + 'return await win.drag([1,1],[2,2])', /screenshot_required/i);
+  await call(click + `return await win.click([180,${shot.height - 148}])`, /ambiguous_hit/);
+  await call(click + `return await win.drag(${canvas},[120,${shot.height - 148}])`, /ambiguous_hit/);
   await call(select + 'return await win.click([280,165],{useSystemInput:true})', /SYSTEM_INPUT_BLOCKED/);
   const tiny = await call(select + 'return await win.getAccessibilityTree({maxElements:1})');
   assert.equal(tiny.split('\n').length, 1);
@@ -201,13 +364,53 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   );
   assert.match(await call(select + 'return await win.getAccessibilityTree()'), /CUA Apply/);
   const target = await call(click + 'return {appHandle:app.appHandle,windowId:win.windowId}');
+  const stale = await call(
+    select +
+      `const params = { appHandle: app.appHandle, windowId: win.windowId, details: true };
+       const state = await tools.cua({ method: 'getState', params });
+       const button = state.elements.find(e => e.title === 'CUA Apply');
+       return {appHandle:app.appHandle,windowId:win.windowId,snapshotId:state.snapshotId,elementId:button.elementId};`,
+  );
   await change('renamed');
+  await call(`return await tools.cua({method:"invoke",params:${JSON.stringify(stale)}})`, /stale_element/i);
   const params = JSON.stringify({ ...target, x: 280, y: 165 });
   await call(`return await tools.cua({method:"click",params:${params}})`, /stale_window/i);
+  // Check a disabled control in isolation. Once two windows share a frame,
+  // capture must reject the window before any hit testing can take place.
+  await change('disabled');
+  const disabled = await call(inspectBar);
+  assert.ok(!disabled.bar.canIncrement && !disabled.bar.canDecrement && !disabled.bar.canShowMenu);
+  assert.deepEqual(disabled.actions, []);
+  await call(bar + 'return await win.scroll({elementId:bar.elementId,deltaLinesY:1})', /unsupported/i);
+  await call(bar + 'return await win.performAction(bar.elementId,"AXShowMenu")', /unsupported/i);
+  const renamed = select + find + 'const button=el("Different Action");';
+  assert.deepEqual(await call(renamed + 'return await win.listActions(button)'), []);
+  await call(renamed + 'return await win.invoke(button)', /not_pressable/i);
+  await call(click + 'return await win.click([280,165])', /ambiguous_hit/);
   await change('overlap');
+  const blocked = await call(select + 'return await win.getInputCapabilities()');
+  assert.ok(!blocked.pointer.move && !blocked.keyboard.press && !blocked.overlay);
+  await call(
+    select + 'return await win.pressKey("F5",["shift"])',
+    /invalid_window|stale_window|unsupported/i,
+  );
+  assert.equal(state().shortcuts, 1);
   await call(select + 'return await win.getScreenshot()', /ambiguous_window/i);
+  await call(select + 'return await win.getText()', /ambiguous_window/i);
   await change('minimized');
+  await waitUntil(() => state().minimized, { label: 'fixture minimize' });
   await call(select + 'return await win.getScreenshot()', /invalid_window|ambiguous_window/i);
+  const restore = await call(select + 'return await win.show()');
+  assert.equal(restore.dispatched, true);
+  assert.equal(restore.systemPointerMoved, false);
+  await waitUntil(() => !state().minimized, { label: 'AX window restore' });
+  assert.equal((await call(select + 'return await win.show()')).effect, 'unchanged');
+  await waitUntil(
+    async () => (await call(select + 'return (await win.getScreenshot()).width')) === shot.width,
+    { label: 'unique visible fixture after AppKit restore' },
+  );
+  assert.equal(state().menus, 1);
+  assert.equal(state().position, 0);
   assert.equal(state().presses, 3);
 });
 
@@ -218,7 +421,7 @@ test(
     const { signedPackages } = await import('../lib/signed_packages.mjs');
     const { startHost } = await import('../lib/host_process.mjs');
     const { startMockLlm } = await import('../lib/mock_llm.mjs');
-    const { extractToolResultText, findToolResults } = await import('../lib/scenario_helpers.mjs');
+    const { approveFixtureTools, extractToolResultText, findToolResults } = await import('../lib/scenario_helpers.mjs');
     const kit = signedPackages();
     const mock = await startMockLlm();
     let host;
@@ -227,7 +430,7 @@ test(
       await mock.close();
       kit.cleanup();
     });
-    kit.options.env.AGISTACK_CUA_HELPER_BIN = helper;
+    delete kit.options.env.AGISTACK_CUA_HELPER_BIN;
     host = await startHost(kit.options);
     await kit.install(host, ['cua', 'llm-router', 'agent-runtime']);
     const base = '/api/v1/p/agistack.cua';
@@ -251,6 +454,17 @@ test(
     );
     assert.equal((await host.configureMockLlm(mock)).ok, true);
     const { id, state, select } = await fixture(t);
+    // Keep real approval enforcement. The fixture confirms only the exact
+    // tool calls it queued for this isolated session.
+    const send = async (sessionId, message, calls) => {
+      const [turn] = await Promise.all([
+        host.json('POST','/api/v1/p/agistack.agent-runtime/sessions/'+sessionId+'/messages',{
+          json:{message}, timeoutMs:60000,
+        }),
+        approveFixtureTools(host,sessionId,calls),
+      ]);
+      return turn;
+    };
     let index = 0;
     const run = async (code, error, check, existingSession) => {
       const callId = 'cua-call-' + ++index;
@@ -261,9 +475,7 @@ test(
         { toolCalls: [{ id: callId, name: 'cua_run_code', arguments: { code } }] },
         { text: 'done' },
       ]);
-      await host.json('POST', session + '/messages', {
-        json: { message: 'Test isolated Computer Use fixture.' },
-      });
+      await send(session_id,'Test isolated Computer Use fixture.',[[callId,'cua_run_code']]);
       const events = await host.json('GET', session + '/events');
       const result = findToolResults(events, callId)[0];
       const text = extractToolResultText(result);
@@ -303,9 +515,9 @@ test(
       { toolCalls: [{ id: 'fixed', name: 'cua_run_code', arguments: { code: write } }] },
       { text: 'recovered' },
     ]);
-    const turn = await host.json('POST', path + '/messages', {
-      json: { message: 'Repair the rejected actions.' },
-    });
+    const turn = await send(recovery.session_id,'Repair the rejected actions.',[
+      ['bad-handle','cua'],['not-pressable','cua_run_code'],['fixed','cua_run_code'],
+    ]);
     assert.equal(turn.reason, 'completed');
     const resultLog = findToolResults(await host.json('GET', path + '/events'));
     assert.deepEqual(
@@ -322,9 +534,9 @@ test(
       { toolCalls: [{ id: 'partial-write', name: 'cua_run_code', arguments: { code: interrupted } }] },
       { text: 'unexpected' },
     ]);
-    const unknown = await host.json('POST', path + '/messages', {
-      json: { message: 'Simulate failure after write.' },
-    });
+    const unknown = await send(recovery.session_id,'Simulate failure after write.',[
+      ['partial-write','cua_run_code'],
+    ]);
     assert.equal(unknown.reason, 'error');
     assert.match(await run(press), /fixture-invoked/);
     await waitUntil(() => state().presses === 1, { label: 'native feedback from installed plugin' });

@@ -14,7 +14,7 @@ const snapshot: BotSnapshot = {
   revision:1, bots:[{...draftBot(),id:'host',name:'Host'},{...draftBot(),id:'peer',name:'Peer'}],
   tasks:[], messages:[], rooms:[],
 };
-const unknown = task({task_id:'other-task',state:'unknown',conversation_id:'bot:peer',bot_id:'peer',objective:'Inspect changes'});
+const failedPeer = task({task_id:'other-task',state:'failed',conversation_id:'bot:peer',bot_id:'peer',objective:'Inspect changes'});
 
 function setup(data = snapshot, operations:Record<string,LocalOperation[]> = {}) {
   const publishNotice = vi.fn<(notice:PluginNotice)=>void>();
@@ -51,19 +51,19 @@ function setup(data = snapshot, operations:Record<string,LocalOperation[]> = {})
 
 describe('Bot notifications across workspace lifetimes', () => {
   it('returns to the specific conversation and opens the correct task without submitting its decision', async () => {
-    const data = {...snapshot,tasks:[unknown]};
+    const data = {...snapshot,tasks:[failedPeer]};
     const {sdk,publishNotice,fetch,mount} = setup(data);
+    botNotices(sdk).snapshot({...snapshot,revision:0});
     botNotices(sdk).snapshot(data);
     publishNotice.mock.calls[0][0].action!.run();
     const view = mount();
     const panel = within(await screen.findByRole('complementary'));
-    expect(panel.getByRole('button',{name:'Confirm outcome'})).toBeDisabled();
+    expect(panel.queryByRole('button',{name:'Confirm outcome'})).toBeNull();
     expect(panel.getByText('Inspect changes')).toBeVisible();
     expect(screen.getByRole('button',{name:'Peer'})).toHaveAttribute('aria-current','true');
     expect(screen.getByRole('button',{name:'Notifications'})).toBeVisible();
     expect(fetch.mock.calls.filter(([,init]) => init?.method === 'POST')).toHaveLength(0);
     view.unmount();
-    expect(publishNotice.mock.lastCall![0].inline).toBe(false);
   });
 
   it('keeps delivery pending across conversations and accepts only an in-scope acknowledgement', async () => {
@@ -107,7 +107,8 @@ describe('Bot notifications across workspace lifetimes', () => {
 
   it('does not mark another conversation read when the original notification target has disappeared', async () => {
     const {mount,publishNotice,sdk} = setup({...snapshot,bots:[snapshot.bots[0]]});
-    botNotices(sdk).snapshot({...snapshot,tasks:[unknown]});
+    botNotices(sdk).snapshot({...snapshot,revision:0});
+    botNotices(sdk).snapshot({...snapshot,tasks:[failedPeer]});
     publishNotice.mock.calls[0][0].action!.run();
     mount();
     await screen.findByText('This conversation is no longer available.');

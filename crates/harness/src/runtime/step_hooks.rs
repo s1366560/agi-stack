@@ -227,6 +227,10 @@ impl ToolHost for DynamicCompositeToolHost {
         self.current().dispatch_provider(name)
     }
 
+    fn screenshot_history_provider(&self, name: &str) -> Option<String> {
+        self.current().screenshot_history_provider(name)
+    }
+
     fn guarantees_read_only(&self, name: &str) -> bool {
         self.current().guarantees_read_only(name)
     }
@@ -303,6 +307,7 @@ impl DynamicEventBusToolStepProvider {
     async fn build_for_session(
         &self,
         session: &SessionLog,
+        turn: u32,
     ) -> CoreResult<(
         Arc<CompositeToolHost>,
         Option<Arc<EventBusToolHost>>,
@@ -313,7 +318,10 @@ impl DynamicEventBusToolStepProvider {
             session.clone(),
             Arc::clone(&self.pipeline),
         )
-        .with_turn_tools(self.allowed_patterns.clone());
+        .with_turn_tools(self.allowed_patterns.clone())
+        .with_provider(Arc::new(
+            agistack_core::agent::delivery::DeliveryTool::for_turn(session, turn),
+        ));
         let mut safe_names = self.concurrency_safe_tools.clone();
 
         let mut event_host_arc = None;
@@ -402,7 +410,7 @@ impl ToolStepProvider for DynamicEventBusToolStepProvider {
     async fn discover_with_cancel(
         &self,
         session: &SessionLog,
-        _turn: u32,
+        turn: u32,
         _step: u32,
         cancel: Option<&LoopCancellation>,
     ) -> CoreResult<Option<ToolStep>> {
@@ -413,7 +421,7 @@ impl ToolStepProvider for DynamicEventBusToolStepProvider {
                 Err(error)
             };
         }
-        let discovery = self.build_for_session(session);
+        let discovery = self.build_for_session(session, turn);
         let (composite, eb_host, step) = match cancel {
             Some(token) => match token.until_cancelled(discovery).await {
                 Some(result) => result?,
@@ -576,6 +584,9 @@ impl LoopHookPort for BroadcastLoopHook {
         let res = with_binding(
             &self.session_id,
             self.pre_step_ctx.workspace_binding.as_ref(),
+            self.pre_step_ctx.workspace_root.as_deref(),
+            self.pre_step_ctx.workspace_snapshot.as_deref(),
+            TOPIC_AGENT_PRE_STEP,
             intercept,
         )
         .await

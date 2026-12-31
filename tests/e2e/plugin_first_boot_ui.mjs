@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { DEFAULT_TIMEOUT_MS, randomSecret, REPO_ROOT } from './lib/env.mjs';
+import { DEFAULT_TIMEOUT_MS, randomSecret, REPO_ROOT, waitUntil } from './lib/env.mjs';
 import { startCloudWithSuperadmin } from './lib/scenario_helpers.mjs';
 import { signedPackages } from './lib/signed_packages.mjs';
 
@@ -118,7 +118,7 @@ test('Cloud first boot and starter packs in Chrome', { timeout: Math.max(480000,
   mkdirSync(seeds);
   const seed = id => join(seeds, 'agistack.' + id + '.agipkg');
   // Seed the entire Cloud profile. Only tools-workspace is intentionally invalid.
-  const validSeeds = ['llm-router', 'agent-runtime', 'cloud-sandbox', 'cloud-edge', 'rightbar', 'skills-rules'];
+  const validSeeds = ['llm-router', 'agent-runtime', 'cloud-sandbox', 'cloud-edge', 'rightbar', 'skills-rules', 'deliverables'];
   for (const id of validSeeds) {
     copyFileSync(kit.pack(id), seed(id));
   }
@@ -132,16 +132,29 @@ test('Cloud first boot and starter packs in Chrome', { timeout: Math.max(480000,
     const setup = page.getByTestId('first-boot-setup-overlay');
     const badge = page.getByRole('button', { name: 'Notifications, items need attention' });
     const importLocal = setup.getByRole('button', { name: 'Import Local .agipkg' });
+    // A different source can raise the badge while setup is still loading.
+    const failedSetup = page.locator('.host-notifications article')
+      .filter({ hasText: 'Startup setup is incomplete' }).getByRole('button', { name: 'View details' });
     await importLocal.or(badge).first().waitFor();
     const showSetup = async () => {
       await badge.click();
-      await page.locator('.host-notifications article').filter({ hasText: 'Startup setup is incomplete' })
-        .getByRole('button', { name: 'View details' }).click();
+      await failedSetup.or(importLocal).first().waitFor();
+      if (await importLocal.isVisible()) {
+        await page.keyboard.press('Escape');
+        return;
+      }
+      await failedSetup.click();
       await page.getByRole('tab', { name: /Tasks/, selected: true }).waitFor();
       await page.getByTestId('plugins-panel').getByTestId('first-boot-setup-overlay').waitFor();
     };
+    // The bell also reports normal installation progress. Only look for the
+    // recovery action once the signed profile has reached its terminal state.
+    const failed = await waitUntil(async () => {
+      const state = await host.json('GET', '/api/v1/plugins/bootstrap', { auth: adminAuth });
+      return ['completed', 'failed'].includes(state.status) && state;
+    }, { label: 'profile installation', intervalMs: 500, timeoutMs: Math.max(DEFAULT_TIMEOUT_MS, 120000) });
+    assert.equal(failed.status, 'failed');
     if (!await importLocal.isVisible()) await showSetup();
-    const failed = await host.json('GET', '/api/v1/plugins/bootstrap', { auth: adminAuth });
     const expected = [...validSeeds, 'tools-workspace'].map(id => 'agistack.' + id).sort();
     assert.deepEqual([...failed.requested_plugins].sort(), expected);
     assert.deepEqual(Object.keys(failed.failed_plugins), ['agistack.tools-workspace']);
@@ -200,6 +213,10 @@ test('Cloud first boot and starter packs in Chrome', { timeout: Math.max(480000,
     });
     const result = await response.json();
     assert.equal(result.enqueued_tasks.length, 3);
+    // Batch installation now keeps the user on the pack until they open its receipt.
+    await page.getByRole('tab', { name: 'Market', selected: true }).waitFor();
+    await page.getByTestId('plugin-task-receipt').getByRole('button').click();
+    await page.getByRole('tab', { name: /Tasks/, selected: true }).waitFor();
     for (const task of result.enqueued_tasks) {
       await page.getByTestId('plugin-task-' + task.id).getByText(/^done \(100%\)$/).waitFor();
     }

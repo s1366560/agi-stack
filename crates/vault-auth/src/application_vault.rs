@@ -261,7 +261,7 @@ fn build_scoped_key(
     plugin_id: &str,
     key: &str,
 ) -> Result<String, ApplicationVaultError> {
-    for seg in [tenant_id, plugin_id, key] {
+    for seg in [tenant_id, plugin_id] {
         if seg.is_empty()
             || seg.contains(':')
             || seg.contains("..")
@@ -270,6 +270,15 @@ fn build_scoped_key(
         {
             return Err(ApplicationVaultError::InvalidKey);
         }
+    }
+    if key.is_empty()
+        || key.starts_with(':')
+        || key.ends_with(':')
+        || key.contains("..")
+        || key.contains('/')
+        || key.chars().any(char::is_control)
+    {
+        return Err(ApplicationVaultError::InvalidKey);
     }
     let full = format!("tenant:{tenant_id}:plugin:{plugin_id}:{key}");
     validate_record_key(&full)?;

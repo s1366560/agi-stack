@@ -3,11 +3,13 @@
 // and determines whether main should execute an unfulfilled Unified Release PR plan
 // (building/signing/publishing strictly unfulfilled action=publish targets) or reuse all
 // verified published packages without re-packing unpublished dev-PR workspace changes.
+import { restrictedMcp } from './restricted-mcp.mjs';
 import { isDeferred } from './changesets.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { AUTOMATIONS, COMPONENTS, automationArchiveDigest } from './automation-bundle.mjs';
 import { normalizeBaselineDocument } from './baseline.mjs';
-import { EMPTY_POLICY, hiddenRelease, indexMarketPolicy, readMarketPolicy } from './market-policy.mjs';
+import { assertIndexGeneration, EMPTY_POLICY, hiddenRelease, indexMarketPolicy, readMarketPolicy } from './market-policy.mjs';
 import { checkComparisons } from './payload-probe.mjs';
 import { resolvePluginGraph } from './dependency-graph.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
@@ -299,6 +301,16 @@ export function evaluatePublishDispatch({
   let distribution;
   let desired;
   try {
+    assertIndexGeneration(releaseState, parsedV2.version);
+    for (const [id, previous] of Object.entries(releaseState.packages)) {
+      for (const [version, sha] of Object.entries(previous.version_digests ?? {})) {
+        const tag = `${id}@${version}`;
+        if (liveShaByTag.has(tag) && liveShaByTag.get(tag) !== sha) {
+          stateIssues.push({ code: 'BLOCK_RELEASE_STATE_LIVE_DIGEST_MISMATCH', plugin_id: id,
+            message: `Signed archive digest for ${tag} differs from its historical receipt` });
+        }
+      }
+    }
     distribution = indexMarketPolicy(parsedV2.version === 3 ? parsedV2.release_policy : EMPTY_POLICY, releaseState);
     desired = indexMarketPolicy(readMarketPolicy(path.join(root, 'plugins/market-policy.json')), releaseState);
     for (const [tag, entry] of distribution) {
@@ -471,6 +483,18 @@ export function evaluatePublishDispatch({
   });
   const statePlanIssues = validateReleaseStateAgainstPlan({ releaseState, plan, inventory });
   const blockers = [...verify.issues, ...statePlanIssues];
+  // GitHub asset presence can authorize a separate index rebuild, never
+  // component selection for a new signed bundle. Retain all plan drift errors.
+  if (unfulfilledPublishItems.some((item) => item.plugin_id === AUTOMATIONS)) {
+    for (const item of plan.items) {
+      if (!COMPONENTS.includes(item.plugin_id) || item.action !== 'reuse') continue;
+      try {
+        automationArchiveDigest(parsedV2, item.plugin_id, item.to_version);
+      } catch (err) {
+        blockers.push({ code: 'BLOCK_MISSING_PUBLISHED_RELEASE', plugin_id: item.plugin_id, message: err.message });
+      }
+    }
+  }
   if (!verify.valid || blockers.length > 0) {
     return {
       status: 'BLOCKED',
@@ -496,7 +520,10 @@ export function evaluatePublishDispatch({
       pkg_file: `${item.plugin_id}-${item.to_version}.agipkg`,
       dir: plugin?.dir ?? null,
       prerelease: item.prerelease === true,
-      is_mcp: Boolean(plugin?.mcpPrograms?.length),
+      // is_mcp is the historical six-platform workflow flag (also used by helpers).
+      // Restricted programs compile in the selected Linux package job instead.
+      is_mcp: !restrictedMcp(plugin?.manifest) && Boolean(plugin?.mcpPrograms?.length || plugin?.uiCompanionProgram || plugin?.desktopHelperProgram),
+      ...(restrictedMcp(plugin?.manifest) ? { restricted_stdio: true } : {}),
       already_in_live_v2: false,
       ...(inGh !== null ? { already_in_github_releases: inGh } : {}),
     };

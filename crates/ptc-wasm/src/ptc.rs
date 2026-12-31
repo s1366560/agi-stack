@@ -232,6 +232,7 @@ impl WasmtimePtcRuntime {
             cmd_tx,
             records: Vec::new(),
             timed_out: false,
+            last_denied_tool: None,
         }));
 
         let mut store = Store::new(
@@ -352,23 +353,37 @@ impl WasmtimePtcRuntime {
             ))
         })?;
 
-        let records = bridge
+        let guard = bridge
             .lock()
-            .map_err(|_| CoreError::Tool("ptc bridge lock poisoned".into()))?
-            .records
-            .clone();
+            .map_err(|_| CoreError::Tool("ptc bridge lock poisoned".into()))?;
 
+        if guard.timed_out {
+            return Err(CoreError::Tool(
+                "PTC_TIMEOUT: wall-clock limit exceeded".into(),
+            ));
+        }
         if !envelope.ok {
             let kind = envelope.kind.as_deref().unwrap_or("exception");
             let msg = envelope
                 .message
                 .unwrap_or_else(|| "PTC execution failed".into());
+            // A script can throw a PtcToolError itself. Expose a fixed denial
+            // only when the native bridge rejected the same tool in this call.
+            if kind == "exception"
+                && guard.last_denied_tool.as_deref().is_some_and(|tool| {
+                    msg.strip_prefix("PtcToolError: PTC_TOOL_NOT_ALLOWED: ") == Some(tool)
+                })
+            {
+                return Err(CoreError::Tool("PTC_TOOL_NOT_ALLOWED".into()));
+            }
             return Err(CoreError::Tool(format!(
                 "PTC_{}: {msg}",
                 kind.to_uppercase()
             )));
         }
 
+        let records = guard.records.clone();
+        drop(guard);
         let raw_output = if envelope.value.is_null() && !envelope.output.is_empty() {
             json!({ "console": envelope.output.concat() })
         } else {
@@ -486,10 +501,21 @@ async fn serve_host_calls(
     let mut ready: Vec<SettledTool> = Vec::new();
     let mut waiting_poll: Option<std_mpsc::Sender<Vec<SettledTool>>> = None;
 
-    let launch = |handle: i32, call_id: String, tool: String, arguments: Value| async move {
-        let outcome = invoker
-            .invoke_tool(&call_id, &tool, arguments.clone())
-            .await;
+    let launch = |deadline: Instant,
+                  handle: i32,
+                  call_id: String,
+                  tool: String,
+                  arguments: Value| async move {
+        // A queued callback can outlive the worker's remaining budget.
+        let outcome = if Instant::now() >= deadline {
+            Err(CoreError::Tool(
+                "PTC_TIMEOUT: wall-clock limit exceeded".into(),
+            ))
+        } else {
+            invoker
+                .invoke_tool(&call_id, &tool, arguments.clone())
+                .await
+        };
         SettledTool {
             handle,
             call_id,
@@ -516,21 +542,23 @@ async fn serve_host_calls(
             };
             match cmd {
                 HostCommand::Start {
+                    deadline,
                     handle,
                     call_id,
                     tool,
                     arguments,
-                } => in_flight.push(launch(handle, call_id, tool, arguments)),
+                } => in_flight.push(launch(deadline, handle, call_id, tool, arguments)),
                 HostCommand::Poll { reply } => {
                     while let Ok(extra) = cmd_rx.try_recv() {
                         if let HostCommand::Start {
+                            deadline,
                             handle,
                             call_id,
                             tool,
                             arguments,
                         } = extra
                         {
-                            in_flight.push(launch(handle, call_id, tool, arguments));
+                            in_flight.push(launch(deadline, handle, call_id, tool, arguments));
                         }
                     }
                     if !ready.is_empty() || in_flight.is_empty() {
@@ -547,13 +575,13 @@ async fn serve_host_calls(
                         break;
                     };
                     match cmd {
-                        HostCommand::Start { handle, call_id, tool, arguments } => {
-                            in_flight.push(launch(handle, call_id, tool, arguments));
+                        HostCommand::Start { deadline, handle, call_id, tool, arguments } => {
+                            in_flight.push(launch(deadline, handle, call_id, tool, arguments));
                         }
                         HostCommand::Poll { reply } => {
                             while let Ok(extra) = cmd_rx.try_recv() {
-                                if let HostCommand::Start { handle, call_id, tool, arguments } = extra {
-                                    in_flight.push(launch(handle, call_id, tool, arguments));
+                                if let HostCommand::Start { deadline, handle, call_id, tool, arguments } = extra {
+                                    in_flight.push(launch(deadline, handle, call_id, tool, arguments));
                                 }
                             }
                             if !ready.is_empty() {
@@ -607,10 +635,6 @@ impl PtcToolInvoker for RuntimeToolInvokerAdapter<'_> {
 
 #[async_trait]
 impl agistack_runtime::WasmJsExecutorPort for WasmtimePtcRuntime {
-    fn guest_capabilities(&self) -> &'static [&'static str] {
-        &[agistack_plugin_abi::script::EXECUTE]
-    }
-
     fn compile_session_module(
         &self,
         selected: agistack_runtime::SessionModule,

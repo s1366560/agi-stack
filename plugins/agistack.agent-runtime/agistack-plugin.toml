@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.agent-runtime"
 name = "Agent Loop & Sessions"
-version = "0.3.14"
+version = "0.6.0"
 description = "Event-sourced SessionLog, AgentLoopDriver, CompactionSeam, HITL approvals, and attachments."
 category = "runtime"
 keywords = ["agent", "sessions", "chat", "loop", "approvals"]
@@ -14,7 +14,7 @@ host_api = "^0.2.0"
 platforms = ["*"]
 
 [compatibility.service_contracts]
-agent-runtime = "^1.0.0"
+agent-runtime = "^1.1.0"
 
 [runtime]
 kind = "wasm_module"
@@ -97,6 +97,8 @@ required = [
     "ui:view",
     "ui:client_module",
     "event:request:workspace.snapshot",
+    "event:request:cua.permission.check",
+    "event:request:opensky.sharing.check",
     "event:request:agent.execution.dispatch",
     "event:request:agent.execution.control",
     "event:subscribe:host.plugin.activated",
@@ -279,7 +281,7 @@ method = "POST"
 path = "/operations/{id}/review"
 auth = "required"
 permission = "agistack.agent-runtime:write"
-description = "Review an unconfirmed tool outcome or stop tracking it"
+description = "Resume an eligible failed operation"
 
 [[routes]]
 response_mode = "unary"
@@ -501,6 +503,7 @@ help = "Controls live approval gating for mutating and elevated tools."
 label = "Tool Permission Preset"
 
 [ui]
+binding = { version = 1, role = "chat", target = "view", key = "chat" }
 isolation = "sandbox"
 slots = []
 external_imports = []
@@ -540,7 +543,4 @@ entry = "ui/client.mjs"
 ui_dir = "ui"
 
 [ui.notifications]
-types = ["notice", "action_required"]
-actions = ["open_record"]
-reasons = ["tool_outcome_unknown"]
-pending_source = "/operations/pending-notices"
+types = ["notice"]

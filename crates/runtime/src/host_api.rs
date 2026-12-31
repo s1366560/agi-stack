@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
 mod adapter;
+mod capabilities;
 mod desktop;
 mod lifecycle;
 mod policy_runs;
@@ -36,11 +37,13 @@ pub use crate::host_ports::{
     DesktopAudioStream, DesktopBrowserRequest, DesktopBrowserResponse, DesktopConsentProposal,
     DesktopConsentVerdict, DesktopHotkeyBinding, DesktopInputRequest, DesktopInputResponse,
     DesktopInspectRequest, DesktopInspectResponse, DesktopLeaseScope, DesktopMouseButton,
-    DesktopSurfaceRequest, DesktopSurfaceResponse, HostModelBinding, HostModelMetadata,
-    HostRealtimeModelBinding, HostRealtimeModelMetadata, HostSandboxProviderBinding,
-    HostSandboxProviderMetadata, InMemoryScopedStorage, SandboxAvailability, SandboxExecRequest,
-    SandboxExecResult, SandboxFsEntry, SandboxFsOp, SandboxFsRequest, SandboxFsResult,
-    ScopedDesktopPort, ScopedSandboxPort, ScopedSecretPort, ScopedStoragePort,
+    DesktopOverlayBadge, DesktopOverlayPrimitive, DesktopSurfaceRequest, DesktopSurfaceResponse,
+    HostModelBinding, HostModelMetadata, HostRealtimeModelBinding, HostRealtimeModelMetadata,
+    HostSandboxProviderBinding, HostSandboxProviderMetadata, InMemoryScopedStorage,
+    SandboxAvailability, SandboxExecRequest, SandboxExecResult, SandboxFsEntry, SandboxFsOp,
+    SandboxFsRequest, SandboxFsResult, ScopedDesktopPort, ScopedSandboxPort, ScopedSecretPort,
+    ScopedStoragePort, MAX_DESKTOP_HUD_TRANSCRIPT_CHARS, MAX_DESKTOP_OVERLAY_BADGES,
+    MAX_DESKTOP_OVERLAY_PRIMITIVES,
 };
 pub use crate::scoped_api::ScopedHostApi;
 
@@ -74,6 +77,8 @@ pub struct HostKernel {
     storage: Arc<RwLock<Arc<dyn ScopedStoragePort>>>,
     pub(crate) session_artifacts: Arc<std::sync::OnceLock<Arc<dyn crate::SessionArtifactPort>>>,
     pub(crate) journal: crate::journal::JournalPorts,
+    pub(crate) timer: Arc<RwLock<Option<Arc<dyn crate::ScopedTimerPort>>>>,
+    pub(crate) plugin_assets: Arc<RwLock<Option<Arc<dyn crate::PluginAssetMountPort>>>>,
     sandbox: Arc<RwLock<Option<Arc<dyn ScopedSandboxPort>>>>,
     desktop: Arc<RwLock<Option<Arc<dyn ScopedDesktopPort>>>>,
     active_model: Arc<Registry<Option<HostModelBinding>>>,
@@ -82,7 +87,10 @@ pub struct HostKernel {
     pub(crate) settings_default_overlays: Arc<RwLock<BTreeMap<String, Value>>>,
     pub(crate) host_capabilities: Arc<RwLock<BTreeSet<String>>>,
     pub(crate) verified_package_contracts: VerifiedContractsMap,
+    boot_id: Arc<RwLock<String>>,
 }
+
+static NEXT_KERNEL_BOOT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type VerifiedContractsMap =
     Arc<RwLock<BTreeMap<(String, String, String), crate::CompatibilityContracts>>>;
@@ -127,6 +135,8 @@ impl HostKernel {
             storage: Arc::new(RwLock::new(Arc::new(InMemoryScopedStorage::new()))),
             session_artifacts: Default::default(),
             journal: Default::default(),
+            timer: Arc::new(RwLock::new(None)),
+            plugin_assets: Arc::new(RwLock::new(None)),
             sandbox: Arc::new(RwLock::new(None)),
             desktop: Arc::new(RwLock::new(None)),
             active_model,
@@ -135,33 +145,54 @@ impl HostKernel {
             settings_default_overlays: Arc::new(RwLock::new(BTreeMap::new())),
             host_capabilities: Arc::new(RwLock::new(BTreeSet::from([
                 "activation:on_tool".to_owned(),
+                // Signed sandbox UI bindings. Packages that no longer expose
+                // their legacy entry must require this host capability.
+                "ui:binding:v1".to_owned(),
+                "package:automations-v1".to_owned(),
                 "execution:process".to_owned(),
+                "execution:process:v2".to_owned(),
+                "wasm_abi:journal:v1".to_owned(),
+                crate::CAP_WASM_ABI_INTERVAL_V1.to_owned(),
+                crate::CAP_WASM_ABI_SHARED_CATALOG_V1.to_owned(),
+                crate::CAP_WASM_ABI_POLICY_RETENTION_V1.to_owned(),
             ]))),
             verified_package_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+            boot_id: Arc::new(RwLock::new(format!(
+                "kernel-{}",
+                NEXT_KERNEL_BOOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ))),
         }
     }
 
-    /// Replace the Host's advertised runtime capabilities (used by
-    /// `preflight_guest_service_with_contracts` and `capabilities_snapshot`).
-    pub fn set_host_capabilities(&self, capabilities: impl IntoIterator<Item = String>) {
-        if let Ok(mut guard) = self.host_capabilities.write() {
-            *guard = capabilities.into_iter().collect();
+    pub fn boot_id(&self) -> String {
+        self.boot_id.read().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub fn set_boot_id(&self, id: impl Into<String>) {
+        if let Ok(mut g) = self.boot_id.write() {
+            *g = id.into();
         }
     }
 
-    /// Advertise an additional Host runtime capability.
-    pub fn register_host_capability(&self, capability: impl Into<String>) {
-        if let Ok(mut guard) = self.host_capabilities.write() {
-            guard.insert(capability.into());
-        }
+    /// Return the active execution activation identifier for `plugin_id` in the
+    /// current execution binding (if mounted).
+    pub fn execution_activation(&self, plugin_id: &str) -> Option<u64> {
+        self.events.activation(self, plugin_id).map(|(id, _)| id)
     }
 
-    /// Return the sorted list of capabilities currently provided by this Host.
-    pub fn host_capabilities(&self) -> Vec<String> {
-        self.host_capabilities
-            .read()
-            .map(|guard| guard.iter().cloned().collect())
-            .unwrap_or_default()
+    /// Register a synchronous disposal callback bound to `plugin_id`'s exact
+    /// activation `EffectStack`.
+    pub fn on_activation_dispose(
+        &self,
+        plugin_id: &str,
+        activation: u64,
+        callback: impl FnOnce() + Send + 'static,
+    ) -> RuntimeResult<()> {
+        self.events
+            .activation(self, plugin_id)
+            .filter(|(id, _)| *id == activation)
+            .and_then(|(_, effects)| effects.try_push_sync(callback))
+            .map(|_| ())
+            .ok_or_else(|| RuntimeError::Other("activation no longer available".into()))
     }
 
     /// Overlay non-secret default settings for `plugin_id` (used for host env seeding
@@ -657,6 +688,19 @@ impl HostKernel {
             "host",
             &self.lifecycle_principal(),
             json!({}),
+        );
+        self.events.publish_lifecycle(&self.scope, event).await;
+    }
+
+    /// Broadcast a plugin task queue state transition over the Host lifecycle bus.
+    /// Gated on SSE by `is_superadmin && HOST_PERM_PLUGINS_INSPECT` and excluded
+    /// from `/api/v1/ui/stream`.
+    pub async fn notify_plugin_task(&self, payload: Value) {
+        let event = EventEnvelope::new(
+            "host.plugin.task",
+            "host",
+            &self.lifecycle_principal(),
+            payload,
         );
         self.events.publish_lifecycle(&self.scope, event).await;
     }

@@ -62,6 +62,7 @@ export const variants = {
       }
     },
     async verify(root, next) {
+      if (!await root.getByPlaceholder('Title',{exact:true}).count()) await root.getByRole('button',{name:'New memory'}).click();
       const save = await control(root.getByRole('button', {name: 'Save', exact: true}), next);
       await root.getByPlaceholder('Title', {exact: true}).fill('Review');
       await root.getByPlaceholder('Memory content...').fill('Check the totals');
@@ -108,10 +109,11 @@ export const variants = {
   },
   orchestration: {
     edits: [
-      [policy, '.max(minimum);', '.max(minimum).div_ceil(300).saturating_mul(300);'],
-      ['ui/src/SchedulesPanel.tsx', 'value={specValue}',
-        'data-dual="next" type={kind === "every" ? "number" : "text"} ' +
-        'min={kind === "every" ? 300 : undefined} step={kind === "every" ? 300 : undefined} value={specValue}'],
+      [policy, '.filter(|s| (minimum..=u64::from(u32::MAX)).contains(s))',
+        '$&.map(|s| s.div_ceil(300).saturating_mul(300))'],
+      ['ui/src/ScheduleEditor.tsx', "type={kind==='at'",
+        'data-dual="next" min={kind === "every" ? 300 : undefined} step={kind === "every" ? 300 : undefined} ' +
+        'type={kind === "every" ? "number" : kind === "at"'],
     ],
     async probe({id, sessionId, post, get, state, next}) {
       const path = api + id + '/schedules';
@@ -130,7 +132,9 @@ export const variants = {
       }
     },
     async verify(root, next) {
-      const interval = await control(root.locator('form:has(select) input.mono'), next);
+      const editor = root.locator('form.schedule-editor');
+      await editor.locator('select:has(option[value="every"])').selectOption('every');
+      const interval = await control(editor.locator('input[inputmode="numeric"]'), next);
       assert.deepEqual(await interval.evaluate(el => [el.type, el.min, el.step]),
         next ? ['number', '300', '300'] : ['text', '', '']);
       return interval;
@@ -139,11 +143,8 @@ export const variants = {
   workflows: {
     edits: [
       [policy, 'rendered.push_str(v);', 'rendered.push_str(v.trim());'],
-      ['ui/src/WorkflowPanel.tsx',
-        /^[\s\S]+$/, source => source
-          .replace('const [wfGate, setWfGate] = useState(false);', 'const [wfGate, setWfGate] = useState(true);')
-          .replaceAll('setWfGate(false);', 'setWfGate(true);')
-          .replace('className="toggle-switch toggle-switch-labeled"', 'data-dual="next" $&')],
+      ['ui/src/WorkflowDraft.tsx', "gate:'none'", "gate:'before'"],
+      ['ui/src/WorkflowPanel.tsx', 'className="toggle-switch toggle-switch-labeled"', 'data-dual="next" $&'],
     ],
     async probe({id, stage, sessionId, post, get, state, next}) {
       const path = api + id + '/workflows';
@@ -175,7 +176,7 @@ export const variants = {
     },
     async verify(root, next) {
       const zh = await root.evaluate(el => el.ownerDocument.documentElement.lang.startsWith('zh'));
-      const gate = await control(root.locator('label').filter({hasText: zh ? '添加人工审批步骤' : 'Add HITL Approval Gate'}), next);
+      const gate = await control(root.locator('label').filter({hasText: zh ? '需要审批' : 'Require approval'}), next);
       assert.equal(await gate.locator('input').isChecked(), next);
       return gate;
     },

@@ -190,6 +190,9 @@ impl PluginManager {
     }
 
     pub async fn plugin_retirements(&self) -> Result<Vec<PluginRetirementView>, String> {
+        if let Some(backend) = self.cluster_backend() {
+            return backend.state.list_retired_data().await;
+        }
         let _serial = self.lock_release_read().await?;
         let ledger = self.ledger.read().map_err(|_| STALE)?.clone();
         let mut rows = Vec::new();
@@ -281,6 +284,15 @@ impl PluginManager {
         tenants: u64,
         keys: u64,
     ) -> Result<(), String> {
+        self.ensure_writes_allowed()?;
+        if let Some(backend) = self.cluster_backend() {
+            return backend
+                .state
+                .delete_retired_data(id, generation, tenants, keys)
+                .await?
+                .then_some(())
+                .ok_or_else(|| STALE.into());
+        }
         let _serial = self.lock_profile().await?;
         let row = self.retirement(id, generation)?;
         self.ensure_retired(id)?;
@@ -302,6 +314,11 @@ impl PluginManager {
     }
 
     pub async fn retry_retirement(&self, id: &str, generation: &str) -> Result<(), String> {
+        self.ensure_writes_allowed()?;
+        if self.is_cluster_mode() {
+            // Shared retirement has no non-transactional cleanup phase.
+            return Err(STALE.into());
+        }
         let _serial = self.lock_profile().await?;
         self.cleanup_locked(id, generation).await
     }
@@ -366,7 +383,7 @@ impl PluginManager {
                     desktop.revoke_plugin(id).await.map_err(|_| PENDING)?;
                 }
                 self.revoke_exemption(id).map_err(|_| PENDING)?;
-                self.cleanup_files(id, &row).map_err(|_| PENDING)?;
+                self.cleanup_files(id, &row, false).map_err(|_| PENDING)?;
                 self.set_phase(id, Some(RetirementPhase::Retained))
                     .map_err(|_| PENDING.into())
             }

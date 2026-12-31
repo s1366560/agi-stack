@@ -1,11 +1,11 @@
-import { createContext, useContext, useMemo, useState, type ComponentType } from 'react';
+import { createContext, useContext, useMemo, useState, useSyncExternalStore, type ComponentType } from 'react';
 import { createSessionContext, type ClientPluginProviderProps, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { AgentPorts } from '@agistack/agent-runtime-ui/ports';
 import type { PlanSnapshot } from '@agistack/plan-todo-ui';
-import { planChannel } from '@/host/frame/planChannel';
+import { planChannel,decisionTargets } from '@/host/frame/planChannel';
 
 type Frame = ComponentType<{sdk:PluginUiSdk;planRole:string;[key:string]:unknown}>;
-type State = {sdk:PluginUiSdk; channel:ReturnType<typeof planChannel>; snapshot?:PlanSnapshot};
+type State = {targets:ReturnType<typeof decisionTargets>;sdk:PluginUiSdk; channel:ReturnType<typeof planChannel>; snapshot?:PlanSnapshot};
 type Mode = 'execute'|'plan';
 type TabControls = {visible?:boolean;shortcut?:(event:unknown)=>void};
 
@@ -24,7 +24,8 @@ export function planSurfaces(component:unknown,onLabels:(input:unknown)=>void) {
   function PlanProvider({sdk,children}:ClientPluginProviderProps) {
     const [snapshot,publish] = useState<PlanSnapshot>();
     const channel = useMemo(()=>planChannel(sdk.scope.getSnapshot().sessionId,publish),[sdk]);
-    const value = useMemo(()=>({sdk,channel,snapshot}),[sdk,channel,snapshot]);
+    const targets=useMemo(decisionTargets,[channel]);
+    const value = useMemo(()=>({sdk,channel,snapshot,targets}),[sdk,channel,snapshot,targets]);
     return <local.Provider value={value}>
       <div hidden><Surface sdk={sdk} planRole="controller" planChannel={channel} onLabels={onLabels}/></div>
       <session.Publish value={value}/>
@@ -35,9 +36,13 @@ export function planSurfaces(component:unknown,onLabels:(input:unknown)=>void) {
     role:'mode'|'todos'|'review'|'tab'; draftMode?:Mode; onChangeExecutionMode?:(value:Mode)=>void;
   }) {
     const current = useCurrent();
+    const inChat=useSyncExternalStore(current?.targets.subscribe ?? (()=>()=>{}),
+      ()=>role==='tab' && !!current?.targets.find(current.snapshot));
     if (!current?.snapshot) return null;
-    const {sdk,channel,snapshot} = current;
+    const {sdk,channel,snapshot,targets} = current;
     function invoke(method:string,...args:unknown[]) {
+      if (role==='tab' && method==='locate') return targets.find(snapshot)?.(args[0],args[1],args[2]);
+      if (role==='tab' && targets.find(snapshot) && (method==='approve'||method==='editFeedback')) return;
       if (method === 'select' && role === 'mode' && (args[0] === 'execute' || args[0] === 'plan')) {
         return onChangeExecutionMode?.(args[0]);
       }
@@ -50,7 +55,7 @@ export function planSurfaces(component:unknown,onLabels:(input:unknown)=>void) {
         return channel.call(method,...args);
       }
     }
-    return <Surface sdk={sdk} planRole={role} planSnapshot={snapshot} draftMode={draftMode}
+    return <Surface sdk={sdk} planRole={role} planTargets={targets} planSnapshot={inChat ? {...snapshot,inChat} : snapshot} draftMode={draftMode}
       visible={visible} shortcut={shortcut} planInvoke={invoke}/>;
   }
   function usePorts() {

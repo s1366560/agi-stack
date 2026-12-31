@@ -62,6 +62,17 @@ fn bootstrap_admin_config_validates_role_and_password_fail_closed() {
         resolve_bootstrap_admin_config(Some("root@cloud.test"), Some("  ab  "), None, None)
             .is_err()
     );
+    assert!(
+        resolve_bootstrap_admin_config(Some("root@cloud.test"), Some("1234567"), None, None)
+            .is_err()
+    );
+    assert!(resolve_bootstrap_admin_config(
+        Some("root@cloud.test"),
+        Some("  1234567  "),
+        None,
+        None,
+    )
+    .is_err());
     // Neither email nor invalid role -> None.
     assert_eq!(
         resolve_bootstrap_admin_config(None, None, None, None).unwrap(),
@@ -100,28 +111,64 @@ fn desktop_ipc_secret_enforces_fail_closed_when_required() {
 #[test]
 fn cors_origins_env_overrides_profile_and_trims_empty_duplicates() {
     let profile = vec!["http://localhost:3000".to_string()];
-    assert_eq!(resolve_cors_origins(&profile, None), profile);
-    assert_eq!(resolve_cors_origins(&profile, Some("  ,  ")), profile);
+    // Desktop / loopback dev preserves profile fallback and allows explicit override.
+    assert_eq!(
+        resolve_cors_origins(&profile, None, false, true).unwrap(),
+        profile
+    );
+    assert_eq!(
+        resolve_cors_origins(&profile, Some("  ,  "), false, true).unwrap(),
+        profile
+    );
     assert_eq!(
         resolve_cors_origins(
             &profile,
-            Some(" https://a.example/ , , https://b.example, https://a.example ")
-        ),
+            Some(" https://a.example/ , , https://b.example, https://a.example "),
+            false,
+            true,
+        )
+        .unwrap(),
         vec![
             "https://a.example".to_string(),
             "https://b.example".to_string()
         ]
     );
     assert_eq!(
-        resolve_cors_origins(&profile, Some("*")),
+        resolve_cors_origins(&profile, Some("*"), false, true).unwrap(),
         vec!["*".to_string()]
     );
     assert_eq!(
         resolve_cors_origins(
             &profile,
-            Some("https://bad\r\n.example, https://good.example/")
-        ),
+            Some("https://bad\r\n.example, https://good.example/"),
+            false,
+            true,
+        )
+        .unwrap(),
         vec!["https://good.example".to_string()]
+    );
+
+    // Non-loopback Cloud fails closed: empty allowlist when unset/whitespace, never falls back to profile localhost.
+    assert_eq!(
+        resolve_cors_origins(&profile, None, true, false).unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        resolve_cors_origins(&profile, Some("  ,  "), true, false).unwrap(),
+        Vec::<String>::new()
+    );
+    // Non-loopback Cloud rejects wildcard '*' fail-closed.
+    assert!(resolve_cors_origins(&profile, Some("*"), true, false).is_err());
+    assert!(resolve_cors_origins(&profile, Some("https://a.example, *"), true, false).is_err());
+    // Explicit allowlist works in non-loopback Cloud.
+    assert_eq!(
+        resolve_cors_origins(&profile, Some("https://app.agistack.example/"), true, false).unwrap(),
+        vec!["https://app.agistack.example".to_string()]
+    );
+    // Loopback Cloud dev preserves profile fallback.
+    assert_eq!(
+        resolve_cors_origins(&profile, None, true, true).unwrap(),
+        profile
     );
 }
 
@@ -186,10 +233,13 @@ async fn desktop_storage_bundle_wires_sqlite_checkpoints_vectors_and_durable_inb
         prepare_cloud_storage(&cli, &profile_cfg, Some("127.0.0.1:0".parse().unwrap()))
             .await
             .unwrap();
-    let bundle = open_storage(&cli, preconnected, &sqlite).unwrap();
+    let bundle = open_storage(&cli, preconnected, &sqlite, false).unwrap();
     assert!(bundle.projection_checkpoints.is_some());
     assert!(bundle.durable_inbox.is_some());
-    assert!(bundle.vectors.is_some());
+    assert!(bundle
+        .memory_resolver
+        .vectors_for_tenant("default")
+        .is_some());
     assert!(bundle.session_leases.is_none());
     drop(bundle);
     drop(sqlite);

@@ -11,6 +11,7 @@ import type { CuaI18nKey } from './locale';
 type Props = {
   sdk: PluginUiSdk;
   locale: string;
+  platform: string;
   checked?: number;
   busy: boolean;
   onDecision: (request: CuaApplicationDecisionRequest) => Promise<void>;
@@ -28,7 +29,7 @@ export function refusal(error: unknown) {
   if ([401,403,404,422].includes(response?.status ?? 0)) return 'denied';
 }
 
-export function ApplicationDecisionEditor({ sdk, locale, checked, busy, onDecision }: Props) {
+export function ApplicationDecisionEditor({ sdk, locale, platform, checked, busy, onDecision }: Props) {
   const { t } = useI18n();
   const tr = (key: CuaI18nKey) => translateCua(key, locale, t);
   const [manual,setManual] = useState(false);
@@ -43,6 +44,8 @@ export function ApplicationDecisionEditor({ sdk, locale, checked, busy, onDecisi
   const id = manual ? query.trim() : chosen?.id ?? '';
   const malformed = !!id && (id.length > 255 || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(id));
   const disabled = busy || !id || malformed || error === 'unknown';
+  const processBound = platform === 'linux' || platform === 'windows';
+  const idLabel = tr(processBound ? 'cua.applicationIdLabel' : 'cua.bundleIdLabel');
   const confirm = tr('cua.confirmDecision');
   const search = tr('cua.searchApps');
   const messages = {
@@ -91,9 +94,9 @@ export function ApplicationDecisionEditor({ sdk, locale, checked, busy, onDecisi
   const reason = malformed ? 'invalid' : error;
   return <div className="cua-decision-editor">
     <div className="cua-decision-actions">
-      <label>{manual ? tr('cua.bundleIdLabel') : search}
+      <label>{manual ? idLabel : search}
         <input type={manual ? 'text':'search'} autoComplete="off" autoCapitalize="off" spellCheck={false}
-          placeholder={manual ? 'com.example.Editor' : tr('cua.searchPlaceholder')}
+          placeholder={manual ? (processBound ? idLabel : 'com.example.Editor') : tr('cua.searchPlaceholder')}
           value={query} maxLength={255} disabled={busy} onFocus={() => {if (!manual && !chosen) setOpen(true);}}
           onChange={e => edit(e.target.value)} onKeyDown={e => {if(e.key==='Escape')setOpen(false);}}/>
       </label>

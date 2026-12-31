@@ -20,6 +20,7 @@ const WASI_ENOSYS: i32 = 52;
 
 pub(crate) enum HostCommand {
     Start {
+        deadline: Instant,
         handle: i32,
         call_id: String,
         tool: String,
@@ -54,6 +55,7 @@ pub(crate) struct HostBridge {
     pub(crate) cmd_tx: async_mpsc::UnboundedSender<HostCommand>,
     pub(crate) records: Vec<PtcToolCallRecord>,
     pub(crate) timed_out: bool,
+    pub(crate) last_denied_tool: Option<String>,
 }
 
 pub(crate) fn link_imports(engine: &Engine) -> CoreResult<Linker<PtcStoreState>> {
@@ -221,10 +223,15 @@ fn link_host_tool_bridge(linker: &mut Linker<PtcStoreState>) -> CoreResult<()> {
                 };
                 // Strict fail-closed: an empty allowlist denies every tool call.
                 if !guard.allowed.contains(&tool) {
+                    guard.last_denied_tool = Some(tool);
                     return -10;
                 }
                 if guard.started_calls >= guard.max_tool_calls {
                     return -11;
+                }
+                if Instant::now() >= guard.deadline {
+                    guard.timed_out = true;
+                    return -13;
                 }
                 let handle = guard.next_handle;
                 guard.next_handle += 1;
@@ -233,6 +240,7 @@ fn link_host_tool_bridge(linker: &mut Linker<PtcStoreState>) -> CoreResult<()> {
                 if guard
                     .cmd_tx
                     .unbounded_send(HostCommand::Start {
+                        deadline: guard.deadline,
                         handle,
                         call_id,
                         tool,
@@ -294,6 +302,12 @@ fn link_host_tool_bridge(linker: &mut Linker<PtcStoreState>) -> CoreResult<()> {
                     }
                     Err(std_mpsc::RecvTimeoutError::Disconnected) => return Ok(-14),
                 };
+                if Instant::now() >= deadline {
+                    if let Ok(mut guard) = bridge_arc.lock() {
+                        guard.timed_out = true;
+                    }
+                    return Err(wasmtime::Error::msg("PTC_TIMEOUT: late tool result"));
+                }
                 if settled.is_empty() {
                     return Ok(0);
                 }

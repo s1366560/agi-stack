@@ -83,3 +83,59 @@ it('explains network failures in plugin tasks and removes signed URL data', () =
   expect(notice).toHaveTextContent('网络策略已阻止插件市场访问');
   expect(notice).toHaveTextContent('插件市场域名解析失败');
 });
+
+it('displays blocking UI leases and invokes reclaim-and-retry for parallel_slots_busy tasks', async () => {
+  const { hostApiClient } = await import('@/services/hostApiClient');
+  const getSpy = vi.spyOn(hostApiClient, 'getBlockingUiLeases').mockResolvedValue([
+    {
+      plugin_id: 'example.panel',
+      previous_artifact_leases: 2,
+      current_artifact_leases: 1,
+      renderer_leases: 1,
+      session_leases: 0,
+      durable_leases: 2,
+      oldest_idle_ms: 125_000,
+      has_retired_executions: true,
+    },
+  ]);
+  const reclaimSpy = vi.spyOn(hostApiClient, 'reclaimUiLeases').mockResolvedValue({
+    reclaimed_expired: 0,
+    reclaimed_idle: 2,
+    remaining: 1,
+  });
+  const onRetry = vi.fn();
+  const onReload = vi.fn();
+  const task: PluginTaskDto = {
+    id: 'ptask-busy', kind: 'update', plugin_id: 'example.panel', spec: 'example.panel@2.0.0',
+    status: 'failed', progress: 60, stage: 'preparing', lines: [],
+    error: 'plugin_manager/parallel_slots_busy: prepared, waiting for previous tasks or panels to finish',
+    needs_restart: false, needs_reload: false, created_at_ms: 0, started_at_ms: 1, finished_at_ms: 2,
+  };
+  render(
+    <PluginTasksTab
+      tasks={[task]}
+      pendingRestarts={[]}
+      canManage
+      pageUpdates={['example.panel']}
+      onReloadPage={onReload}
+      onRetryTask={onRetry}
+      onCancelTask={vi.fn()}
+    />,
+  );
+  const busyBox = await screen.findByTestId('plugin-task-busy-ptask-busy');
+  await vi.waitFor(() => {
+    expect(busyBox).toHaveTextContent(/2 previous-version, 1 current-version/);
+    expect(busyBox).toHaveTextContent(/Oldest idle: 2m/);
+    expect(busyBox).toHaveTextContent(/Previous background executions are still draining/);
+  });
+  fireEvent.click(screen.getByTestId('plugin-task-reload-ptask-busy'));
+  expect(onReload).toHaveBeenCalledOnce();
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('plugin-task-reclaim-ptask-busy'));
+  });
+  expect(reclaimSpy).toHaveBeenCalledWith({ plugin_id: 'example.panel', idle_ms: 60_000 });
+  expect(onRetry).toHaveBeenCalledWith(task);
+  getSpy.mockRestore();
+  reclaimSpy.mockRestore();
+});
+

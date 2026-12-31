@@ -20,6 +20,8 @@ mod cloud_ws_bridge;
 #[cfg(feature = "in-host")]
 mod device_registry;
 #[cfg(feature = "in-host")]
+mod execution_model;
+#[cfg(feature = "in-host")]
 mod plugin;
 #[cfg(feature = "in-host")]
 mod relay;
@@ -33,7 +35,7 @@ mod tunnel_client;
 mod tunnel_server;
 
 #[cfg(feature = "in-host")]
-pub use plugin::{CloudEdgeFactory, CloudEdgePlugin};
+pub use plugin::{legacy_service_manifest, CloudEdgeFactory, CloudEdgePlugin};
 #[cfg(feature = "in-host")]
 pub use relay::{DeviceTunnelRelayPort, RelayedTunnelFrame};
 

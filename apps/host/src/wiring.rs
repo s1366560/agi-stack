@@ -4,28 +4,39 @@
 //! resolution (with encrypted vault persistence), and optional seams (LSP, Neo4j).
 
 use agistack_core::ports::{CoreError, CoreResult};
+#[cfg(test)]
 use agistack_deliverables_contracts::DeliverableDto;
+#[cfg(test)]
+use agistack_harness::StatePersistencePort;
 use agistack_harness::{
     session_durable_inbox_prefix, AttachmentMeta, AttachmentStorePort, AuditEntry,
     AuditPersistencePort, DurableInboxEntry, DurableInboxPort, RuntimeProfileConfig,
-    StatePersistencePort, DURABLE_INBOX_KEY_PREFIX,
+    DURABLE_INBOX_KEY_PREFIX,
 };
 use agistack_llm::ImageBlobResolver;
+#[cfg(test)]
 use agistack_orchestration_contracts::{ManagedSchedule, SchedulePersistencePort, SessionGoal};
+#[cfg(test)]
 use agistack_plan_todo_contracts::{
     ExecutionMode, PersistedPlanState, PlanDocument, PlanStatus, TodoItem,
 };
+#[cfg(test)]
 use agistack_schedule::ScheduleSpec;
 use agistack_storage_sqlite::{
-    SqliteAttachmentStore, SqliteScheduleStore, SqliteStateStore, StoredAttachment, StoredAuditRow,
-    StoredDeliverableRow, StoredGoalRow, StoredPlanRow, StoredScheduleRow, StoredWorkflowRow,
-    StoredWorkflowRunRow,
+    SqliteAttachmentStore, SqliteStateStore, StoredAttachment, StoredAuditRow,
 };
+#[cfg(test)]
+use agistack_storage_sqlite::{
+    SqliteScheduleStore, StoredDeliverableRow, StoredGoalRow, StoredPlanRow, StoredScheduleRow,
+    StoredWorkflowRow, StoredWorkflowRunRow,
+};
+#[cfg(test)]
 use agistack_workflows_contracts::{WorkflowDefinition, WorkflowRunResult};
 use base64::Engine;
 
 use crate::cli::HostProfile;
 pub use crate::wiring_llm::*;
+#[cfg(test)]
 pub mod schedule;
 
 const CLOUD_PROFILE_YAML: &str = include_str!("../../../profiles/cloud.yaml");
@@ -47,14 +58,17 @@ pub fn load_runtime_profile(profile: HostProfile) -> Result<RuntimeProfileConfig
 }
 
 /// Bridges `SqliteScheduleStore` into `agistack_orchestration_contracts::SchedulePersistencePort`.
+#[cfg(test)]
 pub struct SqliteScheduleAdapter(pub SqliteScheduleStore);
 
+#[cfg(test)]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PersistedSchedulePayload {
     prompt: String,
     spec: ScheduleSpec,
 }
 
+#[cfg(test)]
 impl SchedulePersistencePort for SqliteScheduleAdapter {
     fn save_schedule(&self, record: &ManagedSchedule) -> CoreResult<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -186,9 +200,11 @@ impl ImageBlobResolver for SqliteAttachmentAdapter {
 }
 
 /// Bridges `SqliteStateStore` into `agistack_harness::StatePersistencePort`
-/// so Plans, Todos, Deliverables, Goals, and Workflows survive restarts cleanly.
+/// for in-host test fixtures.
+#[cfg(test)]
 pub struct SqliteStateAdapter(pub SqliteStateStore);
 
+#[cfg(test)]
 impl SqliteStateAdapter {
     fn plan_row(state: &PersistedPlanState) -> StoredPlanRow {
         let (version, title, content_markdown, status) = match &state.plan {
@@ -224,6 +240,7 @@ impl SqliteStateAdapter {
     }
 }
 
+#[cfg(test)]
 impl StatePersistencePort for SqliteStateAdapter {
     fn save_plan_state(&self, state: &PersistedPlanState) -> CoreResult<()> {
         self.0.save_plan(&Self::plan_row(state))
@@ -400,16 +417,12 @@ impl StatePersistencePort for SqliteStateAdapter {
         Ok(out)
     }
 
+    fn create_workflow(&self, def: &WorkflowDefinition) -> CoreResult<bool> {
+        self.0.create_workflow(&stored_workflow(def)?)
+    }
+
     fn save_workflow(&self, def: &WorkflowDefinition) -> CoreResult<()> {
-        let steps_json = serde_json::to_string(&def.steps)
-            .map_err(|e| CoreError::Storage(format!("serialize workflow steps: {e}")))?;
-        self.0.save_workflow(&StoredWorkflowRow {
-            id: def.id.clone(),
-            name: def.name.clone(),
-            description: def.description.clone(),
-            steps_json,
-            updated_at_ms: chrono::Utc::now().timestamp_millis(),
-        })
+        self.0.save_workflow(&stored_workflow(def)?)
     }
 
     fn load_workflows(&self) -> CoreResult<Vec<WorkflowDefinition>> {
@@ -493,6 +506,20 @@ impl StatePersistencePort for SqliteStateAdapter {
     }
 }
 
+#[cfg(test)]
+fn stored_workflow(def: &WorkflowDefinition) -> CoreResult<StoredWorkflowRow> {
+    let steps_json = serde_json::to_string(&def.steps)
+        .map_err(|e| CoreError::Storage(format!("serialize workflow steps: {e}")))?;
+    Ok(StoredWorkflowRow {
+        id: def.id.clone(),
+        name: def.name.clone(),
+        description: def.description.clone(),
+        steps_json,
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
+#[cfg(test)]
 fn workflow_row(run: &WorkflowRunResult, created_at_ms: i64) -> CoreResult<StoredWorkflowRunRow> {
     Ok(StoredWorkflowRunRow {
         run_id: run.run_id.clone(),
@@ -506,6 +533,7 @@ fn workflow_row(run: &WorkflowRunResult, created_at_ms: i64) -> CoreResult<Store
     })
 }
 
+#[cfg(test)]
 fn workflow_result(row: StoredWorkflowRunRow) -> CoreResult<WorkflowRunResult> {
     let (steps, checkpoint) = WorkflowRunResult::decode_steps(&row.steps_json)
         .map_err(|e| CoreError::Storage(format!("deserialize workflow run: {e}")))?;

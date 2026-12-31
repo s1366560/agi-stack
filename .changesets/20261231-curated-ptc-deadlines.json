@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "20261231-curated-ptc-deadlines",
+  "summary": "Apply the shared QuickJS deadline checks to curated package inputs while preserving frozen releases.",
+  "changes": [
+    {
+      "plugin_id": "agistack-plugin-json-tools",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Keep the shared program execution inputs aligned with deadline enforcement for queued host calls and late completions."
+    },
+    {
+      "plugin_id": "agistack-plugin-nextgen-preview",
+      "bump": "prerelease",
+      "prerelease_tag": "alpha",
+      "reason": "Keep the shared program execution inputs aligned with deadline enforcement for queued host calls and late completions."
+    },
+    {
+      "plugin_id": "agistack-plugin-release-pack",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Keep the shared program execution inputs aligned with deadline enforcement for queued host calls and late completions."
+    },
+    {
+      "plugin_id": "agistack-plugin-text-metrics",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Keep the shared program execution inputs aligned with deadline enforcement for queued host calls and late completions."
+    }
+  ]
+}

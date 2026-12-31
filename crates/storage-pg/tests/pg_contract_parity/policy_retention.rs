@@ -12,10 +12,14 @@ async fn shared_policy_uses_only_latest_run_per_project_tenant_and_owner() {
     let writer = ScopedJournal::owned("example.plugin", Arc::new(db.journal()));
     let reader = db.journal();
     let spec = JournalRetention {
-        category: "run.v1",
+        category: "run.v1".into(),
         project: Some("project".into()),
-        active: &["running", "awaiting_approval", "resumable"],
-        terminal: &["completed", "cancelled"],
+        active: vec![
+            "running".into(),
+            "awaiting_approval".into(),
+            "resumable".into(),
+        ],
+        terminal: vec!["completed".into(), "cancelled".into()],
     };
     let pinned = || reader.policy_in_use("example.plugin", &spec, "original");
     let write = |tenant, owner, revision, project: &str, status: &str| {
@@ -26,7 +30,7 @@ async fn shared_policy_uses_only_latest_run_per_project_tenant_and_owner() {
                 expected_revision: revision,
                 body: "{}".into(),
                 append: vec![JournalEntry {
-                    category: spec.category.into(),
+                    category: spec.category.clone(),
                     channel: "same-run".into(),
                     item: "session".into(),
                     seq: revision + 1,
@@ -81,10 +85,10 @@ async fn first_policy_claim_and_retirement_cannot_both_win() {
     let lifecycle = db.journal();
     let writer = ScopedJournal::owned("example.plugin", Arc::new(db.journal()));
     let spec = JournalRetention {
-        category: "run.v1",
+        category: "run.v1".into(),
         project: Some("p".into()),
-        active: &["running"],
-        terminal: &["completed"],
+        active: vec!["running".into()],
+        terminal: vec!["completed".into()],
     };
     for i in 0..20 {
         let digest = format!("artifact-{i}");
@@ -102,7 +106,7 @@ async fn first_policy_claim_and_retirement_cannot_both_win() {
                     policy_admission: Some((spec.project.clone(), digest.clone())),
                     body: "{}".into(),
                     append: vec![JournalEntry {
-                        category: spec.category.into(),
+                        category: spec.category.clone(),
                         channel: user.clone(),
                         item: "session".into(),
                         seq: 1,
@@ -157,10 +161,10 @@ async fn policy_publication_is_recoverable_without_overwriting_newer_decisions()
     let (db, schema) = setup_isolated_pg_store().await.unwrap();
     let adapter = db.journal();
     let spec = JournalRetention {
-        category: "run.v1",
+        category: "run.v1".into(),
         project: Some("p".into()),
-        active: &["running"],
-        terminal: &["completed"],
+        active: vec!["running".into()],
+        terminal: vec!["completed".into()],
     };
     let plugin = "example.plugin";
     let retire = ["previous".to_string()];

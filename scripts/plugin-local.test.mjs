@@ -41,6 +41,7 @@ function fixture(t) {
       assert.deepEqual([action, keyFlag, targetFlag], ['publish', '--key', '--target']);
       assert.ok(existsSync(key));
       assert.ok(target.startsWith('dir://'));
+      assert.equal(args[7], '--overwrite');
       writeFileSync(join(target.slice(6), basename(source) + '-1.0.0.agipkg'), '');
     }
   }
@@ -175,4 +176,52 @@ test('refuse redirected state directories before writing a development key', {
   assert.throws(() => publish('sample.extra'), /directory/);
   assert.equal(existsSync(join(root, 'dev')), false);
   assert.equal(commands.length, 0);
+});
+
+test('isolated seed builds include every profile default once and the optional plan provider', async t => {
+  const { root } = fixture(t);
+  const { seedPluginIds } = await import('./lib/profile-defaults.mjs');
+  writeFileSync(join(root, 'profiles', 'headless.yaml'), 'default_plugins:\n  - sample.core\n  - sample.cli\n');
+  assert.deepEqual(seedPluginIds(root), ['sample.core','sample.desktop','sample.cli','agistack.plan-todo']);
+  writeFileSync(join(root, 'profiles', 'cloud.yaml'), 'default_plugins:\n  - agistack.plan-todo\n  - sample.cloud\n');
+  assert.deepEqual(seedPluginIds(root), ['agistack.plan-todo','sample.cloud','sample.core','sample.desktop','sample.cli']);
+});
+
+test('local automations selects both signed components before exposing one archive', t => {
+  const { root, env, run, project, prepare } = fixture(t);
+  const ids = ['agistack.automations', 'agistack.orchestration', 'agistack.workflows'];
+  for (const id of ids) {
+    const dir = project(join(root, 'plugins', id));
+    writeFileSync(join(dir, 'agistack-plugin.toml'), `id = "${id}"\nversion = "1.0.0"\n`);
+  }
+  let bundled = 0;
+  const comparisons = [];
+  const invoke = (host, args) => {
+    if (args[1] === 'sign') {
+      assert.ok(existsSync(args[2]));
+    } else if (args[1] === 'verify') {
+      assert.equal(args[3], '--same-payload-as');
+      assert.ok(existsSync(args[2]) && existsSync(args[4]));
+      comparisons.push(args[4]);
+    } else if (args[1] === 'bundle-automations') {
+      bundled++;
+      for (const flag of ['--orchestration', '--workflows']) assert.ok(existsSync(args[args.indexOf(flag) + 1]));
+      writeFileSync(join(args[args.indexOf('--out-dir') + 1], ids[0] + '-1.0.0.agipkg'), '');
+    } else if (args[1] === 'publish' && args[2].endsWith('.agipkg')) {
+      assert.ok(existsSync(args[2]));
+      assert.equal(args.at(-1), '--overwrite');
+      writeFileSync(join(args[args.indexOf('--target') + 1].slice(6), basename(args[2])), '');
+    } else run(host, args);
+  };
+  const publish = PLUGIN => prepare('publish', [], { env: { ...env, PLUGIN }, run: invoke });
+  const { archives } = publish(ids[0]);
+  assert.deepEqual(readdirSync(archives), [ids[0] + '-1.0.0.agipkg']);
+  publish('all');
+  assert.equal(bundled, 2);
+  assert.ok(ids.every(id => existsSync(join(archives, id + '-1.0.0.agipkg'))));
+  assert.equal(comparisons.length, 3);
+  assert.ok(comparisons.slice(0, 2).every(file => basename(dirname(file)) === 'automation-inputs'));
+  publish(ids[0]);
+  assert.equal(comparisons.length, 6);
+  assert.ok(comparisons.slice(3).every(file => dirname(file) === archives));
 });

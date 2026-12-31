@@ -14,7 +14,7 @@ const { parse } = createRequire(join(REPO_ROOT, 'packages/plugin-sdk/package.jso
 test('public packages match their signed index, publisher and source versions', { timeout: 900000 }, async t => {
   const dirs = await createEphemeralDirs('public-packages-');
   try {
-    const packages = await verifiedIndex(dirs.rootDir);
+    const packages = await verifiedIndex(dirs.rootDir, { fullCatalog: true });
     const releases = publishedOfficialPlugins(join(REPO_ROOT, 'plugins'), join(REPO_ROOT, 'market/release-state.json'));
     checkVersions({ packages }, releases);
     for (const { id, version } of releases) {

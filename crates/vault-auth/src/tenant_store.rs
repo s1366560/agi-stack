@@ -18,6 +18,10 @@ use crate::secrets::{hash_password, verify_password};
 pub struct TenantRecord {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub default_locale: Option<String>,
+    #[serde(default)]
+    pub default_timezone: Option<String>,
     pub created_at_ms: i64,
 }
 
@@ -26,6 +30,10 @@ pub struct UserRecord {
     pub id: String,
     pub email: String,
     pub display_name: String,
+    #[serde(default)]
+    pub preferred_locale: Option<String>,
+    #[serde(default)]
+    pub preferred_timezone: Option<String>,
     pub created_at_ms: i64,
 }
 
@@ -110,6 +118,8 @@ impl TenantUserStore {
              CREATE TABLE IF NOT EXISTS host_tenants (
                  id TEXT PRIMARY KEY NOT NULL,
                  name TEXT NOT NULL,
+                 default_locale TEXT,
+                 default_timezone TEXT,
                  created_at_ms INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS host_users (
@@ -117,6 +127,9 @@ impl TenantUserStore {
                  email TEXT UNIQUE NOT NULL,
                  display_name TEXT NOT NULL,
                  password_hash TEXT NOT NULL,
+                 is_active INTEGER NOT NULL DEFAULT 1,
+                 preferred_locale TEXT,
+                 preferred_timezone TEXT,
                  created_at_ms INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS host_memberships (
@@ -154,6 +167,8 @@ impl TenantUserStore {
         )
         .map_err(|e| format!("init host identity schema: {e}"))?;
 
+        Self::migrate_tenants_schema(&conn)?;
+        Self::migrate_users_schema(&conn)?;
         Self::migrate_api_keys_schema(&conn)?;
 
         let store = Self {
@@ -161,6 +176,68 @@ impl TenantUserStore {
         };
         let _ = store.ensure_tenant("default", "Default Workspace Tenant");
         Ok(store)
+    }
+
+    fn migrate_tenants_schema(conn: &Connection) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(host_tenants)")
+            .map_err(|e| format!("inspect host_tenants schema: {e}"))?;
+        let existing: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("query host_tenants columns: {e}"))?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        for (col, ddl) in [
+            (
+                "default_locale",
+                "ALTER TABLE host_tenants ADD COLUMN default_locale TEXT",
+            ),
+            (
+                "default_timezone",
+                "ALTER TABLE host_tenants ADD COLUMN default_timezone TEXT",
+            ),
+        ] {
+            if !existing.contains(col) {
+                conn.execute(ddl, [])
+                    .map_err(|e| format!("migrate host_tenants column '{col}': {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn migrate_users_schema(conn: &Connection) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(host_users)")
+            .map_err(|e| format!("inspect host_users schema: {e}"))?;
+        let existing: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("query host_users columns: {e}"))?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        for (col, ddl) in [
+            (
+                "is_active",
+                "ALTER TABLE host_users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "preferred_locale",
+                "ALTER TABLE host_users ADD COLUMN preferred_locale TEXT",
+            ),
+            (
+                "preferred_timezone",
+                "ALTER TABLE host_users ADD COLUMN preferred_timezone TEXT",
+            ),
+        ] {
+            if !existing.contains(col) {
+                conn.execute(ddl, [])
+                    .map_err(|e| format!("migrate host_users column '{col}': {e}"))?;
+            }
+        }
+        Ok(())
     }
 
     fn migrate_api_keys_schema(conn: &Connection) -> Result<(), String> {
@@ -222,13 +299,15 @@ impl TenantUserStore {
         )
         .map_err(|e| format!("insert tenant: {e}"))?;
         conn.query_row(
-            "SELECT id, name, created_at_ms FROM host_tenants WHERE id = ?1",
+            "SELECT id, name, default_locale, default_timezone, created_at_ms FROM host_tenants WHERE id = ?1",
             params![clean_id],
             |r| {
                 Ok(TenantRecord {
                     id: r.get(0)?,
                     name: r.get(1)?,
-                    created_at_ms: r.get(2)?,
+                    default_locale: r.get(2)?,
+                    default_timezone: r.get(3)?,
+                    created_at_ms: r.get(4)?,
                 })
             },
         )
@@ -242,14 +321,16 @@ impl TenantUserStore {
         };
         let conn = conn.lock().map_err(|_| "identity db lock poisoned")?;
         let mut stmt = conn
-            .prepare("SELECT id, name, created_at_ms FROM host_tenants ORDER BY created_at_ms ASC")
+            .prepare("SELECT id, name, default_locale, default_timezone, created_at_ms FROM host_tenants ORDER BY created_at_ms ASC")
             .map_err(|e| format!("prepare list_tenants: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(TenantRecord {
                     id: r.get(0)?,
                     name: r.get(1)?,
-                    created_at_ms: r.get(2)?,
+                    default_locale: r.get(2)?,
+                    default_timezone: r.get(3)?,
+                    created_at_ms: r.get(4)?,
                 })
             })
             .map_err(|e| format!("query list_tenants: {e}"))?;
@@ -278,8 +359,8 @@ impl TenantUserStore {
         if clean_email.is_empty() || !clean_email.contains('@') {
             return Err("valid email is required".into());
         }
-        if password.trim().len() < 4 {
-            return Err("password must contain at least 4 non-whitespace characters".into());
+        if password.trim().len() < 8 {
+            return Err("password must contain at least 8 non-whitespace characters".into());
         }
         let tenant = self.ensure_tenant(tenant_id, tenant_id)?;
         let password_hash = hash_password(password).map_err(|e| format!("hash password: {e}"))?;
@@ -311,6 +392,8 @@ impl TenantUserStore {
                 id: user_id.clone(),
                 email: clean_email.clone(),
                 display_name: display,
+                preferred_locale: None,
+                preferred_timezone: None,
                 created_at_ms: now,
             },
             TenantMembershipRecord {
@@ -408,7 +491,7 @@ impl TenantUserStore {
         let row = {
             let conn = conn_arc.lock().map_err(|_| LoginError::Unavailable)?;
             conn.query_row(
-                "SELECT id, email, display_name, created_at_ms, password_hash
+                "SELECT id, email, display_name, preferred_locale, preferred_timezone, created_at_ms, password_hash, is_active
                  FROM host_users WHERE email = ?1",
                 params![clean_email],
                 |r| {
@@ -417,17 +500,20 @@ impl TenantUserStore {
                             id: r.get(0)?,
                             email: r.get(1)?,
                             display_name: r.get(2)?,
-                            created_at_ms: r.get(3)?,
+                            preferred_locale: r.get(3)?,
+                            preferred_timezone: r.get(4)?,
+                            created_at_ms: r.get(5)?,
                         },
-                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)? != 0,
                     ))
                 },
             )
             .optional()
             .map_err(|_| LoginError::Unavailable)?
         };
-        let Some((user, hash)) = row else {
-            // Unknown accounts still incur a password check's work, outside the lock.
+        let Some((user, hash)) = row.and_then(|(u, h, active)| active.then_some((u, h))) else {
+            // Unknown or inactive accounts still incur a password check's work, outside the lock.
             let _ = hash_password(password);
             return Err(LoginError::Denied);
         };
@@ -440,7 +526,7 @@ impl TenantUserStore {
                 "SELECT t.id, t.name, m.role FROM host_memberships m
              JOIN host_tenants t ON t.id = m.tenant_id
              JOIN host_users u ON u.id = m.user_id
-             WHERE m.user_id = ?1 AND u.password_hash = ?2 ORDER BY t.name, t.id",
+             WHERE m.user_id = ?1 AND u.is_active = 1 AND u.password_hash = ?2 ORDER BY t.name, t.id",
             )
             .map_err(|_| LoginError::Unavailable)?;
         let rows = stmt
@@ -452,6 +538,23 @@ impl TenantUserStore {
         crate::identity_backend::select_membership(user, preferred_tenant, rows)
     }
 
+    pub fn set_user_active(&self, user_id: &str, active: bool) -> Result<bool, String> {
+        let conn = match &self.backing {
+            IdentityBacking::External(_) => {
+                return Err("user active status is managed by external identity backend".into());
+            }
+            IdentityBacking::Sqlite(conn) => conn,
+        };
+        let conn = conn.lock().map_err(|_| "identity db lock poisoned")?;
+        let changed = conn
+            .execute(
+                "UPDATE host_users SET is_active = ?2 WHERE id = ?1",
+                params![user_id, i64::from(active)],
+            )
+            .map_err(|e| format!("update user is_active: {e}"))?;
+        Ok(changed > 0)
+    }
+
     pub fn list_users(&self) -> Result<Vec<UserRecord>, String> {
         let conn = match &self.backing {
             IdentityBacking::External(backend) => return backend.list_users(),
@@ -460,7 +563,7 @@ impl TenantUserStore {
         let conn = conn.lock().map_err(|_| "identity db lock poisoned")?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, email, display_name, created_at_ms FROM host_users ORDER BY created_at_ms ASC",
+                "SELECT id, email, display_name, preferred_locale, preferred_timezone, created_at_ms FROM host_users ORDER BY created_at_ms ASC",
             )
             .map_err(|e| format!("prepare list_users: {e}"))?;
         let rows = stmt
@@ -469,7 +572,9 @@ impl TenantUserStore {
                     id: r.get(0)?,
                     email: r.get(1)?,
                     display_name: r.get(2)?,
-                    created_at_ms: r.get(3)?,
+                    preferred_locale: r.get(3)?,
+                    preferred_timezone: r.get(4)?,
+                    created_at_ms: r.get(5)?,
                 })
             })
             .map_err(|e| format!("query list_users: {e}"))?;
@@ -488,7 +593,7 @@ impl TenantUserStore {
         let conn = conn.lock().map_err(|_| "identity db lock poisoned")?;
         let mut stmt = conn
             .prepare(
-                "SELECT DISTINCT u.id, u.email, u.display_name, u.created_at_ms
+                "SELECT DISTINCT u.id, u.email, u.display_name, u.preferred_locale, u.preferred_timezone, u.created_at_ms
                  FROM host_users u
                  INNER JOIN host_memberships m ON m.user_id = u.id
                  WHERE m.tenant_id = ?1
@@ -501,7 +606,9 @@ impl TenantUserStore {
                     id: r.get(0)?,
                     email: r.get(1)?,
                     display_name: r.get(2)?,
-                    created_at_ms: r.get(3)?,
+                    preferred_locale: r.get(3)?,
+                    preferred_timezone: r.get(4)?,
+                    created_at_ms: r.get(5)?,
                 })
             })
             .map_err(|e| format!("query list_users_for_tenant: {e}"))?;
@@ -565,7 +672,10 @@ impl TenantUserStore {
         let conn = conn.lock().map_err(|_| "identity db lock poisoned")?;
         let role_str: Option<String> = conn
             .query_row(
-                "SELECT role FROM host_memberships WHERE tenant_id = ?1 AND user_id = ?2",
+                "SELECT m.role
+                 FROM host_memberships m
+                 INNER JOIN host_users u ON u.id = m.user_id
+                 WHERE m.tenant_id = ?1 AND m.user_id = ?2 AND u.is_active = 1",
                 params![tenant_id, user_id],
                 |r| r.get(0),
             )
@@ -642,6 +752,15 @@ pub(crate) fn random_hex_suffix() -> String {
 #[path = "tenant_store_keys.rs"]
 mod keys;
 
+#[path = "tenant_store_prefs.rs"]
+mod prefs;
+
+pub use prefs::LocalePreferencesRecord;
+
 #[cfg(test)]
 #[path = "tenant_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tenant_store_active_tests.rs"]
+mod active_tests;

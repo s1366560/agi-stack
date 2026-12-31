@@ -97,6 +97,22 @@ it('preserves versioned writes through clear, retype, copy cancellation and a la
 });
 
 describe('new conversation draft', () => {
+  it('keeps missing attachments on picker cancellation and replaces just the selected one', async () => {
+    edits.set('pending',{revision:'previous',attachmentIds:['local-first','local-second']});
+    saved.set('pending','saved input');
+    const {result,fetch} = setup();
+    await waitFor(()=>expect(result.current.missing).toHaveLength(2));
+    await act(()=>result.current.attachFiles(null,'local-first'));
+    expect(result.current.missing).toHaveLength(2);
+    await act(()=>result.current.attachFiles(files('replacement.txt'),'local-second'));
+    expect(result.current.missing).toEqual(['local-first']);
+    const file = result.current.staged[0];
+    expect(file.filename).toBe('replacement.txt');
+    expect(edits.get('pending')?.attachmentIds).toEqual([file.id,'local-first']);
+    expect(saved.get('pending')).toBe('saved input');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('recovers text before creation and sends staged files only under the reserved session ID', async () => {
     saved.set('pending', 'draft text');
     const { result, fetch, rerender } = setup();

@@ -34,6 +34,12 @@ impl PluginManager {
         grants: Vec<String>,
         expected_patch_revision: Option<u64>,
     ) -> Result<PluginPermissionsUpdateResult, String> {
+        self.ensure_writes_allowed()?;
+        if self.is_cluster_mode() {
+            return self
+                .cluster_update_plugin_permissions(plugin_id, grants, expected_patch_revision)
+                .await;
+        }
         let serial = self.lock_profile().await?;
         let mut tx = self.begin_patch(expected_patch_revision)?;
         let manifest = self
@@ -200,8 +206,37 @@ impl PluginManager {
         if !desktop_revoked.is_empty() {
             self.revoke_desktop_leases_if_applicable(&desktop_revoked)
                 .await;
+            for id in &desktop_revoked {
+                if self.manifest_has_native_companion(id)
+                    && !self.runtime().plugin_registry().is_active(id)
+                {
+                    self.notify_companion_disabled(id).await;
+                }
+            }
         }
         drop(serial);
+        if let Ok(ref res) = result {
+            if res.reloaded
+                && self.manifest_has_native_companion(plugin_id)
+                && self.runtime().plugin_registry().is_active(plugin_id)
+            {
+                if let Err(err) = self
+                    .notify_companion_activated_if_applicable(plugin_id)
+                    .await
+                {
+                    self.logs.record(
+                        "error",
+                        "lifecycle",
+                        Some(plugin_id),
+                        None,
+                        format!(
+                            "Native companion activation failed after permission reload: {err}"
+                        ),
+                        json!({}),
+                    );
+                }
+            }
+        }
         notify.await;
         if notification_only {
             self.kernel.notify_ui_changed().await;

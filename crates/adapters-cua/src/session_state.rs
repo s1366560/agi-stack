@@ -13,6 +13,11 @@ pub struct CuaSessionHandle {
     pub app_handle: String,
     pub app_id: String,
     pub app_name: String,
+    #[serde(skip)]
+    pub(crate) process: Option<u64>,
+    pub(crate) process_start: Option<String>,
+    #[serde(skip)]
+    pub(crate) windows: BTreeMap<String, String>,
     pub latest_snapshot_id: Option<String>,
     pub latest_window_id: Option<String>,
 }
@@ -49,11 +54,13 @@ impl CuaHeldInput {
 }
 
 #[derive(Debug, Default)]
-struct SessionEntry {
-    handles: BTreeMap<String, CuaSessionHandle>,
-    held_inputs: Vec<CuaHeldInput>,
+pub(crate) struct SessionEntry {
+    pub(crate) last_input: Option<agistack_cua_contracts::CuaInputStateDto>,
+    baseline: Option<crate::observations::Baseline>,
+    pub(crate) handles: BTreeMap<String, CuaSessionHandle>,
+    pub(crate) held_inputs: Vec<CuaHeldInput>,
     // A missing receipt requires cleanup but does not prove an input is held.
-    unconfirmed_down: bool,
+    pub(crate) unconfirmed_down: bool,
 }
 
 impl SessionEntry {
@@ -65,7 +72,8 @@ impl SessionEntry {
 /// Thread-safe per-session handle and held-input registry.
 #[derive(Debug, Default)]
 pub struct CuaSessionState {
-    sessions: Mutex<BTreeMap<String, SessionEntry>>,
+    pub(crate) input_serial: AsyncMutex<()>,
+    pub(crate) sessions: Mutex<BTreeMap<String, SessionEntry>>,
     dispatched: Mutex<std::collections::BTreeSet<String>>,
     operations: Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>,
 }
@@ -76,7 +84,8 @@ impl CuaSessionState {
     }
 
     /// Serialize one session's resolve, dispatch and bookkeeping, including reset.
-    /// Different sessions still dispatch independently.
+    /// Reads in different sessions still dispatch independently. Background writes
+    /// also take input_serial while checking reservations and awaiting dispatch.
     pub(crate) async fn begin_operation(&self, session_id: &str) -> OwnedMutexGuard<()> {
         let lock = {
             let mut operations = self.operations.lock().expect("session operations lock");
@@ -128,6 +137,9 @@ impl CuaSessionState {
                 app_handle,
                 app_id,
                 app_name,
+                process: None,
+                process_start: None,
+                windows: BTreeMap::new(),
                 latest_snapshot_id: None,
                 latest_window_id: None,
             },
@@ -139,6 +151,7 @@ impl CuaSessionState {
         if let Some(entry) = guard.get_mut(session_id) {
             for key in retired.iter().filter_map(serde_json::Value::as_str) {
                 entry.handles.remove(key);
+                entry.baseline = None;
             }
         }
     }
@@ -148,6 +161,32 @@ impl CuaSessionState {
         guard
             .get(session_id)
             .and_then(|entry| entry.handles.get(app_handle).cloned())
+    }
+
+    pub(crate) fn take_baseline(&self, session: &str) -> Option<crate::observations::Baseline> {
+        self.sessions
+            .lock()
+            .expect("session state lock")
+            .get_mut(session)?
+            .baseline
+            .take()
+    }
+
+    pub(crate) fn save_baseline(
+        &self,
+        session: &str,
+        handle: &str,
+        baseline: Option<crate::observations::Baseline>,
+    ) {
+        if let Some(entry) = self
+            .sessions
+            .lock()
+            .expect("session state lock")
+            .get_mut(session)
+            .filter(|s| s.handles.contains_key(handle))
+        {
+            entry.baseline = baseline;
+        }
     }
 
     pub fn set_snapshot(
@@ -215,7 +254,21 @@ impl CuaSessionState {
     pub fn release_matching_input(&self, session_id: &str, input: &CuaHeldInput) {
         let mut guard = self.sessions.lock().expect("session state lock");
         if let Some(entry) = guard.get_mut(session_id) {
-            entry.held_inputs.retain(|h| h != input);
+            // getApp in a later QuickJS invocation creates a fresh handle.
+            // Use stable window identity and check both handles refer to the same app.
+            let handles = &entry.handles;
+            entry.held_inputs.retain(|h| {
+                let mut released = input.clone();
+                if h.window_id.is_some()
+                    && handles
+                        .get(&h.app_handle)
+                        .zip(handles.get(&input.app_handle))
+                        .is_some_and(|(a, b)| a.app_id == b.app_id)
+                {
+                    released.app_handle.clone_from(&h.app_handle);
+                }
+                h != &released
+            });
         }
     }
 
@@ -241,13 +294,21 @@ impl CuaSessionState {
     }
 
     /// Remove all handles for a revoked application across all sessions.
-    pub fn invalidate_app(&self, app_id: &str) {
+    pub fn invalidate_app(&self, app_id: &str) -> Vec<String> {
+        let mut affected = Vec::new();
         let mut guard = self.sessions.lock().expect("session state lock");
         // Revocation does not release native input. Keep tracking it until cleanup.
-        guard.retain(|_, entry| {
+        guard.retain(|sid, entry| {
+            if !entry.handles.values().any(|h| h.app_id == app_id) {
+                return true;
+            }
+            affected.push(sid.clone());
+            entry.last_input = None;
             entry.handles.retain(|_, handle| handle.app_id != app_id);
+            entry.baseline = None;
             !entry.handles.is_empty() || entry.needs_input_cleanup()
         });
+        affected
     }
 
     /// Fence stale handles immediately, retaining held inputs until native confirmation.
@@ -255,6 +316,7 @@ impl CuaSessionState {
         let mut guard = self.sessions.lock().expect("session state lock");
         if let Some(entry) = guard.get_mut(session_id) {
             entry.handles.clear();
+            entry.baseline = None;
             if !entry.needs_input_cleanup() {
                 guard.remove(session_id);
             }

@@ -9,3 +9,5 @@ export type * from './rightbar';
 export { SessionProviderHost, createSessionContext } from './session';
 
 export { AutomationControls } from './automation';
+export { createPluginI18n, isChineseLocale, interpolateMessage } from './i18n';
+export type { PluginI18nBundle, PluginLocaleMessages } from './i18n';

@@ -136,6 +136,11 @@ impl Runtime {
                     return Err("invalid delegation transport".into());
                 }
                 let mut payload = j.bridge_command(action);
+                if topic == "bot.agent.v1" && action == "start" {
+                    if let Some(message) = a.agent_retry_message(j) {
+                        payload["message"] = json!(message);
+                    }
+                }
                 if topic == "bot.agent.v1" && action == "start" && j.workspace_scope.is_some() {
                     payload["workspace_binding"] = self
                         .check_workspace(c, j)
@@ -203,6 +208,7 @@ impl Runtime {
                         .get_mut(&j.task.task_id)
                         .filter(|job| job.holds(j) && !job.inference_started)
                         .ok_or("stale lease")?;
+                    current.record_offered_capabilities(&ctx);
                     current.workspace_offers.clone_from(&workspace_offers);
                     current.context.offered_tasks = Some(offered.clone());
                     current.context.offered_questions.clone_from(&questions);
@@ -239,14 +245,15 @@ impl Runtime {
             .request(c, topic, payload)
             .await
             .map_err(|reason| {
-                if reason == workspace::CHANGED {
-                    "Provider did not confirm the operation outcome".to_owned()
+                if reason == workspace::CHANGED || reason == history::INVALID {
+                    "Provider request failed".to_owned()
                 } else {
                     reason
                 }
             })?;
         if let Some(offered) = history {
             offered.validate(&mut response)?;
+            j.validate_history_page(&response["arguments"])?;
         }
         if let Some(offered) = materials {
             offered.validate(&response)?;

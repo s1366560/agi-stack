@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import { BUMP_LEVELS, PRERELEASE_TAGS } from './semver.mjs';
 
 const VALID_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
@@ -154,6 +155,9 @@ export function selectReleaseScope(inventory, changesets, pluginId, group) {
   }
   const members = new Set(entries.filter(change => change.release_group === group).map(change => change.plugin_id));
   if (!members.size) throw new Error(`Unknown or empty --release-group '${group}'`);
+  // The automation envelope is generated from its two signed components,
+  // so an atomic group covering both must include their generated release.
+  if (inventory.byId.has(AUTOMATIONS) && COMPONENTS.every(id => members.has(id))) members.add(AUTOMATIONS);
   const overlap = entries.find(change => members.has(change.plugin_id) && change.release_group !== group);
   if (overlap) throw new Error(`Cannot split overlapping release groups ${group} and ${overlap.release_group}`);
   return { release_group: group, plugin_ids: [...members].sort() };

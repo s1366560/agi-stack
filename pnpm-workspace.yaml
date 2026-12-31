@@ -1,5 +1,6 @@
 packages:
   - "apps/web"
+  - "apps/admin-web"
   - "apps/desktop"
   - "packages/*"
   - "plugins/*/backend"

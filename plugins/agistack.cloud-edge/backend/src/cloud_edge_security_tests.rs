@@ -185,6 +185,7 @@ async fn desktop_binding_persists_across_shutdown_and_auto_restores_while_discon
         .connect(
             &PrincipalContext::local_desktop(),
             ConnectCloudRequest {
+                tenant_id: None,
                 cloud_url: format!("http://{addr}"),
                 token: None,
                 email: Some("alice@cloud.test".into()),
@@ -333,6 +334,7 @@ async fn connect_rejects_ssrf_metadata_and_loopback_when_strict_and_redirects() 
             .connect(
                 &PrincipalContext::local_desktop(),
                 ConnectCloudRequest {
+                    tenant_id: None,
                     cloud_url: bad_url.into(),
                     token: Some("tok".into()),
                     email: None,
@@ -377,6 +379,7 @@ async fn connect_rejects_ssrf_metadata_and_loopback_when_strict_and_redirects() 
         .connect(
             &PrincipalContext::local_desktop(),
             ConnectCloudRequest {
+                tenant_id: None,
                 cloud_url: format!("http://{addr}"),
                 token: Some("tok".into()),
                 email: None,

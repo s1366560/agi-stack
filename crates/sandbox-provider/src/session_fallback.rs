@@ -130,20 +130,30 @@ pub(crate) struct FallbackCircuitState {
 pub(crate) struct EphemeralSandboxGuard {
     provider: Arc<dyn CloudSandboxProvider>,
     sandbox_id: String,
+    quota_port: Option<Arc<dyn crate::quota_port::SandboxQuotaPort>>,
     disarmed: bool,
 }
 
 impl EphemeralSandboxGuard {
-    pub(crate) fn new(provider: Arc<dyn CloudSandboxProvider>, sandbox_id: String) -> Self {
+    pub(crate) fn new(
+        provider: Arc<dyn CloudSandboxProvider>,
+        sandbox_id: String,
+        quota_port: Option<Arc<dyn crate::quota_port::SandboxQuotaPort>>,
+    ) -> Self {
         Self {
             provider,
             sandbox_id,
+            quota_port,
             disarmed: false,
         }
     }
 
     pub(crate) async fn destroy_now(mut self) {
         let _ = self.provider.destroy_sandbox(&self.sandbox_id).await;
+        if let Some(ref port) = self.quota_port {
+            port.mark_sandbox_state(self.provider.provider_id(), &self.sandbox_id, "stopped")
+                .await;
+        }
         self.disarmed = true;
     }
 }
@@ -155,9 +165,14 @@ impl Drop for EphemeralSandboxGuard {
         }
         let provider = Arc::clone(&self.provider);
         let sandbox_id = self.sandbox_id.clone();
+        let quota_port = self.quota_port.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _ = provider.destroy_sandbox(&sandbox_id).await;
+                if let Some(port) = quota_port {
+                    port.mark_sandbox_state(provider.provider_id(), &sandbox_id, "stopped")
+                        .await;
+                }
             });
         }
     }

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 mod lookup;
 mod reviews;
-pub(super) use lookup::{offer_read, offered, Selection};
+pub(super) use lookup::{offer_read, offered, Selection, INVALID};
 
 const RECENT: usize = 12;
 const ARCHIVED: i64 = 4;

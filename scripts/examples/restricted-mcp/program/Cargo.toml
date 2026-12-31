@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "restricted-echo-mcp"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+panic = "abort"
+strip = true

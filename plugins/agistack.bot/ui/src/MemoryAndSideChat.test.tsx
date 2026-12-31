@@ -150,12 +150,12 @@ describe('MemoryModal multi-scope CRUD, budget bar, and two-click journal undo',
     );
 
     fireEvent.change(screen.getByLabelText('Memory text'), { target: { value: 'token sk-secret123456' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add memory' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Alpha' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/secret or credential/i);
 
     fireEvent.change(screen.getByLabelText('Memory text'), { target: { value: 'Always run vitest' } });
     fireEvent.change(screen.getByLabelText('Memory topic'), { target: { value: 'testing' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add memory' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Alpha' }));
     await waitFor(() =>
       expect(controlMemory).toHaveBeenLastCalledWith({
         bot_id: 'alpha', id: '', version: 0, action: 'add', text: 'Always run vitest', scope: 'bot', scope_id: 'alpha', topic: 'testing',
@@ -173,6 +173,11 @@ describe('MemoryModal multi-scope CRUD, budget bar, and two-click journal undo',
 
     const newArticle = screen.getByText('Always run vitest').closest('article') as HTMLElement;
     fireEvent.click(within(newArticle).getByRole('button', { name: 'Delete' }));
+    expect(within(newArticle).getByText(/Removing this memory may stop/i)).toBeVisible();
+    expect(controlMemory).not.toHaveBeenCalledWith(expect.objectContaining({action:'delete'}));
+    fireEvent.click(within(newArticle).getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(within(newArticle).getByRole('button', { name: 'Delete' }));
+    fireEvent.click(within(newArticle).getByRole('button', { name: 'Confirm removal' }));
     await waitFor(() => expect(screen.queryByText('Always run vitest')).toBeNull());
 
     fireEvent.click(screen.getByRole('button', { name: 'Team' }));
@@ -188,13 +193,10 @@ describe('MemoryModal multi-scope CRUD, budget bar, and two-click journal undo',
     expect(screen.getByText('Undone')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
-    expect(undoMemory).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm undo' }));
     await waitFor(() => expect(undoMemory).toHaveBeenCalledWith({ entry_id: 'j-1', scope: 'bot', scope_id: 'alpha' }));
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Confirm undo' })).toBeNull());
   });
 
-  it('disarms two-click Undo after 4 seconds without calling undoMemory and supports Group scope', async () => {
+  it('performs one-click Undo and supports Group scope', async () => {
     const room = makeRoom();
     const memoriesByScope = vi.fn(async () => [
       makeMemory({ id: 'g-1', conversation_id: 'room:eng', text: 'Deploy window is 10:00 UTC', scope: 'group', scope_id: 'eng' }),
@@ -202,7 +204,9 @@ describe('MemoryModal multi-scope CRUD, budget bar, and two-click journal undo',
     const memoryJournal = vi.fn(async () => [
       makeJournal({ id: 'jg-1', seq: 20, scope: 'group', scope_id: 'eng', op: 'add', memory_id: 'g-1', before: undefined, after: 'Deploy window is 10:00 UTC' }),
     ]);
-    const undoMemory = vi.fn();
+    const undoMemory = vi.fn(async () =>
+      makeJournal({ id: 'jg-1', seq: 20, scope: 'group', scope_id: 'eng', op: 'add', memory_id: 'g-1', undone: true }),
+    );
     const client = { memoriesByScope, controlMemory: vi.fn(), memoryJournal, undoMemory, getLocale: () => 'en' } as unknown as BotClient;
 
     render(<MemoryModal room={room} client={client} onClose={vi.fn()} />);
@@ -215,12 +219,10 @@ describe('MemoryModal multi-scope CRUD, budget bar, and two-click journal undo',
     fireEvent.click(screen.getByRole('button', { name: 'Change history' }));
     const undoBtn = await screen.findByRole('button', { name: 'Undo' });
 
-    vi.useFakeTimers();
     fireEvent.click(undoBtn);
-    expect(screen.getByRole('button', { name: 'Confirm undo' })).toBeInTheDocument();
-    act(() => { vi.advanceTimersByTime(4100); });
-    expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument();
-    expect(undoMemory).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(undoMemory).toHaveBeenCalledWith({ entry_id: 'jg-1', scope: 'group', scope_id: 'eng' }),
+    );
   });
 
   it('retains error alerts after background refresh on failed Edit and failed Undo, and intercepts Escape/Ctrl+Enter on editTopic', async () => {
@@ -265,7 +267,6 @@ describe('MemoryModal multi-scope CRUD, budget bar, and two-click journal undo',
     // Failed Undo retains MEMORY_ALREADY_UNDONE alert after journal refresh settles
     fireEvent.click(screen.getByRole('button', { name: 'Change history' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm undo' }));
     await waitFor(() => expect(memoryJournal).toHaveBeenCalledTimes(2));
     expect(screen.getByRole('alert')).toHaveTextContent(/already been undone/i);
   });
@@ -575,7 +576,7 @@ describe('BotWorkspace integration: lazy fetch, /side, /new-part, and MemoryModa
     expect(composer).toHaveValue('/new-part @Coder ');
     fireEvent.keyDown(composer, { key: 'Enter' });
     await waitFor(() => expect(postedControls).toContainEqual(expect.objectContaining({ action: 'new_part', task_id: 'room:eng', text: '@Coder' })));
-    expect(composer).toHaveValue('');
+    await waitFor(() => expect(composer).toHaveValue(''));
     expect(within(log).getByText('Room history stays visible')).toBeInTheDocument();
 
     rejectNextNewPart = true;

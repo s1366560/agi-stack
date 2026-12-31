@@ -6,6 +6,25 @@ use crate::sql_util::{escape_like_prefix, prefix_upper_bound};
 use crate::SqliteStore;
 
 #[test]
+fn workflow_registration_rejects_a_duplicate_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workflows.db");
+    let first = SqliteStore::open(&path).unwrap();
+    let second = SqliteStore::open(&path).unwrap();
+    let mut row = StoredWorkflowRow {
+        id: "wf-shared".into(),
+        name: "Original".into(),
+        description: String::new(),
+        steps_json: "[]".into(),
+        updated_at_ms: 10,
+    };
+    assert!(first.state().create_workflow(&row).unwrap());
+    row.name = "Replacement".into();
+    assert!(!second.state().create_workflow(&row).unwrap());
+    assert_eq!(second.state().load_workflows().unwrap()[0].name, "Original");
+}
+
+#[test]
 fn sqlite_state_store_roundtrips_settings_plans_todos_deliverables_goals_and_workflows() {
     let store = SqliteStore::open_in_memory().unwrap();
     let st = store.state();
@@ -216,4 +235,41 @@ async fn indexed_kv_operations_escape_wildcards_enforce_case_and_physically_dele
         .unwrap();
     assert_eq!(max_rows.len(), 1);
     assert_eq!(max_rows[0].namespace, "\u{10FFFF}a");
+}
+
+#[test]
+fn concurrent_workflow_creates_reject_replacement_even_after_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workflows.db");
+    let left = SqliteStore::open(&path).unwrap();
+    let right = SqliteStore::open(&path).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let candidate = |name: &str| StoredWorkflowRow {
+        id: "review".into(),
+        name: name.into(),
+        description: name.into(),
+        steps_json: format!(r#"[{{"id":"{name}"}}]"#),
+        updated_at_ms: 1,
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let first = s.spawn(|| {
+            barrier.wait();
+            left.state().create_workflow(&candidate("a")).unwrap()
+        });
+        let second = s.spawn(|| {
+            barrier.wait();
+            right.state().create_workflow(&candidate("b")).unwrap()
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_ne!(a, b);
+    drop((left, right));
+    let reopened = SqliteStore::open(&path).unwrap();
+    let store = reopened.state();
+    assert!(!store.create_workflow(&candidate("retry")).unwrap());
+    let rows = store.load_workflows().unwrap();
+    assert_eq!(rows.len(), 1);
+    let original = candidate(if a { "a" } else { "b" });
+    assert_eq!(rows[0].name, original.name);
+    assert_eq!(rows[0].steps_json, original.steps_json);
 }

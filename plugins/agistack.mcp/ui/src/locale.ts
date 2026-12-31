@@ -17,6 +17,15 @@ export const en = {
   'mcp.emptyPositions': ' · #{positions} empty',
   'mcp.indexSeparator': ', #',
   'mcp.title': 'MCP Servers',
+  'mcp.add': 'Add connection',
+  'mcp.close': 'Close form',
+  'mcp.checking': 'Checking connections…',
+  'mcp.refresh': 'Check connections',
+  'mcp.active': 'Connected',
+  'mcp.disabled': 'Disabled',
+  'mcp.unknown': 'Status unknown',
+  'mcp.invalidAddress': 'Use an address supported by this transport.',
+  'mcp.commandHint': 'Enter a command or paste a server URL.',
   'mcp.localOnly': 'This name will be lost when you leave the page. Use letters, numbers, spaces, dots, hyphens or underscores to save it locally.',
   'mcp.restored': 'Draft restored. Re-enter the connection details to connect.',
   'mcp.loadError': 'Could not load MCP servers.',
@@ -58,6 +67,8 @@ export const en = {
   'mcp.deleted': 'Deleted the configuration for "{name}".',
   'mcp.alreadyRemoved': 'Server "{name}" no longer exists.',
   'mcp.timeout': 'timeout: {ms}ms',
+  'mcp.timeoutSeconds': 'Timeout: {seconds}s',
+  'mcp.edit': 'Edit',
   'mcp.capabilitiesTitle': 'Runtime Capabilities & Sandbox Status',
   'mcp.sandboxBadge': '{backend} sandbox',
   'mcp.lspStatus': 'LSP: {state}',
@@ -98,6 +109,15 @@ export const zhCN: Record<keyof typeof en, string> = {
   'mcp.emptyPositions': '，第 {positions} 项为空',
   'mcp.indexSeparator': '、',
   'mcp.title': 'MCP 服务器',
+  'mcp.add': '添加连接',
+  'mcp.close': '收起表单',
+  'mcp.checking': '正在核对连接…',
+  'mcp.refresh': '重新检查连接',
+  'mcp.active': '已连接',
+  'mcp.disabled': '未启用',
+  'mcp.unknown': '连接状态未知',
+  'mcp.invalidAddress': '请使用当前支持的连接地址。',
+  'mcp.commandHint': '输入命令或粘贴服务器地址。',
   'mcp.localOnly': '当前名称仅在此页保留。使用文字、数字、空格、点、连字符或下划线可保存为本地草稿。',
   'mcp.restored': '已恢复草稿。为保护凭据，请重新填写连接信息。',
   'mcp.loadError': '无法读取 MCP 服务器。',
@@ -139,6 +159,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'mcp.deleted': '已删除 “{name}” 的配置。',
   'mcp.alreadyRemoved': '服务器 “{name}” 已不存在。',
   'mcp.timeout': '超时：{ms}ms',
+  'mcp.timeoutSeconds': '超时：{seconds} 秒',
+  'mcp.edit': '编辑',
   'mcp.capabilitiesTitle': '运行时能力与沙箱状态',
   'mcp.sandboxBadge': '{backend} 沙箱',
   'mcp.lspStatus': 'LSP：{state}',
@@ -167,14 +189,27 @@ const DICTIONARIES: Readonly<Record<string, Readonly<Record<string, string>>>> =
   'zh-CN': zhCN,
 };
 
+const translateMcp = (
+  locale: string,
+  key: McpMessageKey,
+  params?: Record<string, string | number>,
+) => {
+  const normalized = locale.trim().toLowerCase();
+  const dict =
+    normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_')
+      ? zhCN
+      : (DICTIONARIES[locale] ?? en);
+  const template = dict[key] ?? en[key] ?? key;
+  if (!params) return template;
+  return template.replace(/\{(\w+)\}/g, (match, token) =>
+    Object.hasOwn(params, token) ? String(params[token]) : match,
+  );
+};
+
 export function lookupMcpMessage(
   locale: string,
   key: McpMessageKey,
   params?: Record<string, string | number>,
 ): string {
-  const template = DICTIONARIES[locale]?.[key] ?? en[key] ?? key;
-  if (!params) return template;
-  return template.replace(/\{(\w+)\}/g, (match, token) =>
-    Object.hasOwn(params, token) ? String(params[token]) : match,
-  );
+  return translateMcp(locale, key, params);
 }

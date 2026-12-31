@@ -2,4 +2,4 @@
 import type { BotGoalStage } from "./BotGoalStage";
 import type { BotGoalStatus } from "./BotGoalStatus";
 
-export type BotGroupGoal = { id: string, title: string, objective: string, acceptance: string, constraints: Array<string>, status: BotGoalStatus, waiting_user: boolean, current_stage: number, stages: Array<BotGoalStage>, summary?: string, evidence?: string, origin_bot_id?: string, created_at: number, updated_at: number, };
+export type BotGroupGoal = { id: string, title: string, objective: string, acceptance: string, constraints: Array<string>, status: BotGoalStatus, current_stage: number, stages: Array<BotGoalStage>, summary?: string, evidence?: string, origin_bot_id?: string, created_at: number, updated_at: number, };

@@ -17,10 +17,8 @@ fn kind_slug(kind: BotInboxKind) -> &'static str {
         BotInboxKind::Question => "question",
         BotInboxKind::WorkspaceChoice => "workspace_choice",
         BotInboxKind::PolicyBlock => "policy_block",
-        BotInboxKind::GoalWaiting => "goal_waiting",
         BotInboxKind::Failed => "failed",
         BotInboxKind::MissingModel => "missing_model",
-        BotInboxKind::RoomPaused => "room_paused",
         BotInboxKind::MemoryProposal => "memory_proposal",
         BotInboxKind::Unknown => "unknown",
     }
@@ -173,7 +171,6 @@ impl Account {
                     if t.successor_id.is_none()
                         && t.parent_task_id.is_none()
                         && t.control != Some(true)
-                        && t.tracking_stopped != Some(true)
                         && self
                             .activity_reads
                             .get(&t.task_id)
@@ -202,71 +199,7 @@ impl Account {
                         created_at: ts,
                     });
                 }
-                BotState::Unknown if t.tracking_stopped != Some(true) => {
-                    let ref_id = t.task_id.clone();
-                    let summary = if !t.result.trim().is_empty() {
-                        clip(&t.result, 200)
-                    } else {
-                        clip(&t.objective, 200)
-                    };
-                    items.push(BotInboxItem {
-                        id: format!("{}:{ref_id}", kind_slug(BotInboxKind::Unknown)),
-                        group: BotInboxGroup::Fix,
-                        kind: BotInboxKind::Unknown,
-                        ref_id,
-                        conversation_id: t.conversation_id.clone(),
-                        bot_id: Some(t.bot_id.clone()),
-                        room_id,
-                        task_id: Some(t.task_id.clone()),
-                        title: format!("{actor} outcome needs review"),
-                        summary,
-                        created_at: ts,
-                    });
-                }
                 _ => {}
-            }
-        }
-
-        for room in self.rooms.values().filter(|r| !r.archived) {
-            let conv = format!("room:{}", room.id);
-            if let Some(goal) = room
-                .goal
-                .as_ref()
-                .filter(|g| g.status == BotGoalStatus::Active && g.waiting_user)
-            {
-                let ref_id = goal.id.clone();
-                items.push(BotInboxItem {
-                    id: format!("{}:{ref_id}", kind_slug(BotInboxKind::GoalWaiting)),
-                    group: BotInboxGroup::Decide,
-                    kind: BotInboxKind::GoalWaiting,
-                    ref_id,
-                    conversation_id: conv.clone(),
-                    bot_id: Some(room.host_id.clone()),
-                    room_id: Some(room.id.clone()),
-                    task_id: None,
-                    title: clip(&goal.title, 120),
-                    summary: clip(&goal.objective, 200),
-                    created_at: goal.updated_at.max(goal.created_at),
-                });
-            }
-            if room.idle_paused == Some(true) {
-                let ref_id = room.id.clone();
-                items.push(BotInboxItem {
-                    id: format!("{}:{ref_id}", kind_slug(BotInboxKind::RoomPaused)),
-                    group: BotInboxGroup::Fix,
-                    kind: BotInboxKind::RoomPaused,
-                    ref_id,
-                    conversation_id: conv,
-                    bot_id: Some(room.host_id.clone()),
-                    room_id: Some(room.id.clone()),
-                    task_id: None,
-                    title: format!("{} paused", room.name),
-                    summary: room
-                        .idle_pause_reason
-                        .clone()
-                        .unwrap_or_else(|| "Room paused due to stagnation".into()),
-                    created_at: 0,
-                });
             }
         }
 
@@ -356,7 +289,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_inbox_skips_failed_and_unknown_jobs_for_archived_or_missing_bots_and_rooms() {
+    fn project_inbox_skips_failed_jobs_for_archived_or_missing_bots_and_rooms() {
         let mut a = Account::default();
         let active_bot = BotDefinition {
             id: "active".into(),
@@ -403,12 +336,9 @@ mod tests {
         };
 
         let keep_failed = push_job(&active_bot, "bot:active", BotState::Failed);
-        let keep_unknown = push_job(&active_bot, "room:live-room", BotState::Unknown);
+        let keep_room = push_job(&active_bot, "room:live-room", BotState::Failed);
         let _drop_archived_bot_failed = push_job(&archived_bot, "bot:old", BotState::Failed);
-        let _drop_archived_bot_unknown = push_job(&archived_bot, "bot:old", BotState::Unknown);
         let _drop_archived_room_failed = push_job(&active_bot, "room:dead-room", BotState::Failed);
-        let _drop_archived_room_unknown =
-            push_job(&active_bot, "room:dead-room", BotState::Unknown);
         let _drop_missing_room_failed = push_job(&active_bot, "room:missing", BotState::Failed);
         let missing_bot = BotDefinition {
             id: "ghost".into(),
@@ -425,6 +355,6 @@ mod tests {
             .collect();
         assert_eq!(inbox.count, 2);
         assert!(task_ids.contains(&keep_failed.as_str()));
-        assert!(task_ids.contains(&keep_unknown.as_str()));
+        assert!(task_ids.contains(&keep_room.as_str()));
     }
 }

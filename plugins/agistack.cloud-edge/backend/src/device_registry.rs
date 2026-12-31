@@ -1,10 +1,12 @@
 //! Tenant- and user-scoped logged-in device registry and live reverse-tunnel hub (Goal 3).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agistack_cloud_edge_contracts::{
-    DeviceKind, DevicePresenceRequest, DeviceStatus, DeviceTunnelFrame, UserDeviceDto,
+    DeviceKind, DevicePresenceRequest, DeviceStatus, DeviceTunnelFrame, ExecutionModelDto,
+    UserDeviceDto,
 };
 use agistack_plugin_sdk::native::{PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi};
 use serde_json::json;
@@ -76,6 +78,7 @@ pub(crate) struct DeviceRegistry {
     devices: RwLock<BTreeMap<DeviceKey, Presence>>,
     writes: tokio::sync::Mutex<()>,
     relay: Option<Arc<dyn DeviceTunnelRelayPort>>,
+    dropped_frames: AtomicU64,
 }
 
 pub(crate) struct TunnelDeviceInfo {
@@ -87,6 +90,7 @@ pub(crate) struct TunnelDeviceInfo {
     pub app_version: String,
     pub capabilities: Vec<String>,
     pub workspaces: Vec<String>,
+    pub execution_model: Option<ExecutionModelDto>,
 }
 
 impl DeviceRegistry {
@@ -108,7 +112,12 @@ impl DeviceRegistry {
             devices: RwLock::new(BTreeMap::new()),
             writes: tokio::sync::Mutex::new(()),
             relay: None,
+            dropped_frames: AtomicU64::new(0),
         }
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
     }
 
     pub fn with_tunnel_relay(mut self, relay: Arc<dyn DeviceTunnelRelayPort>) -> Self {
@@ -142,6 +151,7 @@ impl DeviceRegistry {
             app_version: info.app_version,
             capabilities: info.capabilities,
             workspaces: info.workspaces,
+            execution_model: info.execution_model.filter(ExecutionModelDto::valid),
             status: DeviceStatus::Online,
             connected_at_ms: now,
             last_seen_at_ms: now,
@@ -192,6 +202,7 @@ impl DeviceRegistry {
             app_version: req.app_version,
             capabilities: Vec::new(),
             workspaces: Vec::new(),
+            execution_model: None,
             status: DeviceStatus::Online,
             connected_at_ms: now,
             last_seen_at_ms: now,
@@ -222,8 +233,12 @@ impl DeviceRegistry {
             ),
             None => (None, None),
         };
+        // Keep model metadata in the live, fenced presence only. Recorded
+        // device history and generic change events must not disclose it.
+        let mut history = dto.clone();
+        history.execution_model = None;
         let record = PersistedDeviceRecord {
-            dto: dto.clone(),
+            dto: history,
             owner_replica_id,
             owner_connection_id,
         };
@@ -239,7 +254,7 @@ impl DeviceRegistry {
             },
         );
         drop(writer);
-        self.publish_device_changed(principal, &dto).await;
+        self.publish_device_changed(principal, &record.dto).await;
         Ok(dto)
     }
 
@@ -249,6 +264,7 @@ impl DeviceRegistry {
         device_id: &str,
         connection_id: &str,
         active_tasks: usize,
+        execution_model: Option<ExecutionModelDto>,
     ) -> bool {
         let key = DeviceKey::new(&principal.tenant_id, &principal.user_id, device_id);
         let Ok(mut devices) = self.devices.write() else {
@@ -266,6 +282,7 @@ impl DeviceRegistry {
         }
         dev.dto.last_seen_at_ms = now_ms();
         dev.dto.active_tasks = active_tasks;
+        dev.dto.execution_model = execution_model.filter(ExecutionModelDto::valid);
         dev.dto.status = if active_tasks > 0 {
             DeviceStatus::Busy
         } else {
@@ -324,6 +341,7 @@ impl DeviceRegistry {
             }
         }
         device.dto.status = DeviceStatus::Offline;
+        device.dto.execution_model = None;
         device.dto.active_tasks = 0;
         let (owner_replica_id, owner_connection_id) = match self.relay.as_ref() {
             Some(relay) => (Some(relay.replica_id().to_string()), removed_connection_id),
@@ -418,6 +436,7 @@ impl DeviceRegistry {
             {
                 continue;
             }
+            record.dto.execution_model = None;
             if record.dto.kind == DeviceKind::Web {
                 if !record.dto.device_id.starts_with("web-")
                     || now.saturating_sub(record.dto.last_seen_at_ms) >= ttl_ms
@@ -442,6 +461,9 @@ impl DeviceRegistry {
                 && k.user_id == principal.user_id
             {
                 let mut dto = device.dto.clone();
+                if now.saturating_sub(dto.last_seen_at_ms) >= ttl_ms {
+                    dto.execution_model = None;
+                }
                 if let Some(tunnel) = device.tunnel.as_ref().filter(|t| t.tx.is_closed()) {
                     let peer_online = self.relay.as_ref().is_some_and(|relay| {
                         by_id.get(&k.device_id).is_some_and(|persisted| {
@@ -456,6 +478,7 @@ impl DeviceRegistry {
                         continue;
                     }
                     dto.status = DeviceStatus::Offline;
+                    dto.execution_model = None;
                     dto.active_tasks = 0;
                 }
                 by_id.insert(
@@ -584,7 +607,17 @@ impl DeviceRegistry {
         };
         match tunnel.tx.try_send(frame) {
             Ok(()) => Ok(LocalSend::Delivered),
-            Err(mpsc::error::TrySendError::Full(_)) => Ok(LocalSend::Full),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let total = self.dropped_frames.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(
+                    tenant_id = %key.tenant_id,
+                    device_id = %key.device_id,
+                    dropped_frames = total,
+                    reason = "channel_full",
+                    "dropped outbound device tunnel frame"
+                );
+                Ok(LocalSend::Full)
+            }
             Err(mpsc::error::TrySendError::Closed(frame)) => Ok(LocalSend::Closed(frame)),
         }
     }
@@ -670,10 +703,18 @@ impl DeviceRegistry {
         };
         match tunnel.tx.try_send(relayed.frame) {
             Ok(()) => true,
-            Err(_) => {
+            Err(err) => {
+                let reason = match err {
+                    mpsc::error::TrySendError::Full(_) => "channel_full",
+                    mpsc::error::TrySendError::Closed(_) => "channel_closed",
+                };
+                let total = self.dropped_frames.fetch_add(1, Ordering::Relaxed) + 1;
                 tracing::warn!(
                     tenant_id = %relayed.tenant_id,
                     device_id = %relayed.target_device_id,
+                    origin_replica_id = %relayed.origin_replica_id,
+                    reason,
+                    dropped_frames = total,
                     "dropped relayed device tunnel frame because local tunnel is unavailable"
                 );
                 false

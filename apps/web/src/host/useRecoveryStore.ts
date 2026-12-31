@@ -1,3 +1,4 @@
+import { registerRestartGuard,updateRecoveryRisk } from './desktopRestart';
 import type { LocalRecovery, LocalOperation, DraftEdit } from '@agistack/plugin-ui-sdk';
 import { storageReporter } from './notifications/storage';
 
@@ -88,6 +89,7 @@ export function recoveryStore(owner: string, plugin: string, session: string, sc
         // Never manufacture or queue a submission receipt in volatile storage.
         // Retry the real store on every interaction, including after an IPC failure.
         const data = await transact(key, change);
+        if (plugin === 'agistack.agent-runtime') updateRecoveryRisk(owner, session, data);
         if ('conflict' in data) {
           if (change && 'draft' in change && change.edit?.revision !== change.expectedRevision) report(false, true);
           return {saved:false,data};
@@ -103,9 +105,10 @@ export function recoveryStore(owner: string, plugin: string, session: string, sc
         return failed();
       }
     });
+    const stop = change ? registerRestartGuard('saving', () => 'busy') : undefined;
     pending.set(key, task);
     try { return await task; }
-    finally { if (pending.get(key) === task) pending.delete(key); }
+    finally { stop?.(); if (pending.get(key) === task) pending.delete(key); }
   }
   return {
     load: async () => (await apply()).data,

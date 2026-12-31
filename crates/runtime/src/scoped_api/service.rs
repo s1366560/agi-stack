@@ -62,50 +62,50 @@ pub fn service_name(manifest: &PluginManifestV2) -> RuntimeResult<Option<&str>> 
     Ok(name)
 }
 
-/// A pre-parallel service without UI can keep serving existing tasks when
-/// its successor adds its first client module UI (slot and optional matching
-/// client_module settings_view). This checks compatibility only; the installer
-/// still has to authorize the new grants before publishing.
+/// Allow a pre-parallel backend-only service to drain while upgrading to its
+/// first client-module UI (slot + optional matching views/settings/commands).
 pub fn first_ui_transition(before: &PluginManifestV2, after: &PluginManifestV2) -> bool {
     let [slot] = after.ui.slots.as_slice() else {
         return false;
     };
-    let settings_ok = after.ui.settings_view.as_ref().is_none_or(|sv| {
-        sv.renderer == crate::manifest::PluginUiRenderer::ClientModule && sv.entry == slot.entry
-    });
+    let cm = crate::manifest::PluginUiRenderer::ClientModule;
+    let same_mod = |r, e: &Option<String>| r == cm && slot.entry.is_some() && e == &slot.entry;
+    let views = &after.ui.views;
+    let ui_ok = after.ui.settings_view.as_ref().is_none_or(|s| same_mod(s.renderer, &s.entry))
+        && views.iter().all(|v| same_mod(v.renderer, &v.entry))
+        && after.ui.commands.iter().all(|c| {
+            c.event_topic.is_none()
+                && views.iter().any(|v| {
+                    matches!(c.view_id.as_deref(), Some(t) if t == v.id || t == format!("{}:{}", after.id, v.id))
+                })
+        });
+    let bp = &before.permissions;
+    let before_ui = bp
+        .required
+        .iter()
+        .chain(&bp.optional)
+        .any(|p| p.starts_with("ui:"));
     if before.runtime.parallel
         || !after.runtime.parallel
         || before.assets.ui_dir.is_some()
         || before.ui != Default::default()
         || after.assets.ui_dir.is_none()
-        || !after.ui.views.is_empty()
-        || !after.ui.commands.is_empty()
-        || !settings_ok
-        || before
-            .permissions
-            .required
-            .iter()
-            .chain(&before.permissions.optional)
-            .any(|p| p.starts_with("ui:"))
+        || !ui_ok
+        || before_ui
     {
         return false;
     }
     let slot = format!("ui:slot:{}", slot.slot);
     let mut expected = after.permissions.clone();
-    let mut required_ui = vec!["ui:client_module", slot.as_str()];
-    if after.ui.settings_view.is_some() {
-        required_ui.push("ui:view");
+    let mut req = vec!["ui:client_module", slot.as_str()];
+    if after.ui.settings_view.is_some() || !views.is_empty() {
+        req.push("ui:view");
     }
-    if !required_ui
-        .iter()
-        .all(|cap| expected.required.iter().any(|p| p == cap))
-    {
+    if !req.iter().all(|c| expected.required.iter().any(|p| p == c)) {
         return false;
     }
-    expected
-        .required
-        .retain(|p| !required_ui.contains(&p.as_str()));
-    before.permissions.same_backend_permissions(&expected)
+    expected.required.retain(|p| !req.contains(&p.as_str()));
+    bp.same_backend_permissions(&expected)
 }
 
 impl HostKernel {
@@ -291,6 +291,9 @@ impl HostKernel {
     }
 
     pub fn retains_policy(&self, m: &PluginManifestV2) -> RuntimeResult<bool> {
+        if m.runtime.policy_retention.is_some() {
+            return Ok(true);
+        }
         if !stream_service(m) {
             return Ok(false);
         }
@@ -303,6 +306,9 @@ impl HostKernel {
         &self,
         m: &PluginManifestV2,
     ) -> RuntimeResult<Option<crate::journal::PolicyJournal>> {
+        if let Some(spec) = &m.runtime.policy_retention {
+            return self.policy_journal_for(&m.id, spec);
+        }
         if !self.retains_policy(m)? {
             return Ok(None);
         }
@@ -316,6 +322,11 @@ impl HostKernel {
     }
 
     pub async fn policy_in_use(&self, m: &PluginManifestV2, artifact: &str) -> RuntimeResult<bool> {
+        if let Some(spec) = &m.runtime.policy_retention {
+            let retention =
+                crate::journal::JournalRetention::from_manifest(spec, self.journal_project_id());
+            return self.shared_policy_in_use(&m.id, &retention, artifact).await;
+        }
         if !self.retains_policy(m)? {
             return Ok(false);
         }

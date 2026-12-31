@@ -167,6 +167,68 @@ async fn usage_report_aggregates_by_day_bot_and_model_and_batch_model_reports_pe
         .iter()
         .any(|i| i.kind == BotInboxKind::MissingModel && i.bot_id.as_deref() == Some(&alpha.id)));
 
+    let target = |id: &str, snapshot: &BotSnapshot| BotBatchModelTarget {
+        bot_id: id.to_owned(),
+        version: snapshot.bots.iter().find(|b| b.id == id).unwrap().version,
+    };
+    let mut patch = BotBatchModelPatch {
+        targets: vec![
+            target(&alpha.id, &blocked_snap),
+            target(&beta.id, &blocked_snap),
+        ],
+        selection: BotBatchModelSelection::Keep,
+        reasoning: Some("low".into()),
+    };
+    let applied = rt.batch_patch_models(&c, patch.clone()).await.unwrap();
+    assert_eq!((applied.updated, applied.failed), (2, 0));
+    let after = rt.snapshot(&c.owner, 0).await.unwrap();
+    for bot in [&alpha, &beta] {
+        let updated = after.bots.iter().find(|b| b.id == bot.id).unwrap();
+        assert_eq!(updated.provider, bot.provider);
+        assert_eq!(updated.model, bot.model);
+        assert_eq!(updated.reasoning, "low");
+    }
+    assert_eq!(
+        after
+            .bots
+            .iter()
+            .find(|b| b.id == alpha.id)
+            .unwrap()
+            .model_blocked
+            .as_deref(),
+        Some("AUTH_ERROR")
+    );
+    let stale = rt.batch_patch_models(&c, patch.clone()).await.unwrap();
+    assert_eq!((stale.updated, stale.failed), (0, 2));
+    patch.targets = vec![target(&alpha.id, &after), target(&beta.id, &after)];
+    let noop = rt.batch_patch_models(&c, patch.clone()).await.unwrap();
+    assert_eq!((noop.updated, noop.failed), (0, 0));
+    let unchanged = rt.snapshot(&c.owner, 0).await.unwrap();
+    assert_eq!(unchanged.revision, after.revision);
+    assert_eq!(unchanged.bots, after.bots);
+    patch.targets.push(target(&beta.id, &after));
+    patch.targets[0].version -= 1;
+    patch.selection = BotBatchModelSelection::Default;
+    patch.reasoning = None;
+    let partial = rt.batch_patch_models(&c, patch).await.unwrap();
+    assert_eq!((partial.updated, partial.failed), (1, 2));
+    assert!(!partial.results[0].ok && partial.results[1].ok && !partial.results[2].ok);
+    let reset = rt.snapshot(&c.owner, 0).await.unwrap();
+    let reset_beta = reset.bots.iter().find(|b| b.id == beta.id).unwrap();
+    assert!(reset_beta.provider.is_empty() && reset_beta.model.is_empty());
+    assert_eq!(reset_beta.reasoning, "low");
+    assert!(rt
+        .batch_update_models(
+            &c,
+            BotBatchModelRequest {
+                bot_ids: vec![alpha.id.clone()],
+                reasoning: Some("medium".into()),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err());
+
     // Empty bot_ids rejected.
     assert!(rt
         .batch_update_models(

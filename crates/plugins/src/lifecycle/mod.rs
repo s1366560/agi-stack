@@ -8,19 +8,23 @@ use agistack_runtime::{
 };
 use async_trait::async_trait;
 
+mod adapter_usage;
 pub(crate) mod artifacts;
 mod batch;
 pub(crate) mod bootstrap;
+pub(crate) mod companion;
 mod disk_rows;
 pub(crate) mod first_boot;
 pub(crate) mod install;
 mod instances;
+mod market_revocation;
+pub(crate) mod migration;
 mod permissions;
 mod provision;
 mod replacement;
 mod restart;
 mod session_modules;
-mod staged;
+pub(crate) mod staged;
 mod toggle;
 mod ui_contract;
 pub(crate) mod uninstall;
@@ -91,6 +95,33 @@ impl crate::manager::PluginManager {
         for id in plugin_ids {
             let _ = port.revoke_plugin(id).await;
         }
+    }
+
+    /// Component data and switches remain independent. Distribution changes
+    /// must pass through the parent archive once a profile has adopted it.
+    pub(crate) fn check_component_owner(&self, id: &str) -> Result<(), String> {
+        use crate::agipkg::automations::{COMPONENTS, ID, SOURCE};
+        if !COMPONENTS.contains(&id) {
+            return Ok(());
+        }
+        let ledger = self
+            .ledger
+            .read()
+            .map_err(|_| "package ledger unavailable")?;
+        if ledger.packages.contains_key(ID)
+            || ledger.parallel.contains_key(ID)
+            || COMPONENTS.iter().any(|child| {
+                ledger
+                    .packages
+                    .get(*child)
+                    .is_some_and(|row| row.source == SOURCE)
+            })
+        {
+            return Err(format!(
+                "{id} is managed by {ID}; update or roll back the automation release"
+            ));
+        }
+        Ok(())
     }
 }
 

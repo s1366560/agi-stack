@@ -18,17 +18,20 @@ function gate() {
   return { pending, release };
 }
 
-function start({ workspace = false, empty = false, failFirst = false, initialModel = 'ready' } = {}) {
+function start({ workspace = false, empty = false, failFirst = false, initialModel = 'ready', legacyHost = false,
+  canConfigureModel = true, copyText = vi.fn(async (_value:string) => {}) } = {}) {
+  let target = 'local';
   let model = initialModel, capacity: number|null=32000, contextTokens=8000;
   const openSettings=vi.fn();
   const catalog = gate(), history = gate();
   let attempts = 0;
   const client = testSdk('agent-runtime');
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
-    if (path==='/presets?view=model') {
+    if (path==='/presets?view=model' || path==='/presets?view=model&session_id=saved' || path==='/presets?view=model&session_id=created') {
       if (model==='offline') throw new Error('offline');
       const echo=model==='echo';
-      return {provider:echo?'local':'provider',model,llm_intelligence:!echo,context_limit:echo?null:capacity};
+      const binding = {provider:echo?'local':'provider',model,llm_intelligence:!echo,context_limit:echo?null:capacity};
+      return !legacyHost && path.includes('&session_id=') ? {target,binding:model==='missing'?null:binding} : binding;
     }
     if (path==='/sessions/saved?view=context') return contextTokens;
     if (path === '/sessions') {
@@ -56,6 +59,8 @@ function start({ workspace = false, empty = false, failFirst = false, initialMod
     }),
   } };
   const ports: AgentPorts = {
+    canConfigureModel,
+    media: {copyText,download: vi.fn()},
     workspace: workspace ? {
       ensureRoot: async () => '/project', files: async () => [], reload: async () => {},
       draft: () => ({
@@ -67,7 +72,7 @@ function start({ workspace = false, empty = false, failFirst = false, initialMod
     restoreStage: (_, work) => work, defaultWorkspaceRoot: null,
     listSkills: async () => [], refreshByTool: new Map(), onResume: () => () => {},
     mode: 'execute', pendingApproval: false, todoCount: 0,
-    ModeToggle: () => null, TodoDock: () => null, ModelSelector: () => null, PlanReviewCard: () => null,
+    ModeToggle: () => null, TodoDock: () => null, ModelSelector: () => <button>Local model picker</button>, PlanReviewCard: () => null,
   };
   const send = vi.fn();
   function Chat() {
@@ -81,6 +86,7 @@ function start({ workspace = false, empty = false, failFirst = false, initialMod
     <AgentRuntimeProvider sdk={sdk} hostRuntime={host}><Chat /></AgentRuntimeProvider>
   </AgentPortsProvider>);
   return { catalog, history, send, openSettings, fetch,
+    target(next:string) {target=next;},
     binding(next:string,limit:number|null=32000) {model=next;capacity=limit;},
     context(n:number) {contextTokens=n;},
     focus() { fireEvent(window,new Event('focus')); },
@@ -156,6 +162,8 @@ it('keeps user text and files while explicitly previewing echo and configuring a
   expect(await screen.findByText('draft.txt')).toBeVisible();
   expect(document.querySelector('.composer-send-btn')).toBeDisabled();
   fireEvent.keyDown(editor,{key:'Enter'});
+  expect(screen.getByText('Connection test').closest('details')).not.toHaveAttribute('open');
+  fireEvent.click(screen.getByText('Connection test'));
   fireEvent.click(screen.getByRole('button',{name:/try echo/i}));
   const result=await screen.findByTestId('echo-preview');
   expect(result.textContent).toBe('show my files');
@@ -173,6 +181,46 @@ it('keeps user text and files while explicitly previewing echo and configuring a
   expect(editor).toHaveValue('show my files');
   expect(screen.getByText('draft.txt')).toBeVisible();
   expect(screen.queryByTestId('echo-preview')).toBeNull();
+  expect(runner.send).not.toHaveBeenCalled();
+});
+
+it('copies only an administrator request when model configuration is unavailable', async () => {
+  const copyText = vi.fn(async (_value:string) => {});
+  const runner = start({workspace:true,initialModel:'echo',canConfigureModel:false,copyText});
+  fireEvent.click(screen.getByText('New local draft'));
+  const editor = await screen.findByRole('textbox');
+  await act(async()=>runner.catalog.release());
+  expect(await screen.findByText(/administrator/i)).toBeVisible();
+  expect(screen.queryByRole('button',{name:'Configure model'})).toBeNull();
+  expect(screen.getByRole('button',{name:/try echo/i})).toBeEnabled();
+  fireEvent.change(editor,{target:{value:'private text'}});
+  fireEvent.change(document.querySelector('input[type=file]')!,{target:{files:[new File(['secret'],'private.txt')]}});
+  await screen.findByText('private.txt');
+  fireEvent.click(screen.getByRole('button',{name:/copy setup request/i}));
+  expect(await screen.findByText(/request copied/i)).toBeVisible();
+  expect(copyText).toHaveBeenCalledOnce();
+  expect(copyText.mock.calls[0][0]).toMatch(/model/i);
+  expect(copyText.mock.calls[0][0]).not.toMatch(/private|secret|project|workspace_id/i);
+  expect(runner.openSettings).not.toHaveBeenCalled();
+  expect(editor).toHaveValue('private text');
+  runner.binding('ready');
+  runner.focus();
+  await waitFor(() => expect(document.querySelector('.composer-send-btn')).toBeEnabled());
+  expect(screen.queryByRole('button',{name:/copy setup request/i})).toBeNull();
+  expect(runner.send).not.toHaveBeenCalled();
+});
+
+it('keeps the administrator request selectable if clipboard access fails', async () => {
+  const copyText = vi.fn(async (_value:string) => { throw Error('denied'); });
+  const runner = start({workspace:true,initialModel:'echo',canConfigureModel:false,copyText});
+  fireEvent.click(screen.getByText('New local draft'));
+  const editor = await screen.findByRole('textbox');
+  await act(async()=>runner.catalog.release());
+  fireEvent.change(editor,{target:{value:'keep typing'}});
+  fireEvent.click(await screen.findByRole('button',{name:/copy setup request/i}));
+  expect(await screen.findByText(/copy manually/i)).toBeVisible();
+  expect(screen.getByText(copyText.mock.calls[0][0])).toBeVisible();
+  expect(editor).toHaveValue('keep typing');
   expect(runner.send).not.toHaveBeenCalled();
 });
 
@@ -212,4 +260,67 @@ it('compares the current surface with the selected window, independent of cumula
   await waitFor(()=>expect(screen.queryByRole('progressbar')).toBeNull());
   expect(screen.getByTestId('context-meter-count')).toHaveTextContent('4.0k');
   expect(screen.getByText('40000')).toBeVisible();
+});
+
+it.each(['cloud', 'device:qa'])('shows only the confirmed %s model and restores local controls', async target => {
+  const runner = start();
+  runner.target(target);
+  runner.binding('target-model');
+  await act(async () => { runner.catalog.release(); runner.history.release(); });
+  const label = await screen.findByTestId('execution-model');
+  expect(label).toHaveTextContent('target-model');
+  expect(label).toHaveAttribute('data-target',target);
+  expect(screen.queryByText('Local model picker')).toBeNull();
+  expect(screen.queryByRole('button',{name:/Context usage/})).toBeNull();
+  const editor = await screen.findByRole('textbox');
+  fireEvent.change(editor,{target:{value:'work in progress'}});
+  runner.binding('missing');
+  runner.focus();
+  expect(await screen.findByText(/cannot confirm the execution model/i)).toBeVisible();
+  expect(screen.queryByText('target-model')).toBeNull();
+  expect(screen.queryByText('Local model picker')).toBeNull();
+  expect(screen.queryByRole('button',{name:/configure model/i})).toBeNull();
+  expect(document.querySelector('.composer-send-btn')).toBeDisabled();
+  runner.binding('next-model');
+  runner.focus();
+  expect(await screen.findByText('next-model')).toBeVisible();
+  expect(document.querySelector('.composer-send-btn')).toBeEnabled();
+  runner.target('local');
+  runner.focus();
+  expect(await screen.findByText('Local model picker')).toBeVisible();
+  expect(screen.queryByTestId('execution-model')).toBeNull();
+  expect(editor).toHaveValue('work in progress');
+  expect(runner.send).not.toHaveBeenCalled();
+});
+
+it('holds a draft when only the execution target changes before submission', async () => {
+  const runner=start();
+  await act(async()=>{runner.catalog.release();runner.history.release();});
+  const editor=await screen.findByRole('textbox');
+  fireEvent.change(editor,{target:{value:'stay put'}});
+  runner.target('device:one');
+  await act(async()=>fireEvent.click(document.querySelector('.composer-send-btn')!));
+  expect(runner.send).not.toHaveBeenCalled();
+  expect(editor).toHaveValue('stay put');
+  expect(await screen.findByTestId('execution-model')).toHaveAttribute('data-target','device:one');
+  runner.target('device:two');
+  await act(async()=>fireEvent.click(document.querySelector('.composer-send-btn')!));
+  expect(runner.send).not.toHaveBeenCalled();
+  await act(async()=>fireEvent.click(document.querySelector('.composer-send-btn')!));
+  expect(runner.send).toHaveBeenCalledExactlyOnceWith('stay put');
+});
+
+it('retains local chat on a legacy host with a direct model response and no target port', async()=>{
+  const runner=start({legacyHost:true});
+  await act(async()=>{runner.catalog.release();runner.history.release();});
+  const editor=await screen.findByRole('textbox');
+  const picker=await screen.findByText('Local model picker');
+  await act(async()=>runner.focus());
+  expect(screen.getByText('Local model picker')).toBe(picker);
+  runner.binding('replacement');
+  runner.focus();
+  await waitFor(()=>expect(screen.getByText('Local model picker')).not.toBe(picker));
+  fireEvent.change(editor,{target:{value:'still local'}});
+  await act(async()=>fireEvent.click(document.querySelector('.composer-send-btn')!));
+  expect(runner.send).toHaveBeenCalledExactlyOnceWith('still local');
 });

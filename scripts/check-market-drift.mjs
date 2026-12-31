@@ -338,6 +338,7 @@ export function evaluateMarketDrift({
   const v1ById = new Map((v1.packages ?? []).map((pkg) => [pkg.id, pkg]));
   const v2ById = new Map((current.packages ?? []).map((pkg) => [pkg.id, pkg]));
   const legacyCaps = policy?.legacy_v1_caps ?? {};
+  const legacyExcluded = new Set(policy?.legacy_v1_excluded ?? []);
   let curatedVersionCount = 0;
   for (const curated of curatedReleases) {
     if (Array.isArray(curated.versionParityErrors) && curated.versionParityErrors.length > 0) {
@@ -356,38 +357,30 @@ export function evaluateMarketDrift({
       return { needsPublish: true, reason: `Missing curated plugin ${curated.id} in live v2 index` };
     }
     const isCappedInV1 = Object.prototype.hasOwnProperty.call(legacyCaps, curated.id);
+    const isExcludedInV1 = legacyExcluded.has(curated.id);
     const v1Entry = v1ById.get(curated.id);
-    const legacyVersion = (ver) => v2Entry.versions?.find(v => v.version === ver)?.contracts?.schema_version !== '3.0';
-    if (!isCappedInV1 && versions.some(legacyVersion) && !v1Entry) {
+    if (isExcludedInV1 && v1Entry) {
+      return { needsPublish: true, reason: `Excluded curated plugin ${curated.id} leaked into live Legacy v1 index` };
+    }
+    // New packages and individual releases can be v3-only. checkDualIndexPublication
+    // has already verified the v2 projection and the signed metadata of each asset.
+    const inV2 = new Set(v2.packages.find((pkg) => pkg.id === curated.id)?.versions.map(({ version }) => version));
+    const legacyVersions = isCappedInV1 || isExcludedInV1 ? [] : versions.filter((ver) => inV2.has(ver));
+    if (legacyVersions.length && !v1Entry) {
       return { needsPublish: true, reason: `Missing curated plugin ${curated.id} in live Legacy v1 index` };
     }
-    const stableExported = versions.filter((ver) => !isPrerelease(ver));
-    if (stableExported.length > 0) {
-      const highestStable = [...stableExported].sort((a, b) => compareSemver(b, a))[0];
-      if (v2Entry.version !== highestStable) {
+    for (const [label, entry, exported] of [
+      [v3 ? 'v3' : 'v2', v2Entry, versions],
+      ['Legacy v1', v1Entry, legacyVersions],
+    ]) {
+      if (!exported.length) continue;
+      const stable = exported.filter((ver) => !isPrerelease(ver));
+      const highest = [...(stable.length ? stable : exported)].sort((a, b) => compareSemver(b, a))[0];
+      if (stable.length ? entry.version !== highest : compareSemver(entry.version, highest) < 0) {
         return {
           needsPublish: true,
-          reason: `Curated plugin ${curated.id} live v2 top-level version '${String(v2Entry.version)}' does not match highest exported stable '${highestStable}'`,
-        };
-      }
-      if (!isCappedInV1 && v1Entry.version !== highestStable) {
-        return {
-          needsPublish: true,
-          reason: `Curated plugin ${curated.id} live Legacy v1 top-level version '${String(v1Entry.version)}' does not match highest exported stable '${highestStable}'`,
-        };
-      }
-    } else {
-      const highestPre = [...versions].sort((a, b) => compareSemver(b, a))[0];
-      if (compareSemver(v2Entry.version, highestPre) < 0) {
-        return {
-          needsPublish: true,
-          reason: `Curated prerelease plugin ${curated.id} live v2 top-level version '${String(v2Entry.version)}' lags behind exported '${highestPre}'`,
-        };
-      }
-      if (!isCappedInV1 && compareSemver(v1Entry.version, highestPre) < 0) {
-        return {
-          needsPublish: true,
-          reason: `Curated prerelease plugin ${curated.id} live Legacy v1 top-level version '${String(v1Entry.version)}' lags behind exported '${highestPre}'`,
+          reason: `Curated plugin ${curated.id} live ${label} top-level version '${String(entry.version)}' `
+            + (stable.length ? `does not match highest exported stable '${highest}'` : `lags behind exported '${highest}'`),
         };
       }
     }
@@ -409,7 +402,7 @@ export function evaluateMarketDrift({
           reason: `Missing or invalid curated release ${curated.id}@${ver} in live v2 index`,
         };
       }
-      if (!isCappedInV1 && legacyVersion(ver)) {
+      if (legacyVersions.includes(ver)) {
         const v1Matches = (v1Entry.versions ?? []).filter((item) => item.version === ver);
         if (v1Matches.length !== 1) {
           return {

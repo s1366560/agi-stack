@@ -69,7 +69,11 @@ export async function checkSignedSurfaces(page, bar, navigate) {
   const editor = modal.frameLocator(guestSelector(model));
   await editor.getByTestId('llm-advanced').click();
   await editor.getByTestId('llm-tab-runtime').click();
-  const dirty = editor.getByTestId('llm-auto-sync');
+  const catalogOptions = editor.getByTestId('llm-catalog-advanced');
+  await catalogOptions.waitFor();
+  if (await catalogOptions.getAttribute('open') === null) await catalogOptions.locator('summary').click();
+  const dirty = catalogOptions.getByTestId('llm-auto-sync');
+  await dirty.waitFor();
   const before = await dirty.isChecked();
   await dirty.click();
   const close = modal.getByTestId('settings-close-btn');
@@ -82,17 +86,41 @@ export async function checkSignedSurfaces(page, bar, navigate) {
   await modal.waitFor({state:'detached'});
   const tab = async name => {
     if (!await bar.getByTestId('rightbar-guide').isVisible()) await bar.getByTestId('rightbar-add-btn').click();
-    const trigger = bar.getByTestId('rightbar-guide-' + name);
+    const guide = bar.getByTestId('rightbar-guide');
+    await guide.waitFor();
+    const trigger = guide.getByTestId('rightbar-guide-' + name);
+    if (!await trigger.count()) {
+      const more = guide.getByRole('button',{name:/^More \(/});
+      if (await more.isVisible()) {
+        await more.scrollIntoViewIfNeeded();
+        await visibleInShell(page,more,'layout');
+        await more.click();
+      }
+    }
     await trigger.waitFor();
+    await trigger.scrollIntoViewIfNeeded();
     // The new guide and the previous tab body are independent documents.
     // Wait for the shell to remove the previous body from hit testing.
     await visibleInShell(page,trigger,'layout');
     await trigger.click();
   };
-  await tab('browser-live');
+  await Promise.all([
+    page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/v1/p/agistack.browser/status' && response.ok()),
+    tab('browser-live'),
+  ]);
   await checkGuest(page, 'agistack.browser', guest => guest.getByTestId('browser-live-tab'), { slot: 'rightbar.tab.body' });
+  const browserStatus = page.frameLocator(guestSelector('agistack.browser','rightbar.tab.body'));
+  await browserStatus.getByText('Browser connection',{exact:true}).waitFor();
+  assert.equal(await browserStatus.getByRole('img').count(),0);
   await tab('cua-live');
   await checkGuest(page, 'agistack.cua', guest => guest.getByTestId('cua-live-tab'), { slot: 'rightbar.tab.body', styled: true });
+  const computerStatus = page.frameLocator(guestSelector('agistack.cua','rightbar.tab.body'));
+  await computerStatus.getByText('Computer control status',{exact:true}).waitFor();
+  await tab('opensky-live');
+  const openskyPanel = await checkGuest(page, 'agistack.opensky', guest => guest.getByTestId('opensky-live-stop-btn'),
+    {slot:'rightbar.tab.body', styled:true});
+  assert.ok(openskyPanel, 'Opensky runs with the rightbar panel lease');
   const changes = 'agistack.deliverables';
   await tab('changes');
   const changesLease = await checkGuest(page, changes, guest => guest.getByTestId('rightbar-changes-tab'),
@@ -124,30 +152,34 @@ export async function checkSignedSurfaces(page, bar, navigate) {
   await bot.waitFor({ state:'detached' });
   await navigate('agistack.memory-graph:memory');
   await checkGuest(page, 'agistack.memory-graph', guest =>
-    guest.getByText('Save Memory (Hybrid Vector + FTS5)', { exact:false }).first(), { styled:true });
+    guest.getByText('New memory', { exact:false }).first(), { styled:true });
   await navigate('agistack.observability:observability');
   await checkGuest(page, 'agistack.observability', guest => guest.getByTestId('audit-binding'));
   const background = await page.locator(guestSelector('agistack.subagent-team')).elementHandle();
   await navigate('agistack.subagent-team:team');
   await checkGuest(page, 'agistack.subagent-team', guest =>
-    guest.getByText('No Team DAG tasks in this session yet.', {exact:false}).first(), {styled:true});
+    guest.getByText('No team tasks yet.', {exact:false}).first(), {styled:true});
   const team = page.frameLocator(guestSelector('agistack.subagent-team'));
   await page.getByTestId('nav-host:settings').click();
   const locale = page.getByTestId('settings-locale-select');
   await locale.selectOption('zh-CN');
-  await team.locator('html[lang="zh-CN"]').getByText('当前会话暂无团队 DAG 任务。', {exact:false}).first().waitFor();
+  await team.locator('html[lang="zh-CN"]').getByText('暂无团队任务。', {exact:false}).first().waitFor();
   await locale.selectOption('en');
-  await team.locator('html[lang="en"]').getByText('No Team DAG tasks in this session yet.', {exact:false}).first().waitFor();
+  await team.locator('html[lang="en"]').getByText('No team tasks yet.', {exact:false}).first().waitFor();
   await page.getByTestId('settings-close-btn').click();
   assert.ok(await background.evaluate(node => node.isConnected), 'Team keeps its background document');
   await background.dispose();
-  await navigate('agistack.mcp:mcp');
+  await navigate('agistack.skills-rules:skills');
   await checkGuest(page, 'agistack.skills-rules', guest =>
-    guest.getByText('Progressive Skills',{exact:false}).first(), {slot:'workspace.resources'});
+    guest.getByText('Progressive Skills',{exact:false}).first());
+  await navigate('agistack.mcp:mcp');
   await checkGuest(page, 'agistack.mcp', guest => guest.getByText('MCP Servers', {exact:true}));
   await navigate('agistack.orchestration:schedules');
   await checkGuest(page, 'agistack.orchestration', guest =>
     guest.getByText('New Civil-Time Schedule', {exact:false}).first(), {styled:true});
+  const workflowFrame = page.locator(guestSelector('agistack.workflows','orchestration.workflows'));
+  assert.equal(await workflowFrame.isVisible(),false,'Workflow editor must stay hidden on Schedules');
+  await page.getByRole('tab',{name:'Workflows',exact:true}).click();
   await checkGuest(page, 'agistack.workflows', guest =>
     guest.getByText('Declarative Workflows',{exact:false}).first(), {slot:'orchestration.workflows',styled:true});
   await navigate(changes + ':changes');
@@ -158,6 +190,7 @@ export async function checkSignedSurfaces(page, bar, navigate) {
   await navigate('agistack.dev-workspace:terminal');
   const terminal=page.frameLocator('iframe[data-workspace-role="terminal"]');
   await terminal.getByTestId('rightbar-terminal-tab').first().waitFor();
+  await terminal.getByTestId('execd-mount-disclosure').locator('summary').click();
   await terminal.getByLabel('Execd transport mode').waitFor();
 }
 

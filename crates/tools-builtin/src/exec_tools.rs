@@ -2,13 +2,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use agistack_core::ports::{CoreError, CoreResult};
 use agistack_core::{
     hardened_git_args, LoopCancellation, SandboxMode, SubprocessPort, SubprocessRequest,
 };
-use agistack_net_guard::{read_response_bytes_truncated, NetGuardPolicy, ValidatedHttpClient};
 use agistack_sandbox_docker::{DockerContainerRuntime, DockerSubprocessAdapter};
 use agistack_sandbox_local::LocalSubprocessAdapter;
 use serde::{Deserialize, Serialize};
@@ -24,6 +22,8 @@ pub enum SandboxBackendMode {
     #[default]
     Local,
     Docker,
+    #[serde(rename = "cubesandbox")]
+    CubeSandbox,
 }
 
 impl SandboxBackendMode {
@@ -31,6 +31,7 @@ impl SandboxBackendMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "local" | "os_local" | "os" | "bwrap" | "seatbelt" => Some(Self::Local),
             "docker" | "container" => Some(Self::Docker),
+            "cubesandbox" | "cube_sandbox" | "cube" => Some(Self::CubeSandbox),
             _ => None,
         }
     }
@@ -39,6 +40,7 @@ impl SandboxBackendMode {
         match self {
             Self::Local => "local",
             Self::Docker => "docker",
+            Self::CubeSandbox => "cubesandbox",
         }
     }
 }
@@ -204,22 +206,31 @@ pub async fn tool_bash_with_root_options(
 
     let out = if let Some(port) = opts.subprocess {
         port.run(req).await?
-    } else if opts.backend == SandboxBackendMode::Docker {
-        let image = if opts.docker_image.trim().is_empty() {
-            DEFAULT_DOCKER_SANDBOX_IMAGE
-        } else {
-            opts.docker_image.trim()
-        };
-        let runtime = DockerContainerRuntime::connect().await.map_err(|e| {
-            CoreError::Tool(format!(
-                "docker sandbox launch failed (is Docker daemon running?): {e}"
-            ))
-        })?;
-        DockerSubprocessAdapter::new(Arc::new(runtime), image)
-            .run(req)
-            .await?
     } else {
-        LocalSubprocessAdapter::new().run(req).await?
+        match opts.backend {
+            SandboxBackendMode::Docker => {
+                let image = if opts.docker_image.trim().is_empty() {
+                    DEFAULT_DOCKER_SANDBOX_IMAGE
+                } else {
+                    opts.docker_image.trim()
+                };
+                let runtime = DockerContainerRuntime::connect().await.map_err(|e| {
+                    CoreError::Tool(format!(
+                        "docker sandbox launch failed (is Docker daemon running?): {e}"
+                    ))
+                })?;
+                DockerSubprocessAdapter::new(Arc::new(runtime), image)
+                    .run(req)
+                    .await?
+            }
+            SandboxBackendMode::CubeSandbox => {
+                return Err(CoreError::Tool(
+                    "cubesandbox backend requires a remote cloud sandbox provider (fail-closed; no local fallback)"
+                        .into(),
+                ));
+            }
+            SandboxBackendMode::Local => LocalSubprocessAdapter::new().run(req).await?,
+        }
     };
 
     let mut payload = json!({
@@ -375,52 +386,8 @@ pub(crate) async fn tool_worktree_with_roots(
     Ok(json!({ "action": args.action, "stdout": out.stdout }).to_string())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WebFetchArgs {
-    url: String,
-    #[serde(default = "default_fetch_bytes")]
-    max_bytes: usize,
-}
-
-fn default_fetch_bytes() -> usize {
-    64 * 1024
-}
-
-/// Fetch a public HTTP/HTTPS URL while denying SSRF targets (loopback, RFC1918,
-/// IPv4-mapped IPv6, CGNAT, metadata IPs, DNS rebinding) and streaming with a hard byte cap.
-pub async fn tool_web_fetch(input_json: &str) -> CoreResult<String> {
-    let args: WebFetchArgs = serde_json::from_str(input_json)
-        .map_err(|e| CoreError::ToolRejected(format!("invalid web_fetch args: {e}")))?;
-    let cap = args.max_bytes.clamp(1024, 256 * 1024);
-    let policy = NetGuardPolicy::global_for(agistack_net_guard::NetworkPurpose::WebFetch)
-        .with_timeout(Duration::from_secs(20))
-        .with_connect_timeout(Duration::from_secs(10))
-        .with_max_response_bytes(cap);
-
-    let (client, parsed) = ValidatedHttpClient::new(policy)
-        .prepare_url(&args.url)
-        .await
-        .map_err(|e| CoreError::Tool(e.to_string()))?;
-
-    let resp = client
-        .get(parsed)
-        .send()
-        .await
-        .map_err(|e| CoreError::Tool(format!("web_fetch failed: {e}")))?;
-    let status = resp.status().as_u16();
-    let bounded = read_response_bytes_truncated(resp, cap)
-        .await
-        .map_err(|e| CoreError::Tool(e.to_string()))?;
-
-    Ok(json!({
-        "url": args.url,
-        "status": status,
-        "truncated": bounded.truncated,
-        "body": String::from_utf8_lossy(&bounded.bytes),
-    })
-    .to_string())
-}
+mod web_fetch;
+pub use web_fetch::tool_web_fetch;
 
 #[cfg(test)]
 mod tests {

@@ -14,7 +14,7 @@ export function formatWorkspace(directory: string, bt: BotTranslate) {
 export function StateLabel({ state }: { state: BotState }) {
   const { bt } = useBotI18n();
   const tone = state === 'completed' ? 'ok' : state === 'failed' ? 'err'
-    : ['waiting_input', 'waiting_approval', 'unknown'].includes(state) ? 'warn' : '';
+    : ['waiting_input', 'waiting_approval'].includes(state) ? 'warn' : '';
   return <span className={'pill ' + tone}><i className={'status-dot ' + tone} />
     {bt(stateKey(state))}
   </span>;

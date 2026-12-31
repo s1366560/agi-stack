@@ -17,6 +17,30 @@ pub fn shared_factory<T: Transport + PluginFactory + Clone>(bridge: T) -> impl P
     }
 }
 
+/// Reconstruct historical Bot bridge manifests lazily from static metadata.
+pub fn legacy_bridge_contract(
+    current: PluginManifestV2,
+    strict_journal: bool,
+    version: &str,
+) -> Option<PluginManifestV2> {
+    if !matches!(version, "0.2.1" | "0.2.2") {
+        return None;
+    }
+    let mut old = current;
+    old.version = version.into();
+    old.runtime.parallel = false;
+    // The first-party Agent bridge predates its journal. The ACP
+    // transport has always required a durable dispatch reservation.
+    old.permissions.required.retain(|grant| {
+        grant != "event:publish:bot.v2.event.bridge"
+            && (strict_journal || grant != "storage:journal:self")
+    });
+    old.events
+        .publishes
+        .retain(|spec| spec.topic != agistack_bot_protocol::TOPIC_BRIDGE_EVENT_V2);
+    Some(old)
+}
+
 impl<T: Transport + PluginFactory + Clone> PluginFactory for Factory<T> {
     fn manifest(&self) -> PluginManifestV2 {
         self.bridge.manifest()
@@ -25,21 +49,7 @@ impl<T: Transport + PluginFactory + Clone> PluginFactory for Factory<T> {
         self.bridge.guest_contract()
     }
     fn legacy_guest_contract(&self, _profile: &str, version: &str) -> Option<PluginManifestV2> {
-        if !matches!(version, "0.2.1" | "0.2.2") {
-            return None;
-        }
-        let mut old = self.guest_contract();
-        old.runtime.parallel = false;
-        // The first-party Agent bridge predates its journal. The ACP
-        // transport has always required a durable dispatch reservation.
-        old.permissions.required.retain(|grant| {
-            grant != "event:publish:bot.v2.event.bridge"
-                && (self.bridge.strict_journal() || grant != "storage:journal:self")
-        });
-        old.events
-            .publishes
-            .retain(|spec| spec.topic != agistack_bot_protocol::TOPIC_BRIDGE_EVENT_V2);
-        Some(old)
+        legacy_bridge_contract(self.guest_contract(), self.bridge.strict_journal(), version)
     }
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
         Arc::new(Factory {

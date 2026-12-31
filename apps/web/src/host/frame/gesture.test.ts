@@ -117,3 +117,15 @@ it('does not acquire activation after receipt, retry after timeout or forward af
   expect(endpoint).toHaveBeenCalledTimes(3);
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it('keeps record navigation pending until the initiating guest has focus', () => {
+  const { frame, activation, lifetime } = setup();
+  const focused = () => document.activeElement === frame && activation.isActive;
+  const deliver = frameGestures(lifetime.signal, focused);
+  const navigate = vi.fn();
+  deliver('command', 'automation.jobs', () => navigate(focused()), vi.fn());
+  expect(navigate).not.toHaveBeenCalled();
+  frame.focus();
+  vi.advanceTimersByTime(60);
+  expect(navigate).toHaveBeenCalledWith(true);
+});

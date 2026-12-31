@@ -3,11 +3,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {once} from 'node:events';
-import {randomSecret,waitUntil} from './lib/env.mjs';
+import {waitUntil} from './lib/env.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
 import {planPackages,newPrompt} from './lib/plan_upgrade.mjs';
-import {pgFixture} from './lib/plan_pg.mjs';
+import {fixtureAdminPassword,pgFixture} from './lib/plan_pg.mjs';
 import {
   findEventsByType, findToolResults, installLocalPluginAndWait, startCloudWithSuperadmin,
 } from './lib/scenario_helpers.mjs';
@@ -25,7 +25,7 @@ async function run(t,storage) {
   const kit=signedPackages();
   const mock=await startMockLlm();
   const options={...kit.options,profile:'cloud',skipDefaultPlugins:true,env:{...kit.options.env,...storage}};
-  const password='Aa!'+randomSecret();
+  const password=fixtureAdminPassword(storage);
   let host, auth;
   t.after(async()=>{await host?.stop();await mock.close();kit.cleanup();});
   async function boot() {
@@ -91,24 +91,9 @@ async function run(t,storage) {
   await boot();
   await kit.install(host,['llm-router','agent-runtime'],auth);
   const pkg=await planPackages(kit);
-  // First cross the delegation boundary. A generic update must not add
-  // session-document authority or abandon the old pending plan.
   await host.configureMockLlm(mock,{auth});
-  const legacy=await installLocalPluginAndWait(host,pkg.legacy,{auth,acceptRisk:false});
-  assert.equal(legacy.status,'done',legacy.error);
-  await submit('legacy-plan');
-  const denied=await installLocalPluginAndWait(host,pkg.v1,{auth,acceptRisk:false});
-  assert.equal(denied.status,'failed',denied.error);
-  assert.equal((await get(api+'legacy-plan/plan')).status,'pending_approval');
-  const report=await json('POST','/api/v1/plugins/inspect',{spec:pkg.v1});
-  assert.ok(report.session_document_migration);
-  const upgrade=await json('POST','/api/v1/plugins/install',{
-    spec:pkg.v1,expected_sha256:report.package_sha256,
-    session_document_migration:report.session_document_migration,
-  });
-  const migrated=await host.pollPluginTask(upgrade.id,{auth});
-  assert.equal(migrated.status,'done',migrated.error);
-  await finish('legacy-plan',oldPrompt);
+  const installed=await installLocalPluginAndWait(host,pkg.v1,{auth,acceptRisk:false});
+  assert.equal(installed.status,'done',installed.error);
   const initial=await get(lifecycle+'/release');
   await submit('plan-a',7);
   const a=await open('plan-a');
@@ -155,6 +140,13 @@ async function run(t,storage) {
   const restored=await open('plan-a');
   assert.equal(restored.lease_id,a.lease_id);
   assert.equal(rev(restored),rev(a));
+  // Re-authentication requires reacquiring the lease. Only local generations are boot-scoped.
+  if (storage.DATABASE_URL) {
+    assert.match(restored.generation, /^cloud-.+/);
+    assert.equal(restored.generation,a.generation);
+  } else {
+    assert.notEqual(restored.generation,a.generation);
+  }
   const other=await open('plan-a','second-window');
   assert.equal(rev(other),rev(a));
   mock.enqueueTurn({text:'Resumed A'});

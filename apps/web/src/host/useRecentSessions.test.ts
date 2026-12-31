@@ -35,3 +35,20 @@ it('resolves recent names only from the authorized page and follows live titles,
   act(()=>abort.abort());
   expect(result.current).toEqual([]);
 });
+
+it('includes unvisited catalog sessions after recently visited sessions', () => {
+  const chat = agentSurface(() => null)!;
+  const abort = new AbortController();
+  chat.connect(() => {}, abort.signal);
+  chat.sessions({
+    sessions: ['s1', 's2', 's3'],
+    sessionSummaries: {
+      s1: { created_at_ms: 1, title: 'Alpha' },
+      s2: { created_at_ms: 2, title: 'Beta' },
+      s3: { created_at_ms: 3, title: 'Gamma' },
+    },
+  });
+  const { result } = renderHook(() => useRecentSessions(chat, 's2', true));
+  expect(result.current.map((s) => s.id)).toEqual(['s2', 's1', 's3']);
+  act(() => abort.abort());
+});

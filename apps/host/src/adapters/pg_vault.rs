@@ -40,7 +40,7 @@ pub(crate) fn build_scoped_secret_record_key(
     plugin_id: &str,
     key: &str,
 ) -> RuntimeResult<String> {
-    for seg in [tenant_id, plugin_id, key] {
+    for seg in [tenant_id, plugin_id] {
         if seg.is_empty()
             || seg.contains(':')
             || seg.contains("..")
@@ -51,6 +51,17 @@ pub(crate) fn build_scoped_secret_record_key(
                 "application vault record key is invalid".into(),
             ));
         }
+    }
+    if key.is_empty()
+        || key.starts_with(':')
+        || key.ends_with(':')
+        || key.contains("..")
+        || key.contains('/')
+        || key.chars().any(char::is_control)
+    {
+        return Err(RuntimeError::Other(
+            "application vault record key is invalid".into(),
+        ));
     }
     let full = format!("tenant:{tenant_id}:plugin:{plugin_id}:{key}");
     if full.len() > MAX_RECORD_KEY_LENGTH || full.chars().any(char::is_control) {

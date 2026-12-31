@@ -703,6 +703,7 @@ async fn asset_tickets_and_ui_leases_roundtrip_and_revoke() {
     let lease_row = PgUiLeaseRow {
         lease_id: "ui-lease-1".into(),
         owner_tenant: "tenant-hash-1".into(),
+        tenant_id: Some("tenant-alpha".into()),
         owner_user: "account-hash-1".into(),
         plugin_id: "agistack.panel".into(),
         payload_json: json!({
@@ -729,6 +730,7 @@ async fn asset_tickets_and_ui_leases_roundtrip_and_revoke() {
     let other_proj_row = PgUiLeaseRow {
         lease_id: "ui-lease-1".into(),
         owner_tenant: "tenant-hash-2".into(),
+        tenant_id: Some("tenant-beta".into()),
         owner_user: "account-hash-2".into(),
         plugin_id: "agistack.other".into(),
         payload_json: json!({"plugin_id": "agistack.other", "scope": "beta-1"}),
@@ -764,6 +766,7 @@ async fn asset_tickets_and_ui_leases_roundtrip_and_revoke() {
     let replacement = PgUiLeaseRow {
         lease_id: "ui-lease-2".into(),
         owner_tenant: "tenant-hash-1".into(),
+        tenant_id: Some("tenant-alpha".into()),
         owner_user: "account-hash-1".into(),
         plugin_id: "agistack.panel".into(),
         payload_json: json!({"plugin_id": "agistack.panel", "scope": "panel-2"}),

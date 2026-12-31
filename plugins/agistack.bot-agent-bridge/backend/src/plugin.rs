@@ -1,12 +1,12 @@
 mod internal;
 mod steer;
+pub use crate::turn::TOPICS;
 use agistack_bot_bridge::*;
 use agistack_plugin_sdk::native::{
     PluginFactory, PluginManifestV2, PrincipalContext, RuntimeResult, ScopedHostApi,
     ZeroPrivilegePlugin,
 };
 use async_trait::async_trait;
-pub use internal::TOPICS;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub fn shared_factory() -> impl PluginFactory {
 
 impl PluginFactory for AgentBridge {
     fn manifest(&self) -> PluginManifestV2 {
-        crate::manifest()
+        crate::legacy_bridge_manifest()
     }
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
         Arc::new(*self)

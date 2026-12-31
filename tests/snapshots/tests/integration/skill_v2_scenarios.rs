@@ -109,6 +109,17 @@ async fn http_call(
     path: &str,
     body: Option<Value>,
 ) -> (u16, Value) {
+    let resp = http_response(kernel, method, path, body).await;
+    let json = serde_json::from_slice(resp.body_bytes()).unwrap_or(Value::Null);
+    (resp.status, json)
+}
+
+async fn http_response(
+    kernel: &HostKernel,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> agistack_runtime::PluginHttpResponse {
     let matched = kernel
         .routes()
         .match_route(SKILLS_PLUGIN_ID, method, path)
@@ -125,9 +136,7 @@ async fn http_call(
         path_params: matched.path_params,
         trace_id: "test-trace".into(),
     };
-    let resp = (matched.handler)(req).await;
-    let json = serde_json::from_slice(resp.body_bytes()).unwrap_or(Value::Null);
-    (resp.status, json)
+    (matched.handler)(req).await
 }
 
 #[tokio::test]
@@ -632,7 +641,8 @@ async fn routes_support_revision_optimistic_lock_lazy_detail_and_workspace_upser
     std::fs::create_dir_all(&ws).unwrap();
     let ws = ws.canonicalize().unwrap();
 
-    let kernel = HostKernel::new("desktop");
+    // Legacy clients may still create against a fixed root.
+    let kernel = HostKernel::new("cloud");
     let plugin = SkillsRulesPlugin::new(
         ws.clone(),
         Arc::new(agistack_guest_adapters::workspace_sync::WorkspaceAdapter),
@@ -697,3 +707,6 @@ async fn routes_support_revision_optimistic_lock_lazy_detail_and_workspace_upser
     assert!(updated["resources"].is_array());
     kernel.dispose().await;
 }
+
+#[path = "skill_v2_writes.rs"]
+mod skill_writes;

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261231-model-recovery",
+  "summary": "Record scoped model failure facts and preserve the retry budget across transport errors.",
+  "changes": [
+    {
+      "plugin_id": "agistack.llm-router",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Carry actual routed model and transport progress into the failure diagnostic and verify offline chat across router upgrades."
+    }
+  ]
+}

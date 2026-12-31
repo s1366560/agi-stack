@@ -38,6 +38,7 @@ export interface DesktopUpdatePreferences {
 }
 
 export interface DesktopUpdateState {
+  reviewing?: boolean;
   currentVersion: string;
   capability: UpdateCapabilityMode;
   phase: UpdateStatusPhase;

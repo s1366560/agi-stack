@@ -1,16 +1,29 @@
-//! macOS native desktop driver (`#[cfg(target_os = "macos")]`).
+//! macOS native desktop driver (`#[cfg(any(target_os = "macos", test))]`).
 //!
-//! Invokes fixed macOS system binaries with `env_clear()` and allowlisted
-//! session environment variables; zero shell execution and zero OS keychain deps.
+//! Coordinates weak-linked `ScreenCaptureKit` (`SCContentFilter` HUD exclusion
+//! with Quartz fallback), `CGEventPost` + `CGEventTap` physical provenance,
+//! bounded `AXUIElement` + `Vision` OCR + `IsSecureEventInputEnabled()`, and
+//! real TCC / System Settings launchers with zero shell execution and zero OS
+//! keychain dependencies.
+
+#[path = "driver_macos_ax.rs"]
+pub mod ax;
+#[path = "driver_macos_capture.rs"]
+pub mod capture;
+#[cfg(target_os = "macos")]
+#[path = "driver_macos_cf.rs"]
+pub(crate) mod cf;
+#[path = "driver_macos_input.rs"]
+pub mod input;
+#[path = "driver_macos_perms.rs"]
+pub mod perms;
 
 use std::path::Path;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use agistack_runtime::DesktopMouseButton;
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::clipboard::ClipboardSnapshot;
@@ -19,11 +32,14 @@ use crate::driver::{
     DesktopNativeDriver, DisplayInfo, DriverCapabilities, DriverDiagnostics,
     ForegroundWindowIdentity, HardwareActivityCounters, WindowInfo, WindowLockState,
 };
+use crate::hud_exclusion::HudExclusionRegistry;
 use crate::process_guard::{run_clean_command_output, run_clean_command_with_stdin};
+use crate::protected_entry::ProtectedEntryState;
+
+pub use self::capture::{build_screencapture_args, resolve_macos_capture_window};
 
 const PBCOPY_BIN: &str = "/usr/bin/pbcopy";
 const PBPASTE_BIN: &str = "/usr/bin/pbpaste";
-const SCREENCAPTURE_BIN: &str = "/usr/sbin/screencapture";
 const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct MacOsState {
@@ -37,6 +53,16 @@ struct MacOsState {
 /// macOS native desktop driver behind [`DesktopNativeDriver`].
 pub struct MacOsDesktopDriver {
     state: StdMutex<MacOsState>,
+    hud_exclusion: StdMutex<Option<Arc<HudExclusionRegistry>>>,
+    event_tap_counters: Arc<input::MacOsEventTapCounters>,
+    #[cfg(test)]
+    capture_fixture: Option<(ProtectedEntryState, Vec<capture::RawMacDisplay>)>,
+}
+
+impl Drop for MacOsDesktopDriver {
+    fn drop(&mut self) {
+        self.event_tap_counters.request_stop();
+    }
 }
 
 impl Default for MacOsDesktopDriver {
@@ -47,15 +73,7 @@ impl Default for MacOsDesktopDriver {
 
 impl MacOsDesktopDriver {
     pub fn new() -> Self {
-        Self {
-            state: StdMutex::new(MacOsState {
-                locked_window_id: None,
-                held_modifiers: Vec::new(),
-                last_cursor: CursorPoint::default(),
-                last_marker: None,
-                allowlist: AppLaunchAllowlist::default_platform(),
-            }),
-        }
+        Self::with_allowlist(AppLaunchAllowlist::default_platform())
     }
 
     pub fn with_allowlist(allowlist: AppLaunchAllowlist) -> Self {
@@ -67,7 +85,30 @@ impl MacOsDesktopDriver {
                 last_marker: None,
                 allowlist,
             }),
+            hud_exclusion: StdMutex::new(None),
+            event_tap_counters: Arc::new(input::MacOsEventTapCounters::new()),
+            #[cfg(test)]
+            capture_fixture: None,
         }
+    }
+
+    /// Returns the deduplicated, sorted non-zero macOS `CGWindowID`s currently
+    /// registered in the attached [`HudExclusionRegistry`].
+    pub fn excluded_hud_window_ids(&self) -> Vec<u32> {
+        let registry = self
+            .hud_exclusion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        registry
+            .as_deref()
+            .map(capture::build_sc_exclusion_window_ids)
+            .unwrap_or_default()
+    }
+
+    fn ensure_event_tap_started(&self) {
+        #[cfg(target_os = "macos")]
+        input::start_event_tap_if_permitted(Arc::clone(&self.event_tap_counters));
     }
 }
 
@@ -81,82 +122,129 @@ impl DesktopNativeDriver for MacOsDesktopDriver {
         "macos"
     }
 
-    async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String> {
-        if !x.is_finite() || !y.is_finite() {
-            return Err("mouse_move coordinates must be finite".into());
+    fn attach_hud_exclusion(&self, registry: Arc<HudExclusionRegistry>) {
+        *self.hud_exclusion.lock().unwrap_or_else(|e| e.into_inner()) = Some(registry);
+    }
+
+    async fn protected_entry_state(&self) -> ProtectedEntryState {
+        #[cfg(test)]
+        if let Some((state, _)) = &self.capture_fixture {
+            return *state;
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.last_cursor = CursorPoint { x, y };
-        Err("macOS CGEvent mouse synthesis requires Accessibility helper".into())
+        ax::dispatch_protected_entry_state().await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn permission_status(&self) -> Result<Value, String> {
+        let snap = tokio::task::spawn_blocking(perms::probe_permissions)
+            .await
+            .map_err(|e| format!("macOS permission preflight failed: {e}"))?;
+        Ok(json!({
+            "accessibility": snap.accessibility,
+            "input": snap.post_event,
+            "screen": if snap.screen_capture { "granted" } else { "denied" },
+            "microphone": snap.microphone.as_str(),
+            "listen_event": snap.listen_event,
+        }))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn request_permission(&self, permission: &str) -> Result<bool, String> {
+        let permission = permission.to_owned();
+        tokio::task::spawn_blocking(move || perms::request_permission(&permission))
+            .await
+            .map_err(|e| format!("macOS permission request failed: {e}"))
+    }
+
+    async fn open_permission_settings(&self, permission: &str) -> Result<bool, String> {
+        perms::open_macos_permission_settings(permission).await
+    }
+
+    async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String> {
+        if x.is_finite() && y.is_finite() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.last_cursor = CursorPoint { x, y };
+        }
+        self.ensure_event_tap_started();
+        input::dispatch_mouse_move(x, y).await
     }
 
     async fn mouse_click(
         &self,
-        _x: f64,
-        _y: f64,
-        _button: DesktopMouseButton,
-        _clicks: u8,
-        _modifiers: &[String],
+        x: f64,
+        y: f64,
+        button: DesktopMouseButton,
+        clicks: u8,
+        modifiers: &[String],
     ) -> Result<(), String> {
-        Err("macOS CGEvent mouse click requires Accessibility helper".into())
+        self.ensure_event_tap_started();
+        input::dispatch_mouse_click(x, y, button, clicks, modifiers).await?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_cursor = CursorPoint { x, y };
+        Ok(())
     }
 
     async fn mouse_drag(
         &self,
-        _from_x: f64,
-        _from_y: f64,
-        _to_x: f64,
-        _to_y: f64,
-        _button: DesktopMouseButton,
-        _duration_ms: Option<u64>,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        button: DesktopMouseButton,
+        duration_ms: Option<u64>,
     ) -> Result<(), String> {
-        Err("macOS CGEvent mouse drag requires Accessibility helper".into())
-    }
-
-    async fn mouse_scroll(
-        &self,
-        _x: f64,
-        _y: f64,
-        _delta_x: f64,
-        _delta_y: f64,
-    ) -> Result<(), String> {
-        Err("macOS CGEvent mouse scroll requires Accessibility helper".into())
-    }
-
-    async fn type_text(&self, _text: &str) -> Result<(), String> {
-        Err("macOS CGEvent keyboard synthesis requires Accessibility helper".into())
-    }
-
-    async fn key_press(&self, _key: &str, _modifiers: &[String]) -> Result<(), String> {
-        Err("macOS CGEvent key press requires Accessibility helper".into())
-    }
-
-    async fn key_combo(&self, _keys: &[String]) -> Result<(), String> {
-        Err("macOS CGEvent key combo requires Accessibility helper".into())
-    }
-
-    async fn release_all_modifiers(&self) -> Result<(), String> {
+        self.ensure_event_tap_started();
+        input::dispatch_mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms).await?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.held_modifiers.clear();
+        st.last_cursor = CursorPoint { x: to_x, y: to_y };
         Ok(())
     }
 
+    async fn mouse_scroll(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<(), String> {
+        self.ensure_event_tap_started();
+        input::dispatch_mouse_scroll(x, y, delta_x, delta_y).await
+    }
+
+    async fn type_text(&self, text: &str) -> Result<(), String> {
+        self.ensure_event_tap_started();
+        input::dispatch_type_text(text).await
+    }
+
+    async fn key_press(&self, key: &str, modifiers: &[String]) -> Result<(), String> {
+        self.ensure_event_tap_started();
+        input::dispatch_key_press(key, modifiers).await
+    }
+
+    async fn key_combo(&self, keys: &[String]) -> Result<(), String> {
+        self.ensure_event_tap_started();
+        input::dispatch_key_combo(keys).await
+    }
+
+    async fn release_all_modifiers(&self) -> Result<(), String> {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.held_modifiers.clear();
+        }
+        input::dispatch_release_all_modifiers().await
+    }
+
     async fn hardware_activity_counters(&self) -> Result<HardwareActivityCounters, String> {
-        let cursor = self
+        let fallback_cursor = self
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .last_cursor;
-        Ok(HardwareActivityCounters {
-            mouse_events: 0,
-            key_events: 0,
-            cursor,
-        })
+        self.ensure_event_tap_started();
+        input::dispatch_hardware_activity_counters(&self.event_tap_counters, fallback_cursor).await
     }
 
     async fn clipboard_read_snapshot(&self) -> Result<ClipboardSnapshot, String> {
         let path = Path::new(PBPASTE_BIN);
-        if !path.is_file() {
+        if !tokio::fs::metadata(path)
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
             return Err("pbpaste unavailable".into());
         }
         let output = run_clean_command_output(path, &[]).await?;
@@ -180,7 +268,11 @@ impl DesktopNativeDriver for MacOsDesktopDriver {
         marker: Option<&str>,
     ) -> Result<(), String> {
         let path = Path::new(PBCOPY_BIN);
-        if !path.is_file() {
+        if !tokio::fs::metadata(path)
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
             return Err("pbcopy unavailable".into());
         }
         run_clean_command_with_stdin(path, &[], text.as_bytes(), CLIPBOARD_CMD_TIMEOUT).await?;
@@ -194,53 +286,68 @@ impl DesktopNativeDriver for MacOsDesktopDriver {
     }
 
     async fn capabilities(&self) -> Result<DriverCapabilities, String> {
+        #[cfg(target_os = "macos")]
+        let (input_available, accessibility_available, capture_available) = {
+            let snap = tokio::task::spawn_blocking(perms::probe_permissions)
+                .await
+                .map_err(|e| format!("macOS permissions probe failed: {e}"))?;
+            (snap.post_event, snap.accessibility, snap.screen_capture)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (input_available, accessibility_available, capture_available) = {
+            let sc_bin = tokio::fs::metadata(capture::SCREENCAPTURE_BIN)
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false);
+            (false, false, sc_bin)
+        };
         Ok(DriverCapabilities {
             platform: "macos".into(),
             driver_kind: "macos".into(),
-            input_available: false,
-            accessibility_available: false,
-            capture_available: Path::new(SCREENCAPTURE_BIN).is_file(),
+            input_available,
+            accessibility_available,
+            capture_available,
             window_lock_supported: true,
             app_launcher_supported: true,
         })
     }
 
     async fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
-        Ok(Vec::new())
+        capture::dispatch_list_displays().await
     }
 
-    async fn list_windows(&self, _include_minimized: bool) -> Result<Vec<WindowInfo>, String> {
-        Ok(Vec::new())
+    async fn list_windows(&self, include_minimized: bool) -> Result<Vec<WindowInfo>, String> {
+        capture::dispatch_list_windows(self.excluded_hud_window_ids(), include_minimized).await
     }
 
     async fn active_controls(
         &self,
-        _window_id: Option<&str>,
-        _max_depth: Option<u32>,
+        window_id: Option<&str>,
+        max_depth: Option<u32>,
     ) -> Result<Vec<DesktopControlNode>, String> {
-        Ok(Vec::new())
+        ax::dispatch_active_controls(window_id, max_depth, self.excluded_hud_window_ids()).await
     }
 
     async fn background_controls(
         &self,
-        _window_id: &str,
-        _max_depth: Option<u32>,
+        window_id: &str,
+        max_depth: Option<u32>,
     ) -> Result<Vec<DesktopControlNode>, String> {
-        Ok(Vec::new())
+        self.active_controls(Some(window_id), max_depth).await
     }
 
     async fn foreground_identity(&self) -> Result<ForegroundWindowIdentity, String> {
-        Err("macOS foreground identity requires Accessibility helper".into())
+        capture::dispatch_foreground_identity(self.excluded_hud_window_ids()).await
     }
 
     async fn direct_invoke(
         &self,
-        _control_id: &str,
-        _action: &str,
+        control_id: &str,
+        action: &str,
         _window_id: Option<&str>,
-        _value: Option<Value>,
+        value: Option<Value>,
     ) -> Result<Value, String> {
-        Err("macOS AX direct invoke requires Accessibility helper".into())
+        ax::dispatch_direct_invoke(control_id, action, value).await
     }
 
     async fn set_window_lock(&self, window_id: Option<&str>) -> Result<WindowLockState, String> {
@@ -267,51 +374,34 @@ impl DesktopNativeDriver for MacOsDesktopDriver {
         &self,
         display_id: Option<&str>,
         window_id: Option<&str>,
-        _max_width: Option<u32>,
+        max_width: Option<u32>,
         format: Option<&str>,
     ) -> Result<CapturedFrame, String> {
-        let locked_window_id = {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .locked_window_id
-                .clone()
-        };
+        let locked_window_id = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .locked_window_id
+            .clone();
         let effective_window_id =
             resolve_macos_capture_window(locked_window_id.as_deref(), window_id)?;
-
-        let use_jpeg = matches!(
-            format.map(str::to_ascii_lowercase).as_deref(),
-            Some("jpeg" | "jpg")
-        );
-        let ext = if use_jpeg { "jpg" } else { "png" };
-        let tmp = std::env::temp_dir().join(format!("agistack-cap-{}.{ext}", uuid::Uuid::new_v4()));
-        let tmp_str = tmp.to_string_lossy().to_string();
-        let args =
-            build_screencapture_args(display_id, effective_window_id.as_deref(), format, &tmp_str)?;
-
-        let path = Path::new(SCREENCAPTURE_BIN);
-        if !path.is_file() {
-            return Err("screencapture unavailable".into());
+        #[cfg(test)]
+        if let Some((_, displays)) = &self.capture_fixture {
+            capture::resolve_macos_capture_target(
+                display_id,
+                effective_window_id.as_deref(),
+                displays,
+            )?;
+            panic!("bridge fallback fixture unexpectedly resolved a native capture target");
         }
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let output = run_clean_command_output(path, &arg_refs).await?;
-        let bytes = tokio::fs::read(&tmp).await;
-        let _ = tokio::fs::remove_file(&tmp).await;
-        if !output.status.success() {
-            return Err("screencapture failed".into());
-        }
-        let bytes = bytes.map_err(|e| format!("failed reading capture output: {e}"))?;
-        let img = image::load_from_memory(&bytes)
-            .map_err(|e| format!("failed decoding macOS capture frame: {e}"))?;
-        Ok(CapturedFrame {
-            mime_type: if use_jpeg { "image/jpeg" } else { "image/png" }.into(),
-            width: img.width(),
-            height: img.height(),
-            data_base64: BASE64_STANDARD.encode(bytes),
-            display_id: display_id.map(str::to_owned),
-            window_id: effective_window_id,
-        })
+        capture::dispatch_capture_frame(
+            display_id,
+            effective_window_id,
+            max_width,
+            format,
+            self.excluded_hud_window_ids(),
+        )
+        .await
     }
 
     async fn launch_app(&self, app_id: &str, args: &[String]) -> Result<Value, String> {
@@ -333,297 +423,51 @@ impl DesktopNativeDriver for MacOsDesktopDriver {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (st.locked_window_id.clone(), st.held_modifiers.clone())
         };
+        let (display_count, permissions, sc_kit) = tokio::task::spawn_blocking(|| {
+            let sc_bin = Path::new(capture::SCREENCAPTURE_BIN).is_file();
+            let pbcopy_bin = Path::new(PBCOPY_BIN).is_file();
+            let pbpaste_bin = Path::new(PBPASTE_BIN).is_file();
+            #[cfg(target_os = "macos")]
+            {
+                let disp_count = capture::native_list_displays().map_or(0, |d| d.len());
+                let snap = perms::probe_permissions();
+                let sck = capture::screen_capture_kit_available();
+                (
+                    disp_count,
+                    snap.to_diagnostics_json(sc_bin, pbcopy_bin, pbpaste_bin, sck),
+                    sck,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                (
+                    0usize,
+                    json!({
+                        "screencapture": sc_bin,
+                        "pbcopy": pbcopy_bin,
+                        "pbpaste": pbpaste_bin,
+                    }),
+                    false,
+                )
+            }
+        })
+        .await
+        .map_err(|e| format!("macOS diagnostics probe failed: {e}"))?;
+        let tap_active = self.event_tap_counters.is_tap_active();
         Ok(DriverDiagnostics {
             platform: "macos".into(),
             driver_kind: "macos".into(),
-            display_count: 0,
+            display_count,
             locked_window_id,
             held_modifiers,
-            permissions: json!({
-                "screencapture": Path::new(SCREENCAPTURE_BIN).is_file(),
-                "pbcopy": Path::new(PBCOPY_BIN).is_file(),
-                "pbpaste": Path::new(PBPASTE_BIN).is_file(),
-            }),
-            notes: vec!["macOS native driver (env_clear, zero shell, zero keychain)".into()],
+            permissions,
+            notes: vec![format!(
+                "macOS native driver (ScreenCaptureKit={sc_kit}, CGEventTap={tap_active}, env_clear, zero shell, zero keychain)"
+            )],
         })
     }
 }
 
-/// Resolves the effective capture window against any active window lock on macOS.
-pub fn resolve_macos_capture_window(
-    locked_window_id: Option<&str>,
-    requested_window_id: Option<&str>,
-) -> Result<Option<String>, String> {
-    let locked = locked_window_id.map(str::trim).filter(|s| !s.is_empty());
-    let requested = match requested_window_id {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err("invalid empty macOS window_id".into());
-            }
-            Some(trimmed)
-        }
-        None => None,
-    };
-    match (locked, requested) {
-        (Some(lock_id), Some(req_id)) if req_id != lock_id => Err(format!(
-            "window_lock_violation: requested macOS capture window '{req_id}' does not match locked window '{lock_id}'"
-        )),
-        (Some(lock_id), _) => Ok(Some(lock_id.to_owned())),
-        (None, Some(req_id)) => Ok(Some(req_id.to_owned())),
-        (None, None) => Ok(None),
-    }
-}
-
-/// Builds strict `/usr/sbin/screencapture` arguments honoring requested window
-/// and display restrictions.
-///
-/// - When `effective_window_id` is a positive ASCII decimal `CGWindowID`, uses
-///   `-l <windowid>` (canonicalized without leading zeros, with `-o` to omit
-///   drop-shadow chrome) so only that window is captured.
-/// - When `effective_window_id` is non-numeric (e.g. an Electron source ID such
-///   as `window:42:0`), fails closed so `DesktopControlPort::capture_frame_with_fallback`
-///   delegates to the scoped Electron capture bridge rather than leaking an
-///   unrestricted screen capture.
-/// - When `display_id` is requested without a window target, fails closed so
-///   the scoped Electron bridge resolves the display ID instead of silently
-///   capturing the wrong display or entire desktop.
-pub fn build_screencapture_args(
-    display_id: Option<&str>,
-    effective_window_id: Option<&str>,
-    format: Option<&str>,
-    output_path: &str,
-) -> Result<Vec<String>, String> {
-    let use_jpeg = matches!(
-        format.map(str::to_ascii_lowercase).as_deref(),
-        Some("jpeg" | "jpg")
-    );
-    let ext = if use_jpeg { "jpg" } else { "png" };
-
-    if let Some(raw_wid) = effective_window_id {
-        let trimmed = raw_wid.trim();
-        let parsed_wid = (!trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| trimmed.parse::<u32>().ok())
-            .flatten()
-            .filter(|&n| n > 0);
-        let Some(wid) = parsed_wid else {
-            return Err(
-                "macOS native screencapture requires numeric CGWindowID; delegate to scoped bridge"
-                    .into(),
-            );
-        };
-        return Ok(vec![
-            "-x".into(),
-            "-o".into(),
-            "-l".into(),
-            wid.to_string(),
-            "-t".into(),
-            ext.into(),
-            output_path.into(),
-        ]);
-    }
-
-    if let Some(raw_did) = display_id {
-        if raw_did.trim().is_empty() {
-            return Err("invalid empty macOS display_id".into());
-        }
-        return Err(
-            "macOS native screencapture cannot resolve opaque display_id; delegate to scoped bridge"
-                .into(),
-        );
-    }
-
-    Ok(vec![
-        "-x".into(),
-        "-t".into(),
-        ext.into(),
-        output_path.into(),
-    ])
-}
-
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use agistack_runtime::{
-        DesktopInspectRequest, DesktopLeaseScope, PrincipalContext, ScopedDesktopPort,
-    };
-    use serde_json::json;
-
-    use super::*;
-    use crate::arbiter::DesktopHardwareArbiter;
-    use crate::bridge_client::FakeSurfaceBridge;
-    use crate::consent::ConsentTokenRegistry;
-    use crate::port::DesktopControlPort;
-
-    #[test]
-    fn numeric_window_id_uses_screencapture_dash_l() {
-        let args =
-            build_screencapture_args(Some("display-1"), Some("4242"), Some("png"), "/tmp/out.png")
-                .expect("numeric CGWindowID should build -l args");
-        assert_eq!(
-            args,
-            vec!["-x", "-o", "-l", "4242", "-t", "png", "/tmp/out.png"]
-        );
-        let canonical = build_screencapture_args(None, Some("0042"), Some("png"), "/tmp/out.png")
-            .expect("leading-zero CGWindowID should canonicalize");
-        assert_eq!(
-            canonical,
-            vec!["-x", "-o", "-l", "42", "-t", "png", "/tmp/out.png"]
-        );
-    }
-
-    #[test]
-    fn non_numeric_window_id_fails_closed_for_bridge_fallback() {
-        for bad in ["window:42:0", "0", "-5", "123;rm", "", "   "] {
-            let err = build_screencapture_args(None, Some(bad), Some("png"), "/tmp/out.png")
-                .expect_err(&format!(
-                    "window_id '{bad}' must not run unrestricted capture"
-                ));
-            assert!(err.contains("CGWindowID") || err.contains("bridge"));
-        }
-    }
-
-    #[test]
-    fn display_id_without_window_id_fails_closed_instead_of_unrestricted_capture() {
-        let err = build_screencapture_args(Some("69733248"), None, Some("jpeg"), "/tmp/out.jpg")
-            .expect_err("display_id must not be silently ignored");
-        assert!(err.contains("display_id"));
-    }
-
-    #[test]
-    fn unrestricted_capture_allowed_only_when_no_window_or_display_specified() {
-        let args = build_screencapture_args(None, None, Some("jpeg"), "/tmp/out.jpg")
-            .expect("unrestricted capture args");
-        assert_eq!(args, vec!["-x", "-t", "jpg", "/tmp/out.jpg"]);
-    }
-
-    #[test]
-    fn resolve_window_rejects_lock_mismatch_and_inherits_locked_window() {
-        assert_eq!(
-            resolve_macos_capture_window(Some("100"), None).unwrap(),
-            Some("100".into())
-        );
-        let err = resolve_macos_capture_window(Some("100"), Some("200"))
-            .expect_err("mismatched window must fail with window_lock_violation");
-        assert!(err.contains("window_lock_violation"));
-        let empty_err = resolve_macos_capture_window(None, Some("   "))
-            .expect_err("whitespace-only window_id must fail closed");
-        assert!(empty_err.contains("window_id"));
-    }
-
-    #[tokio::test]
-    async fn port_delegates_non_numeric_window_and_display_capture_to_scoped_bridge() {
-        let driver = Arc::new(MacOsDesktopDriver::new());
-        driver.set_window_lock(Some("window:77:0")).await.unwrap();
-        let bridge = Arc::new(FakeSurfaceBridge::new());
-        bridge.set_handler(Arc::new(|method, _scope, params| {
-            if method == "capture.frame" {
-                assert_eq!(params["window_id"], "window:77:0");
-                return Ok(json!({
-                    "mime_type": "image/png",
-                    "width": 16,
-                    "height": 16,
-                    "data_base64": "iVBORw0KGgo=",
-                    "window_id": "window:77:0",
-                }));
-            }
-            Ok(json!({ "ok": true }))
-        }));
-        let port = DesktopControlPort::new(
-            Arc::new(DesktopHardwareArbiter::new()),
-            Arc::new(ConsentTokenRegistry::new()),
-            driver as Arc<dyn DesktopNativeDriver>,
-            Arc::clone(&bridge) as Arc<dyn crate::bridge_client::SurfaceBridgeTransport>,
-        );
-        let scope = DesktopLeaseScope {
-            plugin_id: "agistack.opensky".into(),
-            generation: 1,
-            lease_id: "lease-1".into(),
-        };
-        let resp = port
-            .inspect_call(
-                &PrincipalContext::local_desktop(),
-                scope.clone(),
-                DesktopInspectRequest::CaptureFrame {
-                    display_id: None,
-                    window_id: None,
-                    max_width: None,
-                    format: Some("png".into()),
-                },
-            )
-            .await
-            .expect("bridge fallback should succeed for locked non-numeric window");
-        assert!(resp.ok);
-        assert_eq!(resp.data["window_id"], "window:77:0");
-        assert!(bridge
-            .recorded_calls()
-            .iter()
-            .any(|c| c.method == "capture.frame"));
-
-        // Mismatched window_id under lock MUST fail closed without reaching the bridge.
-        let calls_before_mismatch = bridge.recorded_calls().len();
-        let mismatch = port
-            .inspect_call(
-                &PrincipalContext::local_desktop(),
-                scope.clone(),
-                DesktopInspectRequest::CaptureFrame {
-                    display_id: None,
-                    window_id: Some("window:99:0".into()),
-                    max_width: None,
-                    format: Some("png".into()),
-                },
-            )
-            .await
-            .expect("inspect_call returns structured error response");
-        assert!(!mismatch.ok);
-        assert!(mismatch
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("window_lock_violation"));
-        assert_eq!(bridge.recorded_calls().len(), calls_before_mismatch);
-
-        // Release lock and request a specific display_id -> delegates to scoped bridge with display_id.
-        let _ = port
-            .inspect_call(
-                &PrincipalContext::local_desktop(),
-                scope.clone(),
-                DesktopInspectRequest::WindowLock {
-                    window_id: None,
-                    release: true,
-                },
-            )
-            .await
-            .unwrap();
-        bridge.set_handler(Arc::new(|method, _scope, params| {
-            if method == "capture.frame" {
-                assert_eq!(params["display_id"], "69733248");
-                assert!(params["window_id"].is_null());
-                return Ok(json!({
-                    "mime_type": "image/png",
-                    "width": 16,
-                    "height": 16,
-                    "data_base64": "iVBORw0KGgo=",
-                    "display_id": "69733248",
-                }));
-            }
-            Ok(json!({ "ok": true }))
-        }));
-        let disp_resp = port
-            .inspect_call(
-                &PrincipalContext::local_desktop(),
-                scope,
-                DesktopInspectRequest::CaptureFrame {
-                    display_id: Some("69733248".into()),
-                    window_id: None,
-                    max_width: None,
-                    format: Some("png".into()),
-                },
-            )
-            .await
-            .expect("display-scoped capture should delegate to scoped bridge");
-        assert!(disp_resp.ok);
-        assert_eq!(disp_resp.data["display_id"], "69733248");
-    }
-}
+#[path = "driver_macos_tests.rs"]
+mod tests;

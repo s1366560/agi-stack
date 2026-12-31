@@ -172,6 +172,29 @@ async fn window_only_fails_closed_without_locked_window() {
     assert!(String::from_utf8_lossy(cmd.body_bytes()).contains("window_lock_violation"));
     assert!(recorded_sends.lock().unwrap().is_empty());
 
+    // An explicit stop still permits a text-only conversation, even when
+    // window-only mode has no target. Keep the desktop tool lock in force.
+    let stop = call_route(
+        &h.kernel,
+        "POST",
+        "/sharing",
+        Some(json!({"enabled":false})),
+    )
+    .await;
+    assert_eq!(stop.status, 200);
+    let text = call_route(
+        &h.kernel,
+        "POST",
+        "/command",
+        Some(json!({"text":"Explain the previous answer", "source":"bar"})),
+    )
+    .await;
+    assert_eq!(text.status, 200);
+    assert_eq!(
+        recorded_sends.lock().unwrap()[0]["inline_attachments"],
+        json!([])
+    );
+
     // Per-request `window_only: true` with `window_only: false` in settings also fails closed.
     let h2 = setup_opensky(
         Some(json!({ "window_only": false })),
@@ -515,18 +538,13 @@ async fn rbac_enforced_on_command_learn_and_multi_tenant_isolation_holds() {
 
     let review_b = call_route_as(&h.kernel, &admin_b, "POST", "/learning/review", None).await;
     assert_eq!(review_b.status, 404);
-    let _ = call_route_as(&h.kernel, &admin_b, "POST", "/learning/cancel", None).await;
-    let cancel_frame_b = tokio::time::timeout(Duration::from_secs(1), stream_b.next())
-        .await
-        .expect("tenant-b receives its own cancel status")
-        .unwrap()
-        .unwrap();
-    assert!(!String::from_utf8_lossy(&cancel_frame_b).contains("alpha-flow"));
+    let unbound = call_route_as(&h.kernel, &admin_b, "POST", "/learning/cancel", None).await;
+    assert_eq!(unbound.status, 409);
     let review_a = call_route_as(&h.kernel, &admin_a, "POST", "/learning/review", None).await;
     assert_eq!(review_a.status, 200);
 
     // Tenant B receives its own events when Tenant B acts, and Tenant A receives NOTHING from B.
-    let _ = call_route_as(
+    let started_b = call_route_as(
         &h.kernel,
         &admin_b,
         "POST",
@@ -543,6 +561,22 @@ async fn rbac_enforced_on_command_learn_and_multi_tenant_isolation_holds() {
     assert!(text_b.contains("beta-flow"));
     assert!(!text_b.contains("alpha-flow"));
 
+    let cancelled_b = call_route_as(
+        &h.kernel,
+        &admin_b,
+        "POST",
+        "/learning/cancel",
+        Some(json!({"expected_revision":parse_json::<Value>(&started_b)["revision"]})),
+    )
+    .await;
+    assert_eq!(cancelled_b.status, 200);
+    let cancel_frame_b = tokio::time::timeout(Duration::from_secs(1), stream_b.next())
+        .await
+        .expect("tenant-b receives its own cancel status")
+        .unwrap()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&cancel_frame_b).contains("alpha-flow"));
+
     let leaked_to_a = tokio::time::timeout(Duration::from_millis(120), stream_a.next()).await;
     assert!(
         leaked_to_a.is_err(),
@@ -553,7 +587,7 @@ async fn rbac_enforced_on_command_learn_and_multi_tenant_isolation_holds() {
 #[tokio::test]
 async fn emergency_stop_halts_active_recording_and_persists_managed_artifact() {
     let h = setup_opensky(None, &[]).await;
-    let webm = recording_mock::install_mock_recording_bridge(&h.bridge, 3000);
+    let mp4 = recording_mock::configure_mock_native_recorder(&h.recorder, 3000);
 
     let started = call_route(
         &h.kernel,
@@ -567,8 +601,8 @@ async fn emergency_stop_halts_active_recording_and_persists_managed_artifact() {
         parse_json(&call_route(&h.kernel, "GET", "/status", None).await);
     assert!(status_recording.recording_active);
 
-    // Emergency stop (`POST /command` "/stop") MUST issue capture.record_stop, clear recording_active,
-    // and finalize the managed artifact path in `GET /recordings`.
+    // Emergency stop (`POST /command` "/stop") MUST stop the native recorder, clear recording_active,
+    // and finalize the managed `.mp4` artifact path in `GET /recordings` with zero Electron RPCs.
     let stopped = call_route(
         &h.kernel,
         "POST",
@@ -580,18 +614,22 @@ async fn emergency_stop_halts_active_recording_and_persists_managed_artifact() {
     let status_after: OpenskyStatusDto =
         parse_json(&call_route(&h.kernel, "GET", "/status", None).await);
     assert!(!status_after.recording_active);
-    assert!(h
-        .bridge
-        .recorded_calls()
-        .iter()
-        .any(|c| c.method == "capture.record_stop"));
+    assert_eq!(h.recorder.stop_count(), 1);
+    assert!(
+        !h.bridge
+            .recorded_calls()
+            .iter()
+            .any(|c| c.method == "capture.record_start" || c.method == "capture.record_stop"),
+        "native recording must never invoke Electron capture.record_* RPCs"
+    );
 
     let list: Vec<agistack_opensky_contracts::OpenskyRecordingDto> =
         parse_json(&call_route(&h.kernel, "GET", "/recordings", None).await);
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].status, "completed");
     let saved = list[0].output_path.as_deref().expect("saved output_path");
-    assert_eq!(std::fs::read(saved).expect("read saved webm"), webm);
+    assert!(saved.ends_with(".mp4"), "expected .mp4 path, got {saved}");
+    assert_eq!(std::fs::read(saved).expect("read saved mp4"), mp4);
 }
 
 #[tokio::test]

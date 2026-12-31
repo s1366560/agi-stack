@@ -8,7 +8,10 @@ use agistack_opensky_contracts::{
     DesktopActionDto, OpenskyBadgeDto, OpenskyCommandRequest, OpenskyCommandResponse,
     OpenskyStreamEvent, OpenskyWorkflowRunRequest,
 };
-use agistack_runtime::{DesktopInspectRequest, DesktopSurfaceRequest, PrincipalContext};
+use agistack_runtime::{
+    DesktopInspectRequest, DesktopOverlayBadge, DesktopOverlayPrimitive, DesktopSurfaceRequest,
+    PrincipalContext, MAX_DESKTOP_OVERLAY_BADGES,
+};
 use serde_json::{json, Value};
 
 mod diagnostics;
@@ -168,8 +171,19 @@ async fn execute_local_command(
     let host = state.host();
     match cmd {
         LocalCommand::Stop => {
-            state.emergency_stop(principal).await;
-            Ok(local_ok(command_id, "stopped", "Stopped", Vec::new()))
+            let result = state.emergency_stop(principal, command_id.clone()).await;
+            if !result.stopped {
+                return Err((
+                    503,
+                    "Opensky stop result unconfirmed. Check the latest stop receipt.".into(),
+                ));
+            }
+            Ok(local_ok(
+                command_id,
+                "stopped",
+                "Opensky confirmed cleanup for this request.",
+                Vec::new(),
+            ))
         }
         LocalCommand::Open { target } => {
             let msg = execute_open_target(state, principal, &target)
@@ -331,6 +345,7 @@ async fn execute_local_command(
             }
             state.set_window_lock(Some(fg.window_id.clone()), Some(fg.title.clone()));
             state.broadcast_status_for_tenant(&principal.tenant_id);
+            crate::hud::publish_hud_state(state, principal).await;
             Ok(local_ok(
                 command_id,
                 "completed",
@@ -431,7 +446,7 @@ async fn execute_local_command(
                     ));
                 }
                 let dto = learning::start_lesson(state, &principal.tenant_id, &name)
-                    .map_err(|e| (400, e))?;
+                    .map_err(|e| (crate::workflows::workflow_error_json(&e).0, e.to_string()))?;
                 Ok(local_ok(
                     command_id,
                     "learning",
@@ -453,7 +468,9 @@ async fn execute_local_command(
                 ))
             }
             LearningCommand::Cancel => {
-                let _ = learning::cancel_lesson(state, &principal.tenant_id);
+                learning::cancel_lesson(state, &principal.tenant_id, None)
+                    .await
+                    .map_err(|e| (409, e.to_string()))?;
                 Ok(local_ok(
                     command_id,
                     "completed",
@@ -471,7 +488,9 @@ async fn execute_local_command(
                 .await
                 .map_err(|e| match &e {
                     WorkflowError::NotFound(_) => (404, e.to_string()),
-                    WorkflowError::Execution(_) => (409, e.to_string()),
+                    WorkflowError::Conflict(_) | WorkflowError::Execution(_) => {
+                        (409, e.to_string())
+                    }
                     WorkflowError::Invalid(_) => (400, e.to_string()),
                     WorkflowError::Storage(_) => (500, e.to_string()),
                 })?;
@@ -483,6 +502,7 @@ async fn execute_local_command(
                     variables,
                     display_id: req.display_id.clone(),
                     window_only: req.window_only,
+                    ..Default::default()
                 },
             )
             .await
@@ -490,10 +510,14 @@ async fn execute_local_command(
             Ok(local_ok(
                 command_id,
                 &run.status,
-                format!(
-                    "Workflow '{}' executed ({} steps)",
-                    wf.name, run.steps_executed
-                ),
+                if run.status == "permission_required" {
+                    format!("Workflow '{}' paused after {} steps. Check permissions and continue in the workbench.", wf.name, run.steps_executed)
+                } else {
+                    format!(
+                        "Workflow '{}' executed ({} steps)",
+                        wf.name, run.steps_executed
+                    )
+                },
                 Vec::new(),
             ))
         }
@@ -540,19 +564,37 @@ async fn execute_show_numbers(
         })
         .collect();
     state.set_badges(badges.clone());
-    for badge in &badges {
+    if !badges.is_empty() {
+        let items: Vec<DesktopOverlayBadge> = badges
+            .iter()
+            .take(MAX_DESKTOP_OVERLAY_BADGES)
+            .map(|badge| DesktopOverlayBadge {
+                number: badge.number,
+                x: badge.x,
+                y: badge.y,
+                width: badge.width,
+                height: badge.height,
+                label: (!badge.label.trim().is_empty()).then(|| badge.label.clone()),
+            })
+            .collect();
         let _ = host
             .desktop_surface_call(
                 principal,
-                DesktopSurfaceRequest::OverlayMark {
-                    mark_id: Some(format!("badge-{}", badge.number)),
-                    x: badge.x,
-                    y: badge.y,
-                    width: Some(badge.width),
-                    height: Some(badge.height),
-                    label: Some(badge.number.to_string()),
-                    duration_ms: Some(20_000),
+                DesktopSurfaceRequest::OverlayBatch {
+                    primitives: vec![DesktopOverlayPrimitive::Badges {
+                        id: Some("opensky-badges".into()),
+                        items,
+                        color: None,
+                        duration_ms: Some(20_000),
+                    }],
                 },
+            )
+            .await;
+    } else {
+        let _ = host
+            .desktop_surface_call(
+                principal,
+                DesktopSurfaceRequest::OverlayClear { mark_id: None },
             )
             .await;
     }

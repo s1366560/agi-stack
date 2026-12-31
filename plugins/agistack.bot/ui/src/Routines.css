@@ -4,4 +4,4 @@
 .bot-routine-card summary { font-size: 12px; }
 .bot-routine-card time { flex: 1; }
 .bot-run-detail { padding: 8px 12px; border-left: 2px solid var(--border-subtle); }
-.bot-modal .bot-routine-actions { justify-content: flex-end; margin-top: 6px; }
+.bot-routine-form .bot-routine-actions { justify-content: flex-end; margin-top: 6px; }

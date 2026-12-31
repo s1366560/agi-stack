@@ -58,7 +58,7 @@ function makeMockSdk(overrides?: {
             mounted: true,
             connected: true,
             mode: 'dsh_wasm_service',
-            provider_name: platform === 'darwin' ? 'cua-macos' : 'cua-windows',
+            provider_name: platform === 'darwin' ? 'cua-macos' : 'cua-' + platform,
             platform,
             helper_bin: 'default',
             system_input_blocked: blocked,
@@ -189,6 +189,7 @@ describe('ComputerUseSettingsPanel', () => {
     });
     render(<ComputerUseSettingsPanel sdk={sdk} />);
     expect(await screen.findByText('Check helper path')).toBeTruthy();
+    expect(screen.getByTestId('cua-helper-status').textContent).toContain('unavailable');
     expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Could not load the system input policy.');
     for (const testId of ['cua-system-input-toggle', 'cua-request-screen_recording', 'cua-open-settings-screen_recording']) {
       expect(screen.getByTestId(testId)).toHaveProperty('disabled', true);
@@ -321,6 +322,17 @@ describe('ComputerUseSettingsPanel', () => {
     });
   });
 
+  it('shows Linux accessibility scope and process-bound identifiers', async () => {
+    const { sdk } = makeMockSdk({ platform: 'linux', supportsSystemInput: false });
+    render(<ComputerUseSettingsPanel sdk={sdk} />);
+    const guidance = await screen.findByTestId('cua-linux-guidance');
+    expect(guidance.textContent).toContain('AT-SPI2');
+    expect(guidance.textContent).toContain('Allowed');
+    expect(screen.queryByTestId('cua-perm-screen_recording')).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Enter ID manually' }));
+    expect(screen.getByRole('textbox', { name: 'Application ID' })).toBeTruthy();
+  });
+
   it('renders Windows guidance layout when platform is windows', async () => {
     const { sdk } = makeMockSdk({ platform: 'windows' });
     render(<ComputerUseSettingsPanel sdk={sdk} />);
@@ -357,4 +369,27 @@ it('keeps CUA issues across navigation, routes to the permissions view and only 
   render(<ComputerUseSettingsPanel sdk={owner}/>);
   await waitFor(()=>expect(active.size).toBe(0));
   expect(fetch.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(1);
+});
+
+it('keeps the manual privacy path visible when the OS does not open settings', async () => {
+  const { sdk, fetch } = makeMockSdk({ bothDenied: true });
+  render(<ComputerUseSettingsPanel sdk={sdk} />);
+  const open = await screen.findByTestId('cua-open-settings-screen_recording');
+  fetch.mockResolvedValueOnce({ opened: false });
+  fireEvent.click(open);
+  expect(await screen.findByText(/Open System Settings > Privacy & Security/)).toBeTruthy();
+  expect(fetch.mock.calls.some(([path]) => path === '/access/request-permission')).toBe(false);
+});
+
+it('ignores a late permission response after returning from system settings', async () => {
+  const { sdk, fetch } = makeMockSdk({ bothDenied: true });
+  render(<ComputerUseSettingsPanel sdk={sdk} />);
+  const request = await screen.findByTestId('cua-request-accessibility');
+  let complete!: (state: unknown) => void;
+  fetch.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+  fireEvent.click(request);
+  fireEvent.focus(window);
+  await waitFor(() => expect(fetch.mock.calls.filter(([path]) => path === '/access/system')).toHaveLength(2));
+  complete({ platform: 'darwin', helper_available: true, accessibility: 'granted' });
+  await waitFor(() => expect(screen.getByTestId('cua-request-accessibility')).toHaveProperty('disabled', false));
 });

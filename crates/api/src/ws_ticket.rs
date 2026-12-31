@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use agistack_runtime::PrincipalContext;
 
+use crate::state::ResolvedPrincipal;
+
 /// Default lifetime of a minted one-time WebSocket ticket.
 pub const WS_TICKET_TTL_SECS: u64 = 30;
 pub const WS_TICKET_TTL: Duration = Duration::from_secs(WS_TICKET_TTL_SECS);
@@ -18,7 +20,7 @@ pub const WS_TICKET_MAX_ENTRIES: usize = 4096;
 const WS_TICKET_ENTROPY_BYTES: usize = 32;
 
 struct WsTicketEntry {
-    principal: PrincipalContext,
+    resolved: ResolvedPrincipal,
     expires_at: Instant,
 }
 
@@ -38,6 +40,24 @@ pub trait WsTicketBackend: Send + Sync {
     ) -> Result<(), String>;
 
     fn consume_ticket(&self, ticket_hash: &str, now_ms: i64) -> Option<PrincipalContext>;
+
+    fn store_ticket_with_session(
+        &self,
+        ticket_hash: &str,
+        resolved: &ResolvedPrincipal,
+        expires_at_ms: i64,
+    ) -> Result<(), String> {
+        self.store_ticket(ticket_hash, &resolved.principal, expires_at_ms)
+    }
+
+    fn consume_ticket_with_session(
+        &self,
+        ticket_hash: &str,
+        now_ms: i64,
+    ) -> Option<ResolvedPrincipal> {
+        self.consume_ticket(ticket_hash, now_ms)
+            .map(ResolvedPrincipal::without_session)
+    }
 }
 
 fn now_epoch_ms() -> i64 {
@@ -104,6 +124,12 @@ impl WsTicketStore {
 
     /// Mint a fresh 256-bit CSPRNG one-time ticket bound verbatim to `principal`.
     pub fn issue(&self, principal: PrincipalContext) -> Result<(String, u64), String> {
+        self.issue_with_session(ResolvedPrincipal::without_session(principal))
+    }
+
+    /// Mint a fresh 256-bit CSPRNG one-time ticket preserving both [`PrincipalContext`]
+    /// and its associated JWT `session_id` / original credential role.
+    pub fn issue_with_session(&self, resolved: ResolvedPrincipal) -> Result<(String, u64), String> {
         if let Some(backend) = &self.backend {
             let ticket =
                 agistack_vault_auth::secrets::try_generate_urlsafe_token(WS_TICKET_ENTROPY_BYTES)
@@ -111,13 +137,22 @@ impl WsTicketStore {
             let ticket_hash = agistack_vault_auth::sha256_hex(ticket.as_bytes());
             let expires_at_ms = now_epoch_ms()
                 .saturating_add(i64::try_from(self.ttl.as_millis()).unwrap_or(30_000));
-            backend.store_ticket(&ticket_hash, &principal, expires_at_ms)?;
+            backend.store_ticket_with_session(&ticket_hash, &resolved, expires_at_ms)?;
             return Ok((ticket, self.ttl.as_secs()));
         }
-        self.issue_at(principal, Instant::now())
+        self.issue_resolved_at(resolved, Instant::now())
     }
 
+    #[cfg(test)]
     fn issue_at(&self, principal: PrincipalContext, now: Instant) -> Result<(String, u64), String> {
+        self.issue_resolved_at(ResolvedPrincipal::without_session(principal), now)
+    }
+
+    fn issue_resolved_at(
+        &self,
+        resolved: ResolvedPrincipal,
+        now: Instant,
+    ) -> Result<(String, u64), String> {
         let ticket =
             agistack_vault_auth::secrets::try_generate_urlsafe_token(WS_TICKET_ENTROPY_BYTES)
                 .map_err(|e| format!("failed to generate websocket ticket entropy: {e}"))?;
@@ -162,7 +197,7 @@ impl WsTicketStore {
         inner.entries.insert(
             ticket.clone(),
             WsTicketEntry {
-                principal,
+                resolved,
                 expires_at: now + self.ttl,
             },
         );
@@ -173,24 +208,34 @@ impl WsTicketStore {
     /// Atomically consume a one-time ticket, returning its bound [`PrincipalContext`]
     /// if and only if the ticket existed and has not expired.
     pub fn consume(&self, ticket: &str) -> Option<PrincipalContext> {
+        self.consume_with_session(ticket).map(|r| r.principal)
+    }
+
+    /// Atomically consume a one-time ticket, returning its bound [`ResolvedPrincipal`].
+    pub fn consume_with_session(&self, ticket: &str) -> Option<ResolvedPrincipal> {
         if ticket.is_empty() {
             return None;
         }
         if let Some(backend) = &self.backend {
             let ticket_hash = agistack_vault_auth::sha256_hex(ticket.as_bytes());
-            return backend.consume_ticket(&ticket_hash, now_epoch_ms());
+            return backend.consume_ticket_with_session(&ticket_hash, now_epoch_ms());
         }
-        self.consume_at(ticket, Instant::now())
+        self.consume_resolved_at(ticket, Instant::now())
     }
 
+    #[cfg(test)]
     fn consume_at(&self, ticket: &str, now: Instant) -> Option<PrincipalContext> {
+        self.consume_resolved_at(ticket, now).map(|r| r.principal)
+    }
+
+    fn consume_resolved_at(&self, ticket: &str, now: Instant) -> Option<ResolvedPrincipal> {
         if ticket.is_empty() {
             return None;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = inner.entries.remove(ticket)?;
         if now <= entry.expires_at {
-            Some(entry.principal)
+            Some(entry.resolved)
         } else {
             None
         }

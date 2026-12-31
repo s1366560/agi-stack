@@ -366,6 +366,7 @@ async fn reap_stale_publishes_device_changed_strictly_to_owning_tenant_and_user(
                 app_version: "0.2.0".into(),
                 capabilities: vec![],
                 workspaces: vec![],
+                execution_model: None,
             },
             "conn-bob-1".into(),
             tx,
@@ -441,6 +442,7 @@ async fn tunnel_server_closes_when_disconnect_tunnel_cancels_token_and_drops_sol
         app_version: "0.2.0".into(),
         capabilities: vec![],
         workspaces: vec![],
+        execution_model: None,
     };
     c_sink
         .send_frame(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
@@ -665,6 +667,7 @@ async fn connect_exchanges_explicit_jwt_rejects_viewer_403_and_falls_back_only_o
         .connect(
             &PrincipalContext::local_desktop(),
             ConnectCloudRequest {
+                tenant_id: None,
                 cloud_url: format!("http://{addr}"),
                 token: Some("eyJ1c2VyIjoiYSJ9.c2lnbmF0dXJl".into()),
                 email: None,
@@ -690,6 +693,7 @@ async fn connect_exchanges_explicit_jwt_rejects_viewer_403_and_falls_back_only_o
             .connect(
                 &PrincipalContext::local_desktop(),
                 ConnectCloudRequest {
+                    tenant_id: None,
                     cloud_url: format!("http://{addr}"),
                     token: Some(existing.into()),
                     email: None,
@@ -709,6 +713,7 @@ async fn connect_exchanges_explicit_jwt_rejects_viewer_403_and_falls_back_only_o
         .connect(
             &PrincipalContext::local_desktop(),
             ConnectCloudRequest {
+                tenant_id: None,
                 cloud_url: format!("http://{addr}"),
                 token: None,
                 email: Some("viewer@acme.io".into()),
@@ -725,6 +730,7 @@ async fn connect_exchanges_explicit_jwt_rejects_viewer_403_and_falls_back_only_o
         .connect(
             &PrincipalContext::local_desktop(),
             ConnectCloudRequest {
+                tenant_id: None,
                 cloud_url: format!("http://{addr}"),
                 token: Some("eyJ1c2VyIjoidmlld2VyIn0.c2lnbmF0dXJl".into()),
                 email: None,
@@ -743,6 +749,7 @@ async fn connect_exchanges_explicit_jwt_rejects_viewer_403_and_falls_back_only_o
         .connect(
             &PrincipalContext::local_desktop(),
             ConnectCloudRequest {
+                tenant_id: None,
                 cloud_url: format!("http://{addr}"),
                 token: Some("eyJ1c2VyIjoiYSJ9.c2lnbmF0dXJl".into()),
                 email: None,

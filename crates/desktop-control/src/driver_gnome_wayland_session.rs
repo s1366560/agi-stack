@@ -11,9 +11,11 @@ use super::portal::{
     GnomePortalBackend, GnomePortalSessionInfo, MonotonicClock, RestoreTokenStore, XkbLayoutInfo,
     XKB_KEY_INSERT, XKB_KEY_SHIFT_L,
 };
+use crate::atspi::AtspiClient;
 use crate::clipboard::{ClipboardBackend, ClipboardSnapshot};
 use crate::driver::{AppLaunchAllowlist, CursorPoint};
 use crate::linux_detect::correlate_clipboard_marker;
+use crate::linux_evdev::EvdevPhysicalMonitor;
 
 #[derive(Clone)]
 pub(super) struct ActivePortalSession {
@@ -39,6 +41,8 @@ pub(super) struct GnomeInner {
     pub(super) token_store: RestoreTokenStore,
     pub(super) backend: Arc<dyn GnomePortalBackend>,
     pub(super) clock: Arc<dyn MonotonicClock>,
+    pub(super) atspi: AtspiClient,
+    pub(super) evdev: Arc<EvdevPhysicalMonitor>,
     pub(super) idle_timeout_ms: u64,
     pub(super) watchdog_poll: Duration,
     pub(super) session_op_lock: tokio::sync::Mutex<()>,

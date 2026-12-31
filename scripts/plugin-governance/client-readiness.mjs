@@ -4,6 +4,7 @@
 // Never treats PR CI green, draft releases, partial platform sets, or beta
 // releases (for stable plugins) as release readiness.
 import { compatibleProviders, indexProviders } from './release-dependencies.mjs';
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import {
   UNIFIED_MANIFEST_NAMES,
   parseManifestYaml,
@@ -604,8 +605,9 @@ export function evaluatePluginsClientReadiness({
       const dep = !noOp && plugin.dependencies?.find((d) => !d.optional
         && [...(providers.ids.get(d.target) ?? [])].some((id) => deferredPluginIds.has(id))
         && !compatibleProviders(providers, d, (id) => byId.get(id)?.to_version, plugin.id, deferredPluginIds, baseline).length);
-      if (dep) {
-        deferItem(item, { blocked_by_dependency: dep.target }, `waiting_for_deferred_dependency:${dep.target}`);
+      const deferredByDep = (item.plugin_id === AUTOMATIONS && COMPONENTS.find(id => deferredPluginIds.has(id))) || dep?.target;
+      if (deferredByDep) {
+        deferItem(item, { blocked_by_dependency: deferredByDep }, `waiting_for_deferred_dependency:${deferredByDep}`);
         changed = true;
         continue;
       }

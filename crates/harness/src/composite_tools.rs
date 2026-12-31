@@ -41,6 +41,10 @@ impl SpillReadAuthority for OwnedSessionSpillAuthority {
     }
 }
 
+#[path = "ptc_receipts.rs"]
+mod receipts;
+use receipts::{ProgramReceipts, RecordedDispatch};
+
 type PtcAuditLog = Arc<Mutex<Vec<(String, Vec<PtcToolCallRecord>)>>>;
 
 /// Composes multiple `ToolHost` providers with exact `spill_read`/`spill_grep`
@@ -249,7 +253,7 @@ impl CompositeToolHost {
         let available: Vec<String> = self
             .list_tools()
             .into_iter()
-            .filter(|name| name != RUN_CODE_TOOL)
+            .filter(|name| name != RUN_CODE_TOOL && name != agistack_core::agent::delivery::TOOL)
             .collect();
         let available_set: BTreeSet<&str> = available.iter().map(String::as_str).collect();
 
@@ -317,15 +321,17 @@ impl CompositeToolHost {
         .with_cancel(cancel)
         .with_effects(&effects);
 
+        let mut receipts = ProgramReceipts::new(
+            &self.ptc_audit_records,
+            &effective_parent_call_id,
+            quota.max_tool_calls,
+        );
+        let observed = RecordedDispatch(&dispatch, receipts.observer());
         let outcome = ptc
-            .execute(&req, &dispatch)
+            .execute(&req, &observed)
             .await
-            .map_err(|e| effects.finish_error(e))?;
-        if !outcome.tool_records.is_empty() {
-            if let Ok(mut guard) = self.ptc_audit_records.lock() {
-                guard.push((effective_parent_call_id, outcome.tool_records.clone()));
-            }
-        }
+            .map_err(|e| effects.finish_error(receipts.failure(e)))?;
+        receipts.supplied(&outcome.tool_records);
         effects.finish()?;
         serde_json::to_string(&outcome).map_err(|e| CoreError::Tool(e.to_string()))
     }
@@ -362,7 +368,7 @@ impl CompositeToolHost {
         let available: Vec<String> = self
             .list_tools()
             .into_iter()
-            .filter(|name| name != RUN_CODE_TOOL)
+            .filter(|name| name != RUN_CODE_TOOL && name != agistack_core::agent::delivery::TOOL)
             .collect();
         let available_set: BTreeSet<&str> = available.iter().map(String::as_str).collect();
         let effective_allowed: Vec<String> = match args.allowed_tools {
@@ -417,6 +423,12 @@ impl CompositeToolHost {
         let provider = requests
             .provider_for_callback(&topic, "capability:ptc-wasm", &callback_topic)
             .ok_or_else(|| CoreError::Tool("no authorized PTC provider at discovery".into()))?;
+        let mut receipts = ProgramReceipts::new(
+            &self.ptc_audit_records,
+            &effective_parent_call_id,
+            max_tool_calls,
+        );
+        let observer = receipts.observer();
         let callback_requests = requests.clone();
         let callback_host = Arc::new(self.clone());
         let callback_step = Arc::clone(&inner_step);
@@ -439,6 +451,7 @@ impl CompositeToolHost {
                     let cancel_owned = callback_cancel.clone();
                     let budget = Arc::clone(&call_budget);
                     let tracker = callback_tracker.clone();
+                    let observer = observer.clone();
                     let turn_quota = callback_turn_quota.clone();
                     let authorized = env
                         .payload
@@ -502,10 +515,10 @@ impl CompositeToolHost {
                             )
                             .with_cancel(cancel_owned.as_ref())
                             .with_effects(&tracker);
-                            let record = dispatch
+                            let result = RecordedDispatch(&dispatch, observer)
                                 .invoke_tool(&nested_call_id, &nested_tool, nested_args)
-                                .await
-                                .map_err(|e| RuntimeError::Other(e.to_string()))?;
+                                .await;
+                            let record = result.map_err(|e| RuntimeError::Other(e.to_string()))?;
                             serde_json::to_value(&record)
                                 .map_err(|e| RuntimeError::Other(e.to_string()))
                         },
@@ -560,10 +573,12 @@ impl CompositeToolHost {
 
         // ALWAYS dispose the ephemeral callback topic before returning.
         drop(callback_guard);
-        let resp = resp_res.map_err(|e| effects.finish_error(e))?;
+        let resp = resp_res.map_err(|e| effects.finish_error(receipts.failure(e)))?;
 
         if let Some(err_msg) = resp.get("error").and_then(Value::as_str) {
-            return Err(effects.finish_error(CoreError::Tool(err_msg.to_string())));
+            return Err(
+                effects.finish_error(receipts.failure(CoreError::Tool(err_msg.to_string())))
+            );
         }
 
         let tool_records: Vec<PtcToolCallRecord> = resp
@@ -572,11 +587,7 @@ impl CompositeToolHost {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
 
-        if !tool_records.is_empty() {
-            if let Ok(mut guard) = self.ptc_audit_records.lock() {
-                guard.push((effective_parent_call_id, tool_records.clone()));
-            }
-        }
+        receipts.supplied(&tool_records);
         effects.finish()?;
 
         let outcome = PtcOutcome {
@@ -663,6 +674,13 @@ impl ToolHost for CompositeToolHost {
             .find(|p| p.can_dispatch(name))
             .map(|p| p.dispatch_provider(name))
             .unwrap_or_default()
+    }
+
+    fn screenshot_history_provider(&self, name: &str) -> Option<String> {
+        self.providers
+            .iter()
+            .find(|p| p.can_dispatch(name))
+            .and_then(|p| p.screenshot_history_provider(name))
     }
 
     fn guarantees_read_only(&self, name: &str) -> bool {

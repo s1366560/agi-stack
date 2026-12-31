@@ -6,22 +6,13 @@ import { HttpError } from '@/services/httpBase';
 import { hostApiClient } from '@/services/hostApiClient';
 import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import type { PluginInstalledTabProps } from './PluginInstalledTab';
+import { formatPluginGrant } from './pluginGrantLabels';
 
 // Only refine a trailing manifest wildcard. A suffix is a concrete topic or path, never a pattern.
 function childGrant(prefix: string, suffix: string) {
   if (!prefix || !suffix || !/^[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*$/.test(suffix)) return;
   if (!prefix.startsWith('route:') && suffix.includes('/')) return;
   return prefix + suffix;
-}
-
-function explain(grant: string) {
-  for (const action of ['event:request','event:subscribe','event:handle','event:publish','event:intercept',
-    'route:register','tool:register','ui:view','ui:slot','ui:command','ui:client_module',
-    'storage:kv:self','storage:journal:self','secret:self','llm:use','llm:bind','network:public_https',
-    'sandbox:exec','sandbox:provider:bind','session:delegate:management','process:acp','sandbox:duplex']) {
-    if (grant === action || grant.startsWith(action + ':')) return 'plugin.purpose.' + action;
-  }
-  return '';
 }
 
 function rejection(error: unknown) {
@@ -149,7 +140,7 @@ export function PluginGrantsEditor({ plugin, revision, onSave, close }: {
             setDenied(false);
             setDraft(draft.includes(p) ? draft.filter(grant => grant !== p) : [...draft, p]);
           }} />
-        {p === 'ui:notify' ? t('notice.grant') : explain(p) ? t(explain(p)) + ' · ' + p : p}
+        {formatPluginGrant(p, t)}
       </label>)}
     </div>
     {!!prefix && !verify && <div className="plugin-summary">

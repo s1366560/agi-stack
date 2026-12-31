@@ -14,10 +14,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agistack_runtime::{PluginManifestV2, PluginRuntimeKind, PrincipalContext, SessionInvocation};
 use serde::{Deserialize, Serialize};
 
-use super::{ClientAssetIndex, ClientModules, UiAssemblySnapshot};
+use super::ClientAssetIndex;
 use crate::manager::PluginManager;
-use crate::market_download::sha256_hex;
 
+#[cfg(test)]
+mod auto_reclaim_tests;
 #[cfg(test)]
 mod backend_concurrency_tests;
 #[cfg(test)]
@@ -25,15 +26,18 @@ mod backend_tests;
 #[cfg(test)]
 mod cache_tests;
 mod configs;
+mod desktop;
 #[cfg(all(test, unix))]
 mod desktop_tests;
 mod graph;
+mod owner;
 mod reclaim;
 mod revocation;
 #[cfg(all(test, unix))]
 mod revocation_tests;
 mod session;
-pub use reclaim::UiLeaseReclaimReport;
+pub use owner::{ResolvedUiLeaseTarget, UiLeaseError, UiLeaseOwner, UiLeaseSnapshot};
+pub use reclaim::{UiLeaseBlockingSummary, UiLeaseReclaimReport};
 #[cfg(all(test, unix))]
 mod test_support;
 pub use session::UiLeaseRequest;
@@ -65,6 +69,8 @@ struct Lease {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<session::DocumentScope>,
     owner: UiLeaseOwner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<String>,
     plugin_id: String,
     scope: String,
     entry: String,
@@ -198,7 +204,7 @@ impl UiLeases {
         }
     }
 
-    fn backend(&self) -> Result<Option<Arc<dyn super::UiLeaseBackend>>, String> {
+    pub(crate) fn backend(&self) -> Result<Option<Arc<dyn super::UiLeaseBackend>>, String> {
         self.backend
             .read()
             .map(|guard| guard.clone())
@@ -311,16 +317,22 @@ impl UiLeases {
     }
 
     fn save(&self, rows: &Rows) -> Result<Vec<u8>, String> {
-        let data = serde_json::to_vec(rows).map_err(|_| UNAVAILABLE)?;
         if let Some(backend) = self.backend()? {
+            let data = serde_json::to_vec(rows).map_err(|_| UNAVAILABLE)?;
             super::lease_backend::save_rows(backend.as_ref(), rows).map_err(|_| UNAVAILABLE)?;
             return Ok(data);
         }
+        // Keep local `ui-leases.json` free of plaintext tenant identifiers.
+        let mut disk_rows = rows.clone();
+        for row in disk_rows.values_mut() {
+            row.tenant_id = None;
+        }
+        let data = serde_json::to_vec(&disk_rows).map_err(|_| UNAVAILABLE)?;
         crate::agipkg::write_atomic(&self.path, &data).map_err(|_| UNAVAILABLE)?;
         let stamp = file_stamp(&self.path).ok().flatten();
         let mut guard = self.table.write().map_err(|_| UNAVAILABLE)?;
         *guard = UiLeaseTable {
-            rows: rows.clone(),
+            rows: disk_rows,
             corrupt: false,
             disk_stamp: stamp,
         };
@@ -381,25 +393,6 @@ impl UiLeases {
 }
 
 impl PluginManager {
-    /// Only the exclusive Electron host may call this, once before serving IPC.
-    /// A previous renderer can no longer release its references after host exit.
-    pub async fn reclaim_desktop_renderer_leases(&self, project_id: &str) -> Result<usize, String> {
-        if self.profile_name() != "desktop" {
-            return Ok(0);
-        }
-        let owner = UiLeaseOwner::new(project_id, &PrincipalContext::local_desktop(), "");
-        let _guard = self.lock_lease_profile().await?;
-        self.ui_leases.mutate_synced(
-            || UNAVAILABLE.to_string(),
-            |rows, _| {
-                let before = rows.len();
-                rows.retain(|_, row| row.owner != owner || !row.renderer_scoped());
-                let removed = before - rows.len();
-                Ok((removed > 0, removed))
-            },
-        )
-    }
-
     /// Reuse only the parsed file index. Callers verify the complete package
     /// digest and signature separately. Grants and imports remain live checks.
     pub(crate) fn parallel_client_index(
@@ -429,93 +422,6 @@ impl PluginManager {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiLeaseOwner {
-    account: String,
-    session: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    tenant_hash: String,
-}
-
-impl PartialEq for UiLeaseOwner {
-    fn eq(&self, other: &Self) -> bool {
-        self.account == other.account
-            && self.session == other.session
-            && (self.tenant_hash.is_empty()
-                || other.tenant_hash.is_empty()
-                || self.tenant_hash == other.tenant_hash)
-    }
-}
-
-impl Eq for UiLeaseOwner {}
-
-impl UiLeaseOwner {
-    pub fn new(project: &str, principal: &PrincipalContext, session: &str) -> Self {
-        Self::from_parts(
-            project,
-            &principal.tenant_id,
-            &principal.user_id,
-            &principal.role,
-            &principal.auth_method,
-            session,
-        )
-    }
-
-    pub fn from_parts(
-        project: &str,
-        tenant: &str,
-        user: &str,
-        role: &str,
-        auth: &str,
-        session: &str,
-    ) -> Self {
-        let bytes = serde_json::to_vec(&(project, tenant, user, role, auth))
-            .expect("string tuple is serializable");
-        let tenant_bytes =
-            serde_json::to_vec(&(project, tenant)).expect("string tuple is serializable");
-        Self {
-            account: sha256_hex(&bytes),
-            session: sha256_hex(session.as_bytes()),
-            tenant_hash: sha256_hex(&tenant_bytes),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ResolvedUiLeaseTarget {
-    pub lease_id: String,
-    pub plugin_id: String,
-    pub generation: String,
-    pub session_invocation: Option<SessionInvocation>,
-}
-
-pub struct UiLeaseSnapshot {
-    pub lease_id: String,
-    pub plugin_id: String,
-    pub scope: String,
-    pub entry: String,
-    pub expires_at_ms: u64,
-    pub generation: String,
-    pub modules: Vec<(String, ClientModules)>,
-    pub configs: BTreeMap<String, serde_json::Value>,
-    pub assembly: UiAssemblySnapshot,
-}
-
-#[derive(Debug)]
-pub enum UiLeaseError {
-    Missing,
-    Invalid,
-    Conflict,
-    Capacity,
-    Unavailable,
-}
-
-impl From<String> for UiLeaseError {
-    fn from(_: String) -> Self {
-        Self::Unavailable
-    }
-}
-
 impl PluginManager {
     pub fn stream_ui(&self, id: &str) -> bool {
         self.kernel
@@ -533,6 +439,28 @@ impl PluginManager {
             })
             && self.parallel_entry(id).is_some()
             && self.client_modules(id).is_some()
+    }
+
+    /// Returns the active lease ID for `(owner.account, plugin_id, scope)`, if present.
+    pub async fn find_ui_lease_id_for_scope(
+        &self,
+        owner: &UiLeaseOwner,
+        plugin_id: &str,
+        scope: &str,
+    ) -> Option<String> {
+        let Ok(_guard) = self.lock_lease_profile().await else {
+            return None;
+        };
+        let Ok(rows) = self.ui_leases.read_synced() else {
+            return None;
+        };
+        rows.iter()
+            .find(|(_, row)| {
+                row.owner.account == owner.account
+                    && row.plugin_id == plugin_id
+                    && row.scope == scope
+            })
+            .map(|(key, _)| key.clone())
     }
 
     pub async fn acquire_ui_lease(
@@ -556,6 +484,7 @@ impl PluginManager {
         {
             return Err(UiLeaseError::Invalid);
         }
+        let tenant_id = owner::normalize_lease_tenant_id(&principal.tenant_id);
         let _guard = self.lock_lease_profile().await?;
         let target = self.ui_document(id, principal, session_id).await?;
         self.ui_leases.mutate_synced(
@@ -569,6 +498,7 @@ impl PluginManager {
                     }
                     row.validate_session(target.as_ref())?;
                     row.owner = owner.clone();
+                    row.tenant_id = Some(tenant_id.clone());
                     row.expires_at_ms = now + TTL_MS;
                     row.last_active_at_ms = now;
                     let snapshot = self.lease_snapshot(key, row).ok_or(UiLeaseError::Missing)?;
@@ -620,6 +550,7 @@ impl PluginManager {
                 let row = Lease {
                     session,
                     owner: owner.clone(),
+                    tenant_id: Some(tenant_id.clone()),
                     plugin_id: id.into(),
                     scope: scope.into(),
                     entry: entry_path.to_owned(),
@@ -666,6 +597,7 @@ impl PluginManager {
                 .ok_or(UiLeaseError::Missing)?;
             return self.lease_snapshot(key, &row).ok_or(UiLeaseError::Missing);
         };
+        let tenant_id = owner::normalize_lease_tenant_id(&principal.tenant_id);
         let initial = self
             .ui_leases
             .get_synced(key)?
@@ -684,32 +616,11 @@ impl PluginManager {
                     return Err(UiLeaseError::Conflict);
                 }
                 row.owner = owner.clone();
+                row.tenant_id = Some(tenant_id.clone());
                 row.expires_at_ms = now + TTL_MS;
                 row.last_active_at_ms = now;
                 let snapshot = self.lease_snapshot(key, row).ok_or(UiLeaseError::Missing)?;
                 Ok((true, snapshot))
-            },
-        )
-    }
-
-    pub async fn release_ui_leases(
-        &self,
-        owner: &UiLeaseOwner,
-        key: Option<&str>,
-    ) -> Result<(), UiLeaseError> {
-        let _guard = self.lock_lease_profile().await?;
-        self.ui_leases.mutate_synced(
-            || UiLeaseError::Unavailable,
-            |rows, _| {
-                let before = rows.len();
-                rows.retain(|id, row| &row.owner != owner || key.is_some_and(|k| k != id));
-                if rows.len() != before {
-                    Ok((true, ()))
-                } else if key.is_some() {
-                    Err(UiLeaseError::Missing)
-                } else {
-                    Ok((false, ()))
-                }
             },
         )
     }

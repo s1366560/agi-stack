@@ -172,6 +172,96 @@ impl std::fmt::Display for PluginError {
 
 impl std::error::Error for PluginError {}
 
+/// Unprivileged journal entry wire DTO for standalone Wasm/process guests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbiJournalEntry {
+    pub category: String,
+    pub seq: i64,
+    pub channel: String,
+    pub item: String,
+    pub body: String,
+}
+
+/// Snapshot head returned by `journal_load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbiJournalLoad {
+    pub revision: i64,
+    pub body: String,
+}
+
+/// Unprivileged page query accepted by `journal_page`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbiJournalPageQuery {
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub second_category: Option<String>,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub item: String,
+    #[serde(default)]
+    pub after: i64,
+    #[serde(default)]
+    pub through: i64,
+    #[serde(default)]
+    pub reverse: bool,
+    pub limit: i64,
+}
+
+/// Unprivileged CAS batch accepted by `journal_compare_and_append`.
+/// Host constructs privileged fields (`policy_admission`, `publication`) from
+/// verified mount metadata when `admit_policy` is requested.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbiJournalAppendBatch {
+    pub expected_revision: i64,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub append: Vec<AbiJournalEntry>,
+    #[serde(default)]
+    pub trim: Vec<(String, String, i64)>,
+    #[serde(default)]
+    pub admit_policy: bool,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+}
+
+/// Result returned by `journal_compare_and_append`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbiJournalAppendResult {
+    pub committed: bool,
+}
+
+/// Read-only Host runtime identity returned by `host_runtime_info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbiHostRuntimeInfo {
+    pub profile: String,
+    pub shared_scheduling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entropy_hex: String,
+}
+
+/// Request passed to `eval_pinned_policy` to invoke a pure zero-import policy
+/// evaluation against the current or retained previous signed artifact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbiEvalPinnedPolicyRequest {
+    pub artifact: String,
+    pub op: String,
+    #[serde(default)]
+    pub input: Value,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

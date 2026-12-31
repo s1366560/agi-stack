@@ -76,8 +76,8 @@ fn normalize_email(email: &str) -> Result<String, String> {
 }
 
 fn validate_password(password: &str) -> Result<(), String> {
-    if password.trim().len() < 4 {
-        return Err("password must contain at least 4 non-whitespace characters".into());
+    if password.trim().len() < 8 {
+        return Err("password must contain at least 8 non-whitespace characters".into());
     }
     Ok(())
 }
@@ -100,6 +100,8 @@ fn map_tenant(row: PgTenantRow) -> TenantRecord {
     TenantRecord {
         id: row.id,
         name: row.name,
+        default_locale: row.default_locale,
+        default_timezone: row.default_timezone,
         created_at_ms: row.created_at_ms,
     }
 }
@@ -109,6 +111,8 @@ fn map_user(row: PgUserRow) -> UserRecord {
         id: row.id,
         email: row.email,
         display_name: row.display_name,
+        preferred_locale: row.preferred_locale,
+        preferred_timezone: row.preferred_timezone,
         created_at_ms: row.created_at_ms,
     }
 }
@@ -607,6 +611,97 @@ impl IdentityBackend for PgIdentityBackend {
                 .map_err(|e| e.to_string())
         })
     }
+
+    fn get_user_locale_preferences(
+        &self,
+        user_id: &str,
+    ) -> Result<agistack_vault_auth::LocalePreferencesRecord, String> {
+        let store = self.store.clone();
+        let uid = user_id.to_string();
+        block_on_cloud_io(async move {
+            let (locale, timezone) = store
+                .get_user_preferences(&uid)
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or((None, None));
+            Ok(agistack_vault_auth::LocalePreferencesRecord { locale, timezone })
+        })
+    }
+
+    fn set_user_locale_preferences(
+        &self,
+        user_id: &str,
+        locale: Option<Option<&str>>,
+        timezone: Option<Option<&str>>,
+    ) -> Result<agistack_vault_auth::LocalePreferencesRecord, String> {
+        let store = self.store.clone();
+        let uid = user_id.to_string();
+        let loc_owned = locale.map(|inner| inner.map(str::to_string));
+        let tz_owned = timezone.map(|inner| inner.map(str::to_string));
+        block_on_cloud_io(async move {
+            let row = store
+                .update_user_preferences(
+                    &uid,
+                    loc_owned.as_ref().map(|o| o.as_deref()),
+                    tz_owned.as_ref().map(|o| o.as_deref()),
+                )
+                .await
+                .map_err(map_preference_store_err)?;
+            Ok(agistack_vault_auth::LocalePreferencesRecord {
+                locale: row.preferred_locale,
+                timezone: row.preferred_timezone,
+            })
+        })
+    }
+
+    fn get_tenant_locale_preferences(
+        &self,
+        tenant_id: &str,
+    ) -> Result<agistack_vault_auth::LocalePreferencesRecord, String> {
+        let store = self.store.clone();
+        let tid = tenant_id.to_string();
+        block_on_cloud_io(async move {
+            let (locale, timezone) = store
+                .get_tenant_preferences(&tid)
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or((None, None));
+            Ok(agistack_vault_auth::LocalePreferencesRecord { locale, timezone })
+        })
+    }
+
+    fn set_tenant_locale_preferences(
+        &self,
+        tenant_id: &str,
+        locale: Option<Option<&str>>,
+        timezone: Option<Option<&str>>,
+    ) -> Result<agistack_vault_auth::LocalePreferencesRecord, String> {
+        let store = self.store.clone();
+        let tid = tenant_id.to_string();
+        let loc_owned = locale.map(|inner| inner.map(str::to_string));
+        let tz_owned = timezone.map(|inner| inner.map(str::to_string));
+        block_on_cloud_io(async move {
+            let row = store
+                .update_tenant_preferences(
+                    &tid,
+                    loc_owned.as_ref().map(|o| o.as_deref()),
+                    tz_owned.as_ref().map(|o| o.as_deref()),
+                )
+                .await
+                .map_err(map_preference_store_err)?;
+            Ok(agistack_vault_auth::LocalePreferencesRecord {
+                locale: row.default_locale,
+                timezone: row.default_timezone,
+            })
+        })
+    }
+}
+
+fn map_preference_store_err(err: agistack_core::CoreError) -> String {
+    match err {
+        agistack_core::CoreError::Plan(msg) => msg,
+        other => other.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -626,8 +721,10 @@ mod tests {
         assert!(normalize_email("not-an-email").is_err());
         assert!(normalize_email("  ").is_err());
 
-        assert!(validate_password("abcd").is_ok());
-        assert!(validate_password("  abc  ").is_err());
+        assert!(validate_password("abcd").is_err());
+        assert!(validate_password("1234567").is_err());
+        assert!(validate_password("  1234567  ").is_err());
+        assert!(validate_password("12345678").is_ok());
 
         assert_eq!(
             validate_device_id("  macbook-pro:01_a.b ").unwrap(),
@@ -636,5 +733,22 @@ mod tests {
         assert!(validate_device_id("").is_err());
         assert!(validate_device_id("bad/device").is_err());
         assert!(validate_device_id(&"d".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn preference_store_error_mapping_preserves_validation_prefixes() {
+        let loc_err = map_preference_store_err(agistack_core::CoreError::Plan(
+            "invalid_locale: invalid BCP-47 locale 'bad!!'".into(),
+        ));
+        assert!(loc_err.starts_with("invalid_locale:"));
+
+        let tz_err = map_preference_store_err(agistack_core::CoreError::Plan(
+            "invalid_timezone: invalid IANA timezone 'Mars/Olympus'".into(),
+        ));
+        assert!(tz_err.starts_with("invalid_timezone:"));
+
+        let other_err =
+            map_preference_store_err(agistack_core::CoreError::Storage("connection lost".into()));
+        assert!(other_err.contains("connection lost"));
     }
 }

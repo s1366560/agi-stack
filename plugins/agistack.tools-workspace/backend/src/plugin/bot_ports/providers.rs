@@ -60,6 +60,10 @@ impl Terminal {
                 .sandbox_image_available(actor, &self.image)
                 .await
                 .unwrap_or(false),
+            SandboxBackendMode::CubeSandbox => host
+                .sandbox_availability(actor)
+                .await
+                .is_ok_and(|v| v.active_provider.as_deref() == Some("cubesandbox")),
             SandboxBackendMode::Local => host
                 .sandbox_availability(actor)
                 .await
@@ -80,11 +84,14 @@ fn fingerprint(root: &Path, def: &ToolDefinition, terminal: &Terminal) -> Runtim
     #[cfg(not(unix))]
     let id = metadata.created().ok();
     // Keep existing Docker and file approvals byte-compatible. A local
-    // terminal approval must never authorize Docker, or vice versa.
+    // terminal approval must never authorize Docker or CubeSandbox, or vice versa.
     let bytes = match (def.name.as_str(), terminal.backend) {
         ("bash", SandboxBackendMode::Local) => serde_json::to_vec(&(root, id, def, ("local",))),
         ("bash", SandboxBackendMode::Docker) => {
             serde_json::to_vec(&(root, id, def, &terminal.image))
+        }
+        ("bash", SandboxBackendMode::CubeSandbox) => {
+            serde_json::to_vec(&(root, id, def, ("cubesandbox",)))
         }
         _ => serde_json::to_vec(&(root, id, def, "")),
     }
@@ -401,7 +408,7 @@ async fn dispatch(
         && serde_json::from_str::<Value>(&output)
             .is_ok_and(|v| v["timed_out"] == true || v["cancelled"] == true)
     {
-        return Ok(json!({"outcome_unknown":true}));
+        return Err(error("Terminal command timed out or was cancelled"));
     }
     let output = if let Some(plan) = plan {
         plan.present(output)?

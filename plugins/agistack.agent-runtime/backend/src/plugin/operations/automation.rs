@@ -1,7 +1,7 @@
 //! Resolve an automation by its original journal entry. Follow only committed,
 //! owner-checked descendants, never the latest activity in the session.
 use super::*;
-use agistack_contracts::recovery::{AgentResumeRequest, AgentSupervisionRequest, RecoveryAction};
+use agistack_contracts::recovery::{AgentResumeRequest, RecoveryAction};
 use agistack_core::agent::session::ContentBlock;
 use agistack_plugin_sdk::native::EventEnvelope;
 use serde::Deserialize;
@@ -20,7 +20,6 @@ struct Input {
     query_only: bool,
     #[serde(default)]
     local_only: bool,
-    supervision: Option<AgentSupervisionRequest>,
     resume: Option<AgentResumeRequest>,
 }
 
@@ -47,8 +46,7 @@ impl Operations {
                 .strip_prefix(prefix)
                 .is_none_or(|s| Uuid::parse_str(s).is_err())
             || input.query_only == input.message.is_some()
-            || (!input.query_only && (input.supervision.is_some() || input.resume.is_some()))
-            || (input.resume.is_some() && (!workflow || input.supervision.is_some()))
+            || (input.resume.is_some() && (!input.query_only || !workflow))
             || (input.preset_id.is_some() && (!workflow || input.query_only))
         {
             return Err(invalid());
@@ -79,7 +77,6 @@ impl Operations {
             &store,
             sid,
             (id, input.current_operation_id.as_deref()),
-            input.supervision,
             input.resume,
             output,
         )
@@ -91,26 +88,13 @@ impl Operations {
         store: &Store,
         sid: &str,
         (root, expected): (&str, Option<&str>),
-        supervision: Option<AgentSupervisionRequest>,
         resume: Option<AgentResumeRequest>,
         output: Option<remote::FinalText>,
     ) -> RuntimeResult<Value> {
         let mut r = self.latest_receipt(store, sid, root).await?;
         // Revisions may coincide on different descendants of the same run.
-        if (supervision.is_some() || resume.is_some()) && expected.unwrap_or(root) != r.operation_id
-        {
+        if resume.is_some() && expected.unwrap_or(root) != r.operation_id {
             return Err(error("STALE_OPERATION"));
-        }
-        if let Some(request) = supervision {
-            if request.session_id != sid || Some(request.expected_revision) != r.revision {
-                return Err(error("STALE_OPERATION"));
-            }
-            if r.reserved_supervision_action.is_some() {
-                Box::pin(self.retry_supervision(store, &r.operation_id, request)).await?;
-            } else {
-                Box::pin(self.supervise(store, &r.operation_id, request)).await?;
-            }
-            r = self.latest_receipt(store, sid, root).await?;
         }
         if let Some(request) = resume {
             if request.session_id != sid
@@ -238,11 +222,10 @@ impl Operations {
         while let Some(next) = receipt.successor_id.as_deref() {
             // A reserved successor may not have started yet. Only its parent
             // holds the authorized decision and revision needed for recovery.
-            if receipt.reserved_supervision_action.is_some()
-                || receipt
-                    .failure
-                    .as_ref()
-                    .is_some_and(|f| f.actions.contains(&RecoveryAction::Resume))
+            if receipt
+                .failure
+                .as_ref()
+                .is_some_and(|f| f.actions.contains(&RecoveryAction::Resume))
             {
                 break;
             }

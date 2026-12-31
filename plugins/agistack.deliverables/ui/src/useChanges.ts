@@ -3,6 +3,7 @@ import { feedbackCopy, reviewScope, useReviewNotice, type Failure } from './feed
 import { usePluginScope, type PluginUiSdk, type RightbarTabProps } from '@agistack/plugin-ui-sdk';
 import type { WorkspaceChangeDto } from '@agistack/dev-workspace-contracts/generated/WorkspaceChangeDto';
 import type { RevertFileRequest } from '@agistack/dev-workspace-contracts/generated/RevertFileRequest';
+import { copyPath } from './copyPath';
 import { useDeliverables } from './provider';
 
 export const changeKey = (file: WorkspaceChangeDto) => JSON.stringify([file.folder_root, file.path]);
@@ -35,18 +36,56 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
   const { workspaceRevision, workspaceGeneration, sessionId, folderCount } = snapshot;
   const scope = reviewScope(snapshot);
   const copy = feedbackCopy(snapshot.locale);
+  const shared = snapshot.fileReview;
+  const commit = (action:string, version?:string) =>
+    sdk.commands.execute<boolean>('file.review',{epoch:shared?.epoch, action, version}).catch(() => false);
   const autoInspect = workspaceRevision !== undefined || folderCount > 0;
-  const { id, items, failed, report, refreshDeliverables } = useDeliverables();
+  const { id, items, phase, report, refreshDeliverables, loadHistory, active: artifactsActive } = useDeliverables();
+  const failed = phase === 'failed' || phase === 'historyFailed';
   const [changes, setChanges] = useState<WorkspaceChangeDto[]>([]);
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const reviewed = useRef<WorkspaceChangeDto[]>([]);
+  const versioned = (file: WorkspaceChangeDto) =>
+    Number.isSafeInteger(file.revision) && (workspaceRevision === undefined || file.revision === workspaceRevision) &&
+    typeof file.file_version === 'string' && !!file.file_version.trim() && (folderCount <= 1 || !!file.folder_root);
+  const canRevert = (file:WorkspaceChangeDto) => file.can_revert === true && versioned(file);
+  const [localKey, setLocalKey] = useState<string | null>(null);
+  const [clipboard, setClipboard] = useState<'copy'|'copied'>();
+  const selected = shared?.version && changes.find(c => c.file_version === shared.version);
+  const selectedKey = selected ? changeKey(selected) : localKey;
+  const setSelectedKey = (key:string) => {
+    const file = changes.find(c => changeKey(c) === key);
+    if (!file) return;
+    setLocalKey(key);
+    if (shared && file.file_version) void commit('select',file.file_version);
+  };
   const [inspection, setInspection] = useState<'loading' | 'ready' | 'unavailable' | 'failed'>('loading');
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [localBusyKey, setBusyKey] = useState<string | null>(null);
+  const busyKey = localBusyKey ?? (shared?.action === 'begin' ? shared.version ?? '' : null);
   const current = useRef<AbortController | null>(null);
   const [issue, setIssue] = useState<{owner:PluginUiSdk;scope:string;kind:Failure}>();
   const validIssue = issue?.owner === sdk && issue.scope === scope ? issue.kind : undefined;
-  const failure = validIssue ?? (id === sessionId && failed ? 'artifacts' : undefined);
+  const received = shared?.action;
+  const sharedIssue = received === 'uncertain' ? 'revert' : received === 'changed' ? 'changed' : undefined;
+  const resultMsg = received === 'deleted' || received === 'reverted' || received === 'unchanged' ? copy[received] : undefined;
+  const failure = validIssue ?? sharedIssue ?? (id === sessionId && failed ? 'artifacts' : undefined);
   const writing = useRef<symbol | undefined>(undefined);
   const mounted = useRef(false);
+  const copyOwner = useRef<symbol|undefined>(undefined);
+  useLayoutEffect(() => {
+    copyOwner.current = undefined;
+    setClipboard(undefined);
+  }, [sdk,scope,selectedKey,shared?.epoch]);
+  async function copyFile(file:WorkspaceChangeDto) {
+    if (!reviewed.current.includes(file) || reviewScope(sdk.scope.getSnapshot()) !== scope) return;
+    const token = Symbol();
+    copyOwner.current = token;
+    try {
+      await copyPath(file.folder_root ? file.folder_root.replace(/\/$/,'')+'/'+file.path : file.path);
+      if (copyOwner.current === token) setClipboard('copied');
+    } catch {
+      if (copyOwner.current === token) setClipboard('copy');
+    }
+  }
   useReviewNotice(sdk, tab && failure, tab);
   useLayoutEffect(() => {
     if (tab || inspection === 'loading') return;
@@ -55,45 +94,57 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
   useLayoutEffect(() => {
     mounted.current = true;
     setIssue(undefined);
+    setLocalKey(null);
     setChanges([]);
+    reviewed.current = [];
     setBusyKey(null);
     writing.current = undefined;
     return () => { mounted.current = false; };
   },[sdk, scope]);
-  const load = useCallback(async () => {
+  const load = useCallback(async (conflicted = false) => {
+    reviewed.current = [];
     current.current?.abort();
     const request = new AbortController();
     current.current = request;
     setInspection('loading');
-    if (sessionId) void refreshDeliverables(sessionId);
+    if (!autoInspect) {
+      setInspection('unavailable');
+      return;
+    }
     try {
       const next = await inspectChanges(sdk, request.signal, sessionId);
       if (request.signal.aborted) return;
-      setIssue(undefined);
+      if (!Array.isArray(next) || next.some(file => !file || typeof file.path !== 'string' || !file.path ||
+        (file.revision !== undefined && workspaceRevision !== undefined && file.revision !== workspaceRevision)) ||
+        new Set(next.map(changeKey)).size !== next.length) throw Error('Invalid workspace snapshot');
+      reviewed.current = next;
+      setIssue(conflicted ? {owner:sdk,scope,kind:'changed'} : undefined);
       setChanges(next);
       setInspection('ready');
-      setSelectedKey(prev => prev && next.some(c => changeKey(c) === prev) ? prev :
+      setLocalKey(prev => prev && next.some(c => changeKey(c) === prev) ? prev :
         next[0] ? changeKey(next[0]) : null);
+      return true;
     } catch {
       if (request.signal.aborted) return;
       setChanges([]);
       setIssue(old => old?.scope === scope && old.kind === 'revert' ? old : {owner:sdk,scope,kind:'changes'});
       setInspection('failed');
     }
-  }, [sessionId, refreshDeliverables, sdk, scope]);
+  }, [sessionId, sdk, scope, autoInspect, workspaceRevision]);
+
+  useEffect(() => {
+    if (sessionId) void refreshDeliverables(sessionId);
+  }, [sessionId,refreshDeliverables]);
 
   useEffect(() => {
     setChanges([]);
-    if (autoInspect) {
-      void load();
-    } else {
-      // Session artifacts do not require a workspace. A manual refresh can still
-      // probe a replacement provider with no file browser or scope metadata.
-      setInspection('unavailable');
-      if (sessionId) void refreshDeliverables(sessionId);
-    }
+    void load();
     return () => current.current?.abort();
-  }, [load, workspaceRevision, workspaceGeneration, revision, autoInspect, sessionId, refreshDeliverables]);
+  }, [load, shared?.epoch, workspaceGeneration, revision]);
+
+  async function refresh() {
+    if (await load() && sharedIssue) await commit('checked');
+  }
 
   async function revert(file: WorkspaceChangeDto) {
     const { path, folder_root, revision, file_version } = file;
@@ -107,20 +158,58 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
       }
       throw new Error('Workspace changed, refresh the diff');
     }
-    if (writing.current || validIssue === 'revert') throw new Error(copy.revert);
+    if (!canRevert(file) || !reviewed.current.includes(file)) throw new Error(copy.changed);
+    if (writing.current || busyKey !== null || failure === 'revert' || shared?.writable === false) throw new Error(copy.revert);
     const operation = Symbol();
     writing.current = operation;
     current.current?.abort();
     setBusyKey(changeKey(file));
+    setClipboard(undefined);
+    let acquired = false;
     try {
+      if (shared) {
+        acquired = await commit('begin',file_version);
+        if (!acquired || writing.current !== operation || !mounted.current ||
+            !reviewed.current.includes(file) || reviewScope(sdk.scope.getSnapshot()) !== scope) {
+          throw new Error(copy.changed);
+        }
+      }
       const result = await sdk.routes.fetch<{ path: string; reverted: boolean }>('/revert' + sessionScope(sessionId), {
         method: 'POST',
         body: JSON.stringify({ path, folder_root, revision, file_version } satisfies RevertFileRequest),
       });
-      if (mounted.current && writing.current === operation && reviewScope(sdk.scope.getSnapshot()) === scope) await load();
+      if (result?.path !== path || typeof result.reverted !== 'boolean') throw new Error(copy.revert);
+      if (!mounted.current || writing.current !== operation || reviewScope(sdk.scope.getSnapshot()) !== scope) {
+        throw new Error(copy.changed);
+      }
+      if (acquired) {
+        reviewed.current = [];
+        const resultKind = !result.reverted ? 'unchanged' : file.status === 'untracked' ? 'deleted' : 'reverted';
+        if (!await commit(resultKind,file_version)) throw new Error(copy.revert);
+      } else await load();
+      if (writing.current !== operation || reviewScope(sdk.scope.getSnapshot()) !== scope) throw new Error(copy.changed);
       return result;
     } catch (error) {
-      if (writing.current === operation && reviewScope(sdk.scope.getSnapshot()) === scope) {
+      const stale = (error as {status?: number})?.status === 409;
+      if (acquired) {
+        if (writing.current === operation) reviewed.current = [];
+        if (await commit(stale ? 'changed' : 'uncertain',file_version)) throw error;
+      }
+      if (shared && !acquired) {
+        const active = sdk.scope.getSnapshot();
+        if (writing.current === operation && active.fileReview?.epoch === shared.epoch &&
+            active.fileReview.action !== 'begin' && active.fileReview.action !== 'uncertain') {
+          setIssue({owner:sdk,scope,kind:'changed'});
+        }
+        throw error;
+      }
+      if (mounted.current && writing.current === operation && reviewScope(sdk.scope.getSnapshot()) === scope) {
+        reviewed.current = [];
+        if (stale) {
+          // A stale version was rejected. Only read the replacement, never replay the write.
+          await load(true);
+          throw error;
+        }
         setIssue({owner:sdk,scope,kind:'revert'});
         if (!tab) report({owner:sdk,scope,failure:'revert'});
       }
@@ -133,12 +222,11 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
     }
   }
 
-  // The interactive views render the failure set by revert. Keep the
-  // original rejecting promise available to SDK callers.
-  const requestRevert = (file:WorkspaceChangeDto) => revert(file).catch(() => undefined);
-
   return {
-    requestRevert, failure, copy, changes, selectedKey, setSelectedKey, busyKey, load, inspection, revert,
+    versioned, canRevert, failure, copy, changes, scope, sessionId, refreshDeliverables, loadHistory,
+    writable: shared?.writable !== false, copyFile, clipboard, resultMsg,
+    deliveryPhase: id === sessionId ? phase : artifactsActive && sessionId ? 'loading' : 'idle',
+    selectedKey, setSelectedKey, sharedVersion: shared?.version, busyKey, load:refresh, inspection, revert,
     deliverables: id === sessionId ? items : [], isMultiFolder: folderCount > 1,
   };
 }

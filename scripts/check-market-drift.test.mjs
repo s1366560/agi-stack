@@ -366,6 +366,21 @@ test('evaluateMarketDrift verifies curated 4-source multi-version and prerelease
   assert.equal(ok.stats.curatedPlugins, 2);
   assert.equal(ok.stats.curatedVersions, 3);
 
+  // A stable v3 update retains the older v1/v2 curated release. A new
+  // v3-only preview has no v1 or v2 entry at all.
+  const legacy = makeEnv([packages[0], { ...packages[1], version: '2.0.0', versions: [packages[1].versions[1]] }]);
+  const projected = structuredClone(packages);
+  for (const pkg of projected.slice(1)) {
+    Object.assign(pkg.versions[0], { schema_version: '3.0', delivery: { abi_major: 3 } });
+  }
+  const v3Bytes = Buffer.from(JSON.stringify({
+    ...JSON.parse(legacy.v2Bytes), version: 3, schema_version: 3,
+    release_policy: { schema_version: 1, releases: [] }, packages: projected,
+  }));
+  assert.equal(evaluateMarketDrift({
+    ...legacy, v3Bytes, v3SigBytes: signer.sign(v3Bytes, generatedAt),
+  }).needsPublish, false);
+
   // P3 regression 1: curated source bumped 2.0.0 -> 2.0.2 ahead of GitHub Releases and live indexes -> MUST trigger publish!
   const bumpedCurated = evaluateMarketDrift({
     ...makeEnv(),
@@ -463,4 +478,64 @@ test('schema 3.0 stays in v3, with identical generation and signer across indexe
   assert.equal(evaluateMarketDrift(fx).needsPublish, false);
   update('v3', { ...v3, generated_at: '2026-01-01T01:00:00Z' });
   assert.throws(() => evaluateMarketDrift(fx), /Atomic v3/);
+});
+test('evaluateMarketDrift honors legacy_v1_excluded for curated packages and flags Legacy v1 leaks', () => {
+  const signer = makeSigner();
+  const base = makeFixture(signer);
+  const excludedUrl = 'https://github.com/s1366560/agi-stack/releases/download/curated-newonly%400.1.0/curated-newonly-0.1.0.agipkg';
+  const excludedPkg = {
+    id: 'curated-newonly',
+    version: '0.1.0',
+    description: 'Requires newer desktop',
+    versions: [{
+      version: '0.1.0',
+      signer_key_id: signer.keyId,
+      sha256: SHA_A,
+      download_url: excludedUrl,
+    }],
+  };
+  const v1Base = JSON.parse(base.v1Bytes.toString('utf8'));
+  const v2Base = JSON.parse(base.v2Bytes.toString('utf8'));
+  const policy = { ...base.policy, legacy_v1_excluded: ['curated-newonly'] };
+  const curatedReleases = [
+    { id: 'curated-newonly', version: '0.1.0', exportedVersions: ['0.1.0'], versionParityErrors: [] },
+  ];
+  const githubReleases = [
+    ...base.githubReleases,
+    {
+      tag_name: 'curated-newonly@0.1.0',
+      draft: false,
+      published_at: '2026-12-25T00:30:00Z',
+      assets: [{
+        name: 'curated-newonly-0.1.0.agipkg',
+        browser_download_url: excludedUrl,
+        updated_at: '2026-12-25T00:30:00Z',
+      }],
+    },
+  ];
+  const v2WithExcluded = Buffer.from(JSON.stringify({ ...v2Base, packages: [...v2Base.packages, excludedPkg] }));
+  const clean = evaluateMarketDrift({
+    ...base,
+    v2Bytes: v2WithExcluded,
+    v2SigBytes: signer.sign(v2WithExcluded),
+    policy,
+    curatedReleases,
+    githubReleases,
+  });
+  assert.equal(clean.needsPublish, false, clean.reason);
+
+  const v1Leaked = Buffer.from(JSON.stringify({ ...v1Base, packages: [...v1Base.packages, excludedPkg] }));
+  assert.throws(
+    () => evaluateMarketDrift({
+      ...base,
+      v1Bytes: v1Leaked,
+      v1SigBytes: signer.sign(v1Leaked),
+      v2Bytes: v2WithExcluded,
+      v2SigBytes: signer.sign(v2WithExcluded),
+      policy,
+      curatedReleases,
+      githubReleases,
+    }),
+    /leaked excluded package curated-newonly/i,
+  );
 });

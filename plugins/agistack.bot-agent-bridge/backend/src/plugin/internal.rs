@@ -1,16 +1,10 @@
 //! No Agent imports. Only the public, owner-bound command/event protocol crosses here.
 mod approvals;
 use super::*;
-
-pub(super) const PROVIDER: &str = "agistack.agent-runtime";
-const TARGETS: &str = "agent.command.targets";
-const OPEN: &str = "agent.command.open_private";
-const EVENTS: &str = "agent.session.events";
-const SEND: &str = "agent.command.send_message";
-pub(super) const STEER: &str = "agent.command.steer_private";
-const APPROVE: &str = "agent.command.resolve_approval";
-const CANCEL: &str = "agent.command.cancel";
-pub const TOPICS: [&str; 7] = [TARGETS, OPEN, EVENTS, SEND, STEER, APPROVE, CANCEL];
+pub(crate) use crate::turn::{
+    activity, command_source, failure, replay_for_run, APPROVE, CANCEL, EVENTS, OPEN, PROVIDER,
+    SEND, STEER, TARGETS,
+};
 
 pub(super) async fn targets(
     host: &ScopedHostApi,
@@ -38,108 +32,14 @@ async fn policy(
     }
 }
 
-fn result(status: &str, reason: &str, text: &str) -> Value {
-    match status {
-        "completed" if reason == "completed" && !text.trim().is_empty() => {
-            update("completed", text)
-        }
-        "cancelled" if reason == "aborted" => update("cancelled", text),
-        "failed" if reason != "completed" => {
-            update("failed", if text.is_empty() { reason } else { text })
-        }
-        _ => update(
-            "unknown",
-            "The result is uncertain. Check the outcome before retrying.",
-        ),
-    }
-}
-
-// A terminal event belongs to the original private session. An incomplete
-// history is never a reason to send a replacement turn.
-fn replay(events: &[Value]) -> Value {
-    let mut answer = String::new();
-    let mut end = "";
-    let mut interrupted = false;
-    let mut pause = None;
-    for event in events {
-        let payload = &event["payload"];
-        match payload["type"].as_str() {
-            Some("turn_start" | "user_message") => {
-                answer.clear();
-                end = "";
-                interrupted = false;
-                pause = None;
-            }
-            Some("plugin_custom")
-                if payload["data"]["plugin_id"] == "agistack.agent-runtime"
-                    && payload["data"]["event_type"] == "supervisor.review.v1" =>
-            {
-                pause = match payload["data"]["payload"]["decision"].as_str() {
-                    Some("paused") => Some("LOOP_PAUSED"),
-                    Some("unavailable") => Some("SUPERVISOR_UNAVAILABLE"),
-                    _ => None,
-                }
-            }
-            Some("assistant_attempt") => interrupted = true,
-            Some("assistant_message") => {
-                interrupted = payload["data"]["interrupted"] == true;
-                answer = payload["data"]["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|item| item["kind"] == "text")
-                    .filter_map(|item| item["text"].as_str())
-                    .collect();
-            }
-            Some("turn_end") => end = payload["data"]["reason"].as_str().unwrap_or(""),
-            _ => {}
-        }
-    }
-    if end == "awaiting_human" {
-        return agistack_bot_bridge::intervention(pause, false);
-    }
-    if interrupted && end == "completed" {
-        return update(
-            "unknown",
-            "The Agent response was interrupted. Verify the outcome.",
-        );
-    }
-    let status = crate::policy::process(
-        "bridge.finish",
-        json!({"reason":end,"has_text":!answer.trim().is_empty()}),
+async fn history(host: &ScopedHostApi, p: &PrincipalContext, sid: &str) -> RuntimeResult<Value> {
+    host.events_request_to(
+        p,
+        PROVIDER,
+        EVENTS,
+        json!({"private":true,"session_id":sid}),
     )
-    .unwrap_or(Value::Null);
-    result(status.as_str().unwrap_or_default(), end, &answer)
-}
-
-// A private session is stable across adapter restarts. A terminal answer
-// belongs only to the run pinned by the original user input.
-fn replay_for_run(events: &[Value], run_id: Option<&str>) -> Value {
-    let Some(run) = run_id else {
-        return replay(events);
-    };
-    let mut matched = false;
-    for (seq, event) in events.iter().enumerate() {
-        if event["seq"].as_u64() != Some(seq as u64) {
-            return update("unknown", "Incomplete private Agent history");
-        }
-        let payload = &event["payload"];
-        let data = &payload["data"];
-        if payload["type"] == "inbox_spliced" && data["target"] == "next_turn" {
-            for input in data["inserted"].as_array().into_iter().flatten() {
-                if input["source"]["kind"] == "user" {
-                    if matched || input["message_id"] != run {
-                        return update("unknown", "Private Agent run mismatch");
-                    }
-                    matched = true;
-                }
-            }
-        }
-    }
-    if !matched {
-        return update("unknown", "Private Agent run not confirmed");
-    }
-    replay(events)
+    .await
 }
 
 pub(super) async fn recover(
@@ -148,15 +48,7 @@ pub(super) async fn recover(
     sid: &str,
     run_id: Option<&str>,
 ) -> Value {
-    match host
-        .events_request_to(
-            p,
-            PROVIDER,
-            EVENTS,
-            json!({"private":true,"session_id":sid}),
-        )
-        .await
-    {
+    match history(host, p, sid).await {
         Ok(snapshot) if run_id.is_none() || snapshot["session_id"] == sid => replay_for_run(
             snapshot["events"].as_array().map_or(&[], Vec::as_slice),
             run_id,
@@ -205,7 +97,7 @@ pub(super) async fn drive(
         }
     }
     // A set cancellation flag is not a terminal event. Recover the durable
-    // turn if it raced our stop, otherwise require explicit reconciliation.
+    // turn if it raced our stop, otherwise report a failed delegation.
     if let Ok(answer) = tokio::time::timeout(
         Duration::from_millis(350),
         recover(&host, &principal, &sid, req.run_id.as_deref()),
@@ -217,9 +109,9 @@ pub(super) async fn drive(
         }
     }
     let detail = if cancelled {
-        "The Agent did not confirm cancellation. Verify the outcome."
+        "The Agent did not confirm cancellation."
     } else {
-        "The Agent timed out. Check the outcome before retrying."
+        "The Agent timed out."
     };
     update("unknown", detail)
 }
@@ -247,14 +139,7 @@ async fn run_turn(
     {
         return update("failed", "Private Agent session unavailable");
     }
-    let snapshot = host
-        .events_request_to(
-            p,
-            PROVIDER,
-            EVENTS,
-            json!({"private":true,"session_id":sid}),
-        )
-        .await;
+    let snapshot = history(host, p, sid).await;
     let Some(snapshot) = snapshot.ok() else {
         return update("unknown", "Agent history unavailable");
     };
@@ -342,12 +227,32 @@ async fn run_turn(
             )
             .await
             .unwrap_or(Value::Null);
-            return result(status.as_str().unwrap_or_default(), reason, text);
+            let mut answer = failure::Evidence::direct(&reply).finish(
+                status.as_str().unwrap_or_default(),
+                reason,
+                text,
+            );
+            // A direct command reply has no diagnostic fields. Read the same run
+            // once on terminal error; never resend or let enrichment change status.
+            if matches!(reason, "error" | "max_tokens") && answer["status"] == "failed" {
+                if let Ok(Ok(snapshot)) =
+                    tokio::time::timeout(Duration::from_millis(800), history(host, p, sid)).await
+                {
+                    if let Some(source) =
+                        command_source(&snapshot, sid, req.run_id.as_deref(), &reply)
+                    {
+                        answer["code"] = json!(source.code);
+                        answer["retryable"] = json!(false);
+                        answer["source_failure"] = json!(source);
+                    }
+                }
+            }
+            return answer;
         }
-        if let Some(code @ ("SUPERVISOR_UNAVAILABLE" | "LOOP_PAUSED")) =
-            reply["pause_code"].as_str()
-        {
-            return agistack_bot_bridge::intervention(Some(code), false);
+        // A separate pause reason is not an approval, even if an older peer
+        // retained a typed request in its session snapshot.
+        if !reply["pause_code"].is_null() {
+            return agistack_bot_bridge::missing_approval();
         }
         // Older providers instead end the turn and require a second request
         // to resume it. Do not send a new user message for either protocol.
@@ -357,35 +262,4 @@ async fn run_turn(
             Err(error) => return error,
         };
     }
-}
-
-#[cfg(test)]
-#[test]
-fn replay_requires_a_terminal_event_for_the_latest_turn() {
-    let mut log = vec![
-        json!({"payload":{"type":"assistant_message","data":{"content":[{"kind":"text","text":"ok"}]}}}),
-    ];
-    assert_eq!(replay(&log)["status"], "unknown");
-    log.push(json!({"payload":{"type":"turn_end","data":{"reason":"completed"}}}));
-    assert_eq!(replay(&log)["text"], "ok");
-    log[0]["payload"]["data"]["interrupted"] = json!(true);
-    assert_eq!(replay(&log)["status"], "unknown");
-    log.push(json!({"payload":{"type":"turn_start","data":{}}}));
-    assert_eq!(replay(&log)["status"], "unknown");
-}
-
-#[test]
-fn private_recovery_requires_the_original_run_and_contiguous_events() {
-    let mut events = vec![
-        json!({"seq":0,"payload":{"type":"inbox_spliced","data":{"target":"next_turn","inserted":[{"source":{"kind":"user"},"message_id":"run-a"}]}}}),
-        json!({"seq":1,"payload":{"type":"assistant_message","data":{"content":[{"kind":"text","text":"finished"}]}}}),
-        json!({"seq":2,"payload":{"type":"turn_end","data":{"reason":"completed"}}}),
-    ];
-    assert_eq!(replay_for_run(&events, Some("run-b"))["status"], "unknown");
-    assert_eq!(
-        replay_for_run(&events, Some("run-a"))["status"],
-        "completed"
-    );
-    events[2]["seq"] = json!(4);
-    assert_eq!(replay_for_run(&events, Some("run-a"))["status"], "unknown");
 }

@@ -132,17 +132,43 @@ impl Account {
         })
     }
 
+    // Keep the original required peer failure even when the coordinator also
+    // failed independently. All other receipts remain in review_context.
+    pub(super) fn review_failure(&self, parent: &Job) -> Option<BotSourceFailure> {
+        parent
+            .reviews
+            .iter()
+            .filter(|(_, review)| review.required)
+            .filter_map(|(id, review)| self.peer(parent, id, review))
+            .filter(|p| p.task.state == BotState::Failed && p.task.source_failure.is_some())
+            .min_by_key(|p| p.seq)
+            .and_then(|p| p.task.source_failure.clone())
+    }
+
     pub(super) fn review_context(&self, parent: &Job) -> Vec<Value> {
         parent.reviews.iter().map(|(id, review)| {
             let receipt = self.peer(parent,id,review);
             let evidence = receipt.filter(|p|Self::has_result(p)).map(|p|p.task.result.as_str())
                 .or_else(||review.history(self,parent));
-            json!({"task_id":id, "target":review.target, "required":review.required,
+            let mut row=json!({"task_id":id, "target":review.target, "required":review.required,
                 "input_revision":review.revision,"needs_recheck":review.needs_recheck(parent),
                 "historical":review.prior.is_some(),"source_task_id":review.prior_task(),
                 "evidence":evidence,
+                "source_failure":receipt.and_then(|p|p.task.source_failure.as_ref()),
                 "receipt_revision":receipt.and_then(|p|p.task.revision).or_else(||review.prior_revision()),
-                "state":receipt.map(|p|p.task.state), "has_result":evidence.is_some()})
+                "state":receipt.map(|p|p.task.state), "has_result":evidence.is_some()});
+            if let Some(peer) = receipt.filter(|p|p.task.state == BotState::Failed) {
+                if let Some(partial)=peer.partial_output() {
+                    row["unverified_partial"]=json!(partial);
+                }
+                if let Some(failure)=&peer.task.failure {
+                    row["failure_code"]=json!(failure.code);
+                }
+                if let Some(catalog)=&peer.task.offered_capabilities {
+                    row["offered_capabilities"]=json!(catalog);
+                }
+            }
+            row
         }).collect()
     }
 
@@ -225,7 +251,7 @@ impl Account {
     /// transaction that records the first receipt. Never quote peer output.
     pub(super) fn report_receipt(&mut self, parent: &mut Job, child: &Job) -> bool {
         let state = child.task.state;
-        if !state.terminal() && state != BotState::Unknown {
+        if !state.terminal() {
             return false;
         }
         let Some(language) = parent.report_first.take() else {
@@ -252,9 +278,8 @@ impl Account {
             Language::Zh => {
                 let status = match state {
                     BotState::Completed => "已返回结果，尚待验收",
-                    BotState::Failed => "执行失败",
                     BotState::Cancelled => "已取消",
-                    _ => "执行结果待核实",
+                    _ => "执行失败",
                 };
                 if pending.is_empty() {
                     format!("{sender} {status}。")
@@ -265,9 +290,8 @@ impl Account {
             Language::En => {
                 let status = match state {
                     BotState::Completed => "returned a result for review",
-                    BotState::Failed => "reported a failure",
                     BotState::Cancelled => "was cancelled",
-                    _ => "has an unconfirmed outcome",
+                    _ => "reported a failure",
                 };
                 if pending.is_empty() {
                     format!("{sender} {status}.")

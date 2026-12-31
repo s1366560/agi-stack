@@ -325,6 +325,55 @@ impl SkillCatalog {
         *skills = resolved;
     }
 
+    /// Merge workspace skills discovered from a remote cloud sandbox `/workspace` via `sandbox_fs`,
+    /// preserving canonical precedence (`100` / `150` / `200` ahead of runtime/provider/plugin skills)
+    /// and re-applying tenant enable/disable toggles.
+    pub(crate) fn merge_remote_workspace_skills(
+        &self,
+        remote_skills: Vec<(i32, SkillDefinition)>,
+        tenant_overrides: Option<&BTreeMap<String, bool>>,
+    ) {
+        if remote_skills.is_empty() {
+            return;
+        }
+        if let Ok(mut skills) = self.skills.write() {
+            let mut candidates: Vec<LoadedSkill> = skills.values().cloned().collect();
+            for (idx, (rank, def)) in remote_skills.into_iter().enumerate() {
+                let summary = summary_from_core(&def.summary, true);
+                let base = def.summary.resource_base.clone();
+                let invocation = def.summary.invocation;
+                let raw = def.content.clone();
+                candidates.push(LoadedSkill {
+                    summary,
+                    rank,
+                    provider_order: 0,
+                    local_order: idx,
+                    origin: SkillOrigin::Runtime(Box::new(def)),
+                    raw_markdown: raw,
+                    base,
+                    invocation,
+                });
+            }
+            candidates.sort_by(|a, b| {
+                a.rank
+                    .cmp(&b.rank)
+                    .then_with(|| a.provider_order.cmp(&b.provider_order))
+                    .then_with(|| a.local_order.cmp(&b.local_order))
+                    .then_with(|| a.summary.name.cmp(&b.summary.name))
+            });
+            let mut resolved = BTreeMap::new();
+            for item in candidates {
+                resolved.entry(item.summary.name.clone()).or_insert(item);
+            }
+            *skills = resolved;
+        }
+        if let Some(toggles) = tenant_overrides {
+            for (name, enabled) in toggles {
+                self.set_enabled(name, *enabled);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_override(
         &self,
@@ -451,7 +500,13 @@ impl SkillCatalog {
         self.reload();
     }
 
-    pub(crate) fn page(&self, req: &PluginHttpRequest, revision: u32) -> PluginHttpResponse {
+    pub(crate) fn page(
+        &self,
+        req: &PluginHttpRequest,
+        revision: u32,
+        workspace_token: Option<String>,
+        profile_allows_writes: bool,
+    ) -> PluginHttpResponse {
         let (Ok(skills), Ok(report)) = (self.skills.read(), self.scan.read()) else {
             return PluginHttpResponse::error(503, "skill index unavailable");
         };
@@ -465,7 +520,22 @@ impl SkillCatalog {
             .collect();
         let mut resp = report.response(req, revision, items.into_iter());
         if resp.status == 200 {
-            if let Ok(encoded) = serde_json::to_string(&*report) {
+            #[derive(serde::Serialize)]
+            struct ScanHeader<'a> {
+                #[serde(flatten)]
+                report: &'a ScanReport,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                workspace_token: Option<String>,
+                can_manage: bool,
+            }
+            let can_manage = profile_allows_writes
+                && req.principal.has_permission("agistack.skills-rules:manage");
+            let header = ScanHeader {
+                report: &report,
+                workspace_token: workspace_token.filter(|_| can_manage),
+                can_manage,
+            };
+            if let Ok(encoded) = serde_json::to_string(&header) {
                 resp.headers
                     .insert("x-agistack-skills-scan".to_string(), encoded);
             }
@@ -585,15 +655,20 @@ impl SkillCatalog {
     /// Load full detail (markdown content + lazily listed bundled resources) for Workbench inspection.
     pub(crate) fn load_detail(&self, name: &str, revision: u64) -> Option<SkillDetailDto> {
         let rec = self.get_record(name)?;
-        let (content, resources, editable) = match &rec.origin {
+        let (content, resources, file_version) = match &rec.origin {
             SkillOrigin::LocalFile {
                 source_file,
                 root_dir,
                 editable,
             } => {
-                let raw = read_text(source_file, MAX_SKILL_BYTES, false)
+                let fresh = read_text(source_file, MAX_SKILL_BYTES, false).ok();
+                let version = fresh.as_ref().and_then(|(raw, _)| {
+                    (*editable && raw == &rec.raw_markdown && !source_file.is_symlink())
+                        .then(|| crate::skill_write::file_version(source_file, raw))
+                });
+                let raw = fresh
                     .map(|(s, _)| s)
-                    .unwrap_or_else(|_| rec.raw_markdown.clone());
+                    .unwrap_or_else(|| rec.raw_markdown.clone());
                 let mut res = rec.summary.resources.clone();
                 if res.is_empty() {
                     if let Some(dir) = root_dir {
@@ -601,15 +676,13 @@ impl SkillCatalog {
                         res.sort();
                     }
                 }
-                (raw, res, *editable)
+                (raw, res, version)
             }
-            SkillOrigin::Runtime(def) => {
-                (def.content.clone(), def.summary.resources.clone(), false)
-            }
+            SkillOrigin::Runtime(def) => (def.content.clone(), def.summary.resources.clone(), None),
             SkillOrigin::DynamicProvider { .. } => (
                 rec.raw_markdown.clone(),
                 rec.summary.resources.clone(),
-                false,
+                None,
             ),
         };
         let mut summary = rec.summary;
@@ -618,7 +691,8 @@ impl SkillCatalog {
             summary,
             content,
             revision,
-            editable,
+            editable: file_version.is_some(),
+            file_version,
         })
     }
 
@@ -631,15 +705,6 @@ impl SkillCatalog {
             def.summary.resource_base.as_ref(),
             &def.content,
         ))
-    }
-
-    /// Create or update a local workspace skill under `<workspace_root>/.agents/skills/<name>/SKILL.md`.
-    pub(crate) fn upsert_workspace_skill(
-        workspace_root: &Path,
-        name: &str,
-        raw_content: &str,
-    ) -> Result<PathBuf, (u16, String)> {
-        crate::skills_fs::upsert_workspace_skill(workspace_root, name, raw_content)
     }
 }
 

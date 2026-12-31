@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::sync::{Arc, Weak};
 
 mod legacy;
+#[cfg(test)]
 pub(crate) use legacy::legacy_document;
 #[cfg(test)]
 mod tests;

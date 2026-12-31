@@ -8,28 +8,47 @@ pub mod contracts_device_auth;
 pub mod contracts_dynamic;
 pub mod contracts_host;
 pub mod contracts_plugins;
+pub mod contracts_preferences;
 pub mod contracts_profile;
 pub mod dynamic_router;
+mod dynamic_router_ws;
 pub mod governance;
+pub mod login_rate_limit;
 pub mod metrics;
+mod metrics_render;
 pub mod network_policy;
 pub mod notification_preferences;
+pub mod platform_audit;
 mod plugin_events;
+mod plugin_sync_catchup;
 mod recovery;
 pub mod routes;
 pub mod routes_events_sse;
 pub mod routes_host_admin;
 pub mod routes_host_auth;
+pub mod routes_host_preferences;
 pub mod routes_plugins;
 pub mod routes_session_plugins;
 pub mod state;
 pub mod ws;
 pub mod ws_ticket;
 
-pub use governance::{GovernanceDenial, TenantGovernanceGuard};
-pub use network_policy::HostNetworkPolicyManager;
+pub use governance::{
+    ApiQuotaDimension, GovernanceDenial, TenantGovernanceGuard, VerifiedPrincipalAccess,
+};
+pub use login_rate_limit::{LoginRateLimitConfig, LoginRateLimiter};
+pub use network_policy::{
+    CasOutcome, HostNetworkPolicyManager, NetworkPolicyCasBackend, NETWORK_POLICY_NOTIFY_CHANNEL,
+};
+pub use platform_audit::{
+    redact_host_audit_json, HostAuditAccessKind, HostAuditOutcome, HostPlatformAuditEvent,
+    HostPlatformAuditSink, RequestTraceId,
+};
 pub use routes::build_router;
-pub use state::{ApiState, HostWsRegistry, PluginWsHandler, ReadinessCheck, WsAuthOutcome};
+pub use state::{
+    ApiState, AuthSessionId, HostWsRegistry, PluginWsHandler, ReadinessCheck, ResolvedPrincipal,
+    WsAuthOutcome,
+};
 pub use ws_ticket::WsTicketStore;
 
 #[cfg(test)]
@@ -403,3 +422,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod auth_pr1b_tests;
+#[cfg(test)]
+mod plugin_cluster_api_tests;
+#[cfg(test)]
+mod pr3a_observability_drain_tests;
+#[cfg(test)]
+mod security_pr1b_tests;
+#[cfg(test)]
+mod transport_pr1b_tests;

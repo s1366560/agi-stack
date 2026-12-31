@@ -344,8 +344,8 @@ async fn goal_revise_rejects_blank_or_oversized_stage_evidence_and_strips_invali
 }
 
 #[tokio::test]
-async fn unknown_room_tool_outcome_and_idle_paused_job_completion_do_not_spawn_goal_check() {
-    // Part A: Interrupted effectful room tool ending in BotState::Unknown MUST NOT spawn an Admin check turn.
+async fn room_tool_failure_returns_to_model_and_explicitly_paused_goal_does_not_advance() {
+    // Part A: The model receives the tool failure and can ask for input.
     let ports = Arc::new(GroupWorkPorts::default());
     ports.set_catalog_tools(vec![json!({
         "name": "write",
@@ -420,7 +420,10 @@ async fn unknown_room_tool_outcome_and_idle_paused_job_completion_do_not_spawn_g
             "arguments": {"path": "out.txt", "content": "hello"}
         }
     })));
-    let r_unknown = rt
+    ports.push_llm(Ok(
+        json!({"arguments":{"action":"ask","text":"How should I proceed?"}}),
+    ));
+    let failed_write = rt
         .send(&c, msg(&room_conv, "Write out.txt now"))
         .await
         .unwrap();
@@ -428,12 +431,12 @@ async fn unknown_room_tool_outcome_and_idle_paused_job_completion_do_not_spawn_g
         let rt = rt.clone();
         async move { rt.serve().await }
     });
-    wait_task(&rt, &c.owner, &r_unknown.task_id, BotState::Unknown).await;
+    wait_task(&rt, &c.owner, &failed_write.task_id, BotState::WaitingInput).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         ports.llm_calls.load(Ordering::SeqCst),
-        1,
-        "BotState::Unknown MUST NOT spawn an Admin goal auto-advance check turn"
+        2,
+        "tool failure must return to the model without advancing the room goal"
     );
     let snap = rt.snapshot(&c.owner, 0).await.unwrap();
     let goal = snap
@@ -444,11 +447,10 @@ async fn unknown_room_tool_outcome_and_idle_paused_job_completion_do_not_spawn_g
         .goal
         .as_ref()
         .unwrap();
-    assert!(!goal.waiting_user);
+    assert_eq!(goal.status, BotGoalStatus::Active);
     runner.abort();
 
-    // Part B: Finish an ACTUAL room job while room.idle_paused == Some(true) (exercising
-    // on_room_goal_job_finished) and confirm ZERO Admin check turn is spawned.
+    // Part B: A user can still explicitly pause a goal during a member task.
     let ports2 = Arc::new(GroupWorkPorts::default());
     let (_dir2, rt2) = new_runtime(ports2.clone());
     let c2 = caller();
@@ -497,7 +499,7 @@ async fn unknown_room_tool_outcome_and_idle_paused_job_completion_do_not_spawn_g
     ports2.push_llm(Ok(json!({
         "arguments": {
             "action": "answer",
-            "text": "Finished while room paused",
+            "text": "Finished while goal paused",
             "verified": true,
             "verification": "done"
         }
@@ -509,12 +511,16 @@ async fn unknown_room_tool_outcome_and_idle_paused_job_completion_do_not_spawn_g
     });
     ports2.wait_hold_entered().await;
 
-    // Pause the room while Coder's job is actively running, then release Coder to complete!
-    let snap2 = rt2.snapshot(&c2.owner, 0).await.unwrap();
-    let mut paused = snap2.rooms.into_iter().find(|r| r.id == room2.id).unwrap();
-    paused.idle_paused = Some(true);
-    paused.idle_pause_reason = Some("Paused mid-flight".into());
-    rt2.save_room(&c2, paused, false).await.unwrap();
+    rt2.mutate_room_goal(
+        &c2,
+        BotGroupGoalCommand {
+            room_id: room2.id.clone(),
+            action: "pause".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     ports2.hold_release.notify_one();
 
     wait_task(&rt2, &c2.owner, &r_job.task_id, BotState::Completed).await;
@@ -522,7 +528,7 @@ async fn unknown_room_tool_outcome_and_idle_paused_job_completion_do_not_spawn_g
     assert_eq!(
         ports2.llm_calls.load(Ordering::SeqCst),
         1,
-        "Completing a room job while idle_paused == Some(true) must spawn zero Admin check turns"
+        "The member's completion must not advance a paused goal"
     );
 
     runner2.abort();

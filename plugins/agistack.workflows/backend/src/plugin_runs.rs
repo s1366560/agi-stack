@@ -131,7 +131,6 @@ pub(super) fn register_run_routes(
                         None => None,
                     };
                     let exec = EventBusWorkflowExecutor {
-                        intervention: None,
                         session_identity: None,
                         session,
                         host: h.clone(),

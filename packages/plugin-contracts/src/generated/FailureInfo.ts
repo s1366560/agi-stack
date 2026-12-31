@@ -4,4 +4,4 @@ import type { FailureDomain } from "./FailureDomain";
 import type { FailureSeverity } from "./FailureSeverity";
 import type { RecoveryAction } from "./RecoveryAction";
 
-export type FailureInfo = { code: string, domain: FailureDomain, severity: FailureSeverity, operation_id?: string, diagnostic_id: string, effect: EffectStatus, retry_after_ms?: number, actions: Array<RecoveryAction>, };
+export type FailureInfo = { code: string, original_code?: string, domain: FailureDomain, severity: FailureSeverity, operation_id?: string, diagnostic_id: string, effect: EffectStatus, retry_after_ms?: number, actions: Array<RecoveryAction>, };

@@ -642,3 +642,62 @@ async fn multi_replica_stores_enforce_offline_validation_and_fast_path_guards() 
     let leases = store.ui_leases("  ");
     assert_eq!(leases.project_id(), "default");
 }
+
+#[test]
+fn migration_0018_hardening_invariants_and_min_version() {
+    assert_eq!(crate::MIN_REQUIRED_MIGRATION_VERSION, 21);
+    let sql = crate::MIGRATION_0018_SQL;
+    for expected in [
+        "ALTER TABLE client_ui_leases",
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT",
+        "idx_client_ui_leases_tenant_expires",
+        "tenants_status_check",
+        "CHECK (status IN ('active', 'suspended', 'deprovisioning'))",
+        "CREATE TABLE IF NOT EXISTS confirm_token_redemptions",
+        "idx_confirm_token_redemptions_expires",
+        "idx_user_sessions_expires",
+        "idx_quota_reservations_terminal_updated",
+    ] {
+        assert!(
+            sql.contains(expected),
+            "migration 0018 missing required DDL clause: {expected}"
+        );
+    }
+    let migrator = sqlx::migrate!("./migrations");
+    assert!(
+        migrator.migrations.iter().any(|m| m.version == 18),
+        "embedded migrator must include migration version 18"
+    );
+    assert!(
+        migrator.migrations.iter().any(|m| m.version == 19),
+        "embedded migrator must include migration version 19"
+    );
+    assert!(
+        migrator.migrations.iter().any(|m| m.version == 20),
+        "embedded migrator must include migration version 20"
+    );
+    assert!(
+        migrator.migrations.iter().any(|m| m.version == 21),
+        "embedded migrator must include plugin retirement"
+    );
+    let sql_20 = crate::MIGRATION_0020_SQL;
+    for forbidden in ["DROP TABLE", "DROP COLUMN", "TRUNCATE", "NOT NULL"] {
+        assert!(
+            !sql_20.to_ascii_uppercase().contains(forbidden),
+            "migration 0020 must be strictly expand-only nullable DDL, found '{forbidden}'"
+        );
+    }
+    for required in [
+        "ALTER TABLE tenants",
+        "ADD COLUMN IF NOT EXISTS default_locale TEXT",
+        "ADD COLUMN IF NOT EXISTS default_timezone TEXT",
+        "ALTER TABLE users",
+        "ADD COLUMN IF NOT EXISTS preferred_locale TEXT",
+        "ADD COLUMN IF NOT EXISTS preferred_timezone TEXT",
+    ] {
+        assert!(
+            sql_20.contains(required),
+            "migration 0020 missing required DDL clause: {required}"
+        );
+    }
+}

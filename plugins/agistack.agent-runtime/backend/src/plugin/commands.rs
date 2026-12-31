@@ -70,8 +70,7 @@ impl AgentRuntimePlugin {
                         )
                         .await
                         .map_err(|e| e.into_runtime_error())?;
-                        let snap = rt
-                            .snapshot(sid)
+                        let (snap, _) = super::auth::session_view(&rt, sid)
                             .await
                             .map_err(|e| RuntimeError::Other(e.to_string()))?;
                         let frame = ServerWireFrame::Projection {
@@ -140,7 +139,18 @@ impl AgentRuntimePlugin {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let parsed = overrides::parse_send_overrides(&env.payload)?;
+                        let mut parsed = overrides::parse_send_overrides(&env.payload)?;
+                        if env.source_plugin == "agistack.opensky" {
+                            let epoch = env.payload["opensky_sharing_epoch"]
+                                .as_str()
+                                .unwrap_or_default();
+                            for frame in &mut parsed.inline_attachments {
+                                frame.filename = Some(agistack_harness::runtime::capture_filename(
+                                    epoch,
+                                    &frame.media_type,
+                                ));
+                            }
+                        }
                         scoped.require_capability(&owner_tenant, "llm:use")?;
                         if !env
                             .payload
@@ -212,8 +222,8 @@ impl AgentRuntimePlugin {
                             "reason": format_turn_end_reason(res.reason),
                             "final_text": res.final_text,
                         });
-                        if reply["reason"] == "awaiting_human" {
-                            effects::pause_code(&rt, sid, res.turn, &mut reply).await;
+                        if events::private_caller(&env).is_some() && res.delivery.is_some() {
+                            reply["delivery"] = json!(res.delivery);
                         }
                         if matches!(
                             env.source_plugin.as_str(),
@@ -382,8 +392,8 @@ impl AgentRuntimePlugin {
                             "reason": format_turn_end_reason(res.reason),
                             "final_text": res.final_text,
                         });
-                        if reply["reason"] == "awaiting_human" {
-                            effects::pause_code(&rt, sid, res.turn, &mut reply).await;
+                        if events::private_caller(&env).is_some() && res.delivery.is_some() {
+                            reply["delivery"] = json!(res.delivery);
                         }
                         Ok(reply)
                     })

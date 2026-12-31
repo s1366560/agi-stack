@@ -5,7 +5,7 @@ import type { OperationReceipt } from '@agistack/plugin-contracts/generated/Oper
 import { MarkdownBody } from '@agistack/ui-primitives';
 import { getSessionStoreResetEpoch, useSessionStore, type PendingUserInput } from './sessionStore';
 import { remoteAnswer, remoteReceipt, type RemoteDelivery } from './remoteDelivery';
-import { receiptPath } from './ReviewInbox';
+import { receiptPath } from './operationPath';
 import { UserAttachments } from './timeline/MessagePrimitives';
 
 const polling = new Set(['accepted','running','pending','cancelling','unknown']);

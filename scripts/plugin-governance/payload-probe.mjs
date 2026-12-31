@@ -4,6 +4,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import { isPrerelease } from './semver.mjs';
 
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -49,10 +50,11 @@ export function createPayloadProbe({ root, publishedDir, candidateDir, cli = 'ta
       || left.archive_sha256 !== archiveReceipt(base, version)) {
       return { status: 'corrupted', reason: `Identity or immutable archive digest mismatch for ${tag}` };
     }
+    const programs = [...plugin.mcpPrograms, plugin.desktopHelperProgram, plugin.uiCompanionProgram].filter(Boolean);
     // Native modules without an inspectable, per-target program table have no comparison evidence.
     const verifiedVariants = node.targetVariants.filter((target) =>
-      (target === 'portable' || plugin.mcpPrograms.length > 0) &&
-      plugin.mcpPrograms.every((name) => [left, right].every((entry) =>
+      (target === 'portable' || programs.length > 0) &&
+      programs.every((name) => [left, right].every((entry) =>
         Array.isArray(entry.program_variants?.[name]) && entry.program_variants[name].includes(target))));
     const changed = left.checksums_sha256 !== right.checksums_sha256;
     return {
@@ -78,7 +80,15 @@ export function checkComparisons(plan, state, graph) {
   for (const item of plan.items) {
     const base = state.packages[item.plugin_id];
     if (!base || (item.action !== 'publish' && item.verdict !== 'REUSE_NOOP_DIFF')) continue;
+    // An unchanged envelope is regenerated after signing changed components.
+    // Its staged bytes do not exist at planning time. The changed component
+    // still needs its own proof and dispatch verifies all reused components.
+    const generated = item.plugin_id === AUTOMATIONS && item.action === 'publish'
+      && item.verdict === 'PLAN_TRANSITIVE_PATCH' && item.bump_source === 'transitive'
+      && COMPONENTS.every(id => plan.items.some(i => i.plugin_id === id && ['publish', 'reuse'].includes(i.action)))
+      && plan.items.some(i => COMPONENTS.includes(i.plugin_id) && i.action === 'publish');
     const proof = item.payload_comparison;
+    if (generated && !proof) continue;
     const node = graph.nodes.get(item.plugin_id);
     if (!proof || !node || typeof proof.version !== 'string'
       || ![base.latest_stable_version, base.latest_prerelease_version].includes(proof.version)
@@ -87,7 +97,7 @@ export function checkComparisons(plan, state, graph) {
       || !SHA256.test(proof.published_checksums_sha256) || !SHA256.test(proof.candidate_checksums_sha256)
       || !Array.isArray(proof.verified_variants) || node.targetVariants.some((t) => !proof.verified_variants.includes(t))
       || (item.action === 'reuse' && proof.version !== item.to_version)
-      || (item.bump_source !== 'graduate'
+      || (!generated && item.bump_source !== 'graduate'
         && (item.action === 'reuse') !== (proof.published_checksums_sha256 === proof.candidate_checksums_sha256))) {
       issues.push({ code: 'BLOCK_INVALID_PAYLOAD_COMPARISON', plugin_id: item.plugin_id,
         message: `Missing or inconsistent same-version payload comparison for ${item.plugin_id}` });

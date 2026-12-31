@@ -314,6 +314,7 @@ impl SessionDynamicPluginManager {
                         .expect("backend checked above");
                     executor.validate_js_syntax(js).map_err(|e| e.to_string())?;
                     let runtime = PluginRuntimeSpec {
+                        desktop_helper: None,
                         execution: None,
                         activation: None,
                         parallel: false,
@@ -324,6 +325,8 @@ impl SessionDynamicPluginManager {
                         limits: Default::default(),
                         allowed_host_tools: Vec::new(),
                         mcp_servers: Vec::new(),
+                        intervals: Vec::new(),
+                        policy_retention: None,
                     };
                     WasmPluginToolHost::from_source(
                         revision.plugin_id.clone(),

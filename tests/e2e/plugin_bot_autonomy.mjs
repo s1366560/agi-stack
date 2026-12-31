@@ -5,6 +5,7 @@ import {existsSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
+import {reportDelivered} from './lib/agent_delivery.mjs';
 import {waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
@@ -63,6 +64,12 @@ test('signed autonomous Bots discover each other and aggregate live private Agen
         prompts.set(ctx.request,ctx.targets.map(t=>t.target));
         return decide(plans.get(ctx.request));
       }
+      if (JSON.stringify(body.messages).includes('Check without reporting')) {
+        if (!body.messages.some(m=>m.role==='tool')) {
+          return {toolCalls:[{id:'no-report',name:'todo_read',arguments:{}}]};
+        }
+        return {text:'Client checked checklist'};
+      }
       for (const name of tools) catalog.add(name);
       agentCalls.push(body.messages.filter(m=>m.role==='tool'));
       if (agentCalls.length===1) return {toolCalls:[
@@ -73,6 +80,11 @@ test('signed autonomous Bots discover each other and aggregate live private Agen
         id:'write-item',name:'todo_write',arguments:{items:[{id:'one',content:marker,status:'pending'}]},
       }]};
       if (agentCalls.length===3) return {toolCalls:[{id:'read-item',name:'todo_read',arguments:{}}]};
+      if (agentCalls.length===4) {
+        const read=agentCalls.at(-1).find(r=>r.tool_call_id==='read-item');
+        assert.ok(JSON.stringify(read?.content ?? '').includes(marker));
+        return reportDelivered(body,'checklist-delivery',2);
+      }
       return {text:'Client checked checklist'};
     });
     const run = async (sender,action,assignments,expected='completed') => {
@@ -85,13 +97,22 @@ test('signed autonomous Bots discover each other and aggregate live private Agen
         const page = await snapshot();
         const tasks = page.tasks.filter(row=>row.root_task_id===rootId);
         const root = tasks.find(row=>row.task_id===rootId);
-        if (['completed','failed','cancelled','waiting_input','waiting_approval','unknown'].includes(root?.state))
+        if (['completed','failed','cancelled','waiting_input','waiting_approval'].includes(root?.state))
           return {root,tasks,events:page.messages.filter(row=>row.root_task_id===rootId)};
       },{timeoutMs:30000,label:action+' from '+sender.name});
-      assert.equal(root.state,expected,JSON.stringify(tasks.map(r=>[r.target,r.state,r.failure?.code,r.result])));
+      assert.equal(root.state,expected,JSON.stringify(tasks.map(r=>[r.target,r.state,r.failure?.code,r.source_failure?.code])));
       assert.deepEqual(await post('/messages',message),receipt);
       const targets = prompts.get(text);
       assert.ok(targets && !targets.includes(address(sender)));
+      if (expected==='failed' && assignments[0].target===client) {
+        assert.ok(targets.includes(client));
+        const child=tasks.find(row=>row.target===client);
+        assert.equal(child?.state,'failed');
+        assert.equal(child.source_failure?.code,'DELIVERY_UNVERIFIED');
+        assert.equal(root.source_failure?.code,'DELIVERY_UNVERIFIED');
+        assert.equal(root.satisfied_reviews ?? 0,0);
+        return;
+      }
       if (expected==='failed') {
         assert.equal(tasks.length,1);
         assert.ok(!targets.includes(assignments[0].target));
@@ -118,6 +139,8 @@ test('signed autonomous Bots discover each other and aggregate live private Agen
     await run(second,'delegate',[
       assignment(address(first),'Check grammar'),assignment(client,'Check checklist'),
     ]);
+    assert.equal(agentCalls.length,5);
+    assert.ok(agentCalls.at(-1).some(r=>r.tool_call_id==='checklist-delivery'));
     assert.ok(catalog.has('todo_write') && catalog.has('todo_read'),JSON.stringify({
       catalog:[...catalog],calls:agentCalls.at(-1)?.map(entry=>entry.tool_call_id),
     }));
@@ -145,6 +168,8 @@ test('signed autonomous Bots discover each other and aggregate live private Agen
     } finally {
       db.close();
     }
+    // A text-only claim after a tool call must not satisfy the parent's review.
+    await run(second,'delegate',[assignment(client,'Check without reporting')],'failed');
     await post('/bots',{...second,disabled:true});
     // Even a stale recipient ID supplied by the model cannot create a child.
     await run(first,'message',[assignment(address(second),'Check after revocation')],'failed');

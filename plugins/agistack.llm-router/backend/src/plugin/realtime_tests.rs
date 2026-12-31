@@ -205,6 +205,9 @@ impl TestHarness {
     }
 }
 
+#[path = "realtime_legacy_tests.rs"]
+mod legacy;
+
 #[tokio::test]
 async fn realtime_slot_binds_independently_of_primary_chat_model() {
     let h = TestHarness::new("desktop").await;

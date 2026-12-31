@@ -108,36 +108,101 @@ async fn module(
     State(state): State<ApiState>,
     Path((id, rev, path)): Path<(String, String, String)>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let access = AssetAccess::resolve(&state, &headers)?;
-    if !access.permits(&id, &rev)
-        || !ordered(&state)
-            .iter()
-            .any(|(name, row)| name == &id && row.revision == rev)
-    {
-        return Err(StatusCode::NOT_FOUND);
+) -> Result<Response, Response> {
+    let access = AssetAccess::resolve(&state, &headers).await?;
+    if !access.permits(&id, &rev) {
+        return Err(StatusCode::NOT_FOUND.into_response());
     }
-    let (mime, data) = state
-        .plugin_manager
-        .client_asset(&id, &rev, &path)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(module_response(mime, data))
+    let mut present = ordered(&state)
+        .iter()
+        .any(|(name, row)| name == &id && row.revision == rev);
+    if !present && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                present = ordered(&state)
+                    .iter()
+                    .any(|(name, row)| name == &id && row.revision == rev);
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return Err(crate::plugin_sync_catchup::plugin_syncing_503_response());
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    if !present {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    let mut asset = state.plugin_manager.client_asset(&id, &rev, &path);
+    if asset.is_none() && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                asset = state.plugin_manager.client_asset(&id, &rev, &path);
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return Err(crate::plugin_sync_catchup::plugin_syncing_503_response());
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    let (mime, data) = asset.ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+    Ok(module_response(&headers, mime, data))
 }
 
-pub(crate) fn module_response(mime: String, data: Vec<u8>) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, mime.as_str()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "sandbox; default-src 'none'",
-            ),
-            (header::CACHE_CONTROL, "private, no-store"),
-        ],
-        data,
-    )
-        .into_response()
+fn if_none_match_hit(headers: &HeaderMap, etag: &str) -> bool {
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
+        value.to_str().ok().is_some_and(|raw| {
+            raw.split(',').any(|part| {
+                let token = part.trim();
+                token == "*" || token == etag || token.strip_prefix("W/") == Some(etag)
+            })
+        })
+    })
+}
+
+pub(crate) fn module_response(headers: &HeaderMap, mime: String, data: Vec<u8>) -> Response {
+    let etag = format!("\"sha256:{}\"", agistack_vault_auth::sha256_hex(&data));
+    let mut response = if if_none_match_hit(headers, &etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (
+            [
+                (header::CONTENT_TYPE, mime.as_str()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox; default-src 'none'",
+                ),
+            ],
+            data,
+        )
+            .into_response()
+    };
+    let is_not_modified = response.status() == StatusCode::NOT_MODIFIED;
+    let out = response.headers_mut();
+    out.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    out.insert(
+        header::VARY,
+        HeaderValue::from_static("Cookie, Authorization"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        out.insert(header::ETAG, value);
+    }
+    if is_not_modified {
+        out.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        out.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'"),
+        );
+    }
+    response
 }
 
 #[derive(Deserialize)]
@@ -146,18 +211,55 @@ struct Entries {
     entries: String,
 }
 
+fn combo_entries_permitted(uri: &axum::http::Uri, access: &AssetAccess) -> bool {
+    let Ok(Query(query)) = Query::<Entries>::try_from_uri(uri) else {
+        return false;
+    };
+    let mut any = false;
+    for pair in query.entries.split(',') {
+        let Some((id, rev)) = pair.split_once('@') else {
+            return false;
+        };
+        if !access.permits(id, rev) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 async fn combo(
     State(state): State<ApiState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let access = AssetAccess::resolve(&state, &headers)?;
-    combo_response(uri, access, ordered(&state), None)
+) -> Result<Response, Response> {
+    let access = AssetAccess::resolve(&state, &headers).await?;
+    match combo_response(uri.clone(), &access, ordered(&state), None) {
+        Ok(resp) => Ok(resp),
+        Err(StatusCode::NOT_FOUND)
+            if state.plugin_manager.is_cluster_mode() && combo_entries_permitted(&uri, &access) =>
+        {
+            match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+                agistack_plugins::CatchUpOutcome::Converged => {
+                    combo_response(uri, &access, ordered(&state), None)
+                        .map_err(IntoResponse::into_response)
+                }
+                agistack_plugins::CatchUpOutcome::TimedOut
+                | agistack_plugins::CatchUpOutcome::Degraded => {
+                    Err(crate::plugin_sync_catchup::plugin_syncing_503_response())
+                }
+                agistack_plugins::CatchUpOutcome::AlreadyCurrent => {
+                    Err(StatusCode::NOT_FOUND.into_response())
+                }
+            }
+        }
+        Err(code) => Err(code.into_response()),
+    }
 }
 
 pub(crate) fn combo_response(
     uri: axum::http::Uri,
-    access: AssetAccess,
+    access: &AssetAccess,
     modules: Vec<(String, ClientModules)>,
     lease: Option<&str>,
 ) -> Result<Response, StatusCode> {

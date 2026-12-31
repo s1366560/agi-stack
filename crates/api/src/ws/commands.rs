@@ -3,13 +3,97 @@
 use super::*;
 
 impl WsConnCtx {
-    pub(super) async fn dispatch_authorized_write(&self, cmd: ClientWireCommand) {
+    pub(super) async fn close_with_error(
+        &self,
+        session_id: Option<&str>,
+        operation_id: Option<&str>,
+        domain: FailureDomain,
+        code: &str,
+        message: impl Into<String>,
+    ) {
+        let mut failure = FailureInfo::new(domain, code);
+        failure.operation_id = operation_id.map(str::to_owned);
+        let frame = ServerWireFrame::Error {
+            message: message.into(),
+            session_id: session_id.map(str::to_owned),
+            operation_id: operation_id.map(str::to_owned),
+            failure: Some(failure),
+        };
+        let _ = send_frame_or_closed(
+            &self.out_tx,
+            &self.close_rx,
+            OutboundWsMsg::CloseAfterError(frame),
+        )
+        .await;
+    }
+
+    pub(super) async fn verify_live_access(
+        &self,
+        ws_session_id: Option<&str>,
+        operation_id: Option<&str>,
+    ) -> Result<PrincipalContext, ()> {
+        let mut principal = self.principal.read().await.clone();
+        if !self
+            .state
+            .has_current_membership_for_role(&principal, self.credential_role.as_deref())
+        {
+            self.close_with_error(
+                ws_session_id,
+                operation_id,
+                FailureDomain::Permission,
+                "UNAUTHORIZED",
+                "membership or credential is no longer valid",
+            )
+            .await;
+            return Err(());
+        }
+        if matches!(
+            principal.auth_method.as_str(),
+            "jwt" | "api_key" | "device_token"
+        ) {
+            if let Some(ref base_role) = self.credential_role {
+                principal.role = base_role.clone();
+            }
+            principal.permissions = self
+                .state
+                .kernel
+                .permissions()
+                .effective_permissions_for_role(&principal.role);
+        }
+        if let Err(denial) = crate::governance::check_principal_governance(
+            &self.state,
+            &mut principal,
+            self.session_id.as_deref(),
+        )
+        .await
+        {
+            let (domain, code, msg) = crate::governance::ws_denial_parts(denial);
+            self.close_with_error(ws_session_id, operation_id, domain, code, msg)
+                .await;
+            return Err(());
+        }
+        if self.started_as_superadmin && !principal.is_platform_superadmin() {
+            self.close_with_error(
+                ws_session_id,
+                operation_id,
+                FailureDomain::Permission,
+                "PERMISSION_DENIED",
+                "platform superadmin privilege revoked",
+            )
+            .await;
+            return Err(());
+        }
+        *self.principal.write().await = principal.clone();
+        Ok(principal)
+    }
+
+    pub(super) async fn dispatch_authorized_write(&self, cmd: ClientWireCommand) -> bool {
         let (topic, create) = match &cmd {
             ClientWireCommand::SendMessage { .. } => ("agent.command.send_message", true),
             ClientWireCommand::Steer { .. } => ("agent.command.steer", false),
             ClientWireCommand::Cancel { .. } => ("agent.command.cancel", false),
             ClientWireCommand::ResolveApproval { .. } => ("agent.command.resolve_approval", false),
-            ClientWireCommand::Subscribe { .. } => return,
+            ClientWireCommand::Subscribe { .. } => return true,
         };
         let sid = cmd.session_id();
         let operation_id = cmd.operation_id();
@@ -18,6 +102,12 @@ impl WsConnCtx {
             .filter(|id| agistack_contracts::wire::valid_operation_id(id))
             .map(str::to_owned);
         let session = validate_ws_session_id(sid).is_ok().then(|| sid.to_owned());
+        let Ok(principal) = self
+            .verify_live_access(session.as_deref(), op.as_deref())
+            .await
+        else {
+            return false;
+        };
         let reject = move |domain, code: &str, message: &str| {
             let mut failure = if domain == FailureDomain::Model && code == "MODEL_UNAVAILABLE" {
                 FailureInfo::model_unavailable()
@@ -33,80 +123,64 @@ impl WsConnCtx {
             }));
         };
         if let Err(msg) = validate_ws_session_id(sid) {
-            return reject(FailureDomain::Client, "INVALID_SESSION", msg);
+            reject(FailureDomain::Client, "INVALID_SESSION", msg);
+            return true;
         }
         if operation_id.is_some_and(|id| !agistack_contracts::wire::valid_operation_id(id)) {
-            return reject(
+            reject(
                 FailureDomain::Client,
                 "INVALID_OPERATION",
                 "Invalid operation_id",
             );
+            return true;
         }
-        if !self.principal.is_platform_superadmin()
+        if !principal.is_platform_superadmin()
             && self
                 .state
                 .kernel
                 .permissions()
-                .check_principal_permission(&self.principal, AGENT_WRITE_PERM)
+                .check_principal_permission(&principal, AGENT_WRITE_PERM)
                 .is_err()
         {
-            return reject(
+            reject(
                 FailureDomain::Permission,
                 "PERMISSION_DENIED",
                 "permission denied (agistack.agent-runtime:write)",
             );
-        }
-        if self.state.require_auth
-            && self.principal.auth_method != "none"
-            && !self.principal.is_platform_superadmin()
-        {
-            if let Some(ref guard) = self.state.governance_guard {
-                if let Err(denial) = guard.ensure_tenant_active(&self.principal.tenant_id).await {
-                    let (domain, code, msg) = match denial {
-                        crate::governance::GovernanceDenial::TenantSuspended(m) => {
-                            (FailureDomain::Permission, "TENANT_SUSPENDED", m)
-                        }
-                        crate::governance::GovernanceDenial::QuotaExceeded(m) => {
-                            (FailureDomain::Permission, "QUOTA_EXCEEDED", m)
-                        }
-                        crate::governance::GovernanceDenial::Unavailable(m) => {
-                            (FailureDomain::Coordination, "GOVERNANCE_UNAVAILABLE", m)
-                        }
-                    };
-                    return reject(domain, code, &msg);
-                }
-            }
+            return true;
         }
         let events = self.state.kernel.events().clone();
-        let Ok(binding) = events.bind_execution(self.state.kernel.scope(), &self.principal) else {
-            return reject(
+        let Ok(binding) = events.bind_execution(self.state.kernel.scope(), &principal) else {
+            reject(
                 FailureDomain::Permission,
                 "SESSION_UNAVAILABLE",
                 "session binding unavailable",
             );
+            return true;
         };
         if binding
             .run(events.request(EventEnvelope::new(
                 "agent.command.authorize",
                 "host.ws",
-                &self.principal,
+                &principal,
                 json!({ "session_id": sid, "create_if_missing": create }),
             )))
             .await
             .is_err()
         {
-            return reject(
+            reject(
                 FailureDomain::Permission,
                 "SESSION_UNAVAILABLE",
                 "session unavailable or permission denied",
             );
+            return true;
         }
         self.subscribed
             .lock()
             .await
             .entry(sid.to_owned())
             .or_insert(SubState::Live(None));
-        let p = self.principal.clone();
+        let p = principal;
         tokio::spawn(async move {
             // Serialize the validated enum. Never forward raw JSON or caller-supplied identity.
             let payload = json!(cmd);
@@ -187,5 +261,6 @@ impl WsConnCtx {
                 reject(domain, code, msg);
             }
         });
+        true
     }
 }

@@ -1,5 +1,6 @@
 // Production adapter. The workflow prepares every archive before calling this
 // file, and generates the signed Pages indexes only after it exits successfully.
+import { LINUX_TARGETS, restrictedMcp } from './restricted-mcp.mjs';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -33,8 +34,10 @@ export function publishGithubBatch({
     const local = inspect(file);
     if (!local.trusted || !trustedKeys.has(local.signer_key_id)
       || local.plugin_id !== id || local.version !== version) throw new Error(`Untrusted or mismatched archive ${tag}`);
-    for (const program of plugin.mcpPrograms) {
-      if (MULTI_PLATFORM_TARGETS.some((target) => !local.program_variants?.[program]?.includes(target))) {
+    for (const program of [...plugin.mcpPrograms, plugin.desktopHelperProgram, plugin.uiCompanionProgram].filter(Boolean)) {
+      const required = restrictedMcp(plugin.manifest) ? LINUX_TARGETS : MULTI_PLATFORM_TARGETS;
+      const variants = local.program_variants?.[program];
+      if (!Array.isArray(variants) || variants.length !== required.length || required.some((target) => !variants.includes(target))) {
         throw new Error(`Missing native target for ${program} in ${tag}`);
       }
     }

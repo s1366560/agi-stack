@@ -19,11 +19,13 @@ mod pre_step;
 #[cfg(feature = "in-host")]
 mod project_rules;
 #[cfg(feature = "in-host")]
+mod remote_sandbox;
+#[cfg(feature = "in-host")]
+mod skill_write;
+#[cfg(feature = "in-host")]
 mod skills;
 #[cfg(feature = "in-host")]
 mod skills_fs;
-#[cfg(feature = "in-host")]
-pub mod upstream;
 #[cfg(feature = "in-host")]
 mod watcher;
 

@@ -1,10 +1,16 @@
 import { openSessionMenu } from './focus';
+import { createPluginI18n } from '@agistack/plugin-ui-sdk';
 import { sessionNames } from '@agistack/plugin-ui-sdk/session-names';
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import type { HostRuntimeBridgeApi, HostViewContext, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { WorkspacePorts } from '@agistack/dev-workspace-ui/runtime';
 import type { GuestEnvironment, GuestExtension } from './channel';
 import type { WorkspaceState } from './workspaceChannel';
+
+const fallbackSessionManage = createPluginI18n({
+  en: { manage: 'Manage {name}' },
+  zhCN: { manage: '管理会话 {name}' },
+});
 
 type WorkspaceModule = typeof import('@agistack/dev-workspace-ui');
 type Runtime = NonNullable<ReturnType<WorkspaceModule['useWorkspaceRuntime']>>;
@@ -90,7 +96,7 @@ export function workspaceGuest(env:GuestEnvironment):GuestExtension {
     const name = display ?? sessionNames(nav?.sessions ?? [id],nav?.sessionSummaries ?? {},locale)(id);
     const translated = sdk.ui.translate('session.manage',{name});
     const label = translated !== 'session.manage' ? translated :
-      (locale.startsWith('zh') ? '管理会话 ' : 'Manage ')+name;
+      fallbackSessionManage(locale, 'manage', { name });
     return <button type="button" className="ws-icon" aria-label={label} title={label}
       onClick={event=>void openSessionMenu(request,id,event.currentTarget)}>⋯</button>;
   }

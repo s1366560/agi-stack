@@ -29,7 +29,7 @@ test.before(() => {
 const id = 'browser.demo';
 const webDist = process.env.AGISTACK_WEB_DIST ?? path.join(REPO_ROOT, 'apps/web/dist');
 
-// The desktop seed and Cloud login must use the same isolated model as the UI.
+// Keep the Cloud login fixture independent of ambient model credentials.
 function localModelEnv() {
   const env = { LLM_PROVIDER: 'local', LLM_MODEL: 'echo' };
   for (const name of Object.keys(process.env)) {
@@ -113,7 +113,7 @@ async function inspectDevelopmentPackage(page, pkg, profile) {
   await panel.getByTestId('toggle-plugin-' + id).click({timeout:5000});
   if (profile === 'desktop') {
     const confirm = page.getByRole('dialog', {name: 'Disable Browser fixture?'});
-    await confirm.getByRole('button', {name: 'Disable', exact: true}).click();
+    await confirm.getByRole('button', {name: 'Disable · Browser fixture', exact: true}).click();
   }
   const toggled = await toggle;
   assert.equal(toggled.status(), 200);
@@ -209,11 +209,16 @@ test('Cloud JWT login loads a real code-split slot with shared React, scoped CSS
   await spec.fill(path.join(host.dataDir, 'profiles/cloud/installed', id));
   await inspect.click();
   await preview.getByText('Trusted publisher', { exact: true }).waitFor({ timeout: 10000 });
-  assert.match(await preview.textContent(), /Inspection SHA-256 [a-f0-9]{64}/);
+  assert.match(await preview.textContent(), /Verified package SHA-256 [a-f0-9]{64}/);
   assert.ok(await preview.getByRole('button', { name: 'Install', exact: true }).isEnabled());
 });
 
 test('Electron edits workspace folders atomically, restores session checkouts and verifies plugin consent and IPC', {timeout: Math.max(90000, 3 * DEFAULT_TIMEOUT_MS)}, async t => {
+  const { startMockLlm } = await import('../../../tests/e2e/lib/mock_llm.mjs');
+  const mock = await startMockLlm();
+  t.after(() => mock.close());
+  // Desktop already permits loopback. Keep its default network policy under test.
+  assert.equal(new URL(mock.openaiBaseUrl).hostname, '127.0.0.1');
   const dirs = await createEphemeralDirs('agistack-electron-');
   t.after(() => dirs.cleanup());
   const desktop = path.join(REPO_ROOT, 'apps/desktop');
@@ -222,10 +227,12 @@ test('Electron edits workspace folders atomically, restores session checkouts an
   await mkdir(secondary);
   const workspace = '/api/v1/p/agistack.dev-workspace/workspace';
   const seed = await startHost({
-    profile: 'desktop', dataDir: dirs.dataDir, workspaceDir: dirs.workspaceDir, env: localModelEnv(),
+    profile: 'desktop', dataDir: dirs.dataDir, workspaceDir: dirs.workspaceDir,
+    env: Object.fromEntries(Object.keys(process.env).filter(key => key.endsWith('_API_KEY')).map(key => [key, null])),
   });
   try {
     await kit.install(seed, ['dev-workspace', ...packages]);
+    assert.equal((await seed.configureMockLlm(mock)).ok, true);
     await seedPendingView(kit,seed);
     const current = await seed.json('GET', workspace);
     const snapshot = await seed.json('POST', workspace + '/folders', {
@@ -250,7 +257,6 @@ test('Electron edits workspace folders atomically, restores session checkouts an
       AGISTACK_DATA_DIR: dirs.dataDir,
       AGISTACK_HOST_BIN: process.env.AGISTACK_HOST_BIN || path.join(REPO_ROOT, 'target/debug/agistack-host'),
       AGISTACK_WEB_DIST: webDist,
-      LLM_PROVIDER: 'local', LLM_MODEL: 'echo',
       AGISTACK_MODELS_DEV_OFFLINE: '1',
     },
   });
@@ -262,7 +268,7 @@ test('Electron edits workspace folders atomically, restores session checkouts an
     assert.equal(await page.evaluate(() => Notification.requestPermission()), 'denied');
     await exercisePendingView(page);
     assert.ok(await page.evaluate(() => Boolean(window.agistackDesktop) && typeof window.require === 'undefined'));
-    await exerciseWorkspace(page, app, dirs.workspaceDir);
+    await exerciseWorkspace(page, app, dirs.workspaceDir, mock);
     await exerciseSettings(page, app);
     await inspectDevelopmentPackage(page, pkg, 'desktop');
     assert.equal(await realpath(secondary), secondary);

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "20261231-desktop-preflight",
+  "summary": "Distinguish desktop helper failures, app consent and system permissions, and revalidate the original target on resume.",
+  "changes": [
+    {
+      "plugin_id": "agistack.cua",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Block dispatch after failed helper preflight, report caught script failures and validate app consent before resuming."
+    },
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Reject desktop confirmations when the screen sharing or emergency stop state changes during target verification."
+    }
+  ]
+}

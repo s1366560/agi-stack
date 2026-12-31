@@ -7,7 +7,7 @@ import { ActionCard } from '../ActionCard';
 import { draftBot, type BotClient } from '../client';
 import { Conversation } from '../Conversation';
 import { message, task } from '../fixtures';
-import { RecoveryActions, RoomPausedCard } from '../RecoveryActions';
+import { RecoveryActions } from '../RecoveryActions';
 import { ThreadRow } from '../ThreadRows';
 import { DeepView, DeepViewRow } from './DeepView';
 import { DeepViewDiff } from './DeepViewDiff';
@@ -166,7 +166,7 @@ describe('computeLineDiff and DeepViewDiff', () => {
   });
 });
 
-describe('DeepView cards: approvals, write/edit/patch previews, recovery and room pause', () => {
+describe('DeepView cards: approvals, write/edit/patch previews and recovery', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -254,7 +254,7 @@ describe('DeepView cards: approvals, write/edit/patch previews, recovery and roo
     );
   });
 
-  it('renders recovery cards and room-pause Resume card inside DeepView', async () => {
+  it('renders tool permission recovery inside DeepView', () => {
     const control = vi.fn(async (_cmd: BotControl) => true);
     const blockedTask = task({
       state: 'waiting_input',
@@ -272,28 +272,18 @@ describe('DeepView cards: approvals, write/edit/patch previews, recovery and roo
     });
 
     const { container } = render(
-      <>
-        <RecoveryActions
-          task={blockedTask}
-          tasks={[blockedTask]}
-          control={control}
-          bots={[chief]}
-          settings={vi.fn()}
-          reply={vi.fn()}
-        />
-        <RoomPausedCard
-          room={{ ...activeRoom, idle_paused: true, idle_pause_reason: 'Stagnation limit reached' }}
-          control={control}
-        />
-      </>,
+      <RecoveryActions
+        task={blockedTask}
+        tasks={[blockedTask]}
+        control={control}
+        bots={[chief]}
+        settings={vi.fn()}
+        reply={vi.fn()}
+      />,
     );
 
-    expect(container.querySelectorAll('.bt-deepview').length).toBe(2);
-    expect(screen.getByText('Stagnation limit reached')).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
-    await waitFor(() =>
-      expect(control).toHaveBeenCalledWith(expect.objectContaining({ action: 'resume_room', task_id: 'eng' })),
-    );
+    expect(container.querySelectorAll('.bt-deepview')).toHaveLength(1);
+    expect(screen.getByText(/Check tool permissions/)).toBeVisible();
   });
 });
 
@@ -338,7 +328,7 @@ describe('ThreadRows Bot header, @mention pills, and inline live activity + Stop
     expect(pills[0]).toHaveAttribute('data-ink', 'green');
   });
 
-  it('shows inline live activity row (Thinking / Running tool / Waiting on peer) and stops via cancel in DM and stopRoom in rooms', async () => {
+  it('shows inline live activity row (Thinking / Running tool / Waiting on peer) and stops the selected task in DMs and rooms', async () => {
     const dmControl = vi.fn(async (_cmd: BotControl) => true);
     const dmClient = makeClient({ control: dmControl });
     const dmData: BotSnapshot = {
@@ -390,7 +380,7 @@ describe('ThreadRows Bot header, @mention pills, and inline live activity + Stop
 
     const log = within(screen.getByRole('log'));
     expect(log.getByText(/Running bash/)).toBeVisible();
-    fireEvent.click(log.getByRole('button', { name: 'Stop' }));
+    fireEvent.click(log.getByRole('button', { name: 'Stop task' }));
     await waitFor(() =>
       expect(dmControl).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'cancel', task_id: 'dm-run', expected_revision: 4 }),
@@ -449,8 +439,11 @@ describe('ThreadRows Bot header, @mention pills, and inline live activity + Stop
 
     const roomLog = within(screen.getByRole('log'));
     expect(roomLog.getByText(/Waiting on Coder/)).toBeVisible();
-    fireEvent.click(roomLog.getByRole('button', { name: 'Stop' }));
-    await waitFor(() => expect(roomStop).toHaveBeenCalledWith('eng'));
+    fireEvent.click(roomLog.getByRole('button', { name: 'Stop task' }));
+    await waitFor(() => expect(roomClient.control).toHaveBeenCalledWith({
+      action: 'cancel', task_id: 'room-run', expected_revision: 7,
+    }));
+    expect(roomStop).not.toHaveBeenCalled();
   });
 
   it('inserts @mention cleanly from + popover on plain text and trailing @ without missing spaces or double @@', async () => {
@@ -591,12 +584,13 @@ describe('ThreadRows Bot header, @mention pills, and inline live activity + Stop
     expect(setDraftAt).toHaveBeenCalledWith({ text: 'Ask @Coder ' });
   });
 
-  it('catches stopRoom rejections, reports localized error, and re-enables Stop without unhandled rejection', async () => {
+  it('catches task cancellation rejections, reports localized error, and re-enables Stop without unhandled rejection', async () => {
     const setError = vi.fn();
-    const stopRoom = vi.fn(async () => {
+    const control = vi.fn(async (command: BotControl) => {
+      if (command.action !== 'cancel') return true;
       throw Object.assign(new Error('server error'), { status: 500 });
     });
-    const roomClient = makeClient({ stopRoom, setError });
+    const roomClient = makeClient({ control, setError });
     const roomData: BotSnapshot = {
       revision: 3,
       bots: [chief, coder],
@@ -644,12 +638,11 @@ describe('ThreadRows Bot header, @mention pills, and inline live activity + Stop
       />,
     );
 
-    const stopBtn = within(screen.getByRole('log')).getByRole('button', { name: 'Stop' });
+    const stopBtn = within(screen.getByRole('log')).getByRole('button', { name: 'Stop task' });
     fireEvent.click(stopBtn);
 
-    await waitFor(() => expect(stopRoom).toHaveBeenCalledWith('eng'));
+    await waitFor(() => expect(control).toHaveBeenCalledWith({ action: 'cancel', task_id: 'room-fail-stop', expected_revision: 2 }));
     await waitFor(() => expect(stopBtn).toBeEnabled());
-    expect(setError).toHaveBeenNthCalledWith(1, '');
-    expect(setError).toHaveBeenNthCalledWith(2, expect.stringContaining('Operation failed'));
+    expect(setError).toHaveBeenCalledWith(expect.stringContaining('Operation failed'));
   });
 });

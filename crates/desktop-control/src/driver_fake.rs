@@ -76,6 +76,9 @@ pub enum FakeDesktopAction {
         executable: String,
         args: Vec<String>,
     },
+    OpenPermissionSettings {
+        permission: String,
+    },
 }
 
 pub type InputActionHook = Arc<dyn Fn(&FakeDesktopAction, &FakeDesktopDriver) + Send + Sync>;
@@ -94,6 +97,9 @@ struct FakeState {
     allowlist: AppLaunchAllowlist,
     actions: Vec<FakeDesktopAction>,
     on_input_hook: Option<InputActionHook>,
+    protected_entry_state: crate::ProtectedEntryState,
+    open_permission_settings_result: Result<bool, String>,
+    permissions: Value,
 }
 
 /// Deterministic in-memory desktop driver for unit and integration tests.
@@ -148,8 +154,28 @@ impl FakeDesktopDriver {
                 allowlist: AppLaunchAllowlist::default_platform(),
                 actions: Vec::new(),
                 on_input_hook: None,
+                protected_entry_state: crate::ProtectedEntryState::Clear,
+                open_permission_settings_result: Ok(false),
+                permissions: json!({ "accessibility": true, "screen": "granted", "microphone": "granted" }),
             }),
         }
+    }
+
+    pub fn set_protected_entry_state(&self, state: crate::ProtectedEntryState) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.protected_entry_state = state;
+    }
+
+    pub fn set_permissions(&self, permissions: Value) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .permissions = permissions;
+    }
+
+    pub fn set_open_permission_settings_result(&self, result: Result<bool, String>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.open_permission_settings_result = result;
     }
 
     pub fn set_cursor(&self, x: f64, y: f64) {
@@ -315,6 +341,30 @@ impl DesktopNativeDriver for FakeDesktopDriver {
 
     fn driver_kind(&self) -> &'static str {
         "fake"
+    }
+
+    async fn protected_entry_state(&self) -> crate::ProtectedEntryState {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .protected_entry_state
+    }
+
+    async fn permission_status(&self) -> Result<Value, String> {
+        Ok(self.diagnostics().await?.permissions)
+    }
+
+    async fn open_permission_settings(&self, permission: &str) -> Result<bool, String> {
+        let result = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_permission_settings_result
+            .clone();
+        self.record_and_fire_hook(FakeDesktopAction::OpenPermissionSettings {
+            permission: permission.to_string(),
+        });
+        result
     }
 
     async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String> {
@@ -684,11 +734,7 @@ impl DesktopNativeDriver for FakeDesktopDriver {
             display_count: st.displays.len(),
             locked_window_id: st.locked_window_id.clone(),
             held_modifiers: st.held_modifiers.clone(),
-            permissions: json!({
-                "accessibility": true,
-                "screen": "granted",
-                "microphone": "granted",
-            }),
+            permissions: st.permissions.clone(),
             notes: vec!["deterministic fake desktop driver".into()],
         })
     }

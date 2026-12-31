@@ -17,9 +17,10 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::CubeSandboxProvider;
+use crate::cubesandbox_client::{send_idempotent_with_retry, validate_cube_path_id};
 use crate::cubesandbox_config::CubeVolumeMountDto;
 use crate::cubesandbox_http::{
-    classify_cube_http_error, map_net_guard_err, prepare_cube_request, read_bounded_err_text,
+    classify_cube_http_error, map_net_guard_err, read_bounded_err_text, CubeEndpointScope,
     MAX_CUBE_JSON_BYTES,
 };
 use crate::provider::{SandboxInstance, SandboxProviderError, SandboxProviderResult, SandboxState};
@@ -95,6 +96,7 @@ impl CubeSandboxProvider {
         sandbox_id: &str,
         spec: VmSnapshotCreateSpec,
     ) -> SandboxProviderResult<VmSnapshotInfo> {
+        let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
         if let Some(ref name) = spec.name {
             validate_vm_snapshot_name(name)?;
         }
@@ -109,12 +111,12 @@ impl CubeSandboxProvider {
 
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}/snapshots")),
+            &CubeEndpointScope::from_config(&cfg),
             SNAPSHOT_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
+        )?;
         let resp = client
             .post(url)
             .headers(headers)
@@ -161,12 +163,12 @@ impl CubeSandboxProvider {
     ) -> SandboxProviderResult<Vec<VmSnapshotInfo>> {
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, "/snapshots"),
+            &CubeEndpointScope::from_config(&cfg),
             SNAPSHOT_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
+        )?;
         let mut query: Vec<(&str, &str)> = Vec::new();
         if let Some(s) = sandbox_id.map(str::trim).filter(|s| !s.is_empty()) {
             query.push(("sandboxID", s));
@@ -174,13 +176,14 @@ impl CubeSandboxProvider {
         if let Some(n) = name_filter.map(str::trim).filter(|s| !s.is_empty()) {
             query.push(("name", n));
         }
-        let resp = client
-            .get(url)
-            .headers(headers)
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
+        let resp = send_idempotent_with_retry(|| {
+            client
+                .get(url.clone())
+                .headers(headers.clone())
+                .query(&query)
+                .send()
+        })
+        .await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -235,26 +238,19 @@ impl CubeSandboxProvider {
         &self,
         snapshot_id: &str,
     ) -> SandboxProviderResult<()> {
-        let target = snapshot_id.trim();
-        if target.is_empty() {
-            return Err(SandboxProviderError::InvalidConfig(
-                "snapshot_id must not be empty".into(),
-            ));
-        }
+        let target = validate_cube_path_id("snapshot_id", snapshot_id)?;
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/snapshots/{target}")),
+            &CubeEndpointScope::from_config(&cfg),
             SNAPSHOT_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
+        )?;
+        let resp = send_idempotent_with_retry(|| {
+            client.delete(url.clone()).headers(headers.clone()).send()
+        })
         .await?;
-        let resp = client
-            .delete(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
 
         let status = resp.status();
         if status.is_success() {
@@ -283,14 +279,16 @@ impl CubeSandboxProvider {
         sandbox_id: &str,
         snapshot_id: &str,
     ) -> SandboxProviderResult<()> {
+        let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
+        let snapshot_id = validate_cube_path_id("snapshot_id", snapshot_id)?;
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}/rollback")),
+            &CubeEndpointScope::from_config(&cfg),
             SNAPSHOT_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
+        )?;
         let resp = client
             .post(url)
             .headers(headers)
@@ -416,7 +414,9 @@ impl CubeSandboxProvider {
                         // Preserve locally-known immutable/secret instance fields if this Pod
                         // already tracks the sandbox (`GET /sandboxes/{id}` omits token/workdir).
                         if let Ok(mut guard) = self.instances.write() {
-                            if let Some(existing) = guard.get(sandbox_id) {
+                            if let Some(existing) =
+                                guard.get(sandbox_id).map(|cached| &cached.instance)
+                            {
                                 remote.access_token = existing.access_token.clone();
                                 remote.workdir = existing.workdir.clone();
                                 remote.created_at_ms = existing.created_at_ms;
@@ -424,7 +424,7 @@ impl CubeSandboxProvider {
                                     remote.endpoint = existing.endpoint.clone();
                                 }
                             }
-                            guard.insert(sandbox_id.to_string(), remote.clone());
+                            guard.insert(sandbox_id.to_string(), remote.clone().into());
                         }
                         return Ok(remote);
                     }

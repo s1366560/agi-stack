@@ -205,10 +205,14 @@ impl TaskDispatcher {
                 }
                 _ => return Err(invalid()),
             };
-            if task.target_device_id != device || terminal(&task.status) {
+            if task.target_device_id != device {
                 return Err(invalid());
             }
-            let stale = cmd.connection != connection || cmd.expires_at <= now_ms() as i64;
+            // An old cancellation may outlive its task. Consume it under
+            // the same lease without forwarding it or blocking the next row.
+            let stale = terminal(&task.status)
+                || cmd.connection != connection
+                || cmd.expires_at <= now_ms() as i64;
             if stale && dispatch {
                 self.withdraw(p, j, &row.channel).await?;
                 continue;

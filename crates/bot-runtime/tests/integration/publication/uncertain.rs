@@ -141,7 +141,7 @@ async fn revoked_write_is_not_committed_or_replayed_after_handoff() {
         .unwrap());
     let run = new.clone();
     let active = tokio::spawn(async move { run.serve().await });
-    let uncertain = wait(&new, &c, task, BotState::Unknown).await;
+    let uncertain = wait(&new, &c, task, BotState::Failed).await;
     assert_eq!(uncertain.request_id, receipt.request_id);
     assert!(new.control(&c, approval).await.is_err());
     assert_eq!(new.send(&c, input).await.unwrap(), receipt);

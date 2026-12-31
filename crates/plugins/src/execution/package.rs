@@ -31,6 +31,26 @@ impl ZeroPrivilegePlugin for PackageZeroPrivilegePlugin {
         let plugin_id = host.plugin_id().to_owned();
 
         if self.manifest.runtime.kind == PluginRuntimeKind::WasmModule {
+            let bound;
+            let host = if let Some(helper) = self
+                .manifest
+                .runtime
+                .desktop_helper
+                .as_ref()
+                .filter(|_| host.runtime_profile() == "desktop")
+            {
+                let program = crate::program::resolve_native_companion(&self.package_dir, helper)
+                    .map_err(RuntimeError::Other)?
+                    .ok_or_else(|| RuntimeError::Other("missing desktop helper".into()))?;
+                bound = host.with_desktop_helper(
+                    program.path.clone(),
+                    program.sha256.clone(),
+                    Arc::new(program),
+                )?;
+                &bound
+            } else {
+                host
+            };
             self.compiled
                 .as_ref()
                 .ok_or_else(|| RuntimeError::Other("missing compiled backend".into()))?
@@ -82,17 +102,29 @@ impl ZeroPrivilegePlugin for PackageZeroPrivilegePlugin {
             }
         }
 
-        // 2. Mount declarative Skills/Workflows/Rules via decoupled Host Event Bus requests.
+        // 2. Mount declarative Skills/Workflows/Rules via Host PluginAssetMountPort
+        //    and decoupled Host Event Bus requests.
         let system = PrincipalContext::system();
         let assets = &self.manifest.assets;
-        for (rel, mount, unmount) in [
-            (&assets.skills_dir, "skills.mount_dir", "skills.unmount_dir"),
+        for (rel, kind, mount, unmount) in [
+            (
+                &assets.skills_dir,
+                agistack_runtime::PluginAssetKind::Skills,
+                "skills.mount_dir",
+                "skills.unmount_dir",
+            ),
             (
                 &assets.workflows_dir,
+                agistack_runtime::PluginAssetKind::Workflows,
                 "workflows.mount_dir",
                 "workflows.unmount_dir",
             ),
-            (&assets.rules_dir, "rules.mount_dir", "rules.unmount_dir"),
+            (
+                &assets.rules_dir,
+                agistack_runtime::PluginAssetKind::Rules,
+                "rules.mount_dir",
+                "rules.unmount_dir",
+            ),
         ] {
             let Some(rel) = rel else { continue };
             let mount_id = host.execution_activation(&plugin_id);
@@ -103,6 +135,7 @@ impl ZeroPrivilegePlugin for PackageZeroPrivilegePlugin {
                 }
                 continue;
             }
+            host.register_plugin_asset_mount(kind, dir.to_string_lossy().into_owned())?;
             if let Err(err) = host
                 .events_request_with_cleanup(
                     &system,
@@ -159,6 +192,9 @@ impl GuestCallbacks for WasmPluginToolHost {
             GuestEventKind::Subscribe => self.call_event(env).await,
             GuestEventKind::Request => self.call_event_request(env).await,
             GuestEventKind::Intercept => self.call_event_intercept(env).await,
+            GuestEventKind::PurePolicy => {
+                Err("pure policy evaluation requires in-process wasm_module".into())
+            }
         }
         .map_err(RuntimeError::Other)
     }

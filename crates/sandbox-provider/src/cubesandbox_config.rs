@@ -15,7 +15,7 @@ use crate::provider_workspace::{RemotePersistenceStatus, VolumeMountSpec};
 /// Configuration for [`crate::CubeSandboxProvider`].
 ///
 /// Custom `Debug` implementation redacts `api_key` so credentials never leak to logs.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CubeSandboxConfig {
     /// Control-plane base URL (e.g. `http://127.0.0.1:3000` for CubeSandbox or `https://api.e2b.app`).
     pub api_url: String,
@@ -49,6 +49,9 @@ pub struct CubeSandboxConfig {
     /// Allow outbound internet access by default.
     #[serde(default)]
     pub allow_internet_access: bool,
+    /// Maximum wait duration for `envd /health` readiness after sandbox creation (default: 10s).
+    #[serde(default = "default_envd_ready_timeout_ms")]
+    pub envd_ready_timeout_ms: u64,
 }
 
 impl fmt::Debug for CubeSandboxConfig {
@@ -65,8 +68,22 @@ impl fmt::Debug for CubeSandboxConfig {
             .field("default_workdir", &self.default_workdir)
             .field("process_user", &self.process_user)
             .field("allow_internet_access", &self.allow_internet_access)
+            .field("envd_ready_timeout_ms", &self.envd_ready_timeout_ms)
             .finish()
     }
+}
+
+/// Default readiness timeout (`10s`) for waiting on `envd /health` after `POST /sandboxes`.
+pub const DEFAULT_ENVD_READY_TIMEOUT_MS: u64 = 10_000;
+
+/// Resolve default `envd` readiness timeout from `AGISTACK_CUBESANDBOX_ENVD_READY_TIMEOUT_MS`
+/// (clamped to `500ms..=120s`, defaulting to `10_000ms`).
+pub fn default_envd_ready_timeout_ms() -> u64 {
+    std::env::var("AGISTACK_CUBESANDBOX_ENVD_READY_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ENVD_READY_TIMEOUT_MS)
+        .clamp(500, 120_000)
 }
 
 fn default_domain() -> String {
@@ -102,6 +119,7 @@ impl Default for CubeSandboxConfig {
             default_workdir: default_workdir(),
             process_user: default_process_user(),
             allow_internet_access: false,
+            envd_ready_timeout_ms: default_envd_ready_timeout_ms(),
         }
     }
 }
@@ -131,6 +149,7 @@ pub(crate) struct CubeCreateResponse {
     pub sandbox_id: String,
     #[serde(rename = "templateID", default)]
     pub template_id: Option<String>,
+    pub alias: Option<String>,
     #[serde(rename = "envdAccessToken", default)]
     pub envd_access_token: Option<String>,
     #[serde(default)]
@@ -149,6 +168,7 @@ pub(crate) struct CubeSandboxInfo {
     pub sandbox_id: String,
     #[serde(rename = "templateID", default)]
     pub template_id: Option<String>,
+    pub alias: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]

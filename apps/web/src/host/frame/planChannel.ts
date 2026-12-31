@@ -50,3 +50,36 @@ export function planChannel(session:string|null, publish:(snapshot:PlanSnapshot 
     },
   };
 }
+
+// A composer can disappear without retiring the controller or the sidebar.
+// Give ownership to a mounted editor only while its own port is still live.
+export function decisionTargets() {
+  type Focus = (session:string,version:number,updated:number)=>void;
+  const mounted = new Map<string,Focus>();
+  const listeners = new Set<()=>void>();
+  const notify = ()=>listeners.forEach(fn=>fn());
+  return {
+    subscribe(fn:()=>void) {listeners.add(fn);return ()=>{listeners.delete(fn);};},
+    bind(role:string,focus:Focus,signal:AbortSignal) {
+      if (signal.aborted) return;
+      mounted.set(role,focus);
+      notify();
+      signal.addEventListener('abort',()=>{
+        if (mounted.get(role)!==focus) return;
+        mounted.delete(role);
+        notify();
+      },{once:true});
+    },
+    find(snapshot?:PlanSnapshot) {
+      const plan=snapshot?.plan;
+      if (!plan || !snapshot?.singleDecision) return;
+      const role=plan.status==='pending_approval'?'review':plan.receipt?'todos':undefined;
+      const focus=role && mounted.get(role);
+      if (!role || !focus) return;
+      return (session:unknown,version:unknown,updated:unknown)=>{
+        if (session===plan.session_id && version===plan.version && updated===plan.updated_at_ms &&
+            mounted.get(role)===focus) focus(plan.session_id,plan.version,plan.updated_at_ms);
+      };
+    },
+  };
+}

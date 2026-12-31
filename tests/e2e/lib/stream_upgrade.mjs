@@ -2,9 +2,9 @@
 // transport, browser, model endpoint and principal.
 import { chat, sessionList } from './plugin_frames.mjs';
 import assert from 'node:assert/strict';
-import {cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync} from 'node:fs';
-import {join,resolve} from 'node:path';
-import {REPO_ROOT} from './env.mjs';
+import {writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {fixtureSource,stageCuaFixture} from './packaged_fixture.mjs';
 
 // Reproduce two real, independent history reads straddling the first turn.
 // The snapshot is already back when we send. Let the page request reach the
@@ -54,24 +54,16 @@ export function withoutUi(manifest) {
     .replace(/^\[ui\]\n[\s\S]*$/m,'[assets]\n');
 }
 
-export function release(kit,id,edits,legacy) {
-  const source=join(REPO_ROOT,'plugins','agistack.'+id);
-  const dir=join(kit.stage,'release-'+id);
-  const backend=join(dir,'backend');
-  for(const part of ['locale','ui/src','backend/src']) {
-    if (!existsSync(join(source,part))) continue;
-    mkdirSync(join(dir,part),{recursive:true});
-    cpSync(join(source,part),join(dir,part),{recursive:true});
-  }
-  if (existsSync(join(dir,'ui'))) symlinkSync(join(source,'ui/node_modules'),join(dir,'ui/node_modules'),'dir');
-  const read=file=>readFileSync(join(source,file),'utf8');
-  const cargo=read('backend/Cargo.toml').replace(/path\s*=\s*"(\.\.[^"]+)"/g,(_,path)=>
-    'path = '+JSON.stringify(resolve(source,'backend',path)));
-  writeFileSync(join(backend,'Cargo.toml'),cargo+'\n[workspace]\n');
-  cpSync(join(REPO_ROOT,'Cargo.lock'),join(backend,'Cargo.lock'));
-  const manifest='agistack-plugin.toml';
-  writeFileSync(join(dir,manifest),read(manifest));
-  const pack=version=>kit.pack(id,dir,{cacheKey:id+'-'+version});
+export function release(kit,id,edits,legacy,{desktopHelper,firstManifest}={}) {
+  const {dir,backend,read,manifest}=fixtureSource(kit.stage,id);
+  const pack=version=>{
+    if (id==='cua') {
+      const fixture=desktopHelper ? desktopHelper(version) : kit.options.env.AGISTACK_CUA_HELPER_BIN;
+      if (fixture) stageCuaFixture(dir,fixture);
+    }
+    return kit.pack(id,dir,{cacheKey:id+'-'+version});
+  };
+  if (firstManifest) writeFileSync(join(dir,manifest),firstManifest(read(manifest)));
   const one=pack(1);
   const version=read(manifest).replace(/^(version = "\d+\.\d+\.)(\d+)"/m,
     (_,base,n)=>base+(Number(n)+1)+'"');
@@ -84,42 +76,35 @@ export function release(kit,id,edits,legacy) {
   }
   const two=pack(2);
   if(!legacy) return [one,two];
-  if (id === 'ptc-wasm') {
-    // A signed parallel 2.1 release, with the original service and stream ABI.
-    const previous=read(manifest).replace('schema_version = "3.0"', 'schema_version = "2.1"')
-      .replace(/^version = ".+"$/m, 'version = "0.3.5"')
-      .replace(/^\[delivery\]\n[\s\S]*?(?=^\[compatibility\])/m, '')
-      .replace(/^required_capabilities = .*\n/m, '')
-      .replace('"sandbox:script:execute"', '"event:request:host.service.ptc-wasm"');
-    assert.doesNotMatch(previous, /sandbox:script:execute|\[delivery\]/);
-    writeFileSync(join(dir,manifest),previous);
-    writeFileSync(join(backend,'src/guest.rs'),`
-      agistack_plugin_sdk::service_adapter!(
-          PtcWasmGuest, PtcWasmGuestFactory, "ptc-wasm", crate::policy::dispatch
-      );
-      agistack_plugin_sdk::stream_service!(PtcWasmGuest, "ptc-wasm");`);
-    writeFileSync(join(backend,'src/policy.rs'),read('backend/src/policy.rs')
-      .replace('#[cfg(any(test, target_arch = "wasm32"))]\npub fn catalog', '#[cfg(test)]\npub fn catalog')
-      .replace('#[cfg(feature = "in-host")]\npub fn dispatch', 'pub fn dispatch')
-      .replace('OUTPUT_PREFIX: &str = ""', 'OUTPUT_PREFIX: &str = "ptc-legacy-"'));
-    return [one,two,pack('legacy')];
-  }
   // Reproduce the pre-stream delegation ABI with the current SDK.
   for (const [file] of edits) writeFileSync(join(dir,file),read(file));
   const [name,old]={
     'agent-runtime':['AgentRuntimeGuest','0.2.6'],
     'llm-router':['LlmRouterGuest','0.2.4'],
-    'skills-rules':['SkillsRulesGuest','0.2.3'],
     'bot':['BotGuest','0.2.3'],
     'bot-agent-bridge':['AgentBridgeGuest','0.2.2'],
     'bot-acp':['AcpBridgeGuest','0.2.2'],
   }[id];
   let previous=read(manifest).replace('parallel = true\n','').replace(/^version = ".+"$/m,'version = "'+old+'"');
+  if (id==='bot-agent-bridge') {
+    // The historical adapter delegated to the compiled service and used
+    // the optional Agent capability before asynchronous Host tasks existed.
+    previous=previous.replace('schema_version = "3.0"','schema_version = "2.1"')
+      .replace(/\[delivery\][\s\S]*?\[compatibility\]/,'[compatibility]')
+      .replace(/^required_capabilities = .+$/m,'[compatibility.service_contracts]\nbot-agent-bridge = "^1.0.0"')
+      .replace(/^(execution|activation|version_range) = .+\n/gm,'')
+      .replace('target = "agistack.agent-runtime"','target = "capability:agent-runtime"')
+      .replace('"event:request:host.task",','"event:request:host.service.bot-agent-bridge",')
+      .replace('    "event:request:agent.command.targets",','    "event:subscribe:host.plugin.deactivated",\n    "event:request:agent.command.targets",')
+      .replace(/^subscribes = \[\]\n/m,'')
+      .replace('[[events.handles]]','[[events.subscribes]]\ntopic = "host.plugin.deactivated"\n\n[[events.handles]]');
+  }
   if (id==='agent-runtime') {
+    previous = previous.replace('agent-runtime = "^1.1.0"', 'agent-runtime = "^1.0.0"')
+      .replace(/^    "event:request:(?:cua\.permission|opensky\.sharing)\.check",\n/gm, '');
     // The 0.2.6 signer never granted a dedicated continuation route.
     assert.doesNotMatch(previous, /\/operations\/\{id\}\/resume/);
   }
-  if (id==='skills-rules') previous=withoutUi(previous);
   writeFileSync(join(dir,manifest),previous);
   writeFileSync(join(backend,'src/guest.rs'),
     'agistack_plugin_sdk::delegate_service!('+name+', '+name+'Factory, "'+id+'");\n');

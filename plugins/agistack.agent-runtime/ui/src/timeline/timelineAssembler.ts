@@ -1,3 +1,4 @@
+import { turnDelivery } from './turnDelivery';
 import { failedAttempt } from '../networkFailure';
 
 import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
@@ -17,7 +18,6 @@ import {
   extractToolCardViewFromMeta,
   extractToolErrorInfo,
   extractUserContent,
-  isUnknownToolOutcome,
   mergeUsage,
   parseHitlResolution,
   parseTokenUsage,
@@ -68,6 +68,22 @@ export {
   type TimelineUserMessage,
 };
 
+// Old logs used the same end reason for approval requests and discontinued
+// progress checks. Only a recorded pause in this turn identifies the latter.
+function endedByLegacyPause(events: readonly SessionEventDto[], end: number, turn: number) {
+  for (let i = end - 1; i >= 0; i--) {
+    const {payload} = events[i];
+    if (payload.type === 'turn_start' || payload.type === 'turn_end') break;
+    if (payload.type !== 'plugin_custom' || payload.data.plugin_id !== 'agistack.agent-runtime' ||
+        payload.data.event_type !== 'supervisor.review.v1') continue;
+    const data = payload.data.payload;
+    if (data && typeof data === 'object' && 'turn' in data && data.turn === turn && 'decision' in data) {
+      return data.decision === 'paused' || data.decision === 'unavailable';
+    }
+  }
+  return false;
+}
+
 /**
  * Pure chronological event-sourced Timeline assembler aligned 1:1 with
  * `deepseek-harness` (`ui-chat/process-groups.ts` + `ui-conversation/message.ts`)
@@ -105,19 +121,7 @@ export function applyTimelineEvent(
   const evStep = typeof data.step === 'number' ? data.step : 0;
 
   switch (ev.event_type) {
-      // A resume binding can precede turn_start and supersede the original prompt.
-      case 'plugin_custom': {
-        if (data.plugin_id !== 'agistack.agent-runtime' || data.event_type !== 'operation.bound.v1') break;
-        const p = data.payload;
-        if (p && typeof p === 'object' && 'turn' in p && typeof p.turn === 'number' && 'message' in p) {
-          const id = typeof p.message === 'string' && p.message.startsWith('op-') ? p.message.slice(3) : null;
-          const previous = state.operationByTurn.get(p.turn);
-          state.operationByTurn.set(p.turn, previous === undefined || previous === id ? id : null);
-        }
-        break;
-      }
       case 'turn_start': {
-        state.legacyOwnerTurn = state.operationByTurn.has(evTurn) ? undefined : evTurn;
         const lastTurn = turns[turns.length - 1];
         if (lastTurn && lastTurn.status === 'awaiting_human') {
           const hasPendingResolving = Boolean(
@@ -158,7 +162,6 @@ export function applyTimelineEvent(
       }
       case 'turn_end':
       case 'turn_ended': {
-        state.legacyOwnerTurn = undefined;
         const turn =
           (evTurn > 0 ? absorbedTurnMap.get(evTurn) : undefined) ??
           ensureTurn(state, evTurn, ev.seq, ev.timestamp_ms);
@@ -166,7 +169,10 @@ export function applyTimelineEvent(
         if (turn.startedAtMs > 0 && ev.timestamp_ms >= turn.startedAtMs) {
           turn.durationMs = ev.timestamp_ms - turn.startedAtMs;
         }
-        const reason = String(data.reason ?? 'completed').toLowerCase();
+        const recorded = String(data.reason ?? 'completed').toLowerCase();
+        const reason = recorded === 'awaiting_human' && state.pendingApprovalTurn !== evTurn &&
+          endedByLegacyPause(events, evIdx, evTurn)
+          ? 'error' : recorded;
         turn.endReason = reason;
         if (reason === 'aborted' || reason === 'cancelled') {
           turn.status = 'stopped';
@@ -192,21 +198,28 @@ export function applyTimelineEvent(
             message: errMsg,
             networkError: attempt?.network_error,
             failure: attempt?.failure,
+            failedModel: attempt?.failedModel,
+            httpStatus: attempt?.httpStatus,
+            requestBytes: attempt?.requestBytes,
+            requestSent: attempt?.requestSent,
             partial: attempt?.stream.filter(f => f.kind === 'text_delta').map(f => f.text).join(''),
             reason: reason === 'refusal' ? 'refusal' : 'error',
           });
         } else if (reason === 'awaiting_human') {
           turn.status = 'awaiting_human';
-        } else if (reason === 'max_steps') {
+        } else if (reason === 'max_steps' || reason === 'max_tokens') {
           turn.status = 'stopped';
-          turn.items.push({
-            id: `turn-max-${ev.seq}`,
-            kind: 'turn_max_tokens',
-            seq: ev.seq,
-            reason: 'max_steps',
-          });
+          if (!turn.items.some(item => item.kind === 'turn_max_tokens' && item.reason === reason)) {
+            turn.items.push({
+              id: `turn-max-${ev.seq}`,
+              kind: 'turn_max_tokens',
+              seq: ev.seq,
+              reason,
+            });
+          }
         } else {
           turn.status = 'completed';
+          turn.delivery = turnDelivery(events[evIdx - 1], evTurn);
         }
         // Always release activeTurn cursor on turn_end (including awaiting_human)
         // so unrelated future turns never accidentally splice into this turn.
@@ -220,15 +233,6 @@ export function applyTimelineEvent(
 
         if (sourceKind === 'compaction_checkpoint') {
           break;
-        }
-
-        if (sourceKind === 'user' && state.legacyOwnerTurn !== undefined) {
-          if (!state.operationByTurn.has(state.legacyOwnerTurn)) {
-            const id = typeof data.message_id === 'string' && data.message_id.startsWith('op-')
-              ? data.message_id.slice(3) : null;
-            state.operationByTurn.set(state.legacyOwnerTurn, id);
-          }
-          state.legacyOwnerTurn = undefined;
         }
 
         const hitlResolution = parseHitlResolution(source, text);
@@ -487,37 +491,26 @@ export function applyTimelineEvent(
         const callId = String(data.call_id ?? '');
         const isError = Boolean(data.is_error);
         const errInfo = extractToolErrorInfo(data);
-        const unknown = ev.payload.type === 'tool_result' && isUnknownToolOutcome(ev.payload.data.error);
         const isHitlPause =
           errInfo.code === 'APPROVAL_REQUIRED' || errInfo.code === 'AWAITING_HUMAN';
         const outputPreview = extractTextFromBlocks(data.content) || (ev.text ?? '');
         let existing = toolByCallId.get(callId);
-        if (unknown) {
-          const owner = absorbedTurnMap.get(evTurn) ?? turns.find(t => t.turn === evTurn) ??
-            (!evTurn ? toolOwnerTurnByCallId.get(callId) : undefined) ??
+        // A page may start with an error whose tool call is on an earlier page.
+        // Keep the error visible without attaching it to a reused call ID.
+        const error = ev.payload.type === 'tool_result' ? ev.payload.data.error : undefined;
+        const owner = absorbedTurnMap.get(evTurn);
+        if (error && isError && !isHitlPause && (!existing ||
+            (evTurn && existing.turn !== (owner?.turn ?? evTurn)) || (evStep && existing.step !== evStep))) {
+          const turn = owner ?? turns.find(t => t.turn === evTurn) ??
             ensureTurn(state, evTurn, ev.seq, ev.timestamp_ms);
-          owner.uncertainTool = true;
-          if (!existing || existing.turn !== owner.turn || existing.step !== evStep || existing.unknownOutcome) {
-            // A paged session may begin with the result. Keep it inspectable, and
-            // never attach an uncertain result to a different use of its call id.
-            const name = ev.payload.type === 'tool_result' ? ev.payload.data.error?.name ?? 'tool' : 'tool';
-            existing = {callId, name, category: classifyToolCategory(name), turn:owner.turn, step:evStep,
-              status:'failed', isError:true, subCalls:[]};
-            const group = ensureProcessGroup(owner, ev.seq);
-            group.tools.push(existing);
-            group.entries.push({kind:'tool',item:existing});
-          }
-          // A prevented retry is a reference to the original attempt, never a new task.
-          existing.replayPrevented = errInfo.code === 'TOOL_OUTCOME_UNKNOWN';
-          const id = !existing.replayPrevented && callId.trim() && state.operationByTurn.get(evTurn);
-          existing.unknownOutcome = true;
-          existing.resultSeq = ev.seq;
-          existing.resultTurn = evTurn;
-          if (id) {
-            existing.reviewOperationId = id;
-            owner.reviewOperationIds ??= [];
-            if (!owner.reviewOperationIds.includes(id)) owner.reviewOperationIds.push(id);
-          }
+          const name = error.name ?? 'tool';
+          existing = {
+            callId, name, category: classifyToolCategory(name), turn: turn.turn, step: evStep,
+            status: 'failed', isError: true, subCalls: [], resultSeq: ev.seq,
+          };
+          const group = ensureProcessGroup(turn, ev.seq);
+          group.tools.push(existing);
+          group.entries.push({ kind: 'tool', item: existing });
         }
         if (existing) {
           if (errInfo.code === 'TOOL_BATCH_SKIPPED') {
@@ -531,6 +524,9 @@ export function applyTimelineEvent(
             existing.status = isError ? 'failed' : 'succeeded';
             existing.isError = isError;
           }
+          existing.resultSeq = ev.seq;
+          existing.resultCode = errInfo.code;
+          existing.effect = error?.effect;
           existing.endedAtMs = ev.timestamp_ms;
           if (existing.startedAtMs && ev.timestamp_ms >= existing.startedAtMs) {
             existing.durationMs = ev.timestamp_ms - existing.startedAtMs;
@@ -581,9 +577,7 @@ export function applyTimelineEvent(
           subCalls: [],
         };
         const parent = toolByCallId.get(parentCallId);
-        if (parent) {
-          parent.subCalls.push(subItem);
-        }
+        parent?.subCalls.push(subItem);
         break;
       }
       case 'assistant_message': {

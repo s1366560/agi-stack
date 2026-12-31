@@ -15,7 +15,11 @@ type Owner = {
 // publication channel. No frame, guest callback or payload is retained here.
 const pages = new WeakMap<PluginUiSdk['ui'],Owner>();
 
-export function useSkillsPage(sdk: PluginUiSdk | undefined, open: (category:string)=>void) {
+export function useSkillsPage(
+  sdk: PluginUiSdk | undefined, open: (category:string)=>void,
+  makeSdk?: (pluginId:string, viewId:string)=>PluginUiSdk,
+) {
+  const view = sdk?.pluginId === id ? makeSdk?.(id, id + ':skills') : undefined;
   useLayoutEffect(() => {
     if (!sdk?.execution || sdk.pluginId !== id) return;
     const owner: Owner = {
@@ -35,11 +39,22 @@ export function useSkillsPage(sdk: PluginUiSdk | undefined, open: (category:stri
       pages.delete(sdk.ui);
     };
   }, [sdk,open]);
+
+  // A newly added view can have a newer lease than the open settings and
+  // resource panel. Share pending writes and workspace invalidation only.
+  useLayoutEffect(() => {
+    if (!sdk || !view?.execution || view.pluginId !== id || view.ui === sdk.ui) return;
+    const owner = pages.get(sdk.ui);
+    if (!owner) return;
+    pages.set(view.ui,owner);
+    return () => { pages.delete(view.ui); };
+  }, [sdk,open,view]);
 }
 
 export function skillsFrame(sdk:PluginUiSdk, surface:string, name:string, signal:AbortSignal) {
   const slot = surface === 'slot' && name === 'SkillsPanel';
-  if (sdk.pluginId !== id || (!slot && !(surface === 'settings' && name === 'skills'))) return;
+  const editor = (surface === 'settings' || surface === 'views') && name === 'skills';
+  if (sdk.pluginId !== id || (!slot && !editor)) return;
   const owner = pages.get(sdk.ui);
   const current = (generation:number | undefined) => owner && pages.get(sdk.ui) === owner && owner.generation === generation;
   const publish = (notice: PluginNotice) => {
@@ -84,6 +99,9 @@ export function skillsFrame(sdk:PluginUiSdk, surface:string, name:string, signal
     generation?: number; edit?: symbol; controller: AbortController;
     result: Promise<{ data: unknown; scan: string | null }>;
   } | undefined;
+  // Older signed editors post {name, content}. Bind that create to the
+  // destination read by this frame, never to a newer host workspace.
+  let destination: { generation?: number; token: string } | undefined;
   let skills: symbol | undefined;
   let rules: symbol | undefined;
   async function read<T>(part:'skills'|'rules', run:()=>Promise<T>) {
@@ -101,6 +119,22 @@ export function skillsFrame(sdk:PluginUiSdk, surface:string, name:string, signal
     return value;
   }
   const fetch: PluginUiSdk['routes']['fetch'] = <T>(path:string,init?:RequestInit) => {
+    if (path === '/skills' && init?.method === 'POST') {
+      const payload = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+      const changed = () => Object.assign(Error('Workspace changed'), {status:409});
+      if (!destination || destination.generation !== owner?.generation) return Promise.reject(changed());
+      if (payload?.operation === 'create' && payload.workspace_token !== destination.token) {
+        return Promise.reject(changed());
+      }
+      if (!payload?.operation) {
+        if (typeof payload?.name !== 'string' || typeof payload.content !== 'string' ||
+            Object.keys(payload).length !== 2) return Promise.reject(changed());
+        const body = JSON.stringify({
+          operation:'create', name:payload.name, markdown:payload.content, workspace_token:destination.token,
+        });
+        return sdk.routes.fetch<T>(path,{...init,body});
+      }
+    }
     if ((init?.method === 'PUT' && path.startsWith('/skills/')) || (path === '/reload' && init?.method === 'POST')) {
       return write(() => sdk.routes.fetch<T>(path,{...init,signal:undefined}));
     }
@@ -125,7 +159,15 @@ export function skillsFrame(sdk:PluginUiSdk, surface:string, name:string, signal
       }).then(response => {
         active.throwIfAborted();
         if (owner && (!current(generation) || owner.edit !== edit)) throw new DOMException('Stale scan','AbortError');
-        return { data:response.data, scan:response.headers.get(diagnostics) };
+        const scan = response.headers.get(diagnostics);
+        destination = undefined;
+        if (scan) {
+          try {
+            const token = JSON.parse(scan)?.workspace_token;
+            if (typeof token === 'string' && token) destination = {generation,token};
+          } catch { /* An unreadable or old scan grants no write destination. */ }
+        }
+        return { data:response.data, scan };
       }).finally(() => { if (scanning?.controller === controller) scanning = undefined; });
       scanning = {generation, edit, controller, result};
       return result;

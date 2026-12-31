@@ -35,8 +35,31 @@ fn invalid() -> RuntimeError {
     RuntimeError::Other("dispatch receipt invalid".into())
 }
 
+pub(crate) fn retired_hold(code: &str) -> bool {
+    matches!(
+        code,
+        "SUPERVISOR_UNAVAILABLE"
+            | "LOOP_PAUSED"
+            | "REMOTE_SUPERVISOR_UNAVAILABLE"
+            | "REMOTE_LOOP_PAUSED"
+    )
+}
+
+/// Preserve the receipt identity and the original journal. A retired decision
+/// is terminal on every read, including replay, listing and cancellation.
+pub(crate) fn current_task(mut task: DispatchedTaskDto) -> DispatchedTaskDto {
+    if task.status == DispatchedTaskStatus::WaitingIntervention
+        && task.error.as_deref().is_some_and(retired_hold)
+    {
+        task.status = DispatchedTaskStatus::Failed;
+        task.error = Some("AGENT_FAILED".into());
+        task.final_text = None;
+    }
+    task
+}
+
 fn decode(p: &PrincipalContext, row: &JournalEntry) -> RuntimeResult<Receipt> {
-    let r: Receipt = serde_json::from_str(&row.body).map_err(|_| invalid())?;
+    let mut r: Receipt = serde_json::from_str(&row.body).map_err(|_| invalid())?;
     if r.task.tenant_id != p.tenant_id
         || r.task.user_id != p.user_id
         || r.task.task_id != row.channel
@@ -45,6 +68,7 @@ fn decode(p: &PrincipalContext, row: &JournalEntry) -> RuntimeResult<Receipt> {
     {
         return Err(invalid());
     }
+    r.task = current_task(r.task);
     Ok(r)
 }
 
@@ -432,6 +456,19 @@ impl TaskDispatcher {
             if row.item != device || !valid_task_id(&row.channel) {
                 return Err(invalid());
             }
+            // Retired holds from older hosts still have a pending index row.
+            // A stale index entry never authorizes another device request.
+            cursor = row.seq;
+            let task = self
+                .get_task(p, journal, &row.channel)
+                .await?
+                .ok_or_else(missing)?;
+            if task.target_device_id != device {
+                return Err(invalid());
+            }
+            if terminal(&task.status) {
+                continue;
+            }
             self.devices
                 .send_to_device(
                     p,
@@ -442,7 +479,6 @@ impl TaskDispatcher {
                     },
                 )
                 .await?;
-            cursor = row.seq;
         }
         Ok(if rows.len() == 32 { cursor } else { 0 })
     }
@@ -510,10 +546,7 @@ impl TaskDispatcher {
                     && t.remote_session_id
                         .as_ref()
                         .is_none_or(|id| id == remote_session_id)
-                    && matches!(
-                        code.as_str(),
-                        "SUPERVISOR_UNAVAILABLE" | "LOOP_PAUSED" | "AWAITING_HUMAN"
-                    ) =>
+                    && (code == "AWAITING_HUMAN" || retired_hold(code)) =>
                 {
                     if t.status == DispatchedTaskStatus::WaitingIntervention
                         && t.error.as_ref() == Some(code)
@@ -523,6 +556,7 @@ impl TaskDispatcher {
                     t.remote_session_id = Some(remote_session_id.clone());
                     t.status = DispatchedTaskStatus::WaitingIntervention;
                     t.error = Some(code.clone());
+                    current.task = current_task(current.task);
                 }
                 DeviceTunnelFrame::TaskCompleted { final_text, .. } => {
                     t.status = DispatchedTaskStatus::Completed;
@@ -596,7 +630,10 @@ impl TaskDispatcher {
             .and_then(|v| v.as_str().map(str::to_owned))
             .ok_or_else(invalid)?;
         journal.check(&p.tenant_id, &p.user_id)?;
-        Ok(Some(Receipt { task, fingerprint }))
+        Ok(Some(Receipt {
+            task: current_task(task),
+            fingerprint,
+        }))
     }
 
     pub async fn cancel_task(

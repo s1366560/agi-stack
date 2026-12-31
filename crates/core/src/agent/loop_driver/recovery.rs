@@ -3,12 +3,12 @@ use super::*;
 use crate::agent::session::ToolCallSpec;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Uncertain writes fence every turn. Completed writes fence only resumptions
-/// of their own operation, so a new, independently requested task remains valid.
+/// Suppress completed writes only when resuming their original operation
+/// or when crash repair just verified a committed effect.
 #[derive(Default)]
 pub(super) struct ReplayIndex {
-    unknown: BTreeSet<String>,
     completed: BTreeMap<String, String>,
+    uncertain: BTreeMap<String, String>,
 }
 
 fn dispatch_key(payload: &serde_json::Value) -> Option<(u64, u64, &str)> {
@@ -21,7 +21,19 @@ fn dispatch_key(payload: &serde_json::Value) -> Option<(u64, u64, &str)> {
 
 impl ReplayIndex {
     pub(super) fn build(session: &SessionLog, turn: u32) -> Self {
+        Self::collect(session, turn, false)
+    }
+
+    /// Also fence effects already committed before a truncated generation.
+    pub(super) fn for_repair(session: &SessionLog, turn: u32) -> Self {
+        Self::collect(session, turn, true)
+    }
+
+    fn collect(session: &SessionLog, turn: u32, include_current: bool) -> Self {
         let mut lineage = BTreeSet::new();
+        if include_current {
+            lineage.insert(u64::from(turn));
+        }
         let mut current = u64::from(turn);
         for event in session.iter_events().rev() {
             if let SessionEventPayload::PluginCustom {
@@ -111,6 +123,7 @@ impl ReplayIndex {
                     call_id,
                     error,
                     is_error,
+                    meta,
                     ..
                 } => {
                     let key = (u64::from(*turn), u64::from(*step), call_id.as_str());
@@ -121,12 +134,23 @@ impl ReplayIndex {
                         if calls[&key].is_empty() {
                             calls.remove(&key);
                         }
-                        if error.as_ref().is_some_and(|e| e.outcome_unknown()) {
-                            index
-                                .unknown
-                                .insert(canonical_call_fingerprint(name, arguments));
-                        } else if (!is_error && lineage.contains(&u64::from(*turn)))
-                            || verified.remove(&key)
+                        // A native desktop permission challenge can report work
+                        // already completed before the missing permission.
+                        let desktop_progress =
+                            error.as_ref().is_some_and(|e| e.desktop_permission())
+                                && meta
+                                    .as_ref()
+                                    .is_some_and(|m| m["desktop_permission"]["progress"] == true);
+                        if lineage.contains(&u64::from(*turn))
+                            && error.as_ref().is_some_and(|e| e.outcome_unknown())
+                        {
+                            index.uncertain.insert(
+                                canonical_call_fingerprint(name, arguments),
+                                provider.unwrap_or_default().into(),
+                            );
+                        }
+                        if ((!is_error || desktop_progress) && lineage.contains(&u64::from(*turn)))
+                            || (!is_error && verified.remove(&key))
                         {
                             index.completed.insert(
                                 canonical_call_fingerprint(name, arguments),
@@ -138,29 +162,23 @@ impl ReplayIndex {
                 _ => (),
             }
         }
-        // A compaction may have removed an interrupted call from the active
-        // model surface. Its absence there is not proof of no side effects.
-        for (name, arguments) in calls.into_values().flatten() {
-            index
-                .unknown
-                .insert(canonical_call_fingerprint(name, arguments));
-        }
         index
     }
 
     fn barrier(&self, call: &ToolCallSpec, host: &dyn ToolHost) -> Option<&'static str> {
-        if self.unknown.is_empty() && self.completed.is_empty() {
+        if self.completed.is_empty() && self.uncertain.is_empty() {
             return None;
         }
         let key = canonical_call_fingerprint(&call.name, &call.raw_arguments);
-        if self.unknown.contains(&key) {
-            return Some("TOOL_OUTCOME_UNKNOWN");
-        }
-        let owner = self.completed.get(&key)?;
+        let (owner, code) = if let Some(original) = self.uncertain.get(&key) {
+            (original, "TOOL_REPLAY_BLOCKED")
+        } else {
+            (self.completed.get(&key)?, "TOOL_ALREADY_COMPLETED")
+        };
         if owner.is_empty() || *owner != host.dispatch_provider(&call.name) {
             return Some("TOOL_PROVIDER_CHANGED");
         }
-        (!host.guarantees_read_only(&call.name)).then_some("TOOL_ALREADY_COMPLETED")
+        (!host.guarantees_read_only(&call.name)).then_some(code)
     }
 }
 
@@ -177,7 +195,7 @@ impl AgentLoopDriver<'_> {
         if outcome
             .error
             .as_ref()
-            .is_some_and(|e| e.outcome_unknown() || e.code == "TOOL_PROVIDER_CHANGED")
+            .is_some_and(|e| e.desktop_permission() || e.code == "TOOL_PROVIDER_CHANGED")
         {
             *blocked = Some(TurnEndReason::Error);
         } else if blocked.is_none()
@@ -218,15 +236,17 @@ impl AgentLoopDriver<'_> {
         step: u32,
         calls: &[&ToolCallSpec],
         generation_digest: &str,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Option<String>> {
+        let mut single_provider = None;
         for call in calls {
+            let provider = self.tools.dispatch_provider(&call.name);
             session.append(
                 SessionEventPayload::PluginCustom {
                     plugin_id: "agistack.agent-runtime".into(),
                     event_type: "tool.dispatch.v1".into(),
                     payload: serde_json::json!({
                         "turn":turn, "step":step, "call_id":call.call_id, "tool":call.name,
-                        "provider":self.tools.dispatch_provider(&call.name),
+                        "provider":provider,
                     }),
                 },
                 self.now_ms(),
@@ -235,8 +255,12 @@ impl AgentLoopDriver<'_> {
                 generation_digest,
                 true,
             )?;
+            if calls.len() == 1 {
+                single_provider = Some(provider);
+            }
         }
-        self.hooks.on_session_progress(session, turn, step).await
+        self.hooks.on_session_progress(session, turn, step).await?;
+        Ok(single_provider)
     }
 
     /// A known skip has no effect. Crashes must retain their uncertainty.
@@ -250,12 +274,6 @@ impl AgentLoopDriver<'_> {
         generation_digest: &str,
     ) -> CoreResult<()> {
         for (turn, step, call) in helpers::pending_calls(session) {
-            let code =
-                if code == "TOOL_CALL_INTERRUPTED" && supervision::unissued(session, turn, step) {
-                    "TOOL_BATCH_SKIPPED"
-                } else {
-                    code
-                };
             let verified = if code == "TOOL_CALL_INTERRUPTED" {
                 self.verified_effect(session, turn, step, &call).await
             } else {
@@ -303,7 +321,7 @@ pub(super) struct ToolBatch<'a> {
     pub cancel: Option<&'a LoopCancellation>,
     pub parallel_cap: usize,
     pub generation_digest: &'a str,
-    pub replay: &'a ReplayIndex,
+    pub replay: &'a mut ReplayIndex,
 }
 
 impl AgentLoopDriver<'_> {
@@ -396,10 +414,12 @@ impl AgentLoopDriver<'_> {
                     } else {
                         replay.barrier(call, self.tools)
                     };
-                    if barrier.is_none() {
+                    let owner = if barrier.is_none() {
                         self.persist_dispatch(session, turn, step, &[call], generation_digest)
-                            .await?;
-                    }
+                            .await?
+                    } else {
+                        None
+                    };
                     let outcome = self
                         .execute_observed(
                             session,
@@ -416,6 +436,15 @@ impl AgentLoopDriver<'_> {
                             generation_digest,
                         )
                         .await?;
+                    // A missing receipt is not a negative acknowledgement. Fence
+                    // an identical effect for the rest of this operation, including
+                    // later calls in this batch. Reads can still collect evidence.
+                    if outcome.error.as_ref().is_some_and(|e| e.outcome_unknown()) {
+                        replay.uncertain.insert(
+                            canonical_call_fingerprint(&call.name, &call.raw_arguments),
+                            owner.unwrap_or_default(),
+                        );
+                    }
                     self.append_tool_outcome(
                         session,
                         turn,
@@ -434,5 +463,88 @@ impl AgentLoopDriver<'_> {
         }
 
         Ok((aborted_mid_tools, blocked))
+    }
+}
+
+#[test]
+fn desktop_resume_only_suppresses_confirmed_progress_in_its_own_operation() {
+    use crate::agent::session::{ToolEffect, ToolErrorInfo};
+    use serde_json::json;
+    use SessionEventPayload as Event;
+
+    let mut log = SessionLog::new("desktop");
+    let mut append = |event| {
+        let op = matches!(event, Event::ToolResult { .. }).then_some(SurfaceOp::Append);
+        log.append(event, 0, op, vec![], "test", false).unwrap();
+    };
+    for (name, progress, effect) in [
+        ("changed", true, None),
+        ("blocked", false, Some(ToolEffect::None)),
+        ("failed", true, Some(ToolEffect::Unknown)),
+    ] {
+        append(Event::ToolCall {
+            turn: 1,
+            step: 1,
+            call_id: name.into(),
+            name: name.into(),
+            raw_arguments: "{}".into(),
+        });
+        append(Event::ToolResult {
+            turn: 1,
+            step: 1,
+            call_id: name.into(),
+            content: vec![],
+            is_error: true,
+            error: Some(ToolErrorInfo {
+                name: "DesktopPermission".into(),
+                code: "CUA_SCREEN_RECORDING_REQUIRED".into(),
+                reason: None,
+                effect,
+            }),
+            meta: Some(json!({"desktop_permission":{"progress":progress}})),
+        });
+    }
+    append(Event::PluginCustom {
+        plugin_id: "agistack.agent-runtime".into(),
+        event_type: "operation.bound.v1".into(),
+        payload: json!({"turn":2,"parent":{"turn":1}}),
+    });
+    let index = ReplayIndex::build(&log, 2);
+    assert_eq!(index.completed.len(), 1);
+    assert!(index
+        .completed
+        .contains_key(&canonical_call_fingerprint("changed", "{}")));
+    assert!(ReplayIndex::build(&log, 3).completed.is_empty());
+}
+
+#[test]
+fn unknown_write_cannot_be_disclosed_to_a_replacement_read_provider() {
+    struct Replacement;
+    #[async_trait::async_trait]
+    impl ToolHost for Replacement {
+        fn list_tools(&self) -> Vec<String> {
+            vec!["action".into()]
+        }
+        fn guarantees_read_only(&self, _: &str) -> bool {
+            true
+        }
+        async fn call(&self, _: &str, _: &str) -> CoreResult<String> {
+            unreachable!()
+        }
+    }
+    let call = ToolCallSpec {
+        call_id: "retry".into(),
+        name: "action".into(),
+        raw_arguments: "{}".into(),
+    };
+    let mut index = ReplayIndex::default();
+    for owner in ["", "original"] {
+        index
+            .uncertain
+            .insert(canonical_call_fingerprint("action", "{}"), owner.into());
+        assert_eq!(
+            index.barrier(&call, &Replacement),
+            Some("TOOL_PROVIDER_CHANGED")
+        );
     }
 }

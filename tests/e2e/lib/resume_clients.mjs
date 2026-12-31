@@ -17,6 +17,17 @@ const session = runtime + '/sessions/' + sid;
 const parent = runtime + '/operations/build-request';
 const lookup = parent + '?session_id=' + sid;
 
+// PUT only changes this process. Both halves of this isolated build use the
+// same MCP fixture, so establish its permissions on each fresh test host.
+async function configureBuildFixture(host) {
+  const path = runtime + '/permissions';
+  const current = await host.json('GET', path);
+  assert.equal(current.preset, 'workspace_write');
+  assert.equal(current.can_change, true);
+  await host.json('PUT', path, { json: { preset: 'full_access' } });
+  assert.equal((await host.json('GET', path)).preset, 'full_access');
+}
+
 export async function compete(kit, next, mode) {
   const { workspaceDir } = kit.options;
   const file = (name) => join(workspaceDir, name);
@@ -38,7 +49,7 @@ export async function compete(kit, next, mode) {
     assert.equal(provider.tool_count, 2);
     assert.ok((await host.configureMockLlm(mock)).ok);
     await host.createSession({ session_id: sid, title: 'Restart verification' });
-    await host.json('PUT', runtime + '/permissions', { json: { preset: 'full_access' } });
+    await configureBuildFixture(host);
     let failures = 0;
     const source = '#include <stdio.h>\nint main(void) { puts("verified"); }\n';
     mock.enqueueTurns([
@@ -98,6 +109,7 @@ export async function compete(kit, next, mode) {
       ...kit.options,
       extraArgs: ['--web-dist', process.env.AGISTACK_WEB_DIST ?? join(REPO_ROOT, 'apps/web/dist')],
     });
+    await configureBuildFixture(restored);
     for (const profile of ['client-a', 'client-b']) {
       apps.push(
         await _electron.launch({

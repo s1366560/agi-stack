@@ -22,6 +22,10 @@ pub struct VerifiedIdentity {
     pub tenant_status: AdminTenantStatus,
     pub tenant_role: String,
     pub platform_role: Option<PlatformRoleDto>,
+    pub preferred_locale: Option<String>,
+    pub preferred_timezone: Option<String>,
+    pub tenant_default_locale: Option<String>,
+    pub tenant_default_timezone: Option<String>,
 }
 
 /// Platform role binding record from `platform_role_bindings`.
@@ -32,6 +36,48 @@ pub struct PlatformRoleBinding {
     pub allowed_namespaces: Vec<String>,
     pub granted_by: String,
     pub granted_at_ms: i64,
+}
+
+/// Authoritative single-query Data Plane access verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataPlaneAccessVerdict {
+    Allowed { is_platform_superadmin: bool },
+    TenantSuspended(String),
+    SessionRevoked(String),
+    UserInactive(String),
+}
+
+/// Resolve whether a presented credential may exercise Data Plane `PlatformSuperadmin`
+/// privilege (including suspended-tenant bypass). Full user sessions (`jwt`, `login`)
+/// inherit the user's authoritative D-3 binding; least-privilege `device_token`s NEVER
+/// escalate; `api_key`s retain superadmin authority strictly when explicitly minted with
+/// role `superadmin` AND the user's D-3 binding is still active.
+pub(crate) fn effective_credential_superadmin(
+    user_is_platform_superadmin: bool,
+    auth_method: &str,
+    credential_role: Option<&str>,
+) -> bool {
+    if !user_is_platform_superadmin {
+        return false;
+    }
+    match auth_method {
+        "jwt" | "login" => true,
+        "device_token" => false,
+        _ => credential_role.is_some_and(|r| r.eq_ignore_ascii_case("superadmin")),
+    }
+}
+
+/// Process-local dummy bcrypt hash matching the platform's cost factor, used on missing or
+/// inactive user login attempts to eliminate user-existence and account-status timing oracles.
+pub(crate) fn dummy_bcrypt_hash() -> &'static str {
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DUMMY
+        .get_or_init(|| {
+            agistack_vault_auth::hash_password("agistack-dummy-timing-guard").unwrap_or_else(|_| {
+                "$2b$12$C6UzMDM.H6dfI/f/IKxGhu6pA/2G9eB0xU1L7e5gH6w2c0w2q7M2K".to_string()
+            })
+        })
+        .as_str()
 }
 
 /// Shared identity, tenant lifecycle, session revocation, and cluster-binding port.
@@ -81,12 +127,31 @@ pub trait PlatformAuthStore: Send + Sync {
         tier: &str,
     ) -> GovernanceResult<AdminTenantDto>;
 
+    async fn create_tenant_with_preferences(
+        &self,
+        id: &str,
+        name: &str,
+        tier: &str,
+        default_locale: Option<&str>,
+        default_timezone: Option<&str>,
+    ) -> GovernanceResult<AdminTenantDto>;
+
     async fn update_tenant(
         &self,
         tenant_id: &str,
         name: Option<&str>,
         tier: Option<&str>,
         status: Option<AdminTenantStatus>,
+    ) -> GovernanceResult<AdminTenantDto>;
+
+    async fn update_tenant_with_preferences(
+        &self,
+        tenant_id: &str,
+        name: Option<&str>,
+        tier: Option<&str>,
+        status: Option<AdminTenantStatus>,
+        default_locale: Option<Option<&str>>,
+        default_timezone: Option<Option<&str>>,
     ) -> GovernanceResult<AdminTenantDto>;
 
     async fn get_cluster_binding(
@@ -151,4 +216,18 @@ pub trait PlatformAuthStore: Send + Sync {
     ) -> GovernanceResult<PlatformRoleBinding>;
 
     async fn revoke_platform_role(&self, user_id: &str) -> GovernanceResult<bool>;
+
+    async fn update_user_preferences(
+        &self,
+        user_id: &str,
+        preferred_locale: Option<Option<&str>>,
+        preferred_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<(Option<String>, Option<String>)>;
+
+    async fn update_tenant_preferences(
+        &self,
+        tenant_id: &str,
+        default_locale: Option<Option<&str>>,
+        default_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<AdminTenantDto>;
 }

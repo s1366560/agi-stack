@@ -1,6 +1,7 @@
 // Canonical authorization contract fingerprinting (byte-identical to Rust
 // `crates/runtime/src/host_capabilities.rs::authorization_contract_fingerprint`),
 // manifest schema/runtime feature extraction, and undeclared compatibility auditing.
+import { restrictedMcpError } from './restricted-mcp.mjs';
 import { createHash } from 'node:crypto';
 import { trySatisfiesRange, validateSemverRange } from './semver.mjs';
 import {
@@ -138,6 +139,7 @@ export function computeAuthorizationContractFingerprint(manifest) {
   }));
 
   const intercepts = (Array.isArray(manifest?.events?.intercepts) ? manifest.events.intercepts : []).map((e) => ({
+    ...(e.phase && e.phase !== 'pre' ? { phase: e.phase } : {}),
     priority: e.priority ?? 0,
     short_circuit: e.short_circuit === true,
     topic: e.topic,
@@ -160,6 +162,11 @@ export function computeAuthorizationContractFingerprint(manifest) {
         version_range: d.version_range ?? null,
       }
   ));
+
+  const intervals = Array.isArray(manifest?.runtime?.intervals) ? manifest.runtime.intervals : [];
+  const policyRetention = isPlainObject(manifest?.runtime?.policy_retention)
+    ? manifest.runtime.policy_retention
+    : null;
 
   const settings = manifest?.settings ?? {};
   const envelope = {
@@ -188,8 +195,27 @@ export function computeAuthorizationContractFingerprint(manifest) {
     runtime: {
       activation: manifest?.runtime?.activation ?? null,
       execution: manifest?.runtime?.execution ?? null,
+      ...(manifest?.runtime?.desktop_helper ? { desktop_helper: manifest.runtime.desktop_helper.program } : {}),
+      ...(intervals.length > 0
+        ? {
+          intervals: intervals.map((i) => ({
+            id: i.id,
+            interval_ms: i.interval_ms,
+            topic: i.topic,
+          })),
+        }
+        : {}),
       kind: manifest?.runtime?.kind ?? 'declarative',
       parallel: manifest?.runtime?.parallel === true,
+      ...(policyRetention
+        ? {
+          policy_retention: {
+            active_states: Array.isArray(policyRetention.active_states) ? policyRetention.active_states : [],
+            journal_category: policyRetention.journal_category,
+            terminal_states: Array.isArray(policyRetention.terminal_states) ? policyRetention.terminal_states : [],
+          },
+        }
+        : {}),
     },
     settings: {
       patch_fields: Array.isArray(settings.patch_fields) ? settings.patch_fields : null,
@@ -253,9 +279,94 @@ export function extractManifestContractSummary(manifest) {
   if (typeof runtimeKind === 'string' && runtimeKind.trim() && !BASELINE_020_RUNTIME_KINDS.has(runtimeKind.trim())) {
     implicitCapabilitiesSet.add(`runtime_kind:${runtimeKind.trim()}`);
   }
+  const serviceNames = extractRequestedHostServices(manifest);
+  const requiredPerms = Array.isArray(manifest?.permissions?.required) ? manifest.permissions.required : [];
+  const optionalPerms = Array.isArray(manifest?.permissions?.optional) ? manifest.permissions.optional : [];
+  const intervals = Array.isArray(manifest?.runtime?.intervals) ? manifest.runtime.intervals : [];
+  const hasPolicyRetention = isPlainObject(manifest?.runtime?.policy_retention);
+  if (runtimeExecution === 'process' && runtimeActivation === 'on_request') {
+    const routes = Array.isArray(manifest?.routes) ? manifest.routes : [];
+    const routePaths = new Set(routes.map((r) => r?.path).filter(Boolean));
+    const hasNonV1Route = routePaths.size !== routes.length
+      || routes.some((r) => r?.method !== 'GET');
+    const tools = Array.isArray(manifest?.runtime?.tools) ? manifest.runtime.tools : [];
+    const ev = manifest?.events ?? {};
+    const hasEvents = ['publishes', 'subscribes', 'handles', 'intercepts']
+      .some((k) => Array.isArray(ev[k]) && ev[k].length > 0);
+    const declares = Array.isArray(manifest?.permissions?.declares) ? manifest.permissions.declares : [];
+    const settings = manifest?.settings ?? {};
+    const hasCustomSettings = Boolean(
+      (settings.scope && settings.scope !== 'tenant')
+      || settings.schema != null
+      || (isPlainObject(settings.defaults) && Object.keys(settings.defaults).length > 0)
+      || (Array.isArray(settings.secret_fields) && settings.secret_fields.length > 0)
+      || (isPlainObject(settings.ui_schema) && Object.keys(settings.ui_schema).length > 0),
+    );
+    const cmds = Array.isArray(manifest?.ui?.commands) ? manifest.ui.commands : [];
+    const provides = Array.isArray(manifest?.provides) ? manifest.provides : [];
+    const isV1Perm = (g) => typeof g === 'string' && !g.includes('*') && (
+      g === 'ui:view'
+      || g === 'ui:client_module'
+      || g.startsWith('route:register:')
+      || g.startsWith('ui:slot:')
+      || (g.startsWith('event:request:') && !g.startsWith('event:request:host.') && g !== 'event:request:host')
+    );
+    const hasNonV1Perm = requiredPerms.some((g) => !isV1Perm(g))
+      || optionalPerms.some((g) => g !== 'ui:notify' && !isV1Perm(g));
+    if (
+      hasNonV1Route
+      || tools.length > 0
+      || intervals.length > 0
+      || hasPolicyRetention
+      || hasEvents
+      || declares.length > 0
+      || hasCustomSettings
+      || manifest?.ui?.settings_view != null
+      || cmds.some((c) => c?.event_topic != null)
+      || provides.some((p) => typeof p === 'string' && !p.startsWith('capability:'))
+      || hasNonV1Perm
+    ) {
+      implicitCapabilitiesSet.add('execution:process:v2');
+    }
+  }
+  if (
+    runtimeKind === 'wasm_module'
+    && manifest?.runtime?.parallel === true
+    && serviceNames.length === 0
+  ) {
+    if (requiredPerms.includes('storage:journal:self')) {
+      implicitCapabilitiesSet.add('wasm_abi:journal:v1');
+    }
+    if (requiredPerms.includes('timer:self')) {
+      implicitCapabilitiesSet.add('wasm_abi:timer:v1');
+    }
+    if (intervals.length > 0) {
+      implicitCapabilitiesSet.add('wasm_abi:interval:v1');
+    }
+    if (requiredPerms.includes('storage:shared_catalog:self')) {
+      implicitCapabilitiesSet.add('wasm_abi:shared_catalog:v1');
+    }
+    if (hasPolicyRetention) {
+      implicitCapabilitiesSet.add('wasm_abi:policy_retention:v1');
+    }
+    if (requiredPerms.includes('event:request:host.ptc.eval')) {
+      implicitCapabilitiesSet.add('host_port:ptc_eval');
+    }
+    if (requiredPerms.includes('event:request:host.memory') || requiredPerms.includes('event:request:host.graph')) {
+      implicitCapabilitiesSet.add('host_port:memory_graph');
+    }
+    if (requiredPerms.includes('event:request:host.task')) {
+      implicitCapabilitiesSet.add('host_port:task');
+    }
+    if (requiredPerms.includes('event:request:host.workspace_fs')) {
+      implicitCapabilitiesSet.add('host_port:workspace_fs');
+    }
+    if (requiredPerms.includes('event:request:host.plugin_assets')) {
+      implicitCapabilitiesSet.add('host_port:plugin_assets');
+    }
+  }
   const implicitCapabilities = [...implicitCapabilitiesSet].sort(cmpCodepoint);
   const requiredCapabilities = [...new Set([...declaredCapabilities, ...implicitCapabilities])].sort(cmpCodepoint);
-  const serviceNames = extractRequestedHostServices(manifest);
   const contractFingerprint = computeAuthorizationContractFingerprint(manifest);
   const serviceFingerprints = Object.fromEntries(serviceNames.map((svc) => [svc, contractFingerprint]));
   return {
@@ -299,6 +410,8 @@ function deliveryError(manifest) {
   if (manifest.schema_version !== '3.0') return spec ? 'delivery requires schema 3.0' : null;
   if (!isPlainObject(spec) || spec.abi_major !== 3 || manifest.runtime?.parallel !== true
       || manifest.runtime?.kind === 'native_module') return 'expected a parallel guest with delivery ABI 3';
+  const mcpError = restrictedMcpError(manifest);
+  if (mcpError) return mcpError;
   const uint = n => Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff;
   if (![spec.data_read_min, spec.data_read_max, spec.data_write].every(uint)
       || spec.data_read_min > spec.data_write || spec.data_write > spec.data_read_max) {
@@ -466,7 +579,15 @@ export function auditPluginContractChange({
 
   // 2) Hard fail-closed gate: a guest service plugin that changed its authorization
   // contract fingerprint MUST declare/bump its compatibility.service_contracts range.
-  if (isGuestServicePlugin && fingerprintChanged && !serviceContractsBumped) {
+  // A plugin that completely graduates off host.service.* onto standalone Host ports
+  // (`summary.serviceNames.length === 0`) is gated instead by its newly added
+  // compatibility constraints (e.g. `host_port:*`), which step 3 and
+  // `evaluateContractContinuity` still verify fail-closed against all baselines.
+  const graduatedOffHostService = summary.serviceNames.length === 0
+    && Object.keys(effectiveContracts).length === 0
+    && Object.keys(prevContracts).length > 0
+    && (addedCapabilities.length > 0 || schemaUpgraded || hostApiChanged);
+  if (isGuestServicePlugin && fingerprintChanged && !serviceContractsBumped && !graduatedOffHostService) {
     const targetServices = boundServices.join(', ');
     return makeBlockedAudit(
       'BLOCK_UNDECLARED_CONTRACT_CHANGE',

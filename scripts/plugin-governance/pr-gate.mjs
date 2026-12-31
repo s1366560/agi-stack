@@ -13,7 +13,7 @@ import { loadChangesets } from './changesets.mjs';
 import { detectChanges } from './change-detector.mjs';
 import { affectedPluginsForFiles, resolvePluginGraph } from './dependency-graph.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
-import { fullyRetired, indexMarketPolicy, readMarketPolicy } from './market-policy.mjs';
+import { assertIndexGeneration, fullyRetired, indexMarketPolicy, readMarketPolicy } from './market-policy.mjs';
 import { verifyReleasePlan } from './plan-validator.mjs';
 import {
   loadReleaseState,
@@ -34,9 +34,16 @@ function validatePostPublicationLedgerRefresh({
   planDeleted,
   inventory,
   graph,
+  hostCompatibilityPolicy = null,
 }) {
   const issues = [...validateReleaseStateIntegrity({ releaseState: nextState, inventory })];
   const distribution = indexMarketPolicy(readMarketPolicy(path.join(inventory.repoRoot, 'plugins/market-policy.json')), baseState);
+  try {
+    assertIndexGeneration(baseState, nextState.live_index_version);
+  } catch (error) {
+    issues.push({ code: 'BLOCK_INVALID_LEDGER_REFRESH', plugin_id: '*', message: error.message });
+  }
+  const retiredByPolicy = hostCompatibilityPolicy?.retired_packages ?? {};
   if (!SHA256_RE.test(String(nextState.live_index_sha256 ?? ''))) {
     issues.push({
       code: 'BLOCK_INVALID_LEDGER_REFRESH',
@@ -84,7 +91,11 @@ function validatePostPublicationLedgerRefresh({
   // Verify every package carries real published archive provenance and authorized transitions only.
   for (const [id, nextPkg] of Object.entries(nextState.packages ?? {})) {
     const wsPlugin = inventory.byId.get(id);
-    if (!wsPlugin) {
+    const prevEntry = baseState.packages?.[id] ?? null;
+    const isAuthorizedRetired = Boolean(prevEntry)
+      && nextPkg?.status === 'retired'
+      && (prevEntry?.status === 'retired' || Object.prototype.hasOwnProperty.call(retiredByPolicy, id));
+    if (!wsPlugin && !isAuthorizedRetired) {
       if (fullyRetired(distribution, id, nextPkg) && !plannedPublishById.has(id)
           && JSON.stringify(nextPkg) === JSON.stringify(baseState.packages?.[id])) continue;
       issues.push({
@@ -122,6 +133,15 @@ function validatePostPublicationLedgerRefresh({
     }
 
     const basePkg = baseState.packages?.[id] ?? null;
+    for (const [oldVer, oldSha] of Object.entries(basePkg?.version_digests ?? {})) {
+      if (nextPkg.version_digests?.[oldVer] !== oldSha) {
+        issues.push({
+          code: 'BLOCK_INVALID_LEDGER_REFRESH',
+          plugin_id: id,
+          message: `Ledger refresh altered immutable digest for ${id}@${oldVer}`,
+        });
+      }
+    }
     const planItem = plannedPublishById.get(id) ?? null;
     const nextActive = nextPkg.latest_stable_version ?? nextPkg.latest_prerelease_version;
     const baseActive = basePkg ? (basePkg.latest_stable_version ?? basePkg.latest_prerelease_version) : null;
@@ -238,15 +258,6 @@ function validatePostPublicationLedgerRefresh({
           plugin_id: id,
           message: `Ledger refresh altered exported_versions for unplanned plugin ${id}`,
         });
-      }
-      for (const [oldVer, oldSha] of Object.entries(basePkg.version_digests ?? {})) {
-        if (nextPkg.version_digests?.[oldVer] !== oldSha) {
-          issues.push({
-            code: 'BLOCK_INVALID_LEDGER_REFRESH',
-            plugin_id: id,
-            message: `Ledger refresh altered immutable digest for ${id}@${oldVer}`,
-          });
-        }
       }
       // Unchanged packages MUST preserve their previous published provenance verbatim (never
       // overwriting null or prior digests with current-HEAD unpublished workspace changes).
@@ -467,6 +478,7 @@ export function evaluatePrGovernanceGate({
         planDeleted: files.includes(planPath) && !existsSync(absPlanPath),
         inventory,
         graph,
+        hostCompatibilityPolicy,
       }));
     } catch (err) {
       issues.push({ code: 'BLOCK_INVALID_RELEASE_STATE', plugin_id: '*', message: err.message });
@@ -527,7 +539,8 @@ export function evaluatePrGovernanceGate({
   try {
     const distribution = indexMarketPolicy(readMarketPolicy(path.join(root, 'plugins/market-policy.json')), effectiveState);
     for (const [id, pkg] of Object.entries(effectiveState?.packages ?? {})) {
-      if (!inventory.byId.has(id) && !fullyRetired(distribution, id, pkg)) {
+      if (!inventory.byId.has(id) && pkg.status !== 'retired'
+          && !Object.hasOwn(hostCompatibilityPolicy?.retired_packages ?? {}, id) && !fullyRetired(distribution, id, pkg)) {
         blockers.push({ code: 'BLOCK_MISSING_PUBLISHED_SOURCE', plugin_id: id, message: `Missing source for ${id} without retirement of all versions` });
       }
     }

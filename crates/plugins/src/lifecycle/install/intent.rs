@@ -90,43 +90,60 @@ impl PluginManager {
             None if repairing => &[],
             None => &manifest.permissions.required,
         };
-        let mut allowed = patch.granted_permissions_for(id, defaults);
-        allowed.extend(approved.iter().map(|s| s.to_string()));
-        // A broader historical capability never implies consent. Nor can an
-        // undeclared exact grant saved by an older host turn into consent.
-        let retained = previous.is_some_and(|m| m.ui.notifications.is_some())
-            && allowed.iter().any(|p| p == PERM_UI_NOTIFY);
-        allowed.retain(|p| p != PERM_UI_NOTIFY);
-        if manifest.ui.notifications.is_some() && allow_notifications.unwrap_or(retained) {
-            allowed.push(PERM_UI_NOTIFY.into());
-        }
-        let mut seen = BTreeSet::new();
-        let mut grants = Vec::new();
-        for declared in manifest
-            .permissions
-            .required
-            .iter()
-            .chain(&manifest.permissions.optional)
-        {
-            for old in &allowed {
-                // A trailing wildcard can narrow in either direction. Only the
-                // narrower capability belongs to both the old and new scopes.
-                if (old == PERM_UI_NOTIFY || declared == PERM_UI_NOTIFY) && old != declared {
-                    continue;
-                }
-                let common = if permission_matches(old, declared) {
-                    declared
-                } else if permission_matches(declared, old) {
-                    old
-                } else {
-                    continue;
-                };
-                if seen.insert(common) {
-                    grants.push(common.clone());
-                }
-            }
-        }
+        let grants = replacement_grants(
+            manifest,
+            previous,
+            patch.granted_permissions_for(id, defaults),
+            approved,
+            allow_notifications,
+        );
         patch.set_granted_permissions(id, grants.clone(), &manifest.permissions.required);
         Ok(InstallIntent { enabled, grants })
     }
+}
+
+/// The same intersection is used for file-backed and replicated grants.
+pub(crate) fn replacement_grants(
+    manifest: &PluginManifestV2,
+    previous: Option<&PluginManifestV2>,
+    mut allowed: Vec<String>,
+    approved: &[&str],
+    allow_notifications: Option<bool>,
+) -> Vec<String> {
+    allowed.extend(approved.iter().map(|s| s.to_string()));
+    // A broader historical capability never implies consent. Nor can an
+    // undeclared exact grant saved by an older host turn into consent.
+    let retained = previous.is_some_and(|m| m.ui.notifications.is_some())
+        && allowed.iter().any(|p| p == PERM_UI_NOTIFY);
+    allowed.retain(|p| p != PERM_UI_NOTIFY);
+    if manifest.ui.notifications.is_some() && allow_notifications.unwrap_or(retained) {
+        allowed.push(PERM_UI_NOTIFY.into());
+    }
+    let mut seen = BTreeSet::new();
+    let mut grants = Vec::new();
+    for declared in manifest
+        .permissions
+        .required
+        .iter()
+        .chain(&manifest.permissions.optional)
+    {
+        for old in &allowed {
+            // A trailing wildcard can narrow in either direction. Only the
+            // narrower capability belongs to both the old and new scopes.
+            if (old == PERM_UI_NOTIFY || declared == PERM_UI_NOTIFY) && old != declared {
+                continue;
+            }
+            let common = if permission_matches(old, declared) {
+                declared
+            } else if permission_matches(declared, old) {
+                old
+            } else {
+                continue;
+            };
+            if seen.insert(common) {
+                grants.push(common.clone());
+            }
+        }
+    }
+    grants
 }

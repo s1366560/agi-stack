@@ -5,4 +5,4 @@ import type { TenantClusterBindingDto } from "./TenantClusterBindingDto";
 /**
  * SaaS tenant summary with lifecycle status, counts, and cluster binding.
  */
-export type AdminTenantDto = { id: string, name: string, status: AdminTenantStatus, tier: string, created_at_ms: number, updated_at_ms: number, suspended_at_ms: number | null, member_count: number, active_api_key_count: number, session_count: number, cluster_binding: TenantClusterBindingDto | null, };
+export type AdminTenantDto = { id: string, name: string, status: AdminTenantStatus, tier: string, default_locale?: string, default_timezone?: string, created_at_ms: number, updated_at_ms: number, suspended_at_ms: number | null, member_count: number, active_api_key_count: number, session_count: number, cluster_binding: TenantClusterBindingDto | null, };

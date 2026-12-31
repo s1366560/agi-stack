@@ -7,7 +7,7 @@ import { WorkspaceProvider } from '@/integration/WorkspaceFixtures';
 import { ChatWorkbench } from '@/integration/views';
 import { CommandPalette } from '@/components/CommandPalette';
 import { MarkdownBody } from '@agistack/ui-primitives';
-import { McpSettingsPanel } from '@/integration/views';
+import { SkillsView } from '@/integration/views';
 import { ToolCard } from '@agistack/agent-runtime-ui/testing';
 import { useSessionStore } from '@agistack/agent-runtime-ui/testing';
 
@@ -178,7 +178,7 @@ describe('Stage 4 Local Developer Workbench', () => {
     const input = screen.getByPlaceholderText(/Ask AGI Stack/i);
     fireEvent.change(input, { target: { value: 'Check @crates/h' } });
     await waitFor(() => expect(screen.getByTestId('at-file-popover')).toBeInTheDocument());
-    fireEvent.click(screen.getByText('crates/harness/src/lib.rs'));
+    fireEvent.click(await within(screen.getByTestId('at-file-popover')).findByText('crates/harness/src/lib.rs'));
     expect(input).toHaveValue('Check @/repo/crates/harness/src/lib.rs ');
 
     // 2. /plan slash command
@@ -201,27 +201,24 @@ describe('Stage 4 Local Developer Workbench', () => {
     expect(onSelectSession).toHaveBeenLastCalledWith('sess-grandchild');
   });
 
-  it('McpSettingsPanel displays Project Rules, Rescan Workspace, without global plugin settings', async () => {
+  it('SkillsView shows project rules and performs scoped rescan without loading global settings', async () => {
     let reloadCount = 0;
-
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? 'GET').toUpperCase();
-      if (url === '/api/v1/p/agistack.mcp/servers') return jsonRes([]);
       if (url === '/api/v1/p/agistack.skills-rules/skills') return jsonRes([]);
       if (url === '/api/v1/p/agistack.skills-rules/rules') {
         return jsonRes([{ name: 'AGENTS.md', path: '/workspace/AGENTS.md', byte_len: 4200 }]);
       }
-      if (url === '/api/v1/p/agistack.workflows/workflows') return jsonRes([]);
-      if (url === '/api/v1/p/agistack.dev-workspace/workspace/reload' && method === 'POST') {
+      if (url === '/api/v1/p/agistack.skills-rules/reload' && method === 'POST') {
         reloadCount += 1;
         return jsonRes({ root: '/workspace', notified: 2 });
       }
       return jsonRes({}, 404);
     }) as unknown as typeof fetch;
 
-    render(<McpSettingsPanel />);
+    render(<SkillsView />);
 
     await waitFor(() => expect(screen.getByText(/AGENTS\.md \(4200 B\)/)).toBeInTheDocument());
 

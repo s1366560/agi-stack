@@ -333,9 +333,15 @@ describe('TeamSidebar grouped layout, sections, drag-and-drop, context menu, and
       sectionId: 'sec-work',
     });
 
-    // Section ... menu allows dissolving a section
+    // Section ... menu guards dissolving a section with ConfirmDialog
     fireEvent.click(screen.getByRole('button', { name: 'Actions for Work' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Dissolve section' }));
+    expect(props.onSectionAction).not.toHaveBeenCalledWith({ action: 'dissolve', id: 'sec-work' });
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+    expect(props.onSectionAction).not.toHaveBeenCalledWith({ action: 'dissolve', id: 'sec-work' });
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Work' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Dissolve section' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Dissolve section' }));
     expect(props.onSectionAction).toHaveBeenCalledWith({ action: 'dissolve', id: 'sec-work' });
 
     // Drag-and-drop Writer row onto Ops section
@@ -555,7 +561,7 @@ describe('HeaderIsland connection, approval, member work, and memory notice pods
     // MemberWorkPod lists active work and exposes Stop control
     fireEvent.click(screen.getByRole('button', { name: /1 member working/i }));
     expect(screen.getByText('Indexing workspace')).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Stop task' }));
     expect(control).toHaveBeenCalledWith({
       action: 'cancel',
       task_id: 'work-1',

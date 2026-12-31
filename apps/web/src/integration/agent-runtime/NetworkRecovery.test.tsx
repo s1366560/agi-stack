@@ -53,7 +53,7 @@ describe('Agent network failure recovery', () => {
     vi.restoreAllMocks();
   });
 
-  it('keeps visible partial text without exposing reasoning or retrying an unconfirmed write', () => {
+  it('keeps visible partial text and requires explicit confirmation before retrying a failed tool', () => {
     const partial = event(4, {type:'assistant_attempt',data:{
       turn:1,step:1,stream:[{kind:'thinking_delta',text:'private trace'},{kind:'text_delta',text:'partial output'}],
       failure:{code:'STREAM_INTERRUPTED',domain:'model',severity:'error',effect:'unknown',
@@ -62,14 +62,18 @@ describe('Agent network failure recovery', () => {
     const unknown = event(3, {type:'tool_result',data:{call_id:'write1',is_error:true,
       turn:1,step:1,content:[],error:{name:'write',code:'EXECUTION_FAILED',effect:'unknown'}}});
     const [turn] = assembleTimeline([start,input,unknown,partial,end]);
-    render(<TimelineTurnView turn={turn} isLatestTurn onRetry={vi.fn()} />);
+    const retry = vi.fn();
+    render(<TimelineTurnView turn={turn} isLatestTurn onRetry={retry} />);
     expect(screen.getByText('partial output')).toBeInTheDocument();
     expect(screen.queryByText('private trace')).toBeNull();
-    expect(screen.getByText(/Tool outcome unconfirmed/)).toBeInTheDocument();
-    expect(screen.queryByRole('button', {name: /Retry|Regenerate|Continue answer/})).toBeNull();
+    expect(screen.queryByText(/Tool outcome unconfirmed/)).toBeNull();
+    expect(screen.queryByRole('button', {name: 'Continue answer'})).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name: 'Regenerate'}));
+    expect(screen.getByRole('dialog')).toHaveTextContent('already called tools');
+    expect(retry).not.toHaveBeenCalled();
   });
 
-  it('summarizes an unknown result once after the process and focuses only the matching step', () => {
+  it('renders failed tool calls in order without injecting a second status or moving focus', () => {
     const calls = [1, 2].flatMap(step => [
       event(2 * step + 1, { type: 'tool_call', data: {
         turn: 1, step, call_id: 'reused', name: 'bash', raw_arguments: '{}',
@@ -80,19 +84,47 @@ describe('Agent network failure recovery', () => {
       } }),
     ]);
     const [turn] = assembleTimeline([start, input, ...calls, { ...end, seq: 7 }]);
-    render(<TimelineTurnView turn={turn} isLatestTurn={false} onRetry={vi.fn()} onOpenModelsSettings={vi.fn()}
-      toolReview={<button type="button">Review evidence</button>}
-      reviewTarget={{callId:'reused',step:2,seq:6,token:'jump'}} />);
+    render(<TimelineTurnView turn={turn} isLatestTurn={false} />);
     const result = screen.getByTestId('turn-error-7');
-    expect(result).toHaveTextContent('Tool outcome unconfirmed');
-    expect(result).toHaveTextContent('Review evidence');
+    expect(result).toHaveTextContent('Turn failed');
+    expect(result).not.toHaveTextContent('Tool outcome unconfirmed');
+    expect(screen.queryByRole('button', {name: /Inspect tool status|View execution|Stop tracking/})).toBeNull();
     expect(screen.queryByTestId('turn-fold-1')).toBeNull();
-    expect(screen.queryByRole('button', { name: /Retry|Model settings|Continue answer/ })).toBeNull();
+    expect(screen.queryByRole('button', {name:/Ran commands/})).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name:/Tool calls · 2 failed/}));
     const rows = screen.getAllByTestId('timeline-tool-reused');
-    expect(rows[0].querySelector('[role=button]')).toHaveAttribute('aria-expanded', 'false');
-    expect(rows[1].querySelector('[role=button]')).toHaveAttribute('aria-expanded', 'true');
-    expect(rows[1].querySelector('[role=button]')).toHaveFocus();
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("Effect unknown");
+    for (const row of rows) {
+      expect(row.querySelector('[role=button]')).toHaveAttribute('aria-expanded', 'false');
+      expect(row.querySelector('[role=button]')).not.toHaveFocus();
+    }
     expect(rows[1].compareDocumentPosition(result) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it.each(['INSUFFICIENT_QUOTA','RATE_LIMITED','PROVIDER_FAILURE'])('separates %s from account switching', code => {
+    const details = event(3,{type:'plugin_custom',data:{plugin_id:'agistack.agent-runtime',event_type:'model.failure.v1',
+      payload:{turn:1,step:1,diagnostic_id:'d1',model:'fixture-model',request_bytes:321,context_window:32768,
+        stage:'response',http_status:429,request_sent:true,raw:'private provider response'}}});
+    const failure = event(4,{type:'assistant_attempt',data:{turn:1,step:1,stream:[],
+      failure:{code,domain:'model',severity:'error',effect:'unknown',diagnostic_id:'d1',actions:['copy_diagnostic']}}});
+    const [turn] = assembleTimeline([start,input,details,failure,end]);
+    const configure = vi.fn(), retry = vi.fn();
+    render(<TimelineTurnView turn={turn} isLatestTurn onOpenModelsSettings={configure} onRetry={retry} />);
+    const result = screen.getByTestId('turn-error-6');
+    expect(result).toHaveTextContent('fixture-model');
+    expect(result).toHaveTextContent('HTTP 429');
+    expect(result).toHaveTextContent('321 B');
+    expect(result).not.toHaveTextContent('private provider response');
+    if (code === 'INSUFFICIENT_QUOTA') {
+      expect(result).toHaveTextContent('another model');
+      fireEvent.click(screen.getByRole('button', {name:'Model settings'}));
+      expect(configure).toHaveBeenCalledOnce();
+    } else {
+      expect(screen.queryByRole('button', {name:'Model settings'})).toBeNull();
+      expect(result).toHaveTextContent(code === 'RATE_LIMITED' ? 'rate limit' : 'provider failed');
+    }
+    expect(retry).not.toHaveBeenCalled();
   });
 
   it('offers model settings only for a structured model configuration failure', () => {

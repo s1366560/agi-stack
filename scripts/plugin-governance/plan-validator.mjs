@@ -7,6 +7,7 @@ import { checkReleaseDependencies } from './release-dependencies.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   DEFAULT_DESKTOP_020_BASELINE,
   deriveMinVersionsForPolicy,
@@ -17,7 +18,7 @@ import { resolvePluginGraph } from './dependency-graph.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { compareSemver, isPrerelease, maxSemver, trySatisfiesRange } from './semver.mjs';
 import { parseCargoLock } from './toml.mjs';
-import { computePlanSha256 } from './version-planner.mjs';
+import { computePlanSha256, OUT_OF_SCOPE } from './version-planner.mjs';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const KEY_ID_RE = /^[a-f0-9]{32}$/;
@@ -276,6 +277,15 @@ export function verifyReleasePlan({
           message: `Cargo.lock version '${cargoLockVersions.get(plugin.backendPackageName)}' for ${plugin.backendPackageName} does not match '${item.to_version}'`,
         });
       }
+    }
+
+    if (item.verdict === OUT_OF_SCOPE
+        && (item.action !== 'reuse' || !isDeepStrictEqual(item.retained_dependencies, plugin.dependencies))) {
+      issues.push({
+        code: 'STALE_RETAINED_DEPENDENCIES',
+        plugin_id: plugin.id,
+        message: `Planned dependency metadata for ${plugin.id} must match the retained release`,
+      });
     }
 
     // 5) Version-stripped content_digest must match the merged tree

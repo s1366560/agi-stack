@@ -132,6 +132,16 @@ impl PluginManager {
                 unresolved.insert(target);
             }
         }
+        use crate::agipkg::automations::{COMPONENTS, ID};
+        // Batch provisioning is install-only. Never race an envelope against
+        // one of its own components or silently adopt an existing component.
+        if selected.get(ID).is_some_and(|p| p.source.is_some())
+            && COMPONENTS
+                .iter()
+                .any(|id| selected.contains_key(*id) || known.contains_key(*id))
+        {
+            unresolved.insert(ID.into());
+        }
         let mut required_by = BTreeMap::<String, BTreeSet<String>>::new();
         let mut edges = BTreeMap::<String, BTreeSet<String>>::new();
         let mut advertised = BTreeSet::new();

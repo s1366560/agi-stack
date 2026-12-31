@@ -584,10 +584,7 @@ pub async fn tool_grep_with_fs(fs: &dyn FileSystemPort, input_json: &str) -> Cor
     Ok(json!({ "pattern": args.pattern, "hits": items, "count": items.len() }).to_string())
 }
 
-pub(crate) fn apply_unified_hunks(
-    orig: &[&str],
-    diff: &str,
-) -> CoreResult<(Vec<String>, usize, usize)> {
+pub fn apply_unified_hunks(orig: &[&str], diff: &str) -> CoreResult<(Vec<String>, usize, usize)> {
     let mut out: Vec<String> = Vec::new();
     let mut cursor = 0usize;
     let mut added = 0usize;

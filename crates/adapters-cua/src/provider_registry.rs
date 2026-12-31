@@ -12,6 +12,7 @@ use agistack_cua_contracts::{
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::capabilities::Capabilities;
 use crate::client::{CuaCallContext, CuaClient};
 use crate::dsh_protocol::{DshCuaError, DshCuaRequest, DSH_CUA_METHODS};
 use crate::session_state::CuaHeldInput;
@@ -25,8 +26,19 @@ pub trait CuaProvider: Send + Sync {
     /// Dispatch a validated DSH operation for `session_id`.
     async fn dispatch(&self, session_id: &str, req: &DshCuaRequest) -> Result<Value, DshCuaError>;
 
+    /// Native helpers can describe their limits before a raw caller obtains a
+    /// handle. In-process providers can use explicit getCapabilities instead.
+    async fn initial_capabilities(&self) -> Result<Option<Value>, DshCuaError> {
+        Ok(None)
+    }
+
     /// Observe OS-level system permissions independently of saved app grants.
     async fn system_status(&self) -> CuaSystemPermissionStateDto;
+
+    /// Return a single, side-effect free observation for the UI and the tool catalog.
+    async fn probe(&self) -> (CuaSystemPermissionStateDto, Option<Value>) {
+        (self.system_status().await, None)
+    }
 
     /// Trigger OS permission prompt (macOS) or return current observation.
     async fn request_permission(
@@ -70,6 +82,8 @@ pub trait CuaProvider: Send + Sync {
 }
 
 struct RegisteredSlot {
+    capabilities: Option<Capabilities>,
+    probe_failed: bool,
     name: String,
     provider: Arc<dyn CuaProvider>,
 }
@@ -79,6 +93,16 @@ struct RegisteredSlot {
 #[derive(Default)]
 pub struct CuaProviderRegistry {
     slot: Mutex<Option<RegisteredSlot>>,
+    pub(crate) operations: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) checking: tokio::sync::Mutex<()>,
+    pub(crate) handoff: Mutex<Handoff>,
+}
+
+#[derive(Default)]
+pub(crate) struct Handoff {
+    pub path: Option<String>,
+    pub warning: Option<&'static str>,
+    pub input_blocked: bool,
 }
 
 impl CuaProviderRegistry {
@@ -102,8 +126,26 @@ impl CuaProviderRegistry {
                 ),
             ));
         }
-        *guard = Some(RegisteredSlot { name, provider });
+        *guard = Some(RegisteredSlot {
+            name,
+            provider,
+            capabilities: None,
+            probe_failed: false,
+        });
         Ok(())
+    }
+
+    pub(crate) fn replace(
+        &self,
+        provider: Arc<dyn CuaProvider>,
+        capabilities: Option<Capabilities>,
+    ) {
+        *self.slot.lock().expect("provider registry lock") = Some(RegisteredSlot {
+            name: provider.provider_name().to_owned(),
+            provider,
+            capabilities,
+            probe_failed: false,
+        });
     }
 
     pub fn unregister(&self, name: &str) -> bool {
@@ -113,6 +155,46 @@ impl CuaProviderRegistry {
             return true;
         }
         false
+    }
+
+    pub(crate) fn failed_preflight(&self) -> bool {
+        self.slot
+            .lock()
+            .expect("provider registry lock")
+            .as_ref()
+            .is_some_and(|s| s.probe_failed)
+    }
+
+    pub(crate) fn capabilities(&self) -> Option<Capabilities> {
+        self.slot
+            .lock()
+            .expect("provider registry lock")
+            .as_ref()?
+            .capabilities
+            .clone()
+    }
+
+    pub(crate) fn update_capabilities(
+        &self,
+        provider: &Arc<dyn CuaProvider>,
+        caps: Option<Capabilities>,
+        probe_available: Option<bool>,
+    ) {
+        if let Some(slot) = self
+            .slot
+            .lock()
+            .expect("provider registry lock")
+            .as_mut()
+            .filter(|s| Arc::ptr_eq(&s.provider, provider))
+        {
+            if let Some(available) = probe_available {
+                slot.probe_failed = !available;
+                if available && caps.is_none() {
+                    return;
+                }
+            }
+            slot.capabilities = caps;
+        }
     }
 
     pub fn current(&self) -> Option<(String, Arc<dyn CuaProvider>)> {
@@ -242,6 +324,12 @@ pub fn current_platform_tag() -> &'static str {
 
 #[async_trait]
 impl CuaProvider for HelperCuaProvider {
+    async fn initial_capabilities(&self) -> Result<Option<Value>, DshCuaError> {
+        self.system_request("getCapabilities", json!({}))
+            .await
+            .map(Some)
+    }
+
     fn provider_name(&self) -> &str {
         &self.name
     }
@@ -282,7 +370,28 @@ impl CuaProvider for HelperCuaProvider {
         self.client
             .request_in_session(&ctx, &req.method, req.params.clone())
             .await
-            .map_err(native_error)
+            .map_err(|err| match &err {
+                crate::CuaError::Request { kind, .. }
+                    if self.platform == "darwin"
+                        && matches!(
+                            kind.as_str(),
+                            "permission_required"
+                                | "accessibility_required"
+                                | "screen_recording_required"
+                        ) =>
+                {
+                    let code = if kind == "screen_recording_required"
+                        || (kind == "permission_required"
+                            && matches!(req.method.as_str(), "screenshot" | "getText"))
+                    {
+                        "CUA_SCREEN_RECORDING_REQUIRED"
+                    } else {
+                        "CUA_ACCESSIBILITY_REQUIRED"
+                    };
+                    DshCuaError::new(code, err.to_string()).rejected()
+                }
+                _ => native_error(err),
+            })
     }
 
     async fn application_icons(&self, targets: &[String]) -> BTreeMap<String, String> {
@@ -333,27 +442,35 @@ impl CuaProvider for HelperCuaProvider {
     }
 
     async fn system_status(&self) -> CuaSystemPermissionStateDto {
+        self.probe().await.0
+    }
+
+    async fn probe(&self) -> (CuaSystemPermissionStateDto, Option<Value>) {
         if self
             .helper_bin
             .as_deref()
             .is_none_or(|p| p.trim().is_empty())
         {
-            return self.unavailable(
-                "No native CUA helper binary configured (`helper_bin`).".into(),
-                "Set helper_bin or AGISTACK_CUA_HELPER_BIN to the absolute path of the native helper.",
+            return (
+                self.unavailable(
+                    "No native CUA helper binary configured (`helper_bin`).".into(),
+                    "Update the desktop app and reinstall the signed Computer Use plugin.",
+                ),
+                None,
             );
         }
-        match self.system_request("getCapabilities", json!({})).await {
-            Ok(caps) if caps.is_object() => self.permission_state(&caps),
+        let state = match self.system_request("getCapabilities", json!({})).await {
+            Ok(caps) if caps.is_object() => return (self.permission_state(&caps), Some(caps)),
             Ok(_) => self.unavailable(
                 "Invalid native capabilities response.".into(),
-                "Check that the configured helper supports the Computer Use protocol.",
+                "Check that the installed helper supports the Computer Use protocol.",
             ),
             Err(err) => self.unavailable(
                 err.to_string(),
-                "Verify the configured helper binary is executable and retry.",
+                "Verify the installed helper is executable and retry.",
             ),
-        }
+        };
+        (state, None)
     }
 
     async fn request_permission(
@@ -417,6 +534,9 @@ fn native_error(err: crate::CuaError) -> DshCuaError {
                     | "app_unavailable"
                     | "invalid_app_handle"
                     | "permission_required"
+                    | "desktop_locked"
+                    | "desktop_unavailable"
+                    | "target_access_denied"
                     | "unsupported"
                     | "ax_unavailable"
                     | "invalid_window"
@@ -512,12 +632,19 @@ impl CuaProvider for MockCuaProvider {
             "getCapabilities" => Ok(json!({
                 "platform": self.platform,
                 "methods": DSH_CUA_METHODS,
+                "rootElementId":true, "captureRegion":true,
                 "appLevelAccessibility": true,
                 "keyboard": ["app", "window"],
                 "systemInput": true,
                 "coordinateSpace": "screenshot",
                 "accessibility": "granted",
                 "screenRecording": "granted"
+            })),
+            "getInputCapabilities" => Ok(json!({
+                "pointer":{"move":true,"click":true,"drag":true,"scroll":true,"toggle":true,
+                    "buttons":["left","right","middle"],"doubleClick":true},
+                "keyboard":{"text":true,"press":true,"hold":true,"modifiers":["shift","control","alt","meta"]},
+                "screenshot":true,"overlay":true,"coordinateSpace":"screenshot","limitations":[]
             })),
             "listApps" | "findApps" => Ok(json!([
                 {
@@ -557,18 +684,34 @@ impl CuaProvider for MockCuaProvider {
                     "isMinimized": false
                 }
             ])),
-            "getState" => Ok(json!({
+            "getState" => {
+                let mut elements = vec![
+                    json!({"elementId":"el-1","role":"Button","title":"Submit","canPress":true}),
+                    json!({"elementId":"el-2","role":"TextField","title":"Title","canSetValue":true}),
+                ];
+                if let Some(root) = req.params.get("rootElementId") {
+                    elements.retain(|el| &el["elementId"] == root);
+                }
+                let mut state = json!({
                 "appHandle": req.params.get("appHandle").cloned().unwrap_or(json!("handle-1")),
                 "windowId": req.params.get("windowId").cloned().unwrap_or(Value::Null),
                 "snapshotId": format!("snap-{next}"),
                 "tree": "[el-1] Button \"Submit\" (x=120, y=48)\n[el-2] TextField \"Title\" value=\"\"",
                 "truncated": false
-            })),
+                });
+                if req.params["details"] == true {
+                    state["elements"] = json!(elements);
+                }
+                Ok(state)
+            }
+            "getText" => Ok(
+                json!({"lines":[{"text":"Fixture","confidence":1.0,"bounds":{"x":10,"y":10,"width":48,"height":24}}],"width":1280,"height":800,"truncated":false}),
+            ),
             "screenshot" => Ok(json!({
                 "attachmentId": format!("att-{next}"),
                 "path": format!("/tmp/mock-screenshot-{next}.png"),
-                "width": 1280,
-                "height": 800,
+                "width": req.params["region"]["width"].as_u64().unwrap_or(1280),
+                "height": req.params["region"]["height"].as_u64().unwrap_or(800),
                 "mimeType": "image/png"
             })),
             "show" => Ok(json!({

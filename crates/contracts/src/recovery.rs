@@ -34,25 +34,13 @@ vocabulary!(EffectStatus {
     Unknown
 });
 vocabulary!(RecoveryAction {
-    Reassess,
-    SkipOnce,
-    Guide,
-    EndTask,
     RetrySafe,
     Reconcile,
     Resume,
     ConfirmRetry,
     OpenSettings,
     Reauthenticate,
-    ReviewEvidence,
-    StopTracking,
     CopyDiagnostic
-});
-vocabulary!(SupervisionAction {
-    Reassess,
-    SkipOnce,
-    Guide,
-    EndTask
 });
 vocabulary!(OperationStatus {
     Accepted,
@@ -67,108 +55,6 @@ vocabulary!(OperationStatus {
     Cancelling,
     AwaitingUser
 });
-vocabulary!(AgentToolReviewAction {
-    ReviewEvidence,
-    StopTracking
-});
-vocabulary!(AgentToolOutcome {
-    Verified,
-    Unsatisfactory,
-    NotExecuted,
-    Uncertain
-});
-
-/// An account-scoped observation. It does not authorize a tool call.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct AgentToolReviewRequest {
-    pub session_id: String,
-    pub review_id: String,
-    #[ts(type = "number")]
-    pub expected_revision: u64,
-    pub call_id: String,
-    // The original tool result sequence. Legacy requests must match one call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number")]
-    pub seq: Option<u64>,
-    pub action: AgentToolReviewAction,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub outcome: Option<AgentToolOutcome>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub evidence: Option<String>,
-}
-
-/// Safe to render in a receipt. Raw evidence stays in the scoped journal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct AgentToolReview {
-    pub call_id: String,
-    pub tracking_stopped: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub outcome: Option<AgentToolOutcome>,
-    pub evidence_chars: u32,
-}
-
-/// Identity is the result's immutable position within a specific session instance.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct AgentToolReviewItem {
-    pub turn: u32,
-    pub step: u32,
-    #[ts(type = "number")]
-    pub seq: u64,
-    #[serde(flatten)]
-    pub summary: AgentToolReview,
-}
-
-/// Discovery returns only the fields required for reauthorization and navigation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct PendingToolReview {
-    pub session_id: String,
-    #[ts(type = "number")]
-    pub session_created_at_ms: u64,
-    pub operation_id: String,
-    #[ts(type = "number")]
-    pub revision: u64,
-    pub turn: u32,
-    pub step: u32,
-    #[ts(type = "number")]
-    pub seq: u64,
-    pub call_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub outcome: Option<AgentToolOutcome>,
-}
-
-/// A cursor counts scanned receipts, so an empty page may have a successor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct PendingToolReviewPage {
-    pub items: Vec<PendingToolReview>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub next_cursor: Option<String>,
-}
 
 /// A read-only action reference. Display text, placement and navigation stay with
 /// the host. The opaque id is returned only to the current owning plugin.
@@ -216,6 +102,10 @@ pub struct PendingNoticePageDto {
 )]
 pub struct FailureInfo {
     pub code: String,
+    // Preserve the retired machine code when reading an older operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub original_code: Option<String>,
     pub domain: FailureDomain,
     pub severity: FailureSeverity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,12 +116,36 @@ pub struct FailureInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub retry_after_ms: Option<u64>,
+    #[serde(deserialize_with = "read_actions")]
     pub actions: Vec<RecoveryAction>,
+}
+
+// FailureInfo is embedded in durable receipts and Bot snapshots. Ignore only
+// retired actions on read, keeping the remaining wire vocabulary strict.
+fn read_actions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<RecoveryAction>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .into_iter()
+        .filter(|s| {
+            !matches!(
+                s.as_str(),
+                "review_evidence"
+                    | "stop_tracking"
+                    | "guide"
+                    | "end_task"
+                    | "reassess"
+                    | "skip_once"
+            )
+        })
+        .map(|s| RecoveryAction::deserialize(serde::de::value::StringDeserializer::new(s)))
+        .collect()
 }
 
 impl FailureInfo {
     /// Only for pre-turn admission failures, before any model or tool ran.
     /// Reusing an operation ID still returns its original receipt.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn model_unavailable() -> Self {
         use RecoveryAction::*;
         Self {
@@ -243,6 +157,7 @@ impl FailureInfo {
 
     /// Accept machine codes only. Raw provider responses and errors must never
     /// become the diagnostic payload, including on an unclassified failure.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(domain: FailureDomain, code: &str) -> Self {
         use RecoveryAction::*;
         let code = if (1..=64).contains(&code.len())
@@ -279,6 +194,7 @@ impl FailureInfo {
         actions.push(CopyDiagnostic);
         Self {
             code: code.into(),
+            original_code: None,
             domain,
             severity: FailureSeverity::Error,
             operation_id: None,
@@ -297,32 +213,6 @@ impl FailureInfo {
         self.operation_id = Some(id.into());
         self
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct SupervisionTarget {
-    pub provider: String,
-    pub model: String,
-    pub binding: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub enum SupervisionRestriction {
-    History,
-    Budget,
-    Effects,
-    Binding,
-    Access,
-    Approval,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -355,21 +245,6 @@ pub struct OperationReceipt {
     #[ts(optional)]
     pub failure: Option<FailureInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub tool_review: Option<AgentToolReview>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub supervision_target: Option<SupervisionTarget>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub supervision_restriction: Option<SupervisionRestriction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub reserved_supervision_action: Option<SupervisionAction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub tool_reviews: Option<Vec<AgentToolReviewItem>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub session_created_at_ms: Option<u64>,
 }
@@ -386,11 +261,6 @@ impl OperationReceipt {
             successor_id: None,
             revision: None,
             failure: None,
-            tool_review: None,
-            supervision_target: None,
-            supervision_restriction: None,
-            reserved_supervision_action: None,
-            tool_reviews: None,
             session_created_at_ms: None,
         }
     }
@@ -409,30 +279,40 @@ pub struct AgentResumeRequest {
     pub expected_revision: u64,
 }
 
-/// One decision against an immutable, authenticated supervisor pause.
-#[derive(Clone, Serialize, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct AgentSupervisionRequest {
-    pub session_id: String,
-    pub request_id: String,
-    #[ts(type = "number")]
-    pub expected_revision: u64,
-    pub action: SupervisionAction,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub guidance: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub confirmed_binding: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_receipts_drop_only_retired_actions_and_fields() {
+        let mut row =
+            serde_json::to_value(OperationReceipt::new("legacy", OperationStatus::Unknown))
+                .unwrap();
+        row["failure"] = serde_json::json!(FailureInfo::new(
+            FailureDomain::Tool,
+            "TOOL_OUTCOME_UNKNOWN"
+        ));
+        row["failure"]["actions"] = serde_json::json!([
+            "review_evidence",
+            "copy_diagnostic",
+            "stop_tracking",
+            "guide",
+            "end_task",
+            "reassess",
+            "skip_once"
+        ]);
+        row["tool_review"] = serde_json::json!({"call_id":"c"});
+        row["tool_reviews"] = serde_json::json!([]);
+        let receipt: OperationReceipt = serde_json::from_value(row.clone()).unwrap();
+        let current = serde_json::json!(receipt);
+        assert_eq!(
+            current["failure"]["actions"],
+            serde_json::json!(["copy_diagnostic"])
+        );
+        assert!(current.get("tool_review").is_none() && current.get("tool_reviews").is_none());
+        row["failure"]["actions"] = serde_json::json!(["invalid_action"]);
+        assert!(serde_json::from_value::<OperationReceipt>(row).is_err());
+    }
     #[test]
     fn raw_failure_never_becomes_a_code_or_an_automatic_retry() {
         let info = FailureInfo::new(FailureDomain::Model, "unexpected body: confidential");

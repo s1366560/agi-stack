@@ -114,7 +114,7 @@ impl PluginManager {
         self.review_at(candidate, trust, digest, self.patch_revision()?, None)
     }
 
-    fn review_at(
+    pub(crate) fn review_at(
         &self,
         candidate: &PluginManifestV2,
         trust: &PackageTrust,
@@ -285,30 +285,9 @@ impl PluginManager {
         // review finishes. Restore the catalog order before returning.
         let mut reviews: Vec<_> = stream::iter(candidates.into_iter().enumerate())
             .map(|(position, candidate)| async move {
-                let id = &candidate.plugin_id;
-                let spec = format!("{id}@{}", candidate.latest_version);
-                let remote = self
-                    .market
-                    .resolve_remote_download_preferring_index(&spec, Some(&candidate.index_id))
-                    .await?
-                    .ok_or_else(|| format!("no market archive for {spec}"))?;
-                let report = self
-                    .inspect_remote(&remote, true)
+                self.inspect_update_candidate(&candidate)
                     .await
-                    .map_err(|e| format!("{spec}: {e}"))?;
-                if report.compatibility.state == CompatibilityState::Incompatible {
-                    return Err(format!("{spec} is incompatible, inspect separately"));
-                }
-                let review = report.update_review.ok_or_else(|| {
-                    format!("{spec}: {}", report.entry_error.as_deref().unwrap_or(TRUST))
-                })?;
-                if review.plugin_id != *id
-                    || review.target_version != candidate.latest_version
-                    || review.current_version != candidate.current_version
-                {
-                    return Err(STALE.into());
-                }
-                Ok((position, review))
+                    .map(|review| (position, review))
             })
             .buffer_unordered(4)
             .try_collect()
@@ -318,6 +297,82 @@ impl PluginManager {
         }
         reviews.sort_unstable_by_key(|(position, _)| *position);
         Ok(reviews.into_iter().map(|(_, review)| review).collect())
+    }
+
+    /// Preview a batch of updates without failing the entire request when one
+    /// plugin download, trust check, or compatibility check fails.
+    pub async fn preview_updates_batch(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<crate::PluginUpdatePreviewBatch, String> {
+        let candidates = self.selected_updates(&ids).await?;
+        let revision = self.patch_revision()?;
+        let outcomes: Vec<_> = stream::iter(candidates.into_iter().enumerate())
+            .map(|(position, candidate)| async move {
+                let id = candidate.plugin_id.clone();
+                let ver = candidate.latest_version.clone();
+                match self.inspect_update_candidate(&candidate).await {
+                    Ok(review) => (position, Ok(review)),
+                    Err(error) => (
+                        position,
+                        Err(crate::PluginUpdatePreviewError {
+                            plugin_id: id,
+                            target_version: Some(ver),
+                            error,
+                        }),
+                    ),
+                }
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+        if revision != self.patch_revision()? {
+            return Err(STALE.into());
+        }
+        let mut reviews = Vec::new();
+        let mut errors = Vec::new();
+        for (pos, outcome) in outcomes {
+            match outcome {
+                Ok(review) => reviews.push((pos, review)),
+                Err(error) => errors.push((pos, error)),
+            }
+        }
+        reviews.sort_unstable_by_key(|(pos, _)| *pos);
+        errors.sort_unstable_by_key(|(pos, _)| *pos);
+        Ok(crate::PluginUpdatePreviewBatch {
+            reviews: reviews.into_iter().map(|(_, r)| r).collect(),
+            errors: errors.into_iter().map(|(_, e)| e).collect(),
+        })
+    }
+
+    async fn inspect_update_candidate(
+        &self,
+        candidate: &crate::PluginUpdateCandidate,
+    ) -> Result<Review, String> {
+        let id = &candidate.plugin_id;
+        let spec = format!("{id}@{}", candidate.latest_version);
+        let remote = self
+            .market
+            .resolve_remote_download_preferring_index(&spec, Some(&candidate.index_id))
+            .await?
+            .ok_or_else(|| format!("no market archive for {spec}"))?;
+        let report = self
+            .inspect_remote(&remote, true)
+            .await
+            .map_err(|e| format!("{spec}: {e}"))?;
+        if report.compatibility.state == CompatibilityState::Incompatible {
+            return Err(format!("{spec} is incompatible, inspect separately"));
+        }
+        let review = report
+            .update_review
+            .ok_or_else(|| format!("{spec}: {}", report.entry_error.as_deref().unwrap_or(TRUST)))?;
+        if review.plugin_id != *id
+            || review.target_version != candidate.latest_version
+            || review.current_version != candidate.current_version
+        {
+            return Err(STALE.into());
+        }
+        Ok(review)
     }
 
     async fn selected_updates(
@@ -344,6 +399,7 @@ impl PluginManager {
         self: &Arc<Self>,
         reviews: Vec<Review>,
     ) -> Result<Vec<PluginTaskSnapshot>, String> {
+        self.ensure_writes_allowed()?;
         let ids: Vec<_> = reviews.iter().map(|r| r.plugin_id.clone()).collect();
         let candidates = self.selected_updates(&ids).await?;
         let mut pending = Vec::new();
@@ -362,7 +418,8 @@ impl PluginManager {
                 .resolve_remote_download_preferring_index(&spec, Some(&candidate.index_id))
                 .await?
                 .ok_or(STALE)?;
-            pending.push((review, remote));
+            let peeked = self.peek_candidate_manifest(&remote);
+            pending.push((review.clone(), remote, peeked));
         }
         let _serial = self.lock_profile().await?;
         let revision = self.patch_revision()?;
@@ -370,31 +427,99 @@ impl PluginManager {
         crate::task_queue::package_step(|| {
             pending
                 .iter()
-                .try_for_each(|(review, _)| self.validate_review(review, revision))
+                .try_for_each(|(review, _, _)| self.validate_review(review, revision))
         })?;
-        let jobs = pending
-            .into_iter()
-            .map(|(review, remote)| {
-                self.prepare_update(
-                    &review.plugin_id,
-                    PluginUpdateRequest {
-                        target_version: Some(review.target_version.clone()),
-                        expected_sha256: Some(review.expected_sha256.clone()),
-                        ..Default::default()
-                    },
-                    UpdateExecutionOptions {
-                        allow_notifications: review.allow_notifications,
-                        approval: Some(Approval {
-                            review: review.clone(),
-                            revision,
-                            expected: expected.clone(),
-                        }),
-                        pinned_remote: Some(remote),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+
+        // Build dependency-aware batch plan using cached candidate manifests
+        // (providers first; lockstep breaking edges merged into atomic groups).
+        let mut by_id = std::collections::BTreeMap::new();
+        let mut nodes = Vec::with_capacity(pending.len());
+        for (order, (review, remote, candidate)) in pending.into_iter().enumerate() {
+            let current = self
+                .manifest_for(&review.plugin_id)
+                .or_else(|| self.skipped_guest(&review.plugin_id).map(|(m, _)| m));
+            if let Some(current) = current {
+                nodes.push(super::batch_group::BatchNode {
+                    id: review.plugin_id.clone(),
+                    order,
+                    current,
+                    candidate,
+                });
+            }
+            by_id.insert(review.plugin_id.clone(), (review, remote));
+        }
+        let planned = if nodes.len() == by_id.len() && nodes.len() > 1 {
+            super::batch_group::plan_update_batch(&nodes)
+        } else {
+            by_id
+                .keys()
+                .cloned()
+                .map(super::batch_group::PlannedUnit::Single)
+                .collect()
+        };
+
+        let mut jobs = Vec::with_capacity(planned.len());
+        for unit in planned {
+            match unit {
+                super::batch_group::PlannedUnit::Single(id) => {
+                    let Some((review, remote)) = by_id.remove(&id) else {
+                        continue;
+                    };
+                    jobs.push(self.prepare_update(
+                        &review.plugin_id,
+                        PluginUpdateRequest {
+                            target_version: Some(review.target_version.clone()),
+                            expected_sha256: Some(review.expected_sha256.clone()),
+                            ..Default::default()
+                        },
+                        UpdateExecutionOptions {
+                            allow_notifications: review.allow_notifications,
+                            approval: Some(Approval {
+                                review: review.clone(),
+                                revision,
+                                expected: expected.clone(),
+                            }),
+                            pinned_remote: Some(remote),
+                            ..Default::default()
+                        },
+                    )?);
+                }
+                super::batch_group::PlannedUnit::AtomicGroup(member_ids) => {
+                    let mut group_specs = Vec::with_capacity(member_ids.len());
+                    for id in member_ids {
+                        if let Some((review, remote)) = by_id.remove(&id) {
+                            group_specs.push(super::batch_group::GroupUpdateSpec {
+                                approval: Approval {
+                                    review: review.clone(),
+                                    revision,
+                                    expected: expected.clone(),
+                                },
+                                review,
+                                remote,
+                            });
+                        }
+                    }
+                    if group_specs.len() >= 2 {
+                        jobs.push(self.prepare_atomic_update_group(group_specs)?);
+                    } else if let Some(single) = group_specs.pop() {
+                        jobs.push(self.prepare_update(
+                            &single.review.plugin_id,
+                            PluginUpdateRequest {
+                                target_version: Some(single.review.target_version.clone()),
+                                expected_sha256: Some(single.review.expected_sha256.clone()),
+                                ..Default::default()
+                            },
+                            UpdateExecutionOptions {
+                                allow_notifications: single.review.allow_notifications,
+                                approval: Some(single.approval),
+                                pinned_remote: Some(single.remote),
+                                ..Default::default()
+                            },
+                        )?);
+                    }
+                }
+            }
+        }
         self.tasks.enqueue_batch(jobs)
     }
 }

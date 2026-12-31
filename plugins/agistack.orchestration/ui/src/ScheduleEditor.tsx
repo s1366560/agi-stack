@@ -5,7 +5,7 @@ import { useLocalDraft, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { PlanScheduleRequest } from '@agistack/orchestration-contracts/generated/PlanScheduleRequest';
 import type { SchedulePreviewDto } from '@agistack/orchestration-contracts/generated/SchedulePreviewDto';
 import type { OrchestrationTranslator } from './locale';
-import { defaultTime, kinds, ordinaryFields, plainInstruction, readSchedule, timeError, timing, weekdays, type Form } from './schedulePlan';
+import { defaultTime, initial, kinds, ordinaryFields, plainInstruction, readSchedule, timeError, timing, weekdays, type Form } from './schedulePlan';
 
 const zones = [...new Set(['UTC', ...Intl.supportedValuesOf('timeZone')])];
 
@@ -100,7 +100,7 @@ export function ScheduleEditor({scope,access,sdk,visible,sessionId,locale,tr,loc
     try{
       if(await onCreate({...plan,preview:current.data}) && draft.isCurrent(revision)){
         draft.clear(revision);
-        setEntry({owner:draft.isCurrent,value:{...form,title:'',prompt:''}});
+        setEntry({owner:draft.isCurrent,value:{...initial, timeZone, session}});
         setResult(undefined);
       }
     } catch (error) {
@@ -109,11 +109,14 @@ export function ScheduleEditor({scope,access,sdk,visible,sessionId,locale,tr,loc
       submitting.current=false;
     }
   };
+  // Retain the private draft in memory, without mounting a hidden form.
+  if (!visible) return null;
   const [part,clock,...rest]=specValue.split('@');
   const days=kind==='weekly'?weekdays(part):null;
   const composed=(kind==='weekly'&&days!==null || kind==='rrule'&&['daily','weekly','monthly'].includes(part.toLowerCase()))
     && clock!==undefined && !rest.length;
   const seconds=kind==='after'||kind==='every';
+  const showTimeError=!when && (kind!=='at' || specValue!=='');
   const daysOfWeek = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'] as const;
   const zoneMsg=tr('orchestration.invalidZone');
   return (
@@ -151,7 +154,14 @@ export function ScheduleEditor({scope,access,sdk,visible,sessionId,locale,tr,loc
             const next=e.target.value as Form['kind'];
             update({kind:next,specValue:defaultTime[next]});
           }}>
-          {kinds.map(k=><option key={k} value={k}>{tr(`orchestration.kind.${k}`)}</option>)}
+          <optgroup label={tr('orchestration.once')}>
+            {kinds.filter(k=>k==='after'||k==='at').map(k=>
+              <option key={k} value={k}>{tr(`orchestration.kind.${k}`)}</option>)}
+          </optgroup>
+          <optgroup label={tr('orchestration.repeat')}>
+            {kinds.filter(k=>k!=='after'&&k!=='at').map(k=>
+              <option key={k} value={k}>{tr(`orchestration.kind.${k}`)}</option>)}
+          </optgroup>
         </select>
       </label>
       {composed && kind==='rrule' && <label>
@@ -168,7 +178,7 @@ export function ScheduleEditor({scope,access,sdk,visible,sessionId,locale,tr,loc
         <input className="text-input mono" aria-label={tr('orchestration.timeOrInterval')}
           inputMode={seconds?'numeric':undefined}
           type={kind==='at' && (!specValue || /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(specValue))?'datetime-local':'text'}
-          value={composed?clock:specValue} disabled={!draft.ready} aria-invalid={!when}
+          value={composed?clock:specValue} disabled={!draft.ready} required aria-invalid={showTimeError}
           onChange={e=>update({specValue:(composed?part+'@':'')+e.target.value})}/>
       </label>
       <label>
@@ -187,8 +197,8 @@ export function ScheduleEditor({scope,access,sdk,visible,sessionId,locale,tr,loc
             update({specValue:selected.join(',')+'@'+clock});
           }}/>{tr(`orchestration.weekday.${day}`)}</label>)}
       </fieldset>}
-      {(!when||!validZone) && <small className="span-all" role="alert">
-        {!when?timeError(kind,tr):zoneMsg}
+      {(showTimeError||!validZone) && <small className="span-all" role="alert">
+        {showTimeError?timeError(kind,tr):zoneMsg}
       </small>}
       {localOnly && <small className="span-all">{tr('orchestration.localOnly')}</small>}
       {body && <div className="span-all">
@@ -200,6 +210,7 @@ export function ScheduleEditor({scope,access,sdk,visible,sessionId,locale,tr,loc
         </div> : current?.data ? <div role="status" className="schedule-kv">
           <strong>{tr('orchestration.nextRun')} · {new Date(current.data.next_fire_at_ms).toLocaleString(
             locale,{timeZone,hour12:false})} · {timeZone}</strong>
+          <span>{kind === 'after' || kind === 'at' ? tr('orchestration.once') : tr('orchestration.repeat') + ' · ' + tr(`orchestration.kind.${kind}`)}</span>
           <span>{session || tr('orchestration.separateSession')} · {tr('orchestration.permissions')}</span>
           <span style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{prompt}</span>
         </div> : <small role="status">{tr('orchestration.checking')}</small>}

@@ -10,11 +10,18 @@ use async_trait::async_trait;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::auth_store::{PlatformAuthStore, PlatformRoleBinding, VerifiedIdentity};
+use crate::auth_store::{
+    DataPlaneAccessVerdict, PlatformAuthStore, PlatformRoleBinding, VerifiedIdentity,
+};
 use crate::error::{map_pg_err, now_ms, GovernanceError, GovernanceResult};
 
 pub(crate) fn pg_err(context: &str, err: sqlx::Error) -> GovernanceError {
     map_pg_err(context, err)
+}
+
+fn parse_tenant_status_strict(raw: &str) -> GovernanceResult<AdminTenantStatus> {
+    AdminTenantStatus::parse(raw)
+        .ok_or_else(|| GovernanceError::Storage(format!("unknown tenant status '{raw}'")))
 }
 
 /// PostgreSQL-backed [`PlatformAuthStore`] sharing the exact same tables as `agistack-host`.
@@ -26,6 +33,147 @@ pub struct PgPlatformAuthStore {
 impl PgPlatformAuthStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Persist a login session with an explicit `session_id` (e.g. Host JWT `auth-*` ID).
+    pub async fn create_session_with_id(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        tenant_id: &str,
+        token_hash: &str,
+        expires_at_ms: i64,
+    ) -> GovernanceResult<AdminSessionSummaryDto> {
+        let now = now_ms();
+        sqlx::query(
+            "INSERT INTO user_sessions (id, user_id, tenant_id, refresh_token_hash, expires_at_ms, created_at_ms) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(session_id)
+        .bind(user_id)
+        .bind(tenant_id)
+        .bind(token_hash)
+        .bind(expires_at_ms)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| pg_err("insert user_sessions", e))?;
+        Ok(AdminSessionSummaryDto {
+            session_id: session_id.to_string(),
+            user_id: user_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            created_at_ms: now,
+            expires_at_ms,
+            revoked_at_ms: None,
+            active: expires_at_ms > now,
+        })
+    }
+
+    /// Single indexed query verifying `users.is_active`, `memberships`, `tenants.status`
+    /// (fail-closed on unknown status), `platform_role_bindings` (D-3), and (for JWT)
+    /// `user_sessions` non-revoked/unexpired state.
+    pub async fn verify_data_plane_access(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        session_id: Option<&str>,
+        auth_method: &str,
+        credential_role: Option<&str>,
+    ) -> GovernanceResult<DataPlaneAccessVerdict> {
+        let is_jwt = auth_method == "jwt";
+        let now = now_ms();
+        let row = if is_jwt {
+            sqlx::query(
+                "SELECT u.is_active, m.role AS membership_role, t.status AS tenant_status, \
+                        p.user_id AS binding_user_id, p.role AS platform_role, p.revoked_at_ms AS platform_revoked_at_ms, \
+                        s.id AS session_row_id, s.revoked_at_ms AS session_revoked_at_ms, s.expires_at_ms AS session_expires_at_ms \
+                 FROM users u \
+                 JOIN memberships m ON m.user_id = u.id AND m.tenant_id = $2 \
+                 JOIN tenants t ON t.id = m.tenant_id \
+                 LEFT JOIN platform_role_bindings p ON p.user_id = u.id \
+                 LEFT JOIN user_sessions s ON s.id = $3 AND s.user_id = u.id AND s.tenant_id = m.tenant_id \
+                 WHERE u.id = $1",
+            )
+            .bind(user_id)
+            .bind(tenant_id)
+            .bind(session_id.unwrap_or(""))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| pg_err("verify data plane access", e))?
+        } else {
+            sqlx::query(
+                "SELECT u.is_active, m.role AS membership_role, t.status AS tenant_status, \
+                        p.user_id AS binding_user_id, p.role AS platform_role, p.revoked_at_ms AS platform_revoked_at_ms, \
+                        NULL::text AS session_row_id, NULL::bigint AS session_revoked_at_ms, NULL::bigint AS session_expires_at_ms \
+                 FROM users u \
+                 JOIN memberships m ON m.user_id = u.id AND m.tenant_id = $2 \
+                 JOIN tenants t ON t.id = m.tenant_id \
+                 LEFT JOIN platform_role_bindings p ON p.user_id = u.id \
+                 WHERE u.id = $1",
+            )
+            .bind(user_id)
+            .bind(tenant_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| pg_err("verify data plane access", e))?
+        };
+
+        let Some(row) = row else {
+            return Ok(DataPlaneAccessVerdict::UserInactive(format!(
+                "user '{user_id}' has no active membership in tenant '{tenant_id}'"
+            )));
+        };
+        let is_active: bool = row.get("is_active");
+        if !is_active {
+            return Ok(DataPlaneAccessVerdict::UserInactive(format!(
+                "user '{user_id}' is inactive"
+            )));
+        }
+        let status_raw: String = row.get("tenant_status");
+        let tenant_status = parse_tenant_status_strict(&status_raw)?;
+
+        if is_jwt {
+            let sid_present = session_id.is_some_and(|s| !s.trim().is_empty());
+            let session_row_id: Option<String> = row.get("session_row_id");
+            let session_revoked_at_ms: Option<i64> = row.get("session_revoked_at_ms");
+            let session_expires_at_ms: Option<i64> = row.get("session_expires_at_ms");
+            let session_valid = sid_present
+                && session_row_id.is_some()
+                && session_revoked_at_ms.is_none()
+                && session_expires_at_ms.is_some_and(|exp| exp > now);
+            if !session_valid {
+                return Ok(DataPlaneAccessVerdict::SessionRevoked(
+                    "session has been revoked or expired".into(),
+                ));
+            }
+        }
+
+        let membership_role: String = row.get("membership_role");
+        let binding_exists = row.get::<Option<String>, _>("binding_user_id").is_some();
+        let platform_role: Option<String> = row.get("platform_role");
+        let platform_revoked_at_ms: Option<i64> = row.get("platform_revoked_at_ms");
+        let user_is_platform_superadmin = if binding_exists {
+            platform_revoked_at_ms.is_none()
+                && platform_role.as_deref() == Some(PlatformRoleDto::PlatformSuperadmin.as_str())
+        } else {
+            membership_role.eq_ignore_ascii_case("superadmin")
+        };
+        let is_platform_superadmin = crate::auth_store::effective_credential_superadmin(
+            user_is_platform_superadmin,
+            auth_method,
+            credential_role,
+        );
+
+        if tenant_status != AdminTenantStatus::Active && !is_platform_superadmin {
+            return Ok(DataPlaneAccessVerdict::TenantSuspended(format!(
+                "tenant '{tenant_id}' is {}",
+                tenant_status.as_str()
+            )));
+        }
+
+        Ok(DataPlaneAccessVerdict::Allowed {
+            is_platform_superadmin,
+        })
     }
 
     async fn resolve_platform_role_for(
@@ -67,20 +215,23 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         requested_tenant_id: Option<&str>,
     ) -> GovernanceResult<VerifiedIdentity> {
         let email_norm = email.trim().to_ascii_lowercase();
-        let user_row = sqlx::query(
-            "SELECT id, email, display_name, password_hash, is_active FROM users WHERE LOWER(email) = $1",
+        let Some(user_row) = sqlx::query(
+            "SELECT id, email, display_name, password_hash, is_active, preferred_locale, preferred_timezone \
+             FROM users WHERE LOWER(email) = $1",
         )
         .bind(&email_norm)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| pg_err("query user by email", e))?
-        .ok_or_else(|| GovernanceError::Forbidden("invalid credentials".into()))?;
+        else {
+            let _ = verify_password(password, crate::auth_store::dummy_bcrypt_hash());
+            return Err(GovernanceError::Forbidden("invalid credentials".into()));
+        };
 
         let is_active: bool = user_row.get("is_active");
         if !is_active {
-            return Err(GovernanceError::Forbidden(
-                "user account is inactive".into(),
-            ));
+            let _ = verify_password(password, crate::auth_store::dummy_bcrypt_hash());
+            return Err(GovernanceError::Forbidden("invalid credentials".into()));
         }
         let pw_hash: String = user_row.get("password_hash");
         if !verify_password(password, &pw_hash) {
@@ -89,7 +240,7 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         let user_id: String = user_row.get("id");
         let membership_row = if let Some(tid) = requested_tenant_id {
             sqlx::query(
-                "SELECT m.tenant_id, m.role, t.status \
+                "SELECT m.tenant_id, m.role, t.status, t.default_locale, t.default_timezone \
                  FROM memberships m JOIN tenants t ON t.id = m.tenant_id \
                  WHERE m.user_id = $1 AND m.tenant_id = $2",
             )
@@ -100,7 +251,7 @@ impl PlatformAuthStore for PgPlatformAuthStore {
             .map_err(|e| pg_err("query requested membership", e))?
         } else {
             sqlx::query(
-                "SELECT m.tenant_id, m.role, t.status \
+                "SELECT m.tenant_id, m.role, t.status, t.default_locale, t.default_timezone \
                  FROM memberships m JOIN tenants t ON t.id = m.tenant_id \
                  WHERE m.user_id = $1 ORDER BY m.created_at_ms ASC LIMIT 1",
             )
@@ -116,8 +267,7 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         let tenant_id: String = membership_row.get("tenant_id");
         let tenant_role: String = membership_row.get("role");
         let status_raw: String = membership_row.get("status");
-        let tenant_status =
-            AdminTenantStatus::parse(&status_raw).unwrap_or(AdminTenantStatus::Active);
+        let tenant_status = parse_tenant_status_strict(&status_raw)?;
         let platform_role = self
             .resolve_platform_role_for(&user_id, &tenant_role)
             .await?;
@@ -137,6 +287,10 @@ impl PlatformAuthStore for PgPlatformAuthStore {
             tenant_status,
             tenant_role,
             platform_role,
+            preferred_locale: user_row.get("preferred_locale"),
+            preferred_timezone: user_row.get("preferred_timezone"),
+            tenant_default_locale: membership_row.get("default_locale"),
+            tenant_default_timezone: membership_row.get("default_timezone"),
         })
     }
 
@@ -148,7 +302,8 @@ impl PlatformAuthStore for PgPlatformAuthStore {
     ) -> GovernanceResult<Option<VerifiedIdentity>> {
         let now = now_ms();
         let row = sqlx::query(
-            "SELECT u.email, u.display_name, u.is_active, m.role, t.status \
+            "SELECT u.email, u.display_name, u.is_active, u.preferred_locale, u.preferred_timezone, \
+                    m.role, t.status, t.default_locale, t.default_timezone \
              FROM user_sessions s \
              JOIN users u ON u.id = s.user_id \
              JOIN memberships m ON m.user_id = s.user_id AND m.tenant_id = s.tenant_id \
@@ -172,8 +327,7 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         }
         let tenant_role: String = row.get("role");
         let status_raw: String = row.get("status");
-        let tenant_status =
-            AdminTenantStatus::parse(&status_raw).unwrap_or(AdminTenantStatus::Active);
+        let tenant_status = parse_tenant_status_strict(&status_raw)?;
         let platform_role = self
             .resolve_platform_role_for(user_id, &tenant_role)
             .await?;
@@ -189,6 +343,10 @@ impl PlatformAuthStore for PgPlatformAuthStore {
             tenant_status,
             tenant_role,
             platform_role,
+            preferred_locale: row.get("preferred_locale"),
+            preferred_timezone: row.get("preferred_timezone"),
+            tenant_default_locale: row.get("default_locale"),
+            tenant_default_timezone: row.get("default_timezone"),
         }))
     }
 
@@ -200,29 +358,8 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         expires_at_ms: i64,
     ) -> GovernanceResult<AdminSessionSummaryDto> {
         let session_id = format!("asess_{}", Uuid::new_v4().simple());
-        let now = now_ms();
-        sqlx::query(
-            "INSERT INTO user_sessions (id, user_id, tenant_id, refresh_token_hash, expires_at_ms, created_at_ms) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(&session_id)
-        .bind(user_id)
-        .bind(tenant_id)
-        .bind(token_hash)
-        .bind(expires_at_ms)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| pg_err("insert user_sessions", e))?;
-        Ok(AdminSessionSummaryDto {
-            session_id,
-            user_id: user_id.to_string(),
-            tenant_id: tenant_id.to_string(),
-            created_at_ms: now,
-            expires_at_ms,
-            revoked_at_ms: None,
-            active: true,
-        })
+        self.create_session_with_id(&session_id, user_id, tenant_id, token_hash, expires_at_ms)
+            .await
     }
 
     async fn is_session_active(&self, session_id: &str) -> GovernanceResult<bool> {
@@ -296,25 +433,27 @@ impl PlatformAuthStore for PgPlatformAuthStore {
     async fn list_tenants(&self) -> GovernanceResult<Vec<AdminTenantDto>> {
         let now = now_ms();
         let rows = sqlx::query(
-            "SELECT t.id, t.name, t.plan, t.status, t.created_at_ms, t.updated_at_ms, t.suspended_at_ms, \
+            "SELECT t.id, t.name, t.plan, t.status, t.default_locale, t.default_timezone, \
+                    t.created_at_ms, t.updated_at_ms, t.suspended_at_ms, \
                     (SELECT COUNT(*) FROM memberships m WHERE m.tenant_id = t.id) AS member_count, \
                     (SELECT COUNT(*) FROM api_keys k WHERE k.tenant_id = t.id AND k.revoked_at_ms IS NULL AND (k.expires_at_ms IS NULL OR k.expires_at_ms > $1)) AS active_api_key_count, \
                     (SELECT COUNT(*) FROM session_headers sh WHERE sh.tenant_id = t.id) AS session_count, \
                     b.cluster_namespace, b.cluster_name, b.isolation_mode, b.status AS binding_status, b.bound_at_ms \
              FROM tenants t LEFT JOIN tenant_cluster_bindings b ON b.tenant_id = t.id \
-             ORDER BY t.created_at_ms ASC",
+             ORDER BY t.created_at_ms ASC, t.id ASC",
         )
         .bind(now)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| pg_err("list tenants", e))?;
-        Ok(rows.into_iter().map(row_to_tenant_dto).collect())
+        rows.into_iter().map(row_to_tenant_dto).collect()
     }
 
     async fn get_tenant(&self, tenant_id: &str) -> GovernanceResult<Option<AdminTenantDto>> {
         let now = now_ms();
         let row = sqlx::query(
-            "SELECT t.id, t.name, t.plan, t.status, t.created_at_ms, t.updated_at_ms, t.suspended_at_ms, \
+            "SELECT t.id, t.name, t.plan, t.status, t.default_locale, t.default_timezone, \
+                    t.created_at_ms, t.updated_at_ms, t.suspended_at_ms, \
                     (SELECT COUNT(*) FROM memberships m WHERE m.tenant_id = t.id) AS member_count, \
                     (SELECT COUNT(*) FROM api_keys k WHERE k.tenant_id = t.id AND k.revoked_at_ms IS NULL AND (k.expires_at_ms IS NULL OR k.expires_at_ms > $2)) AS active_api_key_count, \
                     (SELECT COUNT(*) FROM session_headers sh WHERE sh.tenant_id = t.id) AS session_count, \
@@ -327,7 +466,7 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| pg_err("get tenant", e))?;
-        Ok(row.map(row_to_tenant_dto))
+        row.map(row_to_tenant_dto).transpose()
     }
 
     async fn create_tenant(
@@ -336,33 +475,20 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         name: &str,
         tier: &str,
     ) -> GovernanceResult<AdminTenantDto> {
-        let id = id.trim();
-        let name = name.trim();
-        if id.is_empty() || name.is_empty() {
-            return Err(GovernanceError::Validation(
-                "tenant id and name must be non-empty".into(),
-            ));
-        }
-        let tier = if tier.trim().is_empty() {
-            "standard"
-        } else {
-            tier.trim()
-        };
-        let now = now_ms();
-        sqlx::query(
-            "INSERT INTO tenants (id, name, slug, plan, status, created_at_ms, updated_at_ms) \
-             VALUES ($1, $2, $1, $3, 'active', $4, $4)",
-        )
-        .bind(id)
-        .bind(name)
-        .bind(tier)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| pg_err("create tenant", e))?;
-        self.get_tenant(id)
-            .await?
-            .ok_or_else(|| GovernanceError::NotFound(format!("tenant '{id}'")))
+        self.pg_create_tenant_with_preferences(id, name, tier, None, None)
+            .await
+    }
+
+    async fn create_tenant_with_preferences(
+        &self,
+        id: &str,
+        name: &str,
+        tier: &str,
+        default_locale: Option<&str>,
+        default_timezone: Option<&str>,
+    ) -> GovernanceResult<AdminTenantDto> {
+        self.pg_create_tenant_with_preferences(id, name, tier, default_locale, default_timezone)
+            .await
     }
 
     async fn update_tenant(
@@ -372,41 +498,28 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         tier: Option<&str>,
         status: Option<AdminTenantStatus>,
     ) -> GovernanceResult<AdminTenantDto> {
-        let now = now_ms();
-        let existing = self
-            .get_tenant(tenant_id)
-            .await?
-            .ok_or_else(|| GovernanceError::NotFound(format!("tenant '{tenant_id}'")))?;
-        let next_name = name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&existing.name);
-        let next_tier = tier
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&existing.tier);
-        let next_status = status.unwrap_or(existing.status);
-        let next_suspended = match next_status {
-            AdminTenantStatus::Active => None,
-            AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning => {
-                Some(existing.suspended_at_ms.unwrap_or(now))
-            }
-        };
-        sqlx::query(
-            "UPDATE tenants SET name = $2, plan = $3, status = $4, suspended_at_ms = $5, updated_at_ms = $6 WHERE id = $1",
+        self.pg_update_tenant_with_preferences(tenant_id, name, tier, status, None, None)
+            .await
+    }
+
+    async fn update_tenant_with_preferences(
+        &self,
+        tenant_id: &str,
+        name: Option<&str>,
+        tier: Option<&str>,
+        status: Option<AdminTenantStatus>,
+        default_locale: Option<Option<&str>>,
+        default_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<AdminTenantDto> {
+        self.pg_update_tenant_with_preferences(
+            tenant_id,
+            name,
+            tier,
+            status,
+            default_locale,
+            default_timezone,
         )
-        .bind(tenant_id)
-        .bind(next_name)
-        .bind(next_tier)
-        .bind(next_status.as_str())
-        .bind(next_suspended)
-        .bind(now)
-        .execute(&self.pool)
         .await
-        .map_err(|e| pg_err("update tenant", e))?;
-        self.get_tenant(tenant_id)
-            .await?
-            .ok_or_else(|| GovernanceError::NotFound(format!("tenant '{tenant_id}'")))
     }
 
     async fn get_cluster_binding(
@@ -566,11 +679,32 @@ impl PlatformAuthStore for PgPlatformAuthStore {
     async fn revoke_platform_role(&self, user_id: &str) -> GovernanceResult<bool> {
         self.pg_revoke_platform_role(user_id).await
     }
+
+    async fn update_user_preferences(
+        &self,
+        user_id: &str,
+        preferred_locale: Option<Option<&str>>,
+        preferred_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<(Option<String>, Option<String>)> {
+        self.pg_update_user_preferences(user_id, preferred_locale, preferred_timezone)
+            .await
+    }
+
+    async fn update_tenant_preferences(
+        &self,
+        tenant_id: &str,
+        default_locale: Option<Option<&str>>,
+        default_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<AdminTenantDto> {
+        self.pg_update_tenant_preferences(tenant_id, default_locale, default_timezone)
+            .await
+    }
 }
 
-fn row_to_tenant_dto(r: sqlx::postgres::PgRow) -> AdminTenantDto {
+fn row_to_tenant_dto(r: sqlx::postgres::PgRow) -> GovernanceResult<AdminTenantDto> {
     let tid: String = r.get("id");
     let status_raw: String = r.get("status");
+    let status = parse_tenant_status_strict(&status_raw)?;
     let ns: Option<String> = r.get("cluster_namespace");
     let cname: Option<String> = r.get("cluster_name");
     let cluster_binding = match (ns, cname) {
@@ -590,11 +724,13 @@ fn row_to_tenant_dto(r: sqlx::postgres::PgRow) -> AdminTenantDto {
         }),
         _ => None,
     };
-    AdminTenantDto {
+    Ok(AdminTenantDto {
         id: tid,
         name: r.get("name"),
-        status: AdminTenantStatus::parse(&status_raw).unwrap_or(AdminTenantStatus::Active),
+        status,
         tier: r.get("plan"),
+        default_locale: r.get("default_locale"),
+        default_timezone: r.get("default_timezone"),
         created_at_ms: r.get("created_at_ms"),
         updated_at_ms: r.get("updated_at_ms"),
         suspended_at_ms: r.get("suspended_at_ms"),
@@ -602,5 +738,5 @@ fn row_to_tenant_dto(r: sqlx::postgres::PgRow) -> AdminTenantDto {
         active_api_key_count: r.get::<i64, _>("active_api_key_count").max(0) as u64,
         session_count: r.get::<i64, _>("session_count").max(0) as u64,
         cluster_binding,
-    }
+    })
 }

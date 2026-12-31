@@ -1,0 +1,62 @@
+name: Build plugin packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugins:
+        description: 'Official plugin IDs separated by commas (e.g. agistack.plan-todo,agistack.browser), or all'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      portable_batches: ${{ steps.select.outputs.portable_batches }}
+      native_batches: ${{ steps.select.outputs.native_batches }}
+      native_ids: ${{ steps.select.outputs.native_ids }}
+      run_native: ${{ steps.select.outputs.run_native }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - id: select
+        env:
+          PLUGINS: ${{ inputs.plugins }}
+        run: |
+          node scripts/ci-plugin-plan.mjs --plugins="$PLUGINS" \
+            --github-output="$GITHUB_OUTPUT" --step-summary="$GITHUB_STEP_SUMMARY"
+
+  plugin-cli:
+    needs: plan
+    uses: ./.github/workflows/plugin-cli.yml
+
+  plugin-programs:
+    needs: plan
+    if: needs.plan.outputs.run_native == 'true'
+    uses: ./.github/workflows/plugin-programs.yml
+    with:
+      native_ids: ${{ needs.plan.outputs.native_ids }}
+
+  plugin-portable:
+    needs: [plan, plugin-cli]
+    if: needs.plan.outputs.portable_batches != '[]'
+    uses: ./.github/workflows/plugin-pack.yml
+    with:
+      batches: ${{ needs.plan.outputs.portable_batches }}
+      native: false
+
+  plugin-native:
+    needs: [plan, plugin-cli, plugin-programs]
+    if: needs.plan.outputs.run_native == 'true'
+    uses: ./.github/workflows/plugin-pack.yml
+    with:
+      batches: ${{ needs.plan.outputs.native_batches }}
+      native: true

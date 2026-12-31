@@ -64,7 +64,6 @@ function makeGoal(overrides: Partial<BotGroupGoal> = {}): BotGroupGoal {
     acceptance: 'All suites green',
     constraints: ['No regressions'],
     status: 'active',
-    waiting_user: false,
     current_stage: 0,
     stages: [
       { title: 'Verify', acceptance: 'CI green', status: 'active', tasks: [] },
@@ -439,9 +438,17 @@ describe('DetailsDrawer & GroupDetails', () => {
 
     // Members list: live status + per-member Stop + Stop all
     fireEvent.click(screen.getByRole('button', { name: /Stop Beta/ }));
+    expect(stopRoom).not.toHaveBeenCalled();
+    const memberDialog = screen.getByRole('dialog', { name: 'Stop Beta in Engineering?' });
+    fireEvent.click(within(memberDialog).getByRole('button', { name: 'Stop Beta' }));
     await waitFor(() => expect(stopRoom).toHaveBeenCalledWith('eng', 'beta'));
 
     fireEvent.click(screen.getByRole('button', { name: 'Stop all' }));
+    const stopDialog = () => within(screen.getByRole('dialog', { name: 'Stop all tasks in Engineering?' }));
+    fireEvent.click(stopDialog().getByRole('button', { name: 'Cancel' }));
+    expect(stopRoom).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop all' }));
+    fireEvent.click(stopDialog().getByRole('button', { name: 'Stop all' }));
     await waitFor(() => expect(stopRoom).toHaveBeenCalledWith('eng'));
 
     // GroupTaskBoard: add user note -> mutateRoomBoardTask

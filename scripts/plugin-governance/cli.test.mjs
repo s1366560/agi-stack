@@ -126,7 +126,7 @@ test('loadBaseline normalizes both release-state.json and DSH v1 market index.js
 
 test('CLI inventory and deps commands work read-only against the real repository with zero secrets', () => {
   const invOut = JSON.parse(runCli(['inventory', '--root', REPO_ROOT, '--json']));
-  assert.equal(invOut.official_count, 25);
+  assert.equal(invOut.official_count, 26);
   assert.equal(invOut.curated_count, 4);
   assert.equal(invOut.toolchain.rustChannel, '1.100.1');
 
@@ -141,7 +141,8 @@ test('CLI inventory and deps commands work read-only against the real repository
   const depsManifestOut = JSON.parse(runCli([
     'deps', '--root', REPO_ROOT, '--changed-files', 'crates/plugin-abi/src/manifest.rs', '--json',
   ]));
-  assert.equal(depsManifestOut.affected_count, 29);
+  assert.equal(depsManifestOut.affected_count, 30);
+  assert.ok(depsManifestOut.affected['agistack.automations']);
   assert.ok(depsManifestOut.affected['agistack.browser']);
   assert.ok(depsManifestOut.affected['agistack.lsp']);
   assert.ok(depsManifestOut.affected['agistack.opensky']);

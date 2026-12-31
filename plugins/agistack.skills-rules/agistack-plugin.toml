@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.skills-rules"
 name = "Skills & Project Rules"
-version = "0.3.8"
+version = "0.6.0"
 description = "Browse workspace skills and load project guidance from SKILL.md, AGENTS.md and .agistack/rules."
 category = "knowledge"
 keywords = ["skills", "rules", "agents-md", "knowledge"]
@@ -16,6 +16,11 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+required_capabilities = [
+    "host_port:plugin_assets",
+    "host_port:workspace_fs",
+    "wasm_abi:interval:v1",
+]
 
 [runtime]
 parallel = true
@@ -26,6 +31,11 @@ allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+
+[[runtime.intervals]]
+id = "skills-watcher"
+topic = "skills.watcher.tick"
+interval_ms = 2000
 
 [[dependencies]]
 target = "capability:dev-workspace"
@@ -40,6 +50,7 @@ required = [
     "event:intercept:tools.catalog",
     "event:intercept:agent.pre_step",
     "event:handle:tools.invoke.skill",
+    "event:handle:skills.watcher.tick",
     "event:handle:skills.mount_dir",
     "event:handle:skills.unmount_dir",
     "event:handle:skills.register_runtime",
@@ -55,15 +66,13 @@ required = [
     "event:publish:skills.changed",
     "event:publish:skills.activated",
     "event:request:agent.command.authorize",
-    "event:request:host.service.skills-rules",
+    "event:request:host.workspace_fs",
+    "event:request:host.plugin_assets",
     "storage:kv:self",
     "route:register:/skills",
     "route:register:/skills/{name}",
     "route:register:/rules",
     "route:register:/reload",
-    "event:request:workspace.snapshot",
-    "event:subscribe:host.plugin.activated",
-    "event:subscribe:host.plugin.deactivated",
 ]
 optional = ["ui:notify"]
 
@@ -101,17 +110,13 @@ description = "Synchronously invalidate skill caches after host file mutations"
 topic = "skills.provider.invalidate"
 description = "Invalidate cached entries from an external skill provider"
 
-[[events.subscribes]]
-topic = "host.plugin.activated"
-description = "Reconcile the workspace provider lifecycle"
-
-[[events.subscribes]]
-topic = "host.plugin.deactivated"
-description = "Reconcile the workspace provider lifecycle"
-
 [[events.handles]]
 topic = "tools.invoke.skill"
 description = "Load canonical instructions and resource base for an enabled skill"
+
+[[events.handles]]
+topic = "skills.watcher.tick"
+description = "Poll workspace and user skill roots for external filesystem changes"
 
 [[events.handles]]
 topic = "skills.mount_dir"
@@ -158,6 +163,7 @@ description = "Advertise single skill tool"
 [[events.intercepts]]
 topic = "agent.pre_step"
 priority = 20
+phase = "post"
 description = "Publish durable KV-cache-safe skill catalog and resolve /name invocations"
 
 [[routes]]
@@ -217,10 +223,26 @@ secret_fields = []
 search_keywords = "skills rules agents-md SKILL.md 技能 规则"
 
 [ui]
+binding = { version = 1, role = "resources", target = "slot", key = "skills", slot = "workspace.resources", provider = "SkillsProvider" }
 isolation = "sandbox"
-views = []
-commands = []
 external_imports = []
+
+[[ui.views]]
+id = "skills"
+title = "Skills"
+description = "Browse and edit workspace skills (SKILL.md) and project rules"
+icon = "book-open"
+nav_group = "environment"
+order = 35
+chrome = "standard"
+renderer = "client_module"
+entry = "ui/client.mjs"
+
+[[ui.commands]]
+id = "open-skills"
+title = "Open Skills & Rules"
+keywords = ["skills", "rules", "agents-md", "skill.md"]
+view_id = "agistack.skills-rules:skills"
 
 [[ui.slots]]
 slot = "workspace.resources"

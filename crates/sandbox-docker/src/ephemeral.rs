@@ -20,13 +20,15 @@ use bollard::Docker;
 use futures::StreamExt;
 
 use crate::{
-    gerr, is_status, DockerContainerRuntime, DockerHardeningPolicy, MANAGED_LABEL, MANAGED_VALUE,
+    gerr, is_status, validate_docker_egress_network, DockerContainerRuntime, DockerHardeningPolicy,
+    MANAGED_LABEL, MANAGED_VALUE,
 };
 
 pub const DEFAULT_EPHEMERAL_PIDS_LIMIT: i64 = 512;
 pub const DEFAULT_EPHEMERAL_MEMORY_BYTES: i64 = 512 * 1024 * 1024;
 pub const DEFAULT_EPHEMERAL_NANO_CPUS: i64 = 2_000_000_000;
 const EPHEMERAL_LABEL: &str = "agistack.ephemeral";
+const EPHEMERAL_TMPFS_OPTS: &str = "rw,nosuid,nodev,size=64m,mode=1777";
 
 /// Hardened specification for executing a one-shot command inside an ephemeral container.
 #[derive(Debug, Clone)]
@@ -39,6 +41,7 @@ pub struct EphemeralCommandSpec {
     pub env: Vec<(String, String)>,
     pub mode: SandboxMode,
     pub allow_network: bool,
+    pub egress_network: Option<String>,
     pub timeout_ms: u64,
     pub max_output_bytes: usize,
     pub cap_drop: Vec<String>,
@@ -64,6 +67,7 @@ impl EphemeralCommandSpec {
             env: Vec::new(),
             mode: SandboxMode::WorkspaceWrite,
             allow_network: false,
+            egress_network: None,
             timeout_ms: 30_000,
             max_output_bytes: 256 * 1024,
             cap_drop: vec!["ALL".to_string()],
@@ -79,6 +83,7 @@ impl EphemeralCommandSpec {
         self.cap_drop = policy.cap_drop.clone();
         self.no_new_privileges = policy.no_new_privileges;
         self.pids_limit = policy.pids_limit;
+        self.egress_network = policy.egress_network.clone();
         self
     }
 }
@@ -173,20 +178,35 @@ pub(crate) fn build_ephemeral_container_config(
     let security_opt = spec
         .no_new_privileges
         .then(|| vec!["no-new-privileges:true".to_string()]);
+    let network_mode = if spec.allow_network {
+        match spec
+            .egress_network
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(net) => validate_docker_egress_network(net)?.to_string(),
+            None => "bridge".to_string(),
+        }
+    } else {
+        "none".to_string()
+    };
+    let tmpfs = Some(HashMap::from([(
+        "/tmp".to_string(),
+        EPHEMERAL_TMPFS_OPTS.to_string(),
+    )]));
 
     let host_config = HostConfig {
         mounts: Some(mounts),
         cap_drop,
         security_opt,
         pids_limit: Some(spec.pids_limit.clamp(16, 65_536)),
-        network_mode: Some(if spec.allow_network {
-            "bridge".to_string()
-        } else {
-            "none".to_string()
-        }),
+        network_mode: Some(network_mode),
         memory: spec.memory_bytes,
+        memory_swap: spec.memory_bytes,
         nano_cpus: spec.nano_cpus,
-        readonly_rootfs: Some(read_only),
+        readonly_rootfs: Some(true),
+        tmpfs,
         ..Default::default()
     };
 

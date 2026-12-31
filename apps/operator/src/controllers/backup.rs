@@ -6,34 +6,58 @@
 
 use std::time::Duration;
 
+use agistack_storage_s3::is_no_such_bucket_message;
 use chrono::{DateTime, Utc};
-use k8s_openapi::api::core::v1::ObjectReference;
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::{ObjectReference, Pod};
 use kube::{Resource, ResourceExt};
 
-use crate::backup_exec::{backup_root_prefix, validate_backup_s3_prefixes};
-use crate::builders::build_backup_job;
+use crate::backup_exec::{
+    backup_root_prefix, validate_backup_s3_prefixes, validate_remote_cleanup_prefix,
+};
+use crate::builders::{build_backup_job, build_cleanup_job};
 use crate::crd::{
     upsert_condition, AgiStackBackup, AgiStackBackupStatus, BackupPhase, S3BackupDestination,
     BACKUP_CLEANUP_FINALIZER,
 };
 
-use super::remote_cleaner::validate_remote_cleanup_prefix;
 use super::{
     condition_at, is_job_failed, is_job_succeeded, job_failure_reason, make_k8s_name,
     parse_termination_summary, resolve_tools_image, ControllerConfig, ControllerError, K8sApiPort,
     K8sEventSpec, ReconcileDecision,
 };
 
+use crate::metrics::{ControllerKind, OperatorMetrics};
+
 const REQUEUE_POLL: Duration = Duration::from_secs(5);
 const CONDITION_COMPLETED: &str = "Completed";
 
+/// Escape-hatch annotation on `AgiStackBackup` allowing an operator to skip remote S3 cleanup
+/// and release the `backup.agistack.io/s3-cleanup` finalizer immediately.
+pub const FORCE_FINALIZE_ANNOTATION: &str = "agistack.io/force-finalize";
+
 struct BackupCtx<'a> {
     api: &'a dyn K8sApiPort,
+    metrics: Option<&'a OperatorMetrics>,
     ns: String,
     name: String,
     gen: Option<i64>,
     obj_ref: ObjectReference,
     now: DateTime<Utc>,
+}
+
+fn backup_dedup_key(backup: &AgiStackBackup, ns: &str, name: &str) -> String {
+    backup
+        .metadata
+        .uid
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| format!("{ns}/{name}"))
+}
+
+fn parse_completed_unix_secs(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp())
 }
 
 /// A legacy backup with an explicit destination and an unchanged spec can
@@ -62,6 +86,7 @@ pub async fn reconcile_backup(
 ) -> Result<ReconcileDecision, ControllerError> {
     let ctx = BackupCtx {
         api,
+        metrics: config.metrics.as_deref(),
         ns: backup.namespace().unwrap_or_else(|| "default".to_string()),
         name: backup.name_any(),
         gen: backup.metadata.generation,
@@ -71,7 +96,7 @@ pub async fn reconcile_backup(
 
     // 1. Handle deletion / finalizer cleanup path.
     if backup.metadata.deletion_timestamp.is_some() {
-        return reconcile_backup_deletion(&ctx, backup).await;
+        return reconcile_backup_deletion(&ctx, backup, config).await;
     }
 
     let existing_status = backup.status.clone().unwrap_or_default();
@@ -79,6 +104,18 @@ pub async fn reconcile_backup(
         existing_status.phase,
         BackupPhase::Succeeded | BackupPhase::Failed
     ) {
+        if let Some(m) = ctx.metrics {
+            let dedup_key = backup_dedup_key(backup, &ctx.ns, &ctx.name);
+            let succeeded = existing_status.phase == BackupPhase::Succeeded;
+            m.hydrate_backup_terminal(
+                &ctx.ns,
+                backup.spec.cluster_ref.trim(),
+                &dedup_key,
+                succeeded,
+                parse_completed_unix_secs(existing_status.completed_at.as_deref()),
+                existing_status.postgres_dump_bytes,
+            );
+        }
         return Ok(ReconcileDecision::AwaitChange);
     }
 
@@ -194,7 +231,7 @@ pub async fn reconcile_backup(
             return Err(ControllerError::Validation(message.into()));
         }
         if current_backup.metadata.deletion_timestamp.is_some() {
-            return reconcile_backup_deletion(&ctx, &current_backup).await;
+            return reconcile_backup_deletion(&ctx, &current_backup, config).await;
         }
     }
 
@@ -280,108 +317,319 @@ async fn ensure_cleanup_finalizer(
         return Ok(backup.clone());
     }
     finalizers.push(BACKUP_CLEANUP_FINALIZER.to_string());
-    ctx.api
-        .patch_backup_finalizers(&ctx.ns, &ctx.name, finalizers)
-        .await
+    ctx.api.patch_backup_finalizers(backup, finalizers).await
+}
+
+fn has_force_finalize_annotation(backup: &AgiStackBackup) -> bool {
+    backup
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|anns| anns.get(FORCE_FINALIZE_ANNOTATION))
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
+fn is_job_terminal(job: &Job) -> bool {
+    is_job_succeeded(job) || is_job_failed(job)
+}
+
+fn detect_missing_secret_config_error(pods: &[Pod]) -> Option<String> {
+    for pod in pods {
+        let Some(status) = pod.status.as_ref() else {
+            continue;
+        };
+        let all_statuses = status
+            .init_container_statuses
+            .iter()
+            .flatten()
+            .chain(status.container_statuses.iter().flatten());
+        for cs in all_statuses {
+            let Some(waiting) = cs.state.as_ref().and_then(|st| st.waiting.as_ref()) else {
+                continue;
+            };
+            if waiting.reason.as_deref() != Some("CreateContainerConfigError") {
+                continue;
+            }
+            let msg = waiting.message.as_deref().unwrap_or("").trim();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("secret") && lower.contains("not found") {
+                return Some(msg.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn detect_blocked_cleanup_pod_error(pods: &[Pod]) -> Option<String> {
+    for pod in pods {
+        let Some(status) = pod.status.as_ref() else {
+            continue;
+        };
+        let all_statuses = status
+            .init_container_statuses
+            .iter()
+            .flatten()
+            .chain(status.container_statuses.iter().flatten());
+        for cs in all_statuses {
+            let Some(waiting) = cs.state.as_ref().and_then(|st| st.waiting.as_ref()) else {
+                continue;
+            };
+            let reason = waiting.reason.as_deref().unwrap_or("");
+            if matches!(
+                reason,
+                "ImagePullBackOff"
+                    | "ErrImagePull"
+                    | "CreateContainerConfigError"
+                    | "InvalidImageName"
+            ) {
+                let msg = waiting.message.as_deref().unwrap_or("").trim();
+                return Some(if msg.is_empty() {
+                    reason.to_string()
+                } else {
+                    format!("{reason}: {msg}")
+                });
+            }
+        }
+    }
+    None
+}
+
+async fn release_cleanup_finalizer(
+    ctx: &BackupCtx<'_>,
+    backup: &AgiStackBackup,
+    finalizers: Vec<String>,
+) -> Result<ReconcileDecision, ControllerError> {
+    let remaining: Vec<String> = finalizers
+        .into_iter()
+        .filter(|f| f != BACKUP_CLEANUP_FINALIZER)
+        .collect();
+    ctx.api.patch_backup_finalizers(backup, remaining).await?;
+    Ok(ReconcileDecision::AwaitChange)
 }
 
 async fn reconcile_backup_deletion(
     ctx: &BackupCtx<'_>,
     backup: &AgiStackBackup,
+    config: &ControllerConfig,
 ) -> Result<ReconcileDecision, ControllerError> {
     let finalizers = backup.metadata.finalizers.clone().unwrap_or_default();
     if !finalizers.iter().any(|f| f == BACKUP_CLEANUP_FINALIZER) {
         return Ok(ReconcileDecision::AwaitChange);
     }
 
-    let may_have_remote_objects = backup
+    if has_force_finalize_annotation(backup) {
+        ctx.api
+            .emit_event(
+                &ctx.obj_ref,
+                K8sEventSpec::warning(
+                    "RemoteCleanupSkippedForceFinalize",
+                    "CleanupRemoteBackup",
+                    format!(
+                        "Skipping remote S3 cleanup because annotation '{FORCE_FINALIZE_ANNOTATION}=true' is set"
+                    ),
+                ),
+            )
+            .await?;
+        return release_cleanup_finalizer(ctx, backup, finalizers).await;
+    }
+
+    if !backup.spec.delete_remote_on_delete {
+        return release_cleanup_finalizer(ctx, backup, finalizers).await;
+    }
+
+    let backup_job_name = backup
         .status
         .as_ref()
-        .is_some_and(|s| s.job_name.is_some() || s.manifest_key.is_some());
+        .and_then(|s| s.job_name.clone())
+        .unwrap_or_else(|| make_k8s_name(&format!("backup-{}", ctx.name), &ctx.name));
+    let existing_backup_job = ctx.api.get_job(&ctx.ns, &backup_job_name).await?;
+    if existing_backup_job
+        .as_ref()
+        .is_some_and(|job| !is_job_terminal(job))
+    {
+        return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
+    }
 
-    if backup.spec.delete_remote_on_delete && may_have_remote_objects {
-        if let Some(dest) = recorded_destination(backup) {
-            match resolve_cleanup_prefix(dest, &ctx.name) {
-                Ok(prefix) => match ctx
-                    .api
-                    .delete_remote_backup_prefix(&ctx.ns, dest, &prefix)
-                    .await
-                {
-                    Ok(deleted_count) => {
-                        ctx.api
-                            .emit_event(
-                                &ctx.obj_ref,
-                                K8sEventSpec::normal(
-                                    "RemoteBackupDeleted",
-                                    "CleanupRemoteBackup",
-                                    format!(
-                                        "Deleted {deleted_count} remote S3 object(s) under '{prefix}'"
-                                    ),
-                                ),
-                            )
-                            .await?;
-                    }
-                    Err(ControllerError::Validation(msg)) => {
-                        ctx.api
-                            .emit_event(
-                                &ctx.obj_ref,
-                                K8sEventSpec::warning(
-                                    "RemoteCleanupSkipped",
-                                    "CleanupRemoteBackup",
-                                    format!("Skipping invalid remote cleanup prefix: {msg}"),
-                                ),
-                            )
-                            .await?;
-                    }
-                    Err(err) => {
-                        ctx.api
-                            .emit_event(
-                                &ctx.obj_ref,
-                                K8sEventSpec::warning(
-                                    "RemoteCleanupFailed",
-                                    "CleanupRemoteBackup",
-                                    format!("Remote S3 cleanup failed; retaining finalizer: {err}"),
-                                ),
-                            )
-                            .await?;
-                        return Err(err);
-                    }
-                },
-                Err(err) => {
-                    ctx.api
-                        .emit_event(
-                            &ctx.obj_ref,
-                            K8sEventSpec::warning(
-                                "RemoteCleanupSkipped",
-                                "CleanupRemoteBackup",
-                                format!("Skipping remote S3 cleanup due to invalid prefix: {err}"),
-                            ),
-                        )
-                        .await?;
-                }
-            }
-        } else {
+    let may_have_remote_objects = existing_backup_job.is_some()
+        || backup
+            .status
+            .as_ref()
+            .is_some_and(|s| s.job_name.is_some() || s.manifest_key.is_some());
+    if !may_have_remote_objects {
+        return release_cleanup_finalizer(ctx, backup, finalizers).await;
+    }
+
+    let Some(dest) = recorded_destination(backup) else {
+        ctx.api
+            .emit_event(
+                &ctx.obj_ref,
+                K8sEventSpec::warning(
+                    "RemoteCleanupSkipped",
+                    "CleanupRemoteBackup",
+                    "Remote objects were kept. Verify the original bucket and prefix in the backup Job before manual cleanup.",
+                ),
+            )
+            .await?;
+        return release_cleanup_finalizer(ctx, backup, finalizers).await;
+    };
+
+    let prefix = match resolve_cleanup_prefix(dest, &ctx.name) {
+        Ok(prefix) => prefix,
+        Err(err) => {
             ctx.api
                 .emit_event(
                     &ctx.obj_ref,
                     K8sEventSpec::warning(
                         "RemoteCleanupSkipped",
                         "CleanupRemoteBackup",
-                        "Remote objects were kept. Verify the original bucket and prefix in the backup Job before manual cleanup.",
+                        format!("Skipping remote S3 cleanup due to invalid prefix: {err}"),
                     ),
                 )
                 .await?;
+            return release_cleanup_finalizer(ctx, backup, finalizers).await;
         }
+    };
+
+    let mut status = backup.status.clone().unwrap_or_default();
+    let cleanup_job_name = status
+        .cleanup_job_name
+        .clone()
+        .unwrap_or_else(|| make_k8s_name(&format!("cleanup-{}", ctx.name), &ctx.name));
+
+    if let Some(cleanup_job) = ctx.api.get_job(&ctx.ns, &cleanup_job_name).await? {
+        let mut active_backup = backup.clone();
+        if status.cleanup_job_name.is_none() {
+            status.cleanup_job_name = Some(cleanup_job_name.clone());
+            active_backup = ctx.api.update_backup_status(backup, status).await?;
+        }
+        if is_job_succeeded(&cleanup_job) {
+            let raw_term = ctx
+                .api
+                .get_job_termination_message(&ctx.ns, &cleanup_job_name)
+                .await?;
+            let summary_msg = parse_termination_summary(raw_term.as_deref())
+                .and_then(|s| s.message)
+                .unwrap_or_else(|| format!("Deleted remote S3 backup prefix '{prefix}'"));
+            ctx.api
+                .emit_event(
+                    &ctx.obj_ref,
+                    K8sEventSpec::normal(
+                        "RemoteCleanupSucceeded",
+                        "CleanupRemoteBackup",
+                        summary_msg,
+                    ),
+                )
+                .await?;
+            return release_cleanup_finalizer(ctx, &active_backup, finalizers).await;
+        }
+        if is_job_failed(&cleanup_job) {
+            let raw_term = ctx
+                .api
+                .get_job_termination_message(&ctx.ns, &cleanup_job_name)
+                .await?;
+            let err_msg = parse_termination_summary(raw_term.as_deref())
+                .and_then(|s| s.message)
+                .or(raw_term)
+                .or_else(|| job_failure_reason(&cleanup_job))
+                .unwrap_or_else(|| format!("Remote cleanup job '{cleanup_job_name}' failed"));
+            if is_no_such_bucket_message(&err_msg) {
+                ctx.api
+                    .emit_event(
+                        &ctx.obj_ref,
+                        K8sEventSpec::normal(
+                            "RemoteCleanupSucceeded",
+                            "CleanupRemoteBackup",
+                            format!(
+                                "Backup bucket no longer exists while cleaning '{prefix}'; releasing finalizer"
+                            ),
+                        ),
+                    )
+                    .await?;
+                return release_cleanup_finalizer(ctx, &active_backup, finalizers).await;
+            }
+            ctx.api
+                .emit_event(
+                    &ctx.obj_ref,
+                    K8sEventSpec::warning(
+                        "RemoteCleanupFailed",
+                        "CleanupRemoteBackup",
+                        format!(
+                            "Remote S3 cleanup job '{cleanup_job_name}' failed; retaining finalizer (annotate {FORCE_FINALIZE_ANNOTATION}=true to force release): {err_msg}"
+                        ),
+                    ),
+                )
+                .await?;
+            return Err(ControllerError::S3Cleanup(err_msg));
+        }
+
+        let pods = ctx.api.list_job_pods(&ctx.ns, &cleanup_job_name).await?;
+        if let Some(missing_msg) = detect_missing_secret_config_error(&pods) {
+            ctx.api
+                .emit_event(
+                    &ctx.obj_ref,
+                    K8sEventSpec::warning(
+                        "RemoteCleanupSkippedMissingSecret",
+                        "CleanupRemoteBackup",
+                        format!(
+                            "Skipping remote S3 cleanup because credentials Secret is missing ({missing_msg}); releasing finalizer"
+                        ),
+                    ),
+                )
+                .await?;
+            return release_cleanup_finalizer(ctx, &active_backup, finalizers).await;
+        }
+        if let Some(blocked_msg) = detect_blocked_cleanup_pod_error(&pods) {
+            ctx.api
+                .emit_event(
+                    &ctx.obj_ref,
+                    K8sEventSpec::warning(
+                        "RemoteCleanupBlocked",
+                        "CleanupRemoteBackup",
+                        format!(
+                            "Cleanup job '{cleanup_job_name}' pod is blocked ({blocked_msg}); fix the issue or annotate {FORCE_FINALIZE_ANNOTATION}=true to release finalizer"
+                        ),
+                    ),
+                )
+                .await?;
+            return Ok(ReconcileDecision::RequeueAfter(Duration::from_secs(30)));
+        }
+        return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
     }
 
-    let remaining: Vec<String> = finalizers
-        .into_iter()
-        .filter(|f| f != BACKUP_CLEANUP_FINALIZER)
-        .collect();
-    ctx.api
-        .patch_backup_finalizers(&ctx.ns, &ctx.name, remaining)
+    let cluster = ctx
+        .api
+        .get_cluster(&ctx.ns, backup.spec.cluster_ref.trim())
         .await?;
-    Ok(ReconcileDecision::AwaitChange)
+    let tools_image = resolve_tools_image(
+        backup.spec.tools_image.as_deref(),
+        cluster
+            .as_ref()
+            .and_then(|c| c.spec.backup.as_ref())
+            .and_then(|b| b.tools_image.as_deref()),
+        config,
+    );
+    let cleanup_job = build_cleanup_job(
+        cluster.as_ref(),
+        backup,
+        dest,
+        &prefix,
+        &tools_image,
+        &cleanup_job_name,
+    );
+    ctx.api.create_job(&ctx.ns, &cleanup_job).await?;
+    status.cleanup_job_name = Some(cleanup_job_name.clone());
+    ctx.api.update_backup_status(backup, status).await?;
+    ctx.api
+        .emit_event(
+            &ctx.obj_ref,
+            K8sEventSpec::normal(
+                "CleanupJobCreated",
+                "CleanupRemoteBackup",
+                format!("Created remote S3 cleanup Job '{cleanup_job_name}' for prefix '{prefix}'"),
+            ),
+        )
+        .await?;
+    Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
 }
 
 fn resolve_cleanup_prefix(
@@ -394,7 +642,7 @@ fn resolve_cleanup_prefix(
         .map_err(ControllerError::Validation)?;
     let root = backup_root_prefix(dest.prefix.as_deref(), backup_name)
         .map_err(ControllerError::Validation)?;
-    validate_remote_cleanup_prefix(dest, &root)
+    validate_remote_cleanup_prefix(dest, &root).map_err(ControllerError::Validation)
 }
 
 async fn handle_backup_job_succeeded(
@@ -470,7 +718,19 @@ async fn handle_backup_job_succeeded(
             ),
         )
         .await?;
+    let dump_bytes = status.postgres_dump_bytes;
     ctx.api.update_backup_status(backup, status).await?;
+    if let Some(m) = ctx.metrics {
+        let dedup_key = backup_dedup_key(backup, &ctx.ns, &ctx.name);
+        m.record_backup_terminal(
+            &ctx.ns,
+            backup.spec.cluster_ref.trim(),
+            &dedup_key,
+            true,
+            Some(ctx.now.timestamp()),
+            dump_bytes,
+        );
+    }
     Ok(ReconcileDecision::AwaitChange)
 }
 
@@ -502,5 +762,18 @@ async fn fail_backup(
         )
         .await?;
     ctx.api.update_backup_status(backup, status).await?;
+    if let Some(m) = ctx.metrics {
+        let dedup_key = backup_dedup_key(backup, &ctx.ns, &ctx.name);
+        if m.record_backup_terminal(
+            &ctx.ns,
+            backup.spec.cluster_ref.trim(),
+            &dedup_key,
+            false,
+            None,
+            None,
+        ) {
+            m.record_error(ControllerKind::Backup);
+        }
+    }
     Ok(ReconcileDecision::AwaitChange)
 }

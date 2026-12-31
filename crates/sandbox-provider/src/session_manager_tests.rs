@@ -9,7 +9,7 @@ use async_trait::async_trait;
 
 use super::*;
 use crate::mock_provider::MockCloudSandboxProvider;
-use crate::provider::SandboxInstance;
+use crate::provider::{SandboxInstance, SandboxState};
 
 #[derive(Clone, Copy)]
 enum FaultKind {
@@ -305,6 +305,8 @@ async fn primary_transport_error_degrades_to_fallback() {
                 provider: None,
                 content_base64: None,
                 recursive: false,
+                no_auto_provision: false,
+                max_bytes: None,
             },
         )
         .await

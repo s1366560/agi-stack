@@ -80,6 +80,7 @@ pub(crate) fn resolve_mcp_server_config(
 
     // Only the host can attest a program's bytes and a workspace snapshot.
     cfg.remove("program_sha256");
+    cfg.remove("restricted_program");
     cfg.remove("workspace_revision");
     cfg.remove("program_variants");
     let mut override_denied = false;
@@ -204,6 +205,9 @@ pub(crate) async fn activate_mcp_servers(
             resolved.command = Some(program.path.to_string_lossy().into_owned());
             resolved.config["command"] = json!(resolved.command);
             resolved.config["program_sha256"] = json!(program.sha256);
+            if manifest.delivery.is_some() {
+                resolved.config["restricted_program"] = json!(true);
+            }
             // Cleanup follows disconnect, including reconnects after workspace changes.
             host.on_dispose_sync(move || drop(program));
         }
@@ -270,6 +274,7 @@ mod tests {
             "sidecar_bin": "example",
             "sidecar_setting": "override",
             "program_sha256": "spoof",
+            "restricted_program": false,
             "workspace_revision": 41,
         });
         let settings = json!({"override":"/tmp/other-program"});
@@ -281,7 +286,13 @@ mod tests {
                 .unwrap()
                 .override_denied
         );
-        for reserved in ["program", "program_sha256", "workspace_revision", "command"] {
+        for reserved in [
+            "program",
+            "program_sha256",
+            "workspace_revision",
+            "command",
+            "restricted_program",
+        ] {
             assert!(server.config.get(reserved).is_none(), "{reserved}");
         }
     }

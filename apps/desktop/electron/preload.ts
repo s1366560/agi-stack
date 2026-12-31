@@ -83,6 +83,8 @@ contextBridge.exposeInMainWorld('agistackDesktop', {
     ipcRenderer.invoke('desktop:pick-workspace-folders'),
   revealPath: (targetPath: string): Promise<boolean> =>
     ipcRenderer.invoke('desktop:reveal-path', targetPath),
+  revealPluginFile: (pluginId: string, targetPath: string): Promise<boolean> =>
+    ipcRenderer.invoke('desktop:reveal-plugin-file', pluginId, targetPath),
   // Opens a validated workspace file with the OS default application only;
   // explicit non-empty appName targets are unsupported and fail closed (false).
   openPathInApp: (targetPath: string, appName?: string): Promise<boolean> =>
@@ -115,6 +117,7 @@ contextBridge.exposeInMainWorld('agistackDesktop', {
     ipcRenderer.on('desktop:folders-added', listener);
     return () => ipcRenderer.removeListener('desktop:folders-added', listener);
   },
+  setMenuCommands: (commands: string[]) => ipcRenderer.invoke('desktop:menu-commands',commands),
   onMenuCommand: (cb: (command: string) => void): (() => void) => {
     const listener = (_event: IpcRendererEvent, command: unknown): void => {
       if (typeof command === 'string') {
@@ -124,6 +127,7 @@ contextBridge.exposeInMainWorld('agistackDesktop', {
     ipcRenderer.on('desktop:menu-command', listener);
     return () => ipcRenderer.removeListener('desktop:menu-command', listener);
   },
+  restartHost: (): Promise<boolean> => ipcRenderer.invoke('desktop:restart-host'),
   updater: {
     getState: (): Promise<DesktopUpdateState> =>
       ipcRenderer.invoke('desktop:update-get-state'),
@@ -131,8 +135,18 @@ contextBridge.exposeInMainWorld('agistackDesktop', {
       ipcRenderer.invoke('desktop:update-check'),
     downloadUpdate: (): Promise<DesktopUpdateState> =>
       ipcRenderer.invoke('desktop:update-download'),
-    installAndRestart: (): Promise<boolean> =>
-      ipcRenderer.invoke('desktop:update-install'),
+    installAndRestart: (version?: string): Promise<boolean> =>
+      ipcRenderer.invoke('desktop:update-install',version),
+    onRestartCheck: (inspect:(scope?:'host-restart'|'page-reload')=>Promise<unknown>): (()=>void) => {
+      const listener = (_event:IpcRendererEvent,id:unknown,scope?:unknown) => {
+        if (typeof id !== 'string') return;
+        const normalized = scope === 'page-reload' ? 'page-reload' : 'host-restart';
+        void Promise.resolve().then(()=>inspect(normalized)).catch(()=>undefined)
+          .then(report=>ipcRenderer.invoke('desktop:restart-report',id,report)).catch(()=>{});
+      };
+      ipcRenderer.on('desktop:restart-inspect',listener);
+      return ()=>ipcRenderer.removeListener('desktop:restart-inspect',listener);
+    },
     setPreferences: (
       patch: Partial<DesktopUpdatePreferences>,
     ): Promise<DesktopUpdatePreferences> =>

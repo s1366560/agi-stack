@@ -94,6 +94,24 @@ impl ScopedStoragePort for SqliteScopedStorageAdapter {
             .map_err(|e| RuntimeError::Other(e.to_string()))
     }
 
+    async fn create_if_absent(
+        &self,
+        tenant_id: &str,
+        plugin_id: &str,
+        key: &str,
+        value: Value,
+    ) -> RuntimeResult<bool> {
+        let target = Self::key_ns(tenant_id, plugin_id, key);
+        self.state_store
+            .create_setting_if_absent_async(
+                target,
+                value.to_string(),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .map_err(|e| RuntimeError::Other(e.to_string()))
+    }
+
     async fn delete_value(
         &self,
         tenant_id: &str,

@@ -1,6 +1,11 @@
 // Deterministic, content-addressed Release Planner and Markdown summary formatter.
 import { checkReleaseDependencies } from './release-dependencies.mjs';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import { VERDICT } from './change-detector.mjs';
 import { remainingChangeset } from './changesets.mjs';
 import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
@@ -16,6 +21,7 @@ import {
   trySatisfiesRange,
 } from './semver.mjs';
 
+export const OUT_OF_SCOPE = 'DEFERRED_OUT_OF_SCOPE';
 const BLOCKING_VERDICTS = new Set([
   VERDICT.BLOCK_REBUILD_NOISE,
   VERDICT.BLOCK_IMMUTABILITY_VIOLATION,
@@ -67,6 +73,7 @@ export function computePlanSha256({
         from_version: item.from_version,
         to_version: item.to_version,
         bump_source: item.bump_source,
+        ...(item.verdict === OUT_OF_SCOPE ? { retained_dependencies: item.retained_dependencies } : {}),
         prerelease: item.prerelease,
         content_digest: item.content_digest,
         ...(item.payload_comparison ? { payload_comparison: item.payload_comparison } : {}),
@@ -135,6 +142,50 @@ function resolveAggregatedBump(pluginChanges) {
   return { level: 'patch', prereleaseTag: null, targetLevel: 'patch', bumpSource: 'transitive' };
 }
 
+// A scoped release holds back whole changesets. The live dispatch still
+// verifies each retained archive against the signed index and release state.
+function validateSelection(only, inventory, changesets) {
+  if (!Array.isArray(only) || !only.length || only.some(id => !id)) {
+    throw new Error('--only requires a non-empty list of plugin IDs');
+  }
+  const selected = new Set(only);
+  for (const id of selected) {
+    if (!inventory.byId.has(id)) throw new Error(`Unknown plugin in --only: ${id}`);
+  }
+  const bundle = [AUTOMATIONS, ...COMPONENTS];
+  if (inventory.byId.has(AUTOMATIONS) && bundle.some(id => selected.has(id)) && !bundle.every(id => selected.has(id))) {
+    throw new Error(`Select the automation package and both components together: ${bundle.join(',')}`);
+  }
+  const grouped = changesets.files.flatMap(f => f.changes).filter(c => c.release_group && c.bump !== 'none');
+  const groups = new Set(grouped.filter(c => selected.has(c.plugin_id)).map(c => c.release_group));
+  const missing = grouped.find(c => groups.has(c.release_group) && !selected.has(c.plugin_id));
+  if (missing) throw new Error(`Cannot partially select release group ${missing.release_group} with --only`);
+  for (const file of changesets.files) {
+    const included = file.changes.filter(c => selected.has(c.plugin_id));
+    if (included.length && included.length !== file.changes.length) {
+      throw new Error(`Selection would partially consume ${file.file}. Split the changeset or select all its plugins.`);
+    }
+  }
+  return selected;
+}
+
+function retainedDependencies(plugin, version, digest, publishedDir) {
+  if (!publishedDir) throw new Error(`Deferring ${plugin.id} requires --published-dir with the published archives`);
+  const file = `${plugin.id}-${version}.agipkg`;
+  if (/[\\/]/.test(file)) throw new Error('Invalid archive name');
+  const bytes = readFileSync(path.join(publishedDir, file));
+  if (sha256(bytes) !== digest) throw new Error(`Published archive digest mismatch for ${file}`);
+  const manifest = JSON.parse(execFileSync('tar', ['-xzOf', '-', 'agistack-plugin.json'], {
+    input: bytes, encoding: 'utf8', maxBuffer: 1024 * 1024,
+  }));
+  if (manifest.id !== plugin.id || manifest.version !== version) throw new Error(`Archive identity mismatch for ${file}`);
+  const dependencies = manifest.dependencies ?? [];
+  if (!isDeepStrictEqual(dependencies, plugin.dependencies)) {
+    throw new Error(`Cannot defer ${plugin.id}: dependency metadata differs from the published archive`);
+  }
+  return dependencies;
+}
+
 export function buildReleasePlan({
   scope = null,
   inventory,
@@ -149,7 +200,17 @@ export function buildReleasePlan({
   hostCompatibilityPolicy = null,
   clientReleases = null,
   trustedClientKeys = null,
+  only = null,
+  publishedDir = null,
 }) {
+  if (scope && only !== null) throw new Error('Conflicting release scope');
+  const selected = only === null ? null : validateSelection(only, inventory, changesets);
+  if (scope && inventory.byId.has(AUTOMATIONS)) {
+    const bundle = [AUTOMATIONS, ...COMPONENTS];
+    if (bundle.some(id => scope.plugin_ids.includes(id)) && !bundle.every(id => scope.plugin_ids.includes(id))) {
+      throw new Error(`Select the automation package and both components together: ${bundle.join(',')}`);
+    }
+  }
   const blockers = [];
   const warnings = [];
   const items = [];
@@ -171,7 +232,14 @@ export function buildReleasePlan({
 
   for (const plugin of inventory.allPlugins) {
     const node = graph.nodes.get(plugin.id);
-    const det = detections.get(plugin.id);
+    let det = detections.get(plugin.id);
+    // Reusing the envelope when a component ships would strand adopted profiles
+    // on their old version. Never override a blocking detection or an explicit bump.
+    if (plugin.id === AUTOMATIONS && [VERDICT.REUSE_PUBLISHED, VERDICT.REUSE_NOOP_DIFF].includes(det.verdict)
+      && COMPONENTS.some((id) => [VERDICT.PLAN_BUMP, VERDICT.PLAN_INITIAL, VERDICT.PLAN_TRANSITIVE_PATCH].includes(detections.get(id)?.verdict))) {
+      det = { ...det, verdict: VERDICT.PLAN_TRANSITIVE_PATCH, checksumsSha256: null,
+        reasons: ['A signed automation component is being released'] };
+    }
     const basePkg = baselinePackages[plugin.id] ?? null;
     const pluginChanges = changesets?.byPlugin?.get(plugin.id) ?? [];
 
@@ -257,16 +325,32 @@ export function buildReleasePlan({
       continue;
     }
 
-    if (det.verdict === VERDICT.PENDING_MATRIX_VERIFY) {
+    // Pin the old version even when this checkout has changed. This makes
+    // no claim that a rebuild (including native variants) would be identical.
+    if (selected && !selected.has(plugin.id)
+        && [VERDICT.PLAN_INITIAL, VERDICT.PLAN_BUMP, VERDICT.PLAN_TRANSITIVE_PATCH, VERDICT.PENDING_MATRIX_VERIFY].includes(det.verdict)) {
+      const digest = basePkg?.version_digests?.[reusableVersion]
+        ?? (reusableVersion === (basePkg?.latest_stable_version ?? basePkg?.latest_prerelease_version) ? basePkg?.archive_sha256 : null);
+      if (plugin.origin !== 'official' || !/^[a-f0-9]{64}$/.test(digest ?? '') || reusableVersion !== plugin.version) {
+        throw new Error(`Cannot defer ${plugin.id} without a published archive for the current version`);
+      }
+      det = {
+        ...det, verdict: OUT_OF_SCOPE, checksumsSha256: basePkg.checksums_sha256,
+        retainedDependencies: retainedDependencies(plugin, reusableVersion, digest, publishedDir),
+        reasons: [`Retain published ${plugin.id}@${reusableVersion} outside this release`],
+      };
+    }
+
+    if (det.verdict === VERDICT.PENDING_MATRIX_VERIFY || det.verdict === VERDICT.PENDING_CURATED_VERIFY) {
       if (mode !== 'pr-precheck') {
         blockers.push({
-          code: VERDICT.PENDING_MATRIX_VERIFY,
+          code: det.verdict,
           plugin_id: plugin.id,
           message: det.reasons.join('; '),
         });
       } else {
         warnings.push({
-          code: VERDICT.PENDING_MATRIX_VERIFY,
+          code: det.verdict,
           plugin_id: plugin.id,
           message: det.reasons.join('; '),
         });
@@ -274,7 +358,7 @@ export function buildReleasePlan({
       items.push({
         plugin_id: plugin.id,
         origin: plugin.origin,
-        action: 'pending_matrix_verify',
+        action: det.verdict === VERDICT.PENDING_CURATED_VERIFY ? 'pending_curated_verify' : 'pending_matrix_verify',
         verdict: det.verdict,
         from_version: fromVersion,
         to_version: fromVersion,
@@ -290,12 +374,13 @@ export function buildReleasePlan({
       continue;
     }
 
-    if (det.verdict === VERDICT.REUSE_PUBLISHED || det.verdict === VERDICT.REUSE_NOOP_DIFF) {
+    if (det.verdict === VERDICT.REUSE_PUBLISHED || det.verdict === VERDICT.REUSE_NOOP_DIFF || det.verdict === OUT_OF_SCOPE) {
       items.push({
         plugin_id: plugin.id,
         origin: plugin.origin,
         action: 'reuse',
         verdict: det.verdict,
+        ...(det.verdict === OUT_OF_SCOPE ? { retained_dependencies: det.retainedDependencies } : {}),
         from_version: reusableVersion,
         to_version: reusableVersion,
         bump_source: 'none',
@@ -525,6 +610,10 @@ export function buildReleasePlan({
       sha256: f.sha256,
       summary: f.summary,
     };
+    if (selected && f.changes.some(c => !selected.has(c.plugin_id))) {
+      deferredChangesets.push(entry);
+      continue;
+    }
     const deferred = f.changes.filter((c) => deferredPluginIds.has(c.plugin_id));
     const consumed = f.changes.filter((c) => !deferredPluginIds.has(c.plugin_id));
     if (!deferred.length) consumedChangesets.push(entry);
@@ -546,6 +635,7 @@ export function buildReleasePlan({
   const publishCount = items.filter((i) => i.action === 'publish').length;
   const reuseCount = items.filter((i) => i.action === 'reuse').length;
   const pendingCount = items.filter((i) => i.action === 'pending_matrix_verify').length;
+  const pendingCuratedCount = items.filter((i) => i.action === 'pending_curated_verify').length;
   const deferredCount = items.filter((i) => i.action === 'deferred_waiting_for_client').length;
 
   let status;
@@ -573,6 +663,7 @@ export function buildReleasePlan({
       ...(unselected.length ? { deferred_not_selected: unselected.length } : {}),
       ...(deferredCount > 0 ? { deferred_waiting_for_client: deferredCount } : {}),
       pending_matrix_verify: pendingCount,
+      ...(pendingCuratedCount > 0 ? { pending_curated_verify: pendingCuratedCount } : {}),
       blocked: blockers.length,
       warnings: warnings.length,
     },

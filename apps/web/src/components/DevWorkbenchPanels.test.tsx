@@ -69,7 +69,7 @@ describe('Phase 2 & 3 Local Dev Workbench Panels', () => {
           {
             folder_name: 'b',
             folder_root: '/project/b',
-            revision: 7, file_version: 'hash-b',
+            revision: 7, file_version: 'hash-b', can_revert:true,
             path: 'src/lib.rs',
             status: 'modified',
             added_lines: 3,
@@ -78,7 +78,7 @@ describe('Phase 2 & 3 Local Dev Workbench Panels', () => {
           },
         ]);
       }
-      if (url === '/api/v1/p/agistack.deliverables/sessions/s-dev/deliverables?limit=32' && method === 'GET') {
+      if (url === '/api/v1/p/agistack.deliverables/sessions/s-dev/deliverables?latest=true' && method === 'GET') {
         return jsonRes([
           {
             id: 'deliv-1',
@@ -113,13 +113,13 @@ describe('Phase 2 & 3 Local Dev Workbench Panels', () => {
         { name: 'b', path: '/project/b', is_primary: false },
       ],
     }));
-    const second = await screen.findByRole('button', { name: /b\/src\/lib.rs/ });
+    const second = await screen.findByRole('combobox');
     expect(screen.getByText('+from project A')).toBeInTheDocument();
-    fireEvent.click(second);
+    fireEvent.change(second,{target:{value:JSON.stringify(['/project/b','src/lib.rs'])}});
     expect(screen.getByText('Latency Benchmark')).toBeInTheDocument();
     expect(screen.getByText('+new line')).toBeInTheDocument();
 
-    fireEvent.click(screen.getAllByRole('button', { name: /Revert/i })[1]);
+    fireEvent.click(screen.getByRole('button', { name: /Revert/i }));
     const dialog = screen.getByRole('dialog');
     const dialogButtons = Array.from(dialog.querySelectorAll('button'));
     fireEvent.click(dialogButtons[dialogButtons.length - 1]);

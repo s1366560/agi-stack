@@ -7,7 +7,7 @@
 - **Single Unified Rust Core**: One workspace covering domain logic, microkernel DI (`agistack-runtime`), native multi-provider streaming LLM adapters (`agistack-llm`: OpenAI, Anthropic, DeepSeek, Gemini, local Ollama, and custom OpenAI-compatible `base_url` endpoints with live model probing, local Vision image blob hydration, and offline `LocalHashEmbedder` + Ollama/OpenAI HTTP embeddings), unified session harness (`agistack-harness`), full single-file SQLite durability (sessions, zero-copy forks, FTS5 search, cosine vector index, `petgraph` knowledge graph, local content-addressed blob attachments, runtime settings, plans, todos, deliverables, goals, workflows, workflow runs, and Agent-First `audit_events` ledger) + greenfield 15-table PostgreSQL storage, QuickJS-NG WASM programmatic tool calling (`run_code`), dual-backend sandboxing (`local` OS confinement via `bwrap` + Landlock LSM / Seatbelt OR live-switchable hardened `docker` containers), MCP, automatic multi-language LSP detection (`rust-analyzer`, `typescript-language-server`, `pyright-langserver`, `gopls`), on-demand Browser Bridge & Desktop CUA adapters (default OFF for minimal idle RSS), streaming ACP (`--profile acp`), and Axum HTTP/WebSocket RPC.
 - **Local-First Developer Workbench & Multi-Workspace Switching**: Live atomic multi-workspace switching (`POST /api/v1/p/agistack.dev-workspace/workspace/switch`) rebinding tools, Git diff/revert, worktrees, PTY terminals, skills, workflows, project rules (`AGENTS.md` / `CLAUDE.md` symlink-deduped / `.agistack/rules/*.md`), and LSP without restarting the host; Plan Mode (`Execute | Plan`), live Todo checklists, progressive `SKILL.md` discovery & zero-restart hot-reload, structured deliverables (`present_deliverable`), strictly local content-addressed attachments (`data_dir/blobs/<sha256>` + inline Vision lightbox), cross-session FTS5 search, session rename/delete/lineage & MD/JSONL export, embedded PTY terminal over WebSocket, Git Worktrees, unified `agistack-execd` Local/Docker/SSH mounts, and declarative multi-step Workflows (`agent_prompt`, `ptc_script`, `parallel`, `approval_gate`).
 - **Full Streaming ACP IDE Integration (`--profile acp`)**: Concurrent NDJSON JSON-RPC 2.0 host (`initialize`, `session/new`, `session/load`, `session/set_mode`, streaming `session/prompt` emitting `agent_message_chunk` / `tool_call` / `tool_call_update` / `plan` / `approval_required`, live `session/cancel`, and `session/resolve_approval`) compatible with Zed, JetBrains, and VS Code ACP clients.
-- **Agent-First Hybrid Memory, Distillation & Audit/Telemetry Observability**: Hybrid Vector + Keyword RRF recall (`memory_save`, `memory_search`, `graph_upsert`, `graph_query`), Agent-First session distillation (`POST /api/v1/p/agistack.memory-graph/distill/{session_id}` via structured tool calls), durable `audit_events` SQLite ledger across `AutoBroker`, `LlmSupervisor`, memory distillation, workspace switches, and dynamic capabilities, plus KV-cache hit-rate & token telemetry (`GET /api/v1/p/agistack.observability/summary`) rendered in the **Observability & Audit** tab.
+- **Agent-First Hybrid Memory, Distillation & Audit/Telemetry Observability**: Hybrid Vector + Keyword RRF recall (`memory_save`, `memory_search`, `graph_upsert`, `graph_query`), Agent-First session distillation (`POST /api/v1/p/agistack.memory-graph/distill/{session_id}` via structured tool calls), durable `audit_events` SQLite ledger across `AutoBroker`, memory distillation, workspace switches, and dynamic capabilities, plus KV-cache hit-rate & token telemetry (`GET /api/v1/p/agistack.observability/summary`) rendered in the **Observability & Audit** tab.
 - **Portable Wasm32 Core** covers `crates/core`, `crates/runtime`, `crates/plugin-abi` and the guest build of `crates/plugin-sdk`. All four compile for `wasm32-unknown-unknown`.
 - **Wire contracts** come from Rust via `ts-rs`. CI checks repeatable exports of the REST DTOs and the three canonical WebSocket frames (`session_event`, `stream_frame`, `projection`). The Web alias `@/generated/*` resolves to `packages/plugin-contracts/src/generated/`. Import business DTOs from their plugin contract packages.
 - **Web and desktop** share the React 19, Vite and Zustand SPA in `apps/web`. CI checks that all production JS stays below 512,000 bytes gzipped. The Electron shell in `apps/desktop` supplies a native folder picker, application menu and a loopback IPC connection with a one-shot secret.
@@ -15,7 +15,7 @@
 
 ## Recovering interrupted work
 
-Use [operation receipts and recovery](docs/recovery.md) to check delivery, review an uncertain tool result, or recover drafts after reconnecting. See the [fault tests and live verification](docs/recovery-acceptance.md) and the [Grok Bot client study](docs/grok-bot-error-handling.md).
+Use [operation receipts and recovery](docs/recovery.md) to check delivery, inspect tool errors, or recover drafts after reconnecting. See the [fault tests and live verification](docs/recovery-acceptance.md) and the [Grok Bot client study](docs/grok-bot-error-handling.md).
 
 ## Personal Bots
 
@@ -32,10 +32,16 @@ The [Bot architecture guide](docs/bot-architecture.md) covers reconnects, per-me
 
 ### Local Development
 
-New profiles install the LLM router, Agent runtime and workspace tools.
-Cloud and Desktop also install [Workspace panels](plugins/agistack.rightbar/).
-Desktop includes the developer workspace for files and terminals. The
-Deliverables and Plan plugins contribute additional tabs when enabled.
+New profiles install the LLM router, Agent runtime, workspace tools and skills.
+Cloud and Desktop include [Workspace panels](plugins/agistack.rightbar/),
+[Deliverables](plugins/agistack.deliverables/) and device connectivity.
+Desktop adds the developer workspace for files and terminals. Cloud adds the
+remote sandbox. Enable [Plan](plugins/agistack.plan-todo/) when needed.
+Review a result from the chat, or open Changes to revisit it. If the sidebar
+is unavailable, review opens on the full page.
+See the [task and delivery guide](docs/task-experience.md) and the
+[automation package migration guide](docs/automation-package.md).
+
 The host prefers signed packages
 in `AGISTACK_SEED_PLUGINS_DIR` and checks the signed official market for missing
 archives. Use `make plugin-seeds` to build a matching set from this checkout
@@ -105,7 +111,17 @@ and open a workspace containing `Cargo.toml`. Initial indexing can take time.
 A connected MCP process confirms tool discovery. Verify a symbol with
 `goToDefinition` or `hover` to check the language server itself.
 
-### Desktop Computer Use on macOS
+### Desktop Computer Use
+
+Read the [Computer Use guide](docs/computer-use.md) for scoped snapshots,
+background mouse and keyboard actions, local OCR, screenshot history and
+platform limits. Rebuild the host, MCP and native helper together for IPC
+version 4. Check `await win.getInputCapabilities()` for each authorized window.
+Linux uses [AT-SPI2 and X11](apps/cua-helper/linux/README.md) and Windows uses
+[UI Automation and Win32](apps/cua-helper/windows/README.md). Run `make test-cua-linux`
+or `make test-cua-windows` on the corresponding platform.
+
+#### macOS
 
 On macOS 14 or later with Xcode, run `make plugin-local PLUGIN=agistack.cua`
 and `make dev-desktop LOCAL_MARKET=1 CUA=1`. Install the package from the
@@ -135,7 +151,7 @@ Both targets are opt-in.
 
 ### Model network security
 
-Open **Settings → Models & Routing → Network security** to diagnose a blocked model endpoint. On a trusted synthetic DNS proxy, confirm the exact provider and HTTPS domain. Saved changes apply to the next Agent and Bot request without restarting the Host. See [model network settings, Cloud administration and verification](docs/model-network.md).
+Open **Settings → Network security** to diagnose a blocked model endpoint. On a trusted synthetic DNS proxy, confirm the exact provider and HTTPS domain. Saved changes apply to the next Agent and Bot request without restarting the Host. See [model network settings, Cloud administration and verification](docs/model-network.md).
 
 ### Cloud Deployment (Docker Compose)
 

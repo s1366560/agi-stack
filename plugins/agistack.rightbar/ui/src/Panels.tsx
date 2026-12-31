@@ -4,7 +4,7 @@ import {
   PanelBottomClose, PanelRightClose, PlugZap, Plus, Rows2, X,
 } from 'lucide-react';
 import { Guide } from './Guide';
-import { clamp, dropEdge, guideId, minBottomHeight, splitLimits, type Edge, type Region, type Tab } from './layout';
+import { clamp, dropEdge, guideId, minBottomHeight, offers, splitLimits, type Edge, type Region, type Tab } from './layout';
 import { EntryIcon, labelFor, suffix, tabName, Tool, useDrag, useSize, useWorkspace } from './ui';
 
 function useDragSource(region: Region) {
@@ -113,7 +113,7 @@ function Controls({ region, stacked }: { region: Region; stacked: boolean }) {
   const Collapse = right ? PanelRightClose : PanelBottomClose;
   const Full = layout.fullscreen ? Minimize2 : Maximize2;
   const hasTabs = layout.tabs.some(tab => tab.location === region);
-  const available = right ? port.entries.length > 0 : port.entries.some(e => e.locations.includes(region));
+  const available = port.entries.some(entry => offers(entry, region));
   return <div className="rb-controls">
     {available && <Tool title={t.newTab} data-testid="rightbar-add-btn" onClick={() => model.guide(region)}>
       <Plus size={16} />
@@ -125,7 +125,8 @@ function Controls({ region, stacked }: { region: Region; stacked: boolean }) {
       const rect = event.currentTarget.getBoundingClientRect();
       menu({ region, id: panel.active, x: rect.right - 205, y: rect.bottom + 4 });
     }}><Ellipsis size={16} /></Tool>}
-    {right && !mobile && !layout.fullscreen && port.entries.some(e => e.locations.includes('bottom')) &&
+    {right && !mobile && !layout.fullscreen && (port.entries.some(entry => offers(entry, 'bottom')) ||
+      layout.tabs.some(tab => tab.location === 'bottom')) &&
       <Tool title={t.toggleBottom} data-testid="rightbar-bottom-btn" aria-pressed={layout.bottom.open}
         onClick={model.toggleBottom}><PanelBottom size={15} /></Tool>}
     {right && !mobile && <Tool title={layout.fullscreen ? t.restore : t.full}

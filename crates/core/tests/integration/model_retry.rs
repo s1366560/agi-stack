@@ -80,7 +80,17 @@ fn simulate_with_hooks(
     model: &dyn SurfaceModelPort,
     clock: &VirtualClock,
     hooks: &dyn LoopHookPort,
+    log: SessionLog,
+) -> SessionLog {
+    simulate_with_budget(model, clock, hooks, log, CostBudget::default())
+}
+
+fn simulate_with_budget(
+    model: &dyn SurfaceModelPort,
+    clock: &VirtualClock,
+    hooks: &dyn LoopHookPort,
     mut log: SessionLog,
+    budget: CostBudget,
 ) -> SessionLog {
     enqueue_session_input(
         &mut log,
@@ -102,7 +112,6 @@ fn simulate_with_hooks(
         spill: None,
         hooks,
         clock,
-        supervisor: None,
         max_steps_per_turn: 1,
     };
     let _out = futures::executor::block_on(driver.run_turn_with_options(
@@ -117,11 +126,11 @@ fn simulate_with_hooks(
                 tool_names: vec![],
             },
             tool_step_provider: &StaticToolStepProvider(&ToolStep::default()),
-            budget: CostBudget::default(),
+            budget,
             cancel: clock.1.as_ref(),
             max_parallel_tool_calls: 1,
             generation_digest: "",
-            context_window: None,
+            context_window: Some(32768),
         },
     ));
     log
@@ -328,6 +337,34 @@ fn a_replayed_turn_cannot_buy_another_budget() {
 }
 
 #[test]
+fn retired_turn_reservations_cannot_restart_generation_after_a_crash() {
+    let model = Model::default();
+    for kind in [
+        "supervisor.attempt.v1",
+        "supervisor.review.v1",
+        "supervisor.intervention.v1",
+    ] {
+        let mut log = SessionLog::new("session");
+        log.append(
+            Event::PluginCustom {
+                plugin_id: "agistack.agent-runtime".into(),
+                event_type: kind.into(),
+                payload: serde_json::json!({"turn":1,"step":8}),
+            },
+            0,
+            None,
+            vec![],
+            "old",
+            true,
+        )
+        .unwrap();
+        let replay = SessionLog::from_events("session", log.events().to_vec(), 0).unwrap();
+        simulate_with_hooks(&model, &VirtualClock::default(), &NoopLoopHook, replay);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 0, "{kind}");
+    }
+}
+
+#[test]
 fn a_crash_after_intent_cannot_restart_the_same_model_budget() {
     struct Crash(std::sync::Mutex<Option<SessionLog>>);
     #[async_trait]
@@ -473,14 +510,65 @@ fn rate_limited_429_and_provider_503_retry_with_retry_after() {
         ));
     }
 
-    // Deterministic 4xx PROVIDER_FAILURE must NOT retry.
-    let clock = VirtualClock::default();
-    let model = FlakyModel {
-        calls: AtomicUsize::new(0),
-        err: "PROVIDER_FAILURE: HTTP 400",
-    };
-    let _ = simulate_with_hooks(&model, &clock, &NoopLoopHook, SessionLog::new("s-400"));
-    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    for (err, category, status) in [
+        ("PROVIDER_FAILURE: HTTP 400", "PROVIDER_FAILURE", Some(400)),
+        (
+            "PROVIDER_FAILURE: HTTP 503 (retry_after_ms=600000)",
+            "PROVIDER_FAILURE",
+            Some(503),
+        ),
+        ("RATE_LIMITED: HTTP 400", "RATE_LIMITED", Some(400)),
+        (
+            "INSUFFICIENT_QUOTA: HTTP 429",
+            "INSUFFICIENT_QUOTA",
+            Some(429),
+        ),
+        (
+            "CONTEXT_WINDOW_EXCEEDED: request rejected",
+            "CONTEXT_WINDOW_EXCEEDED",
+            None,
+        ),
+        (
+            "private: overloaded HTTP 503 invalid",
+            "PROVIDER_FAILURE",
+            None,
+        ),
+        (
+            "PROVIDER_FAILURE: HTTP 503private",
+            "PROVIDER_FAILURE",
+            None,
+        ),
+    ] {
+        let model = FlakyModel {
+            calls: AtomicUsize::new(0),
+            err,
+        };
+        let log = simulate_with_hooks(
+            &model,
+            &VirtualClock::default(),
+            &NoopLoopHook,
+            SessionLog::new("s-stop"),
+        );
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1, "{err}");
+        let diagnostic = log
+            .iter_events()
+            .find_map(|e| match &e.payload {
+                Event::PluginCustom {
+                    event_type,
+                    payload,
+                    ..
+                } if event_type == "model.failure.v1" => Some(payload),
+                _ => None,
+            })
+            .expect("failure must carry bounded diagnostic facts");
+        assert_eq!(diagnostic["provider_category"], category);
+        assert_eq!(diagnostic["http_status"], serde_json::json!(status));
+        assert_eq!(diagnostic["context_window"], 32768);
+        assert_eq!(diagnostic["retry_eligible"], false);
+        assert!(!diagnostic.to_string().contains("private"));
+        assert!(!diagnostic.to_string().contains("hello"));
+        assert!(log.iter_events().any(|e|matches!(&e.payload,Event::AssistantAttempt{diagnostic_id:Some(id),..} if diagnostic["diagnostic_id"] == *id)));
+    }
 }
 
 #[test]
@@ -566,4 +654,26 @@ fn repeated_call_id_across_turns_still_compacts_cleanly() {
         span.is_some(),
         "repeated call_0 across separate turns must remain compactable"
     );
+}
+
+#[test]
+fn backoff_must_fit_the_remaining_turn_budget() {
+    let model = Model {
+        code: "RATE_LIMITED",
+        ..Default::default()
+    };
+    let clock = VirtualClock::default();
+    let log = simulate_with_budget(
+        &model,
+        &clock,
+        &NoopLoopHook,
+        SessionLog::new("budget"),
+        CostBudget::wall_ms(100),
+    );
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(clock.now_ms(), 0);
+    assert!(log.iter_events().any(|e| matches!(&e.payload,
+        Event::PluginCustom { event_type, payload, .. }
+        if event_type=="model.failure.v1" && payload["transient"] == true
+            && payload["retry_eligible"] == false && payload["remaining_ms"] == 100)));
 }

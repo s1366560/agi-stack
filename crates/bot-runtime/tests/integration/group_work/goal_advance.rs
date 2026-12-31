@@ -1,8 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn group_goal_rejects_empty_evidence_auto_advances_on_idle_and_sets_waiting_user_after_two_stagnant_checks(
-) {
+async fn idle_goal_checks_stop_without_a_stage_change_and_resume_on_user_action() {
     let ports = Arc::new(GroupWorkPorts::default());
     let (_dir, rt) = new_runtime(ports.clone());
     let c = caller();
@@ -70,9 +69,6 @@ async fn group_goal_rejects_empty_evidence_auto_advances_on_idle_and_sets_waitin
         .await
         .is_err());
 
-    // Turn 0 (normal user turn): Coder replies without touching goal -> room becomes idle
-    // -> triggers Admin check #1 (no progress -> stagnant = 1)
-    // -> triggers Admin check #2 (no progress -> stagnant = 2 -> waiting_user = true, halts!).
     ports.push_llm(Ok(json!({
         "arguments": {
             "action": "answer",
@@ -89,21 +85,6 @@ async fn group_goal_rejects_empty_evidence_auto_advances_on_idle_and_sets_waitin
             "verification": "review 1"
         }
     })));
-    ports.push_llm(Ok(json!({
-        "arguments": {
-            "action": "answer",
-            "text": "Need user guidance",
-            "verified": true,
-            "verification": "review 2"
-        }
-    })));
-    ports.push_llm(Ok(json!({
-        "tool": "bot_goal_advance_verdict",
-        "arguments": {
-            "verdict": "wait_user",
-            "reason": "Both Admin checks indicated missing user guidance before stage 1 can proceed."
-        }
-    })));
 
     rt.send(&c, msg(&room_conv, "@Coder inspect repo"))
         .await
@@ -113,53 +94,10 @@ async fn group_goal_rejects_empty_evidence_auto_advances_on_idle_and_sets_waitin
         async move { rt.serve().await }
     });
 
-    wait_until(|| {
-        let rt = rt.clone();
-        let key = c.owner.clone();
-        let rid = room.id.clone();
-        Box::pin(async move {
-            let snap = rt.snapshot(&key, 0).await.unwrap();
-            snap.rooms
-                .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.goal.as_ref())
-                .is_some_and(|g| g.waiting_user)
-        })
-    })
-    .await;
+    wait_for_goal_reply(&rt, &c.owner, &room.id, "Still reviewing stage 1").await;
+    assert_eq!(ports.llm_calls.load(Ordering::SeqCst), 2);
 
-    // Ensure no 3rd check ran!
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(
-        ports.llm_calls.load(Ordering::SeqCst),
-        4,
-        "1 user turn + 2 stagnant Admin checks + 1 structured goal stagnation verdict"
-    );
-
-    // GoalWaiting must surface in BotSnapshot.inbox under Decide, with audited verdict progress event.
-    let snap = rt.snapshot(&c.owner, 0).await.unwrap();
-    assert!(
-        snap.messages.iter().any(|m| {
-            m.conversation_id == room_conv
-                && m.kind == BotKind::Progress
-                && m.payload
-                    .text
-                    .starts_with("Goal advancement verdict (wait_user):")
-        }),
-        "structured goal stagnation verdict must emit audited Progress activity envelope"
-    );
-    let inbox = snap.inbox.expect("inbox");
-    assert!(
-        inbox
-            .items
-            .iter()
-            .any(|item| item.kind == BotInboxKind::GoalWaiting
-                && item.group == BotInboxGroup::Decide
-                && item.room_id.as_deref() == Some(room.id.as_str())),
-        "GoalWaiting must surface under Decide when active goal has waiting_user = true"
-    );
-
-    // New user message clears waiting_user -> next check replies [PASS] -> immediately sets waiting_user = true!
+    // New room activity permits a single fresh check. [PASS] leaves no inbox prompt.
     ports.push_llm(Ok(json!({
         "arguments": {
             "action": "answer",
@@ -182,32 +120,12 @@ async fn group_goal_rejects_empty_evidence_auto_advances_on_idle_and_sets_waitin
         .await
         .unwrap();
 
-    wait_until(|| {
-        let rt = rt.clone();
-        let key = c.owner.clone();
-        let rid = room.id.clone();
-        let ports = ports.clone();
-        Box::pin(async move {
-            if ports.llm_calls.load(Ordering::SeqCst) < calls_before + 2 {
-                return false;
-            }
-            let snap = rt.snapshot(&key, 0).await.unwrap();
-            snap.rooms
-                .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.goal.as_ref())
-                .is_some_and(|g| g.waiting_user)
-        })
-    })
-    .await;
-    assert_eq!(
-        ports.llm_calls.load(Ordering::SeqCst),
-        calls_before + 2,
-        "[PASS] on Admin check #1 must immediately set waiting_user without scheduling check #2"
-    );
+    wait_for_goal_reply(&rt, &c.owner, &room.id, "[PASS]").await;
+    assert_eq!(ports.llm_calls.load(Ordering::SeqCst), calls_before + 2);
+    let snap = rt.snapshot(&c.owner, 0).await.unwrap();
+    assert!(snap.inbox.unwrap().items.is_empty());
 
-    // Goal edit (revise) clears waiting_user, removes GoalWaiting from inbox, and immediately
-    // schedules Admin advancement (Check #1 passes stage 1, Check #2 completes stage 2 -> notifies Main Bot!).
+    // An explicit revision and a successful stage transition each permit one check.
     ports.push_llm(Ok(json!({
         "arguments": {
             "action": "room_action",
@@ -261,14 +179,7 @@ async fn group_goal_rejects_empty_evidence_auto_advances_on_idle_and_sets_waitin
         .await
         .unwrap()
         .unwrap();
-    assert!(!revised.waiting_user);
-    let snap = rt.snapshot(&c.owner, 0).await.unwrap();
-    assert!(!snap
-        .inbox
-        .unwrap()
-        .items
-        .iter()
-        .any(|i| i.kind == BotInboxKind::GoalWaiting));
+    assert_eq!(revised.status, BotGoalStatus::Active);
 
     wait_until(|| {
         let rt = rt.clone();
@@ -439,8 +350,7 @@ async fn goal_completion_skips_main_bot_dm_summary_when_already_awaited_by_post_
 }
 
 #[tokio::test]
-async fn goal_check_tool_execution_resets_stagnant_streak_and_idle_paused_suppresses_auto_advance()
-{
+async fn reading_a_file_during_goal_check_does_not_schedule_another_check() {
     let ports = Arc::new(GroupWorkPorts::default());
     ports.set_catalog_tools(vec![json!({
         "name": "read",
@@ -500,39 +410,15 @@ async fn goal_check_tool_execution_resets_stagnant_streak_and_idle_paused_suppre
     .await
     .unwrap();
 
-    // Turn 0 (user): Admin answers -> idle -> Check #1 (stagnant=1)
-    // -> Check #2 executes `read` tool then answers (resets stagnant=0!)
-    // -> Check #3 (stagnant=1) -> Check #4 (stagnant=2 -> waiting_user = true!).
     ports.push_llm(Ok(json!({
         "arguments": {"action": "answer", "text": "Starting", "verified": true, "verification": "t0"}
     })));
-    // Check #1: no progress (stagnant = 1)
-    ports.push_llm(Ok(json!({
-        "arguments": {"action": "answer", "text": "Checking 1", "verified": true, "verification": "c1"}
-    })));
-    // Check #2: executes read tool, then answers -> resets stagnant to 0!
     ports.push_llm(Ok(json!({
         "arguments": {"action": "tool", "text": "Reading README", "tool": "read", "arguments": {"path": "README.md"}}
     })));
     ports.push_llm(Ok(json!({
         "arguments": {"action": "answer", "text": "Read README", "verified": true, "verification": "read ok"}
     })));
-    // Check #3: no progress (stagnant = 1)
-    ports.push_llm(Ok(json!({
-        "arguments": {"action": "answer", "text": "Checking 3", "verified": true, "verification": "c3"}
-    })));
-    // Check #4: no progress (stagnant = 2 -> triggers structured agent verdict -> wait_user)
-    ports.push_llm(Ok(json!({
-        "arguments": {"action": "answer", "text": "Checking 4", "verified": true, "verification": "c4"}
-    })));
-    ports.push_llm(Ok(json!({
-        "tool": "bot_goal_advance_verdict",
-        "arguments": {
-            "verdict": "wait_user",
-            "reason": "Two post-tool checks could not advance without user confirmation."
-        }
-    })));
-
     rt.send(&c, msg(&room_conv, "Begin inspecting"))
         .await
         .unwrap();
@@ -541,41 +427,8 @@ async fn goal_check_tool_execution_resets_stagnant_streak_and_idle_paused_suppre
         async move { rt.serve().await }
     });
 
-    wait_until(|| {
-        let rt = rt.clone();
-        let key = c.owner.clone();
-        let rid = room.id.clone();
-        Box::pin(async move {
-            let snap = rt.snapshot(&key, 0).await.unwrap();
-            snap.rooms
-                .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.goal.as_ref())
-                .is_some_and(|g| g.waiting_user)
-        })
-    })
-    .await;
-
+    wait_for_goal_reply(&rt, &c.owner, &room.id, "Read README").await;
     assert_eq!(ports.tool_invocations.lock().unwrap().len(), 1);
-    assert_eq!(
-        ports.llm_calls.load(Ordering::SeqCst),
-        7,
-        "tool execution on check #2 must reset stagnant counter so 2 more checks + 1 verdict run before waiting_user"
-    );
-
-    // When room.idle_paused == Some(true), goal auto-advance must NOT schedule any Admin check.
-    let snap = rt.snapshot(&c.owner, 0).await.unwrap();
-    let mut paused_room = snap.rooms.into_iter().find(|r| r.id == room.id).unwrap();
-    paused_room.idle_paused = Some(true);
-    paused_room.idle_pause_reason = Some("Manual pause".into());
-    if let Some(g) = paused_room.goal.as_mut() {
-        g.waiting_user = false;
-    }
-    rt.save_room(&c, paused_room, false).await.unwrap();
-
-    // Verify no spurious check turn is spawned while idle_paused.
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(ports.llm_calls.load(Ordering::SeqCst), 7);
-
+    assert_eq!(ports.llm_calls.load(Ordering::SeqCst), 3);
     runner.abort();
 }

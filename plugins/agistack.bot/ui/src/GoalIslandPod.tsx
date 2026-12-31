@@ -1,5 +1,7 @@
+import { StopRoomButton } from './StopButtons';
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { Pause, Play, Square, Target, Trash2 } from 'lucide-react';
+import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import './InboxView.css';
 
@@ -50,8 +52,7 @@ function taskStatusKey(status: BotGoalTaskStatus): BotMessageKey {
   return `bot.goal.taskStatus.${status}`;
 }
 
-function goalDotTone(status: BotGoalStatus, waitingUser: boolean) {
-  if (waitingUser) return 'warn' as const;
+function goalDotTone(status: BotGoalStatus) {
   if (status === 'active' || status === 'complete') return 'green' as const;
   if (status === 'paused') return 'warn' as const;
   if (status === 'stopped') return 'danger' as const;
@@ -82,9 +83,12 @@ export function GoalIslandPod({
     };
   }, []);
 
+  const [confirmClear, setConfirmClear] = useState(false);
+
   useEffect(() => {
     setPreviewStage(null);
     setLocalError('');
+    setConfirmClear(false);
   }, [goal?.id, goal?.current_stage]);
 
   const isOpen = controlledOpen ?? uncontrolledOpen;
@@ -226,44 +230,35 @@ export function GoalIslandPod({
           type="button"
           className="btn ghost sm"
           disabled={busy}
-          onClick={() => void runGoalAction('clear')}
+          onClick={() => setConfirmClear(true)}
         >
           <Trash2 size={12} aria-hidden="true" />
           {bt('bot.goal.clear')}
         </button>
       ) : null}
       {onStopRoom && canStop ? (
-        <button
-          type="button"
-          className="btn ghost sm bt-goal-foot-spacer"
-          disabled={busy}
-          onClick={() => void runStopRoom()}
-        >
-          <Square size={11} aria-hidden="true" />
-          {bt('bot.goal.stopRoom')}
-        </button>
+        <StopRoomButton room={room} label={bt('bot.goal.stopRoom')} className="btn ghost sm bt-goal-foot-spacer"
+          disabled={busy} stopping={false} onStop={() => void runStopRoom()} />
       ) : null}
     </div>
   );
 
   return (
-    <IslandPod
-      dotTone={goalDotTone(goal.status, goal.waiting_user)}
-      icon={<Target size={14} />}
-      label={goal.title}
-      meta={triggerMeta}
-      faces={activeMembers.length > 0 ? <RoomAvatar members={activeMembers} size={20} max={3} /> : undefined}
-      open={isOpen}
-      onClick={handleToggle}
-      panel={
-        <IslandPanel label={bt('bot.goal.podLabel')} footer={footer}>
-          <div className="bt-goal-panel">
+    <>
+      <IslandPod
+        dotTone={goalDotTone(goal.status)}
+        icon={<Target size={14} />}
+        label={goal.title}
+        meta={triggerMeta}
+        faces={activeMembers.length > 0 ? <RoomAvatar members={activeMembers} size={20} max={3} /> : undefined}
+        open={isOpen}
+        onClick={handleToggle}
+        panel={
+          <IslandPanel label={bt('bot.goal.podLabel')} footer={footer}>
+            <div className="bt-goal-panel">
             <div className="bt-goal-summary">
               <div className="bt-goal-summary-row">
                 <span className="pill">{bt(goalStatusKey(goal.status))}</span>
-                {goal.waiting_user ? (
-                  <span className="pill warn">{bt('bot.inbox.goalWaitingBadge')}</span>
-                ) : null}
               </div>
               {goal.objective ? <p className="bt-goal-objective">{goal.objective}</p> : null}
               {goal.constraints.length > 0 ? (
@@ -405,5 +400,20 @@ export function GoalIslandPod({
         </IslandPanel>
       }
     />
+      <ConfirmDialog
+        open={confirmClear}
+        destructive
+        busy={busy}
+        title={bt('bot.goal.clearConfirmTitle')}
+        description={bt('bot.goal.clearConfirmDesc', { title: goal.title })}
+        confirmLabel={bt('bot.goal.clear')}
+        cancelLabel={bt('bot.common.cancel')}
+        onCancel={() => { if (!busy) setConfirmClear(false); }}
+        onConfirm={() => {
+          setConfirmClear(false);
+          void runGoalAction('clear');
+        }}
+      />
+    </>
   );
 }

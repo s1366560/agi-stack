@@ -2,11 +2,14 @@ import { workspaceScope } from '@agistack/dev-workspace-ui/runtime';
 import { createPluginUiSdk } from '../PluginUiSdk';
 import { SlotHost as PluginOutlet, PluginSdkProvider, usePluginSdk, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { PluginSurface } from '../PluginSurface';
-import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, expect, it } from 'vitest';
+import { act, cleanup, render, renderHook, screen } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { RightbarLayoutProps } from '@agistack/plugin-ui-sdk';
+import type { UiAssemblyDto } from '@/generated/UiAssemblyDto';
 import { SlotHost, SlotRegistry, SlotRegistryProvider } from '@/slots/SlotRegistry';
 import type { UiAssemblySlotDto } from '@/generated/UiAssemblySlotDto';
 import { catalog, scopedNavigation } from './assembly';
+import { useRightbar } from './useRightbar';
 
 const tab = (plugin: string): UiAssemblySlotDto => ({
   plugin_id: plugin, slot: 'rightbar.tab.body', id: 'preview', title: plugin, description: '', order: 5,
@@ -16,6 +19,53 @@ const tab = (plugin: string): UiAssemblySlotDto => ({
   tab: { icon: 'files', multiple: true, keep_mounted: false, locations: ['right'], default_location: 'right' },
 });
 afterEach(cleanup);
+
+it('keeps the layout bound without exposing empty regions and rechecks both toggles on changes', () => {
+  const base = tab('one');
+  const root = { ...base, scope:'root' as const, tab:undefined, slot:'workspace.rightbar' };
+  const bottom = { ...root, id:'bottom', slot:'workspace.bottom' };
+  const tool = tab('two');
+  const hook = renderHook(({items}:{items:UiAssemblySlotDto[]}) =>
+    useRightbar({slots:[root,bottom,...items]} as UiAssemblyDto,['one','two'],'cloud',null,'current',false),
+    {initialProps:{items:[] as UiAssemblySlotDto[]}});
+  const controller = hook.result.current.controller;
+  if (!controller) throw Error('missing layout controller');
+  const props: RightbarLayoutProps = controller.props.props;
+  const nav = { toggleRightbar:vi.fn(),toggleBottom:vi.fn(),openTab:vi.fn(),openResource:vi.fn(),
+    closeTab:vi.fn(),focusTab:vi.fn(),moveTab:vi.fn() };
+  const size = {expanded:true,fullscreen:true,width:490,bottomHeight:183};
+  act(() => {
+    props.bind(nav);
+    props.present(size);
+  });
+  expect(hook.result.current.available).toBe(false);
+  expect(hook.result.current.toggleBottom).toBeUndefined();
+  expect(hook.result.current.state).toMatchObject({expanded:false,fullscreen:false,bottomHeight:0});
+  hook.result.current.toggle();
+  expect(nav.toggleRightbar).not.toHaveBeenCalled();
+  act(()=>props.present({...size, expanded:false, fullscreen:false, bottomHeight:0}));
+  hook.rerender({items:[tool]});
+  expect(hook.result.current.available).toBe(true);
+  expect(hook.result.current.state.expanded).toBe(false);
+  expect(hook.result.current.toggleBottom).toBeUndefined();
+  hook.result.current.toggle();
+  expect(nav.toggleRightbar).toHaveBeenCalledOnce();
+  hook.rerender({items:[{...tool,tab:{...tool.tab!,locations:['bottom'],default_location:'bottom'}}]});
+  expect(hook.result.current.available).toBe(false);
+  const toggle = hook.result.current.toggleBottom;
+  toggle?.();
+  expect(nav.toggleBottom).toHaveBeenCalledOnce();
+  hook.rerender({items:[]});
+  toggle?.();
+  expect(nav.toggleBottom).toHaveBeenCalledOnce();
+  act(()=>props.present({...size,recoverBottom:true}));
+  expect(hook.result.current.state).toMatchObject({expanded:false,fullscreen:false,bottomHeight:183});
+  expect(hook.result.current.toggleBottom).toBeDefined();
+  act(()=>props.present({...size,recoverRight:true}));
+  expect(hook.result.current.state).toMatchObject({expanded:true,fullscreen:true,bottomHeight:0});
+  expect(hook.result.current.available).toBe(true);
+  expect(hook.result.current.toggleBottom).toBeUndefined();
+});
 
 it('assembles only current, visible modules and never merges different publishers by local id', () => {
   const a = tab('one');

@@ -50,6 +50,27 @@ impl McpManager {
         config: McpServerConfig,
         expected: Option<&str>,
     ) -> Result<Vec<McpToolInfo>, McpError> {
+        self.connect_sidecar_program(owner, config, expected, false)
+            .await
+    }
+
+    pub async fn connect_restricted_sidecar(
+        &self,
+        owner: &str,
+        config: McpServerConfig,
+        hash: &str,
+    ) -> Result<Vec<McpToolInfo>, McpError> {
+        self.connect_sidecar_program(owner, config, Some(hash), true)
+            .await
+    }
+
+    async fn connect_sidecar_program(
+        &self,
+        owner: &str,
+        config: McpServerConfig,
+        expected: Option<&str>,
+        restricted: bool,
+    ) -> Result<Vec<McpToolInfo>, McpError> {
         self.check_available(&config.name).await?;
         let (persisted, _) = plan_scrubbed_config(&config)?;
         let client = match (expected, &config.transport) {
@@ -70,6 +91,7 @@ impl McpManager {
                     cwd.as_deref(),
                     config.call_timeout_ms,
                     Some(hash),
+                    restricted,
                 )
                 .await?,
             ),

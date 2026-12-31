@@ -4,15 +4,15 @@ import { trySatisfiesRange, validateSemverRange } from './semver.mjs';
 
 export function indexProviders(inventory) {
   const ids = new Map();
-  for (const plugin of inventory.allPlugins) {
+  for (const [id, plugin] of inventory.byId) {
     const keys = [
-      plugin.id,
+      id,
       ...(plugin.manifest?.provides ?? []),
       ...(plugin.manifest?.events?.handles ?? []).map(({ topic }) => `event:${topic}`),
     ];
     for (const key of keys) {
       if (!ids.has(key)) ids.set(key, new Set());
-      ids.get(key).add(plugin.id);
+      ids.get(key).add(id);
     }
   }
   return { ids, plugins: inventory.byId };

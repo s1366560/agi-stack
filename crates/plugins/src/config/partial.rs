@@ -18,6 +18,17 @@ impl PluginManager {
         expected_revision: u64,
         expected_patch_revision: Option<u64>,
     ) -> Result<PluginConfigUpdateResult, String> {
+        self.ensure_writes_allowed()?;
+        if self.is_cluster_mode() {
+            return self
+                .cluster_patch_plugin_config(
+                    plugin_id,
+                    changes,
+                    expected_revision,
+                    expected_patch_revision,
+                )
+                .await;
+        }
         let _serial = self.lock_profile().await?;
         let tx = self.begin_patch(expected_patch_revision)?;
         let manifest = self.editable_manifest(plugin_id)?;

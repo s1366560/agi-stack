@@ -91,6 +91,19 @@ impl Job {
                 .values()
                 .any(|entry| entry.tool == "read")
     }
+    fn correct_selection(&mut self, action: &str) -> bool {
+        if !matches!(self.phase, Phase::Decide | Phase::Review)
+            || self.correction().is_some()
+            || self.audit.iter().any(|r| r["action"] == action)
+        {
+            return false;
+        }
+        self.audit
+            .push(json!({"action":action, "dispatched":false, "at":now()}));
+        self.set(BotState::Reviewing, Phase::Review);
+        true
+    }
+
     pub(super) fn reject_invalid_proposal(&mut self, code: &str) -> bool {
         if !self.inference_started
             || !matches!(self.phase, Phase::Decide | Phase::Review)
@@ -101,6 +114,7 @@ impl Job {
         // Only model-protocol rejections, never tool errors, policy denials,
         // transport failures or unknown effects. Do not persist raw responses.
         let reason = match code {
+            history::INVALID => return self.correct_selection("history_selection_rejected"),
             "MULTIPLE_DECISION_CALLS"
             | "NO_DECISION_CALL"
             | "INCOMPLETE_TOOL_CALL"
@@ -124,7 +138,15 @@ impl Job {
             .rev()
             .find(|row| row["action"] != "context" && row["action"] != "tool")
             .and_then(|row| row["action"].as_str())
-            .filter(|a| matches!(*a, "tool_arguments_required" | "decision_rejected"))
+            .filter(|a| {
+                matches!(
+                    *a,
+                    "tool_arguments_required"
+                        | "decision_rejected"
+                        | "history_selection_rejected"
+                        | "workspace_selection_rejected"
+                )
+            })
     }
 }
 
@@ -178,11 +200,28 @@ impl Account {
         targets.dedup();
         targets
     }
+
+    // A fresh task ID must not reissue a failed assignment or race its pending
+    // cancellation. User-confirmed review requests use prepare_review_child.
+    fn check_assignment(&self, parent: &Job, target: &str, objective: &str) -> Result<()> {
+        if self.jobs.values().any(|prior| {
+            prior.task.parent_task_id.as_ref() == Some(&parent.task.task_id)
+                && prior.task.target == target
+                && prior.task.objective.trim() == objective.trim()
+                && (prior.stopping()
+                    || matches!(prior.task.state, BotState::Failed | BotState::Cancelled)
+                        && !prior.can_auto_retry())
+        }) {
+            return Err("assignment cannot be automatically repeated".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_child(&self, j: &Job, target: &str, objective: String) -> Result<Job> {
+        self.check_assignment(j, target, &objective)?;
         self.prepare_assignment(j, target, objective, Some(j))
     }
-    /// An independent Bot may have chosen a different repository than its
-    /// coordinator. A retry of that same assignment must preserve the choice.
+
     pub(super) fn replacement_child(
         &self,
         j: &Job,
@@ -190,9 +229,22 @@ impl Account {
         target: &str,
         objective: String,
     ) -> Result<Job> {
-        if prior.task.target != target || !prior.autonomous() {
-            return self.prepare_child(j, target, objective);
-        }
+        self.check_assignment(j, target, &objective)?;
+        self.prepare_review_child(j, Some(prior), target, objective)
+    }
+
+    /// An independent Bot may have chosen a different repository than its
+    /// coordinator. A retry of that same assignment must preserve the choice.
+    pub(super) fn prepare_review_child(
+        &self,
+        j: &Job,
+        prior: Option<&Job>,
+        target: &str,
+        objective: String,
+    ) -> Result<Job> {
+        let Some(prior) = prior.filter(|p| p.task.target == target && p.autonomous()) else {
+            return self.prepare_assignment(j, target, objective, Some(j));
+        };
         let child = self.prepare_assignment(j, target, objective, Some(prior))?;
         if prior.workspace_scope.is_some()
             && !child.workspace_matches(self.active(&child.task.bot_id)?)
@@ -345,6 +397,7 @@ impl Account {
     ) -> Result<()> {
         let mut children = Vec::with_capacity(planned.len());
         for (target, objective, required, choose_workspace) in planned {
+            self.check_assignment(j, &target, &objective)?;
             let child =
                 self.prepare_assignment(j, &target, objective, (!choose_workspace).then_some(j))?;
             children.push((child, required));
@@ -588,6 +641,26 @@ impl Account {
                 "at":now(),"usage":used}));
             j.input.push("No message was sent. Correct the incomplete proposal. For delegate or message, include a nonempty assignments array with target and objective in every item. Use only provided target IDs.".into());
             return Err("Incomplete delegation proposal. No message was sent.".into());
+        }
+        if matches!(action, "delegate" | "message")
+            && d["assignments"]
+                .as_array()
+                .filter(|items| items.len() <= 8)
+                .is_some_and(|items| {
+                    let allowed = self.targets(j);
+                    items.iter().any(|item| {
+                        item["choose_workspace"] == true
+                            && item["target"].as_str().is_some_and(|target| {
+                                allowed.iter().any(|t| t == target)
+                                    && !self.independent_workspace(j, target)
+                            })
+                    })
+                })
+        {
+            if j.correct_selection("workspace_selection_rejected") {
+                return Ok(());
+            }
+            return Err("Independent workspace selection unavailable".into());
         }
         j.audit
             .push(decision_audit(j, action, &response, tools, used));

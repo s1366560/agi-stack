@@ -68,7 +68,6 @@ async fn echo_preserves_user_authored_reminder_markup_and_omits_runtime_injectio
         spill: None,
         hooks: &Fixture,
         clock: &Fixture,
-        supervisor: None,
         max_steps_per_turn: 1,
     };
     let result = driver

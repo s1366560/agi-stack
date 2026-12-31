@@ -9,8 +9,8 @@ pub use assembly::{PluginAssetResponse, PERM_UI_CLIENT_MODULE};
 pub use lease_backend::{UiLeaseBackend, UiLeaseTxnFn};
 pub(crate) use leases::UiLeases;
 pub use leases::{
-    ResolvedUiLeaseTarget, UiLeaseError, UiLeaseOwner, UiLeaseReclaimReport, UiLeaseRequest,
-    UiLeaseSnapshot, MAX_LEASES_PER_TENANT,
+    ResolvedUiLeaseTarget, UiLeaseBlockingSummary, UiLeaseError, UiLeaseOwner,
+    UiLeaseReclaimReport, UiLeaseRequest, UiLeaseSnapshot, MAX_LEASES_PER_TENANT,
 };
 pub(crate) use modules::ClientAssetIndex;
 pub use modules::ClientModules;
@@ -74,6 +74,11 @@ pub struct UiAssemblySettingsSection {
 /// Authoritative UI assembly payload aggregated by the Host from all active plugins.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct UiAssemblySnapshot {
+    /// Dispatch hints keyed by the owning package. The caller must still use
+    /// the matching authorized view, slot or settings URL in this assembly.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub surface_bindings:
+        std::collections::BTreeMap<String, agistack_runtime::manifest::PluginUiBindingSpec>,
     #[serde(default)]
     pub sandbox_plugins: Vec<String>,
     #[serde(default)]

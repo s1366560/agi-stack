@@ -113,13 +113,12 @@ def verify_recovery(client, db, body, receipt, snap, catch_up):
         assert received == [e["seq"] for e in events if before < e["seq"] <= after]
     deliveries = client.api(BASE + "deliveries?conversation_id=" + client.bot)
     external = next((t for t in tasks.values() if t["target"] == "acp:cursor"), None)
-    if external and external["state"] in ("failed", "unknown"):
+    if external and external["state"] == "failed":
         assert final["status"] != "completed" and not deliveries, "False delivery after Cursor error"
         assert not any(e["type"] == "task.result" and e["task_id"] in (root, external["task_id"])
                        for e in events), "False result after Cursor error"
         assert len({r[0] for r in acp}) == 1 and sum(r[1] == "reserved" for r in acp) == 1
-        if external["state"] == "unknown":
-            assert tasks[root]["state"] == "waiting_children"
+        assert tasks[root]["state"] != "waiting_children"
         print("No false completion. Cursor", external["state"], "parent", tasks[root]["state"],
               "deliveries", len(deliveries), flush=True)
         raise AssertionError("Cursor review unavailable. Do not replay.")

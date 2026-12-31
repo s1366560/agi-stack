@@ -10,6 +10,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {promisify} from 'node:util';
 import {assertBinaryExists, REPO_ROOT} from './env.mjs';
+import {fixtureSource, stageCuaFixture} from './packaged_fixture.mjs';
 import {installLocalPluginAndWait} from './scenario_helpers.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -189,7 +190,8 @@ export function signedPackages({
   };
   for (const dir of [options.workspaceDir, options.dataDir]) mkdirSync(dir);
   cli('keygen', '--out', key);
-  const publicKeys = JSON.stringify([readFileSync(join(stage,'publisher.pub'),'utf8').trim()]);
+  const publicKey = readFileSync(join(stage,'publisher.pub'),'utf8').trim();
+  const publicKeys = JSON.stringify([publicKey]);
   const trusted = join(stage, 'trusted.json');
   writeFileSync(trusted, publicKeys, {flag:'wx'});
   const packs = new Map();
@@ -199,9 +201,24 @@ export function signedPackages({
     const dir = join(dataDir,'profiles',profile);
     mkdirSync(dir,{recursive:true});
     const file = join(dir,'trusted_publishers.json');
-    if (existsSync(file)) assert.equal(readFileSync(file,'utf8'), publicKeys);
-    else writeFileSync(file, publicKeys, {flag:'wx'});
+    if (existsSync(file)) {
+      const content = readFileSync(file, 'utf8');
+      // The Cloud API persists unlabeled publishers as a key ID -> public key map.
+      if (profile === 'cloud' && content.trimStart().startsWith('{')) {
+        assert.deepEqual(Object.values(JSON.parse(content)), [publicKey]);
+      } else {
+        assert.equal(content, publicKeys);
+      }
+    } else writeFileSync(file, publicKeys, {flag:'wx'});
     return file;
+  }
+
+  // Never populate the shared checkout cache with a per-test binary.
+  function sourceForFixture(id, source, argCount) {
+    if (argCount !== 1 || id !== 'cua' || !options.env.AGISTACK_CUA_HELPER_BIN) return source;
+    const {dir} = fixtureSource(stage, id);
+    stageCuaFixture(dir, options.env.AGISTACK_CUA_HELPER_BIN);
+    return dir;
   }
 
   function isCacheableCheckout(id, source, argCount) {
@@ -218,6 +235,7 @@ export function signedPackages({
     prebuilt = false, cacheKey = prebuilt ? 'prebuilt:' + source : source,
   } = {}) {
     if (packs.has(cacheKey)) return packs.get(cacheKey);
+    source = sourceForFixture(id, source, arguments.length);
     const out = mkdtempSync(join(stage,'build-'));
     // Source packing already performs strict validation. Only pack(id)
     // uses the immutable checkout. Upgrade fixtures pass a path or options.
@@ -239,6 +257,7 @@ export function signedPackages({
   } = {}) {
     if (packs.has(cacheKey)) return packs.get(cacheKey);
     if (pendingPacks.has(cacheKey)) return pendingPacks.get(cacheKey);
+    source = sourceForFixture(id, source, arguments.length);
     const cacheable = isCacheableCheckout(id, source, arguments.length);
     const promise = (async () => {
       const out = mkdtempSync(join(stage, 'build-'));
@@ -277,7 +296,17 @@ export function signedPackages({
   }
 
   async function install(host, ids, auth, {notifications = []} = {}) {
-    trust(host.dataDir,host.profile);
+    if (host.profile === 'cloud') {
+      // A cluster refreshes profile trust from PostgreSQL before verifying each archive.
+      const path = '/api/v1/plugins/publishers';
+      const publishers = await host.json('GET', path, {auth});
+      if (!publishers.some(p => p.public_key_ed25519 === publicKey)) {
+        const added = await host.json('POST', path, {auth, json: {public_key_ed25519: publicKey}});
+        assert.equal(added.public_key_ed25519, publicKey);
+      }
+    } else {
+      trust(host.dataDir,host.profile);
+    }
     if (ids.length > 1) await packAll(ids);
     for (const id of ids) {
       const spec = pack(id);

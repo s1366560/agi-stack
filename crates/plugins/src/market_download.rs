@@ -57,6 +57,14 @@ impl ReviewedArchives {
         let position = entries.iter().position(|(key, _)| key == remote)?;
         entries.remove(position).map(|(_, bytes)| bytes)
     }
+
+    pub(crate) fn peek(&self, remote: &ResolvedRemotePackage) -> Option<Vec<u8>> {
+        let entries = self.0.lock().ok()?;
+        entries
+            .iter()
+            .find(|(key, _)| key == remote)
+            .map(|(_, bytes)| bytes.clone())
+    }
 }
 
 impl PluginMarketService {

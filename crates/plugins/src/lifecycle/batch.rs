@@ -56,6 +56,12 @@ impl PluginManager {
         changes: Vec<PluginRowChange>,
         expected_patch_revision: u64,
     ) -> Result<u64, String> {
+        self.ensure_writes_allowed()?;
+        if self.is_cluster_mode() {
+            return self
+                .cluster_apply_profile_patch(changes, expected_patch_revision)
+                .await;
+        }
         let serial = self.lock_profile().await?;
         let mut tx = self.begin_patch(Some(expected_patch_revision))?;
         let plan = self.plan_batch(&mut tx.next, &changes)?;
@@ -137,6 +143,26 @@ impl PluginManager {
         self.forget_removed(&plan.removed);
         self.revoke_desktop_leases_if_applicable(&desktop_revoked)
             .await;
+        for id in &plan.removed {
+            if plan
+                .manifests
+                .get(id)
+                .is_some_and(|m| m.ui.native_companion.is_some())
+            {
+                self.notify_companion_uninstalled(id).await;
+            }
+        }
+        for id in &plan.stop {
+            if !plan.removed.contains(id)
+                && !plan.start.contains(id)
+                && plan
+                    .manifests
+                    .get(id)
+                    .is_some_and(|m| m.ui.native_companion.is_some())
+            {
+                self.notify_companion_disabled(id).await;
+            }
+        }
         let cleanup = self.recover_row_removal().await;
         self.logs.record(
             "info",
@@ -148,6 +174,24 @@ impl PluginManager {
         );
         drop(serial);
         notify.await;
+        for id in &plan.start {
+            if plan
+                .manifests
+                .get(id)
+                .is_some_and(|m| m.ui.native_companion.is_some())
+            {
+                if let Err(err) = self.notify_companion_activated_if_applicable(id).await {
+                    self.logs.record(
+                        "error",
+                        "lifecycle",
+                        Some(id),
+                        None,
+                        format!("Native companion activation failed after batch apply: {err}"),
+                        json!({}),
+                    );
+                }
+            }
+        }
         cleanup?;
         Ok(revision)
     }

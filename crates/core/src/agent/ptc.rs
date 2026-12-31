@@ -130,7 +130,6 @@ pub struct PtcEffects {
 #[derive(Default)]
 struct EffectState {
     pending: bool,
-    unknown: bool,
     closed: bool,
     mutating_started: bool,
 }
@@ -141,7 +140,9 @@ impl PtcEffects {
     async fn begin(&self) -> Option<PendingCall<'_>> {
         let slot = self.writes.lock().await;
         let mut state = self.state.lock().expect("PTC effects");
-        if state.closed || state.unknown {
+        // Once the slot is held, a remaining pending call was dropped
+        // before the pipeline returned a result.
+        if state.closed || state.pending {
             return None;
         }
         state.pending = true;
@@ -149,7 +150,6 @@ impl PtcEffects {
         Some(PendingCall {
             effects: self,
             _slot: slot,
-            confirmed: false,
         })
     }
 
@@ -158,9 +158,9 @@ impl PtcEffects {
     pub fn finish(&self) -> CoreResult<()> {
         let mut state = self.state.lock().expect("PTC effects");
         state.closed = true;
-        if state.unknown || state.pending {
+        if state.pending {
             return Err(CoreError::Tool(
-                "PTC_OUTCOME_UNKNOWN: check the nested tool's effect before continuing".into(),
+                "PTC_INCOMPLETE: nested tool did not finish".into(),
             ));
         }
         Ok(())
@@ -174,7 +174,7 @@ impl PtcEffects {
     pub fn finish_error(&self, err: CoreError) -> CoreError {
         let mut state = self.state.lock().expect("PTC effects");
         state.closed = true;
-        if state.unknown || state.pending || state.mutating_started {
+        if state.mutating_started {
             return err;
         }
         match err {
@@ -187,14 +187,13 @@ impl PtcEffects {
 struct PendingCall<'a> {
     effects: &'a PtcEffects,
     _slot: futures::lock::MutexGuard<'a, ()>,
-    confirmed: bool,
 }
 
-impl Drop for PendingCall<'_> {
-    fn drop(&mut self) {
-        let mut state = self.effects.state.lock().expect("PTC effects");
-        state.pending = false;
-        state.unknown |= !self.confirmed;
+impl PendingCall<'_> {
+    /// Both success and error are final results. Dropping an unfinished
+    /// invocation releases the slot but leaves the program incomplete.
+    fn settle(self) {
+        self.effects.state.lock().expect("PTC effects").pending = false;
     }
 }
 
@@ -295,7 +294,7 @@ impl<'a> PtcToolInvoker for ToolPtcDispatch<'a> {
             self.step.risk_for(tool) != ToolRiskMetadata::read_only()
                 || !self.host.guarantees_read_only(tool)
         });
-        let mut pending = match effects {
+        let pending = match effects {
             Some(tracker) => tracker.begin().await,
             None => None,
         };
@@ -315,10 +314,9 @@ impl<'a> PtcToolInvoker for ToolPtcDispatch<'a> {
                 blocked,
             )
             .await;
-        if let Some(guard) = &mut pending {
-            guard.confirmed = !outcome.error.as_ref().is_some_and(|e| e.outcome_unknown());
+        if let Some(guard) = pending {
+            guard.settle();
         }
-        drop(pending);
 
         let (output, preview) = outcome_to_value(&outcome.content);
         if outcome.is_error {
@@ -356,6 +354,7 @@ fn outcome_to_value(blocks: &[ContentBlock]) -> (Value, String) {
                 total_bytes,
             } => (
                 json!({
+                    "kind": "spill_preview",
                     "spill_id": spill_id,
                     "preview": preview,
                     "total_lines": total_lines,

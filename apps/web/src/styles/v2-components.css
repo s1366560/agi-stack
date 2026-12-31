@@ -157,69 +157,6 @@
   }
 }
 
-.onboarding-checklist {
-  margin: 8px 16px 0;
-  flex-shrink: 0;
-}
-
-.onboarding-checklist-header-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.onboarding-steps {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.onboarding-step {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-subcard);
-}
-
-.onboarding-step.done {
-  opacity: 0.72;
-}
-
-.onboarding-step-copy {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.onboarding-step-check {
-  color: var(--success-text);
-  flex-shrink: 0;
-}
-
-.onboarding-step-bullet {
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.onboarding-step-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.onboarding-step-desc {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
 .sidebar-footer-v2 {
   flex-shrink: 0;
   border-top: 1px solid var(--border-hairline);

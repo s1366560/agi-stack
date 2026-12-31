@@ -2,7 +2,12 @@ use super::*;
 use std::path::Path;
 
 impl PluginManager {
-    pub(super) fn cleanup_files(&self, id: &str, row: &RetiredInstallation) -> Result<(), String> {
+    pub(in crate::lifecycle::uninstall) fn cleanup_files(
+        &self,
+        id: &str,
+        row: &RetiredInstallation,
+        seed: bool,
+    ) -> Result<(), String> {
         let generation = uuid::Uuid::parse_str(&row.generation).map_err(|_| STALE)?;
         if let Some(digest) = &row.installed_dir_digest {
             if self.installed_dir.is_symlink() {
@@ -23,6 +28,11 @@ impl PluginManager {
                 continue;
             }
             if self.has_ui_references(id, digest) {
+                // Another replica may have rejoined with the same digest and
+                // a fresh seed identity before this stale replica caught up.
+                if seed {
+                    continue;
+                }
                 return Err(PENDING.into());
             }
             let path = self.artifact_dir(digest)?;

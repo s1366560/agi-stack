@@ -14,6 +14,11 @@ impl SessionAuthError {
             Self::BadRequest(msg) => PluginHttpResponse::error(400, msg),
             Self::NotFound(msg) => PluginHttpResponse::error(404, msg),
             Self::Forbidden(msg) => PluginHttpResponse::error(403, msg),
+            Self::QuotaExceeded(msg) => PluginHttpResponse::json(
+                429,
+                &serde_json::json!({ "error": "quota_exceeded", "message": msg }),
+            )
+            .with_header("Cache-Control", "no-store"),
             Self::Internal(msg) => PluginHttpResponse::error(500, msg),
         }
     }
@@ -25,6 +30,7 @@ impl SessionAuthError {
                 capability: "session:tenant_isolation".to_string(),
                 reason,
             },
+            Self::QuotaExceeded(_) => RuntimeError::Other("QUOTA_EXCEEDED".into()),
             Self::BadRequest(msg) | Self::NotFound(msg) | Self::Internal(msg) => {
                 RuntimeError::Other(msg)
             }

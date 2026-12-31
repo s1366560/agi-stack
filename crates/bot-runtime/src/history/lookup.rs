@@ -4,6 +4,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
+pub(crate) const INVALID: &str = "history selection outside the presented conversation";
 const OLDER: &str = "older:";
 const INDEX_SIZE: usize = 8;
 const CHARS: usize = 1536;
@@ -77,8 +78,19 @@ pub(crate) fn offered(request: &Value) -> Offered {
             .into_iter()
             .flatten()
             .filter_map(|v| {
+                let task = v["task_id"].as_str()?;
+                if let Some(cursor) = task.strip_prefix(OLDER) {
+                    let page = cursor.parse::<i64>().ok()?;
+                    if page <= 0
+                        || cursor != page.to_string()
+                        || v["source"] != "index"
+                        || !v["request_id"].is_null()
+                    {
+                        return None;
+                    }
+                }
                 Some(Target {
-                    task: v["task_id"].as_str()?.to_owned(),
+                    task: task.to_owned(),
                     request: v["request_id"].as_str().map(str::to_owned),
                     next: v["next_offset"].as_u64(),
                 })
@@ -95,20 +107,41 @@ impl Offered {
         let d = &mut response["arguments"];
         let task = d["task_id"].as_str().filter(|id| !id.is_empty());
         let request = d["request_id"].as_str().filter(|id| !id.is_empty());
-        if task.is_none() && request.is_none() {
-            return Err("missing history selection".into());
+        if (task.is_none() && request.is_none())
+            || ["task_id", "request_id"]
+                .iter()
+                .any(|key| !d[*key].is_null() && !d[*key].is_string())
+        {
+            return Err(INVALID.into());
         }
-        let offset = d["history_offset"].as_u64().unwrap_or(0);
-        let canonical = self
-            .0
-            .iter()
-            .find(|entry| {
-                task.is_none_or(|id| entry.task == id)
-                    && request.is_none_or(|id| entry.request.as_deref() == Some(id))
-                    && (offset == 0 || entry.next == Some(offset))
-            })
-            .ok_or("history selection outside the presented conversation")?;
+        let offset = match d.get("history_offset") {
+            None => 0,
+            Some(v) => v.as_u64().filter(|n| *n <= 512 * 1024).ok_or(INVALID)?,
+        };
+        let mut matches = self.0.iter().filter(|entry| {
+            task.is_none_or(|id| entry.task == id)
+                && request.is_none_or(|id| entry.request.as_deref() == Some(id))
+                && (offset == 0 || !entry.task.starts_with(OLDER) && entry.next == Some(offset))
+        });
+        let canonical = matches.next().ok_or(INVALID)?;
+        // Multiple messages from the same task are legitimate. Ambiguous
+        // request aliases must never pick a different task by list order.
+        if matches.any(|entry| entry.task != canonical.task) {
+            return Err(INVALID.into());
+        }
         d["task_id"] = json!(canonical.task);
+        Ok(())
+    }
+}
+
+impl Job {
+    pub(crate) fn validate_history_page(&self, d: &Value) -> Result<()> {
+        if d["action"] == "read_history" {
+            let selection = Selection::from(d).map_err(|_| INVALID)?;
+            if self.history_reads.contains(&selection) {
+                return Err(INVALID.into());
+            }
+        }
         Ok(())
     }
 }
@@ -269,4 +302,78 @@ mod tests {
         response["arguments"]["request_id"] = json!("other");
         assert!(grant.validate(&mut response).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn history_selection_rejects_forged_pages_ambiguous_aliases_and_non_numeric_offsets() {
+    let packet = json!({"tool":{"parameters":{"properties":{"action":{"enum":["read_history"]}}}},
+        "prompt":json!({"history":[
+            {"source":"index","task_id":"t1","request_id":"same"},
+            {"source":"index","task_id":"t2","request_id":"same"},
+            {"source":"index","task_id":"older:81"},
+            {"source":"chat","task_id":"older:50","request_id":"forged"},
+            {"source":"selected_history","task_id":"t1","request_id":"same","next_offset":CHARS}
+        ]}).to_string()});
+    let grant = offered(&packet);
+    for mut args in [
+        json!({"request_id":"same"}),
+        json!({"task_id":"older:50"}),
+        json!({"task_id":"older:80"}),
+        json!({"task_id":"older:81","history_offset":CHARS}),
+        json!({"task_id":"t1","history_offset":"0"}),
+        json!({"task_id":"t1","history_offset":-1}),
+        json!({"task_id":"t2","history_offset":CHARS}),
+        json!({"task_id":"t1","request_id":1234}),
+    ] {
+        args["action"] = json!("read_history");
+        assert!(
+            grant.validate(&mut json!({"arguments":args})).is_err(),
+            "{args}"
+        );
+    }
+    for task in ["older:81", "t1"] {
+        assert!(grant
+            .validate(&mut json!({"arguments":{"action":"read_history","task_id":task}}))
+            .is_ok());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn history_correction_survives_restart_once_without_reading_the_rejected_target() {
+    let mut a = Account::default();
+    let config = BotDefinition {
+        id: "owner".into(),
+        context_tokens: 16000,
+        ..Default::default()
+    };
+    a.bots.insert(config.id.clone(), config.clone());
+    let mut j = a.new_job(
+        config,
+        Value::Null,
+        "bot:owner".into(),
+        "check history".into(),
+    );
+    j.inference_started = true;
+    assert!(j.reject_invalid_proposal("history selection outside the presented conversation"));
+    let mut j: Job = serde_json::from_value(json!(j)).unwrap();
+    j.audit.push(json!({"action":"context"}));
+    j.inference_started = true;
+    assert!(!j.reject_invalid_proposal("history selection outside the presented conversation"));
+    assert!(j.history_reads.is_empty());
+    let h = vec![json!({"source":"index","task_id":"owned","request_id":"req","text":"test"})];
+    let payload = a
+        .prepare_context(&j, &[], String::new(), h)
+        .unwrap()
+        .payload;
+    let prompt: Value = serde_json::from_str(payload["prompt"].as_str().unwrap()).unwrap();
+    assert!(prompt["correction"]
+        .as_str()
+        .unwrap()
+        .contains("next_offset"));
+    let mut corrected = json!({"arguments":{"action":"read_history","request_id":"req"}});
+    offered(&payload).validate(&mut corrected).unwrap();
+    a.decide(&mut j, corrected, &[]).unwrap();
+    assert_eq!(j.history_reads[0].task_id, "owned");
 }

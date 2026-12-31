@@ -34,6 +34,20 @@ test('pairs the latest market run and CI attempt, summing parallel jobs but meas
   assert.equal(output.ciOnly.count, 1);
 });
 
+test('first-attempt comparison excludes retries in either workflow without falling back to an older push', () => {
+  const output = report({ 'first-attempt': true, limit: 1 }, path => {
+    if (path.includes('ci.yml')) return runs([
+      { ...run(4), run_attempt: 2 }, { ...run(3), pull_requests: [{ number: 4 }] }, run(2), run(1),
+    ]);
+    if (path.includes('head_sha=2')) return runs([{ ...run(5), run_attempt: 2 }]);
+    if (path.includes('head_sha=1')) return runs([]);
+    if (path.includes('/1/attempts/1/jobs')) return jobs(job(0, 1));
+    assert.fail(path);
+  });
+  assert.deepEqual(output.samples.map(s => s.pr), [1]);
+  assert.deepEqual(output.excluded, { ci: { rerun: 1 }, market: { rerun: 1 } });
+});
+
 test('filters by CI creation, discards stale heads and excludes pending or failed workflows', () => {
   const output = report({ since: time(1), until: time(5), limit: '1' }, path => {
     if (path.includes('ci.yml')) {
@@ -101,6 +115,49 @@ test('reports start delay and cache matches without downloading logs', () => {
   assert.equal(output.samples[0].ciStartDelaySeconds, 60);
   assert.deepEqual(output.samples[0].jobs.map(j => [j.name, j.seconds, j.cargoCacheHit]), [
     ['Warm', 120, true], ['Cold', 120, false], ['Gate', 60, null],
+  ]);
+});
+
+test('measures each job queue from its own creation and omits unreliable or rerun delays', () => {
+  const output = report({}, path => {
+    if (path.includes('ci.yml')) return runs([{ ...run(1), created_at: time(0) }]);
+    if (path.includes('head_sha=1')) return runs([{ ...run(2, '1'), run_attempt: 2 }]);
+    if (path.includes('/1/attempts/1/jobs')) return jobs(
+      { ...job(1, 2), created_at: time(1) },
+      { ...job(5, 6), created_at: time(2) },
+      job(5, 6),
+      { ...job(5, 6), created_at: 'invalid' },
+      { ...job(5, 6), created_at: time(7) },
+    );
+    if (path.includes('/2/attempts/2/jobs')) return jobs({ ...job(7, 8), created_at: time(3) });
+    assert.fail(path);
+  });
+  const [sample] = output.samples;
+  assert.deepEqual(sample.jobs.map(j => j.queueSeconds), [0, 180, null, null, null, null]);
+  assert.equal(sample.ciStartDelaySeconds, 60);
+  assert.equal(sample.wallSeconds, 420);
+  assert.equal(sample.runnerMinutes, 6);
+});
+
+test('reports Rust step times when present without attributing skipped stages to scoped runs', () => {
+  const output = report({}, path => {
+    if (path.includes('ci.yml')) return runs([run(2), run(1)]);
+    if (path.includes('head_sha=')) return runs([]);
+    if (path.includes('/2/attempts/')) return jobs({ ...job(0, 12), steps: [
+      { name: 'Compile workspace test binaries', ...job(1, 7) },
+      { name: 'Verify repeatable TypeScript exports', conclusion: 'skipped' },
+      { name: 'Verify repeatable TypeScript exports from workspace binaries', ...job(7, 8) },
+      { name: 'Run Rust tests with nextest', ...job(8, 11) },
+      { name: 'Run Rust documentation tests', ...job(11, 12) },
+    ] });
+    return jobs({ ...job(0, 6), steps: [
+      { name: 'Compile workspace test binaries', conclusion: 'skipped' },
+      { name: 'Run Rust tests with nextest', ...job(1, 6) },
+    ] });
+  });
+  assert.deepEqual(output.samples.map(s => s.rustTiming), [
+    { compileSeconds: 360, reusedExportSeconds: 60, nextestSeconds: 180, docSeconds: 60 },
+    { nextestSeconds: 300 },
   ]);
 });
 
@@ -186,4 +243,66 @@ test('isolates market time beyond CI and separates legacy builds from read-only 
   assert.equal(current.jobs.at(-1).cargoCacheHit, true);
   assert.deepEqual(legacy.marketTiming, { afterCiSeconds: 0, hostAndExporterSeconds: 300, indexSeconds: 60 });
   assert.equal(ciOnly.marketTiming, null);
+});
+
+test('contention counts active main runs once per push and measures PR queues at job creation', () => {
+  const push = id => ({ ...run(id), event: 'push', head_branch: 'main', created_at: time(0) });
+  const pr = id => ({ ...run(id), event: 'pull_request', created_at: time(0) });
+  const queued = (created, start, end) => ({ ...job(start, end), created_at: time(created) });
+  const result = report({ contention: true, since: time(0), until: time(12) }, path => {
+    if (path.includes('ci.yml')) {
+      assert.match(decodeURIComponent(path), /runs\?created=1970-01-01T00:00:00Z\.\.1970-01-01T00:12:00Z/);
+      return runs([push(1), { ...push(2), conclusion: 'failure' }, pr(3), pr(4), pr(4),
+        { ...push(5), head_branch: 'other' }, { ...push(6), event: 'workflow_dispatch' },
+        { ...pr(7), run_attempt: 2 }, { ...pr(8), conclusion: 'cancelled' },
+        { ...pr(9), status: 'in_progress', conclusion: null }]);
+    }
+    if (path.includes('/1/attempts/1/jobs')) return jobs(job(1, 4), job(2, 5), { conclusion: 'skipped' });
+    if (path.includes('/2/attempts/1/jobs')) return jobs(
+      { ...job(3, 4), runner_id: 2 }, { ...job(5, 7), runner_id: 3, conclusion: 'failure' },
+    );
+    if (path.includes('/3/attempts/1/jobs')) return jobs(queued(0, 1, 6), queued(2, 4, 6), queued(3, 6, 8));
+    if (path.includes('/4/attempts/1/jobs')) return jobs(queued(4, 4, 5), queued(5, 6, 8), job(7, 8));
+    assert.fail(path);
+  });
+  assert.deepEqual(result.runs, { main: 2, pr: 2 });
+  assert.deepEqual(result.excluded, { rerun: 1, cancelled: 1, in_progress: 1 });
+  assert.deepEqual(result.peakRunners, { main: 3, pr: 3, all: 4 });
+  assert.deepEqual(result.peakRuns, { main: 2, pr: 2 });
+  assert.deepEqual(result.mainStartDelaySeconds, { count: 2, p50: 120, p90: 180 });
+  assert.deepEqual(result.prQueueSecondsByActiveMainRuns, {
+    0: { count: 1, p50: 60, p90: 60 },
+    1: { count: 3, p50: 60, p90: 120 },
+    '2+': { count: 1, p50: 180, p90: 180 },
+  });
+});
+
+test('contention requires a bounded window, excludes retries and handles empty samples', () => {
+  const noApi = () => assert.fail('Unexpected API call');
+  assert.throws(() => report({ contention: true }, noApi), /--since and --until/);
+  const options = { contention: true, since: time(0), until: time(1) };
+  for (const flag of ['limit', 'cancelled', 'first-attempt']) {
+    assert.throws(() => report({ ...options, [flag]: 1 }, noApi), /--contention/);
+  }
+  const empty = report(options, () => runs([]));
+  assert.deepEqual(empty.mainStartDelaySeconds, { count: 0 });
+  assert.deepEqual(empty.prQueueSecondsByActiveMainRuns[0], { count: 0 });
+  assert.equal(empty.peakRunners.all, 0);
+});
+
+test('failed matrix placeholders and unavailable main delays do not inflate contention', () => {
+  const options = { contention: true, since: time(0), until: time(12) };
+  const push = id => ({ ...run(id, String(id), 'failure'), event: 'push', head_branch: 'main' });
+  const result = report(options, path => {
+    if (path.includes('ci.yml')) return runs([push(1), { ...push(2), created_at: time(4) }, push(3)]);
+    if (path.includes('/3/attempts/1/jobs')) return jobs();
+    return jobs(
+      { ...job(2, 3), conclusion: 'failure', runner_id: 1 },
+      { ...job(1, 6), conclusion: 'cancelled', runner_id: null, steps: [] },
+      { conclusion: 'cancelled', started_at: null, runner_id: null, steps: [] },
+    );
+  });
+  assert.equal(result.peakRunners.main, 2);
+  assert.equal(result.excluded.no_jobs, 1);
+  assert.deepEqual(result.mainStartDelaySeconds, { count: 0 });
 });

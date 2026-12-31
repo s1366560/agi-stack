@@ -4,12 +4,27 @@ pub fn manifest() -> agistack_plugin_sdk::PluginManifestV2 {
 }
 
 #[cfg(feature = "in-host")]
+pub fn legacy_bridge_manifest() -> agistack_plugin_sdk::PluginManifestV2 {
+    agistack_plugin_sdk::decode_manifest(include_str!("legacy_service_v03.json"))
+}
+
+#[cfg(feature = "in-host")]
 mod plugin;
 #[cfg(feature = "in-host")]
 pub use plugin::*;
 
-#[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]
+#[cfg(feature = "in-host")]
+pub fn legacy_service_manifest(
+    _profile: &str,
+    version: &str,
+) -> Option<agistack_plugin_sdk::PluginManifestV2> {
+    agistack_bot_bridge::legacy_bridge_contract(legacy_bridge_manifest(), false, version)
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", not(feature = "in-host"))))]
 mod guest;
+#[cfg(any(test, feature = "in-host", target_arch = "wasm32"))]
+mod turn;
 
 #[test]
 fn manifest_matches_package_directory() {
@@ -22,3 +37,35 @@ fn manifest_matches_package_directory() {
 
 #[cfg(any(test, feature = "in-host", target_arch = "wasm32"))]
 mod policy;
+
+#[test]
+fn guest_declares_a_standalone_v3_protocol() {
+    let package = manifest();
+    assert_eq!(package.schema_version, "3.0");
+    assert_eq!(
+        package.delivery.unwrap().provides["capability:bot.agent.v1"],
+        1
+    );
+    assert!(!package
+        .permissions
+        .required
+        .iter()
+        .any(|p| p.starts_with("event:request:host.service.")));
+    assert!(package
+        .permissions
+        .required
+        .iter()
+        .any(|p| p == "event:request:host.task"));
+    #[cfg(feature = "in-host")]
+    {
+        let old = legacy_bridge_manifest();
+        old.validate().unwrap();
+        assert_eq!(old.id, package.id);
+        assert!(old
+            .permissions
+            .required
+            .iter()
+            .any(|p| p == "event:request:host.service.bot-agent-bridge"));
+        assert!(legacy_service_manifest("desktop", "0.2.2").is_some());
+    }
+}

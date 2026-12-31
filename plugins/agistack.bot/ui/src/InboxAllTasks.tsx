@@ -281,17 +281,15 @@ export function InboxAllTasks({
           <p className="bot-text">{selectedTask.progress}</p>
         ) : null}
         {selectedTask.state === 'failed' ? (
-          <FailureNotice failure={selectedTask.failure} />
+          <FailureNotice failure={selectedTask.failure} source={selectedTask.source_failure} />
         ) : (
           selectedTask.result &&
-          selectedTask.state !== 'unknown' &&
           selectedTask.state !== 'waiting_input' && (
             <MarkdownBody text={selectedTask.result} variant="compact" allowImages={false} />
           )
         )}
         <div className="bot-row bot-wrap">
           {selectedTask.state !== 'cancelling' &&
-          selectedTask.state !== 'unknown' &&
           !selectedTask.budget_block &&
           !selectedTask.blocked_tool &&
           !selectedTask.workspace_choices?.length ? (
@@ -330,7 +328,6 @@ export function InboxAllTasks({
           ) : null}
           {isActive(selectedTask) &&
           selectedTask.state !== 'cancelling' &&
-          selectedTask.state !== 'unknown' &&
           !(selectedTask.state === 'waiting_input' &&
             (selectedTask.blocked_tool || selectedTask.workspace_choices?.length)) ? (
             <CancelTaskButton task={selectedTask} control={client.control} />

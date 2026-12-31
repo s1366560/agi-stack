@@ -4,25 +4,33 @@ import { usePluginScope, type PluginScope, type PluginUiSdk, type RightbarTabPro
 const english = {
   revert: 'File change unconfirmed. Refresh and check the file before trying again.',
   changes: 'Could not load file changes.',
+  changed: 'The workspace or file changed. Review the refreshed diff before trying again.',
   artifacts: 'Could not load session deliverables.',
   open: 'Review changes',
   copy: 'Could not copy the path.',
   copied: 'Path copied.',
+  deleted: 'New file deleted.',
+  reverted: 'File reverted.',
+  unchanged: 'File was already up to date.',
   file: 'Could not open the file.',
 };
 const chinese: typeof english = {
   revert: '尚未确认文件操作结果，请刷新并检查文件后再操作。',
   changes: '无法加载文件变更。',
+  changed: '工作区或文件已更改。请核对更新后的差异再操作。',
   artifacts: '无法加载当前会话的交付物。',
   open: '查看变更',
   copy: '无法复制路径。',
   copied: '已复制路径。',
+  deleted: '已删除新文件。',
+  reverted: '文件已还原。',
+  unchanged: '文件无需还原。',
   file: '无法打开文件。',
 };
 export const feedbackCopy = (locale:string) => locale.startsWith('zh') ? chinese : english;
-export type Failure = 'revert'|'changes'|'artifacts';
+export type Failure = 'revert'|'changes'|'artifacts'|'changed';
 export const reviewScope = (scope:PluginScope) =>
-  JSON.stringify([scope.sessionId,scope.workspaceGeneration,scope.workspaceRevision,scope.capabilityGeneration]);
+  JSON.stringify([scope.sessionId,scope.workspaceGeneration,scope.workspaceRevision,scope.folderCount,scope.capabilityGeneration,scope.fileReview?.writable]);
 
 const page = 'agistack.deliverables:changes';
 

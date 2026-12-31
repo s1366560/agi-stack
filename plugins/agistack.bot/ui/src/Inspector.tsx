@@ -12,7 +12,7 @@ import { legacyCheckpointNotice } from './budget';
 import { useDecision } from './ActionSessions';
 import type { RequestGroup } from './requests';
 import type { OpenExchange } from './Exchange';
-import { ReadEvidence, ReviewProgress } from './Evidence';
+import { OfferedCapabilities, ReadEvidence, ReviewProgress } from './Evidence';
 import { ActionCard } from './ActionCard';
 import { FileChanges } from './FileChanges';
 import { Routines } from './Routines';
@@ -220,6 +220,7 @@ export function Inspector({ center, embedded, sdk, conversation, client, exchang
           peer: bt('bot.inspector.awaitingPeer'),
           model: bt('bot.inspector.awaitingModel'),
         }[task.activity]}</small>}
+        <OfferedCapabilities task={task} />
         <ReviewProgress task={task} members={group?.members} bots={data.bots} />
         <ReadEvidence tasks={task.parent_task_id ? [task] : group?.members ?? [task]} bots={data.bots} />
         <RecoveryActions checkpointRevision={prompt?.requirements_revision} control={control} task={task} tasks={tasks} bots={data.bots} settings={settings} reply={reply} />
@@ -235,10 +236,10 @@ export function Inspector({ center, embedded, sdk, conversation, client, exchang
             unknown: bt('bot.inspector.steerUnknown'),
           }[item.status]}
         </small>)}
-        {task.state === 'failed' ? <FailureNotice failure={task.failure} />
-          : task.result && task.state !== 'unknown' && task.state !== 'waiting_input' && <MarkdownBody text={task.result} variant="compact" allowImages={false} />}
+        {task.state === 'failed' ? <FailureNotice failure={task.failure} source={task.source_failure} />
+          : task.result && task.state !== 'waiting_input' && <MarkdownBody text={task.result} variant="compact" allowImages={false} />}
         <div className="bot-row bot-wrap">
-          {task.state !== 'cancelling' && task.state !== 'unknown' && !task.budget_block && !task.blocked_tool && !task.workspace_choices?.length &&
+          {task.state !== 'cancelling' && !task.budget_block && !task.blocked_tool && !task.workspace_choices?.length &&
             <button className="btn sm" onClick={() => reply(task)}>
               <MessageSquarePlus size={13} />{bt('bot.inspector.followUpAction')}</button>}
           {task.parent_task_id && <button className="btn sm" onClick={e => exchange({ taskId: task.task_id, opener: e.currentTarget })}>
@@ -247,14 +248,16 @@ export function Inspector({ center, embedded, sdk, conversation, client, exchang
             {bt('bot.inspector.viewRetry')}</button>}
           {task.retry_of && <button className="btn sm" onClick={() => setDetail(task.retry_of!)}>
             {bt('bot.inspector.viewOriginal')}</button>}
-          {isActive(task) && task.state !== 'cancelling' && task.state !== 'unknown' &&
+          {isActive(task) && task.state !== 'cancelling' &&
             !(task.state === 'waiting_input' && (task.blocked_tool || task.workspace_choices?.length)) &&
             <CancelAction task={task} control={control} />}
           <button className="btn ghost sm" onClick={() => jumpToMessage(task)}>{bt('bot.inspector.viewInChat')}</button>
         </div>
         {descendants.get(task.task_id)?.map(child => <button key={child.task_id} className="bot-entry bot-row"
           onClick={() => setDetail(child.task_id)}>
-          <strong className="bot-cut">{nameFor(child.target, data.bots)}</strong><TaskState task={child} bots={data.bots} /><ChevronRight size={13} />
+          <strong className="bot-cut">{nameFor(child.target, data.bots)}</strong><TaskState task={child} bots={data.bots} />
+          {child.state === 'failed' && <OfferedCapabilities task={child} />}
+          <ChevronRight size={13} />
         </button>)}
         <TaskDetails key={task.task_id} task={task} page={client.page}
           messages={messages.filter(m => m.task_id === task.task_id)} bots={data.bots} />

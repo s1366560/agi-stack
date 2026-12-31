@@ -1,6 +1,7 @@
 import { useMemo, useState, type ComponentType } from 'react';
 import type { HostRuntimeBridgeApi, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { UiLeaseDto } from '@/generated/UiLeaseDto';
+import { changesView } from './navigation';
 import type { Messages } from './translations';
 
 type FrameProps = {
@@ -28,7 +29,8 @@ export function retainedView(
     Component:entry.loaded.component as ComponentType<FrameProps>, ...options};
 }
 
-export function RetainedViews({views,active,makeSdk,onReconnect}:{
+export function RetainedViews({views,active,makeSdk,onReconnect,changesParams}:{
+  changesParams?:Record<string,unknown>;
   views:RetainedView[];
   active:string;
   makeSdk:(id:string)=>PluginUiSdk;
@@ -36,7 +38,7 @@ export function RetainedViews({views,active,makeSdk,onReconnect}:{
 }) {
   return views.map(({id,view,key,Component,mountWhenVisible,props}) => (
     <div key={key} className="workspace-body" style={{display:active === view ? 'flex' : 'none'}}>
-      <Component {...props} sdk={makeSdk(id)} onReconnect={onReconnect}
+      <Component {...props} {...(view === changesView && active === view ? {params:changesParams} : {})} sdk={makeSdk(id)} onReconnect={onReconnect}
         viewMounted={!mountWhenVisible || active === view} />
     </div>
   ));

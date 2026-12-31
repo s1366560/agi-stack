@@ -106,23 +106,30 @@ export function reconcile(root, expected, check) {
 export function parseExportArgs(argv) {
   let check = false;
   let packages = null;
+  let cargoArtifacts = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--check') {
       check = true;
+    } else if (arg === '--cargo-artifacts') {
+      cargoArtifacts = argv[++i];
+      if (!cargoArtifacts || cargoArtifacts.startsWith('-')) throw new Error('Expected a Cargo JSONL file after --cargo-artifacts');
     } else if (arg === '--packages' || arg.startsWith('--packages=')) {
       const raw = arg === '--packages' ? argv[++i] : arg.slice('--packages='.length);
       if (!raw) throw new Error('Expected non-empty comma-separated package list after --packages');
       packages = raw.split(',').map((s) => s.trim()).filter(Boolean);
       if (packages.length === 0) throw new Error('Expected at least one package name for --packages');
     } else {
-      throw new Error('Usage: export-ts.mjs [--check] [--packages pkg1,pkg2]');
+      throw new Error('Usage: export-ts.mjs [--check [--packages pkg1,pkg2 | --cargo-artifacts file]]');
     }
   }
   if (packages && !check) {
     throw new Error('--packages requires --check');
   }
-  return { check, packages };
+  if (cargoArtifacts && (!check || packages)) {
+    throw new Error('--cargo-artifacts requires --check without --packages');
+  }
+  return { check, packages, cargoArtifacts };
 }
 
 export function expandExportScope(projects, requestedPackages, root = null) {
@@ -214,7 +221,11 @@ export function parseCompiledTestBinaries(stdout, root, projects) {
     if (typeof record.executable !== 'string' || !record.executable) continue;
     const manifestKey = typeof record.manifest_path === 'string' ? canonicalPath(record.manifest_path) : '';
     const pkgName = byManifest.get(manifestKey);
-    if (pkgName) binaries.set(pkgName, record.executable);
+    if (!pkgName) continue;
+    if (binaries.has(pkgName) && binaries.get(pkgName) !== record.executable) {
+      throw new Error(`Ambiguous compiled lib test binary for ${pkgName}`);
+    }
+    binaries.set(pkgName, record.executable);
   }
   const missing = projects.map((p) => p.name).filter((name) => !binaries.has(name));
   if (missing.length > 0) {
@@ -315,7 +326,7 @@ async function generate(root, projects, names, binaries) {
 }
 
 async function main() {
-  const { check, packages } = parseExportArgs(process.argv.slice(2));
+  const { check, packages, cargoArtifacts } = parseExportArgs(process.argv.slice(2));
   const root = process.cwd();
   const allProjects = rustTsProjects(root);
   if (packages) {
@@ -329,7 +340,11 @@ async function main() {
     console.log(`Verified ${names.length} DTOs from ${projects.length} crates (scoped)`);
   } else {
     const names = extractRustTsExportNames(root, allProjects);
-    const binaries = compileExportBinaries(root, allProjects);
+    // Full PR builds already compiled every lib test in this checkout. Reuse only
+    // the executables identified by Cargo, never a glob of possibly stale builds.
+    const binaries = cargoArtifacts
+      ? parseCompiledTestBinaries(fs.readFileSync(cargoArtifacts, 'utf8'), root, allProjects)
+      : compileExportBinaries(root, allProjects);
     const files = await generate(root, allProjects, names, binaries);
     if (check) {
       const errors = differences(files, await generate(root, allProjects, names, binaries));

@@ -224,27 +224,41 @@ pub(super) async fn connect(
             }
         }
     }
-    let device_id = configure(&mut cfg, &req, hash)?;
-    let isolated_chrome = desktop_bridge::configure(host, &req, &mut cfg, hash);
+    let restricted = body.get("restricted_program") == Some(&Value::Bool(true));
+    let (device_id, isolated_chrome) = if restricted {
+        (None, false)
+    } else {
+        let device = configure(&mut cfg, &req, hash)?;
+        (
+            device,
+            desktop_bridge::configure(host, &req, &mut cfg, hash),
+        )
+    };
     let browser = automation::bind(instance, &req, &cfg, isolated_chrome);
     let manager = Arc::new(McpManager::new());
     let owner = format!("{}:{}", req.plugin_id, req.instance_id);
-    let tools = manager
-        .connect_verified_sidecar(&owner, cfg, hash)
-        .await
-        .map_err(|error| {
-            // A peer that exited after spawn is distinct from a missing or
-            // modified program, an invalid RPC reply or a handshake timeout.
-            let reason = match error {
-                agistack_mcp::McpError::Disconnected(message)
-                    if message == "MCP connection closed" =>
-                {
-                    "MCP sidecar closed during handshake"
-                }
-                _ => "MCP sidecar handshake failed",
-            };
-            RuntimeError::Other(reason.into())
-        })?;
+    let tools = if restricted {
+        manager
+            .connect_restricted_sidecar(
+                &owner,
+                cfg,
+                hash.ok_or_else(|| denied("missing signed program"))?,
+            )
+            .await
+    } else {
+        manager.connect_verified_sidecar(&owner, cfg, hash).await
+    }
+    .map_err(|error| {
+        // A peer that exited after spawn is distinct from a missing or
+        // modified program, an invalid RPC reply or a handshake timeout.
+        let reason = match error {
+            agistack_mcp::McpError::Disconnected(message) if message == "MCP connection closed" => {
+                "MCP sidecar closed during handshake"
+            }
+            _ => "MCP sidecar handshake failed",
+        };
+        RuntimeError::Other(reason.into())
+    })?;
     let program = manager.sidecar_program(&owner, &req.name).await;
     if tools.is_empty() {
         return Ok((0, program));

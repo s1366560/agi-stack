@@ -7,8 +7,11 @@ import { onHostAuthTokenChange } from '@/services/httpBase';
 
 type Preview = PluginRetirementDto & { generation: string; tenants: number; keys: number };
 
+const clusterScope = 'plugin_kv_all_cluster_tenants';
+
 function canDelete(row: PluginRetirementDto): row is Preview {
-  return row.state === 'retained' && row.data_scope === 'plugin_kv_all_local_tenants'
+  return row.state === 'retained'
+    && (row.data_scope === 'plugin_kv_all_local_tenants' || row.data_scope === clusterScope)
     && !!row.generation && row.tenants !== null && row.keys !== null
     && Number.isSafeInteger(row.tenants) && Number.isSafeInteger(row.keys)
     && row.tenants >= 0 && row.keys >= 0;
@@ -86,7 +89,7 @@ export function PluginRetirements({ onChanged }: { onChanged?: () => Promise<voi
                 <strong>{id} · {row.version}</strong>
                 <span>{state}</span>
                 {row.state === 'retained' && <span>{canDelete(row)
-                  ? t('plugin.retirement.counts', { tenants: row.tenants, keys: row.keys })
+                  ? t(row.data_scope === clusterScope ? 'plugin.retirement.clusterCounts' : 'plugin.retirement.counts', { tenants: row.tenants, keys: row.keys })
                   : t('plugin.retirement.unavailable')}</span>}
               </div>
               {pending && generation && (
@@ -109,7 +112,7 @@ export function PluginRetirements({ onChanged }: { onChanged?: () => Promise<voi
       })}
       <ConfirmDialog open={!!confirm} tone="danger" busy={busy}
         title={t('plugin.retirement.title', { id: confirm?.plugin_id ?? '' })}
-        description={confirm && t('plugin.retirement.description', {
+        description={confirm && t(confirm.data_scope === clusterScope ? 'plugin.retirement.clusterDescription' : 'plugin.retirement.description', {
           id: confirm.plugin_id, tenants: confirm.tenants, keys: confirm.keys,
         })}
         confirmLabel={t('plugin.retirement.delete')}

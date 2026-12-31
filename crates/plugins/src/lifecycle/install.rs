@@ -2,9 +2,12 @@
 //! routines for [`PluginManager`].
 
 mod approval;
-mod intent;
+mod batch_group;
+pub(crate) mod delivery;
+mod enqueue;
+pub(crate) mod intent;
 mod missing;
-mod parallel;
+pub(crate) mod parallel;
 mod session_approval;
 mod skipped;
 mod updates;
@@ -41,6 +44,7 @@ struct UpdateExecutionOptions {
     ui_module_migration: Option<String>,
     only_missing: bool,
     expected_id: Option<String>,
+    bootstrap: bool,
     pinned_remote: Option<crate::ResolvedRemotePackage>,
     preferred_index_id: Option<String>,
     allow_downgrade: bool,
@@ -56,120 +60,6 @@ struct StagedInstallMeta<'a> {
 }
 
 impl PluginManager {
-    pub fn enqueue_install(
-        self: &Arc<Self>,
-        req: PluginInstallRequest,
-    ) -> Result<PluginTaskSnapshot, String> {
-        self.enqueue_install_at_digest(req, None)
-    }
-
-    pub fn enqueue_install_at_digest(
-        self: &Arc<Self>,
-        req: PluginInstallRequest,
-        expected_sha256: Option<String>,
-    ) -> Result<PluginTaskSnapshot, String> {
-        self.enqueue_install_with_options(req, expected_sha256, UpdateExecutionOptions::default())
-    }
-
-    fn enqueue_install_with_options(
-        self: &Arc<Self>,
-        req: PluginInstallRequest,
-        expected_sha256: Option<String>,
-        options: UpdateExecutionOptions,
-    ) -> Result<PluginTaskSnapshot, String> {
-        self.tasks
-            .enqueue_prepared(self.prepare_install(req, expected_sha256, options)?)
-    }
-
-    fn prepare_install(
-        self: &Arc<Self>,
-        req: PluginInstallRequest,
-        expected_sha256: Option<String>,
-        options: UpdateExecutionOptions,
-    ) -> Result<crate::task_queue::PreparedTask, String> {
-        if self.external_plugins_disabled() {
-            return Err("external plugins disabled".into());
-        }
-        let spec = req.spec.trim().to_string();
-        if spec.is_empty() {
-            return Err("install spec must not be empty".into());
-        }
-        let local_id = if spec.starts_with(LOCAL_SPEC_PREFIX) {
-            let (id, _) = self
-                .market()
-                .local_selection(&spec, expected_sha256.as_deref())?;
-            Some(id.to_owned())
-        } else {
-            None
-        };
-        if local_id.is_some() && options.expected_id.is_some() && local_id != options.expected_id {
-            return Err("install plan identity changed".into());
-        }
-        let local_id = local_id.or_else(|| options.expected_id.clone());
-        let target_label = local_id
-            .clone()
-            .unwrap_or_else(|| guess_plugin_id_from_spec(&spec));
-        let mgr = Arc::clone(self);
-        let spec_for_task = spec.clone();
-
-        Ok(crate::task_queue::PreparedTask::new(
-            PluginTaskKind::Install,
-            target_label,
-            spec,
-            move |ctx| async move {
-                mgr.execute_install_task(
-                    ctx,
-                    req,
-                    &spec_for_task,
-                    agipkg::InstallBinding {
-                        expected_sha256: expected_sha256.as_deref(),
-                        // Enforce identity and downgrade checks even if a local
-                        // install races another task for the same plugin.
-                        update_id: local_id.as_deref(),
-                    },
-                    options,
-                )
-                .await
-            },
-        ))
-    }
-
-    pub fn enqueue_uninstall(
-        self: &Arc<Self>,
-        plugin_id: &str,
-    ) -> Result<PluginTaskSnapshot, String> {
-        let pid = plugin_id.trim().to_string();
-        if self.has_instances(&pid) {
-            return Err("plugin_manager/row_conflict".into());
-        }
-        let is_installed = self
-            .packages
-            .read()
-            .ok()
-            .is_some_and(|g| g.contains_key(&pid));
-        if !is_installed {
-            if self
-                .native_factories
-                .read()
-                .ok()
-                .is_some_and(|g| g.contains_key(&pid))
-            {
-                return Err(format!(
-                    "plugin '{pid}' is statically packaged in the binary; disable it via toggle instead of deleting disk files"
-                ));
-            }
-            return Err(format!("plugin '{pid}' is not installed"));
-        }
-        let mgr = Arc::clone(self);
-        let pid_clone = pid.clone();
-        self.tasks.enqueue(
-            PluginTaskKind::Uninstall,
-            pid.clone(),
-            pid,
-            move |ctx| async move { mgr.execute_uninstall_task(ctx, &pid_clone).await },
-        )
-    }
-
     async fn execute_install_task(
         &self,
         ctx: TaskContext,
@@ -300,11 +190,6 @@ impl PluginManager {
         };
         let result = self.finalize_staged_install(&ctx, &staging_dir, meta).await;
         staging_guard.cleanup_now();
-        if result.is_ok() {
-            if let Some(approval) = &options.approval {
-                approval.committed();
-            }
-        }
         result
     }
 
@@ -360,7 +245,14 @@ impl PluginManager {
             );
         }
         verify_package_entries(staging_dir, &manifest)?;
-        self.validate_package_runtime(staging_dir, &manifest)
+        let _preflight_guard = self
+            .prepare_runtime_for_install(
+                staging_dir,
+                &manifest,
+                &trust,
+                req.allow_incompatible && req.accept_risk,
+                options.only_missing,
+            )
             .await?;
 
         ctx.report(
@@ -369,6 +261,8 @@ impl PluginManager {
             Some("Evaluating SemVer & platform compatibility".into()),
         );
         let sha256 = compute_dir_sha256(staging_dir)?;
+        let mut pre_staged_guard =
+            self.prestage_parallel_artifact(staging_dir, &manifest, &trust, source_label, &sha256)?;
         // Parallel releases use their signed execution lease and drain in place.
         // A serial install must first park its users outside the profile lock.
         let guard = if manifest.runtime.parallel {
@@ -385,6 +279,10 @@ impl PluginManager {
         }
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
+        }
+        self.check_component_owner(&manifest.id)?;
+        if manifest.id == agipkg::automations::ID && !manifest.runtime.parallel {
+            return Err("automations requires a signed parallel release".into());
         }
         if options.only_missing {
             if self
@@ -411,6 +309,7 @@ impl PluginManager {
                     needs_reload: false,
                 });
             }
+            self.check_missing_automation(&manifest.id)?;
             if self.parallel_entry(&manifest.id).is_some()
                 || self
                     .installed_dir
@@ -502,7 +401,7 @@ impl PluginManager {
             if options.approval.is_none() || options.expected_release.is_some() {
                 return Err("a skipped guest requires a reviewed upgrade".into());
             }
-            self.validate_guest_repair(old, &manifest)?;
+            self.validate_guest_repair(old, &manifest, &approved)?;
         }
         let mut tx = self.begin_patch(None)?;
         let intent = self
@@ -537,8 +436,27 @@ impl PluginManager {
         }
         ctx.check_cancelled()?;
 
+        // The archive, publisher and compatibility have been checked. Claim
+        // before any publication locks, never from a lease read transaction.
+        let seed_installation = if options.bootstrap && self.profile_name == "cloud" {
+            self.ui_leases
+                .backend()?
+                .map(|backend| {
+                    if !trust.portable || !trust.trusted || trust.signer_key_id.is_none() {
+                        return Err("shared bootstrap requires a trusted signed package".into());
+                    }
+                    backend.claim_seed_installation(&manifest.id, &sha256)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+
+        let seed_installation =
+            seed_installation.map(|id| crate::log_store::SeedInstallation { id, revision: 0 });
         if manifest.runtime.parallel {
             let pending = parallel::Candidate {
+                seed_installation,
                 repair: repair.as_ref(),
                 rollback: options.expected_release.is_some(),
                 manifest,
@@ -555,11 +473,25 @@ impl PluginManager {
                 package_binding,
             };
             let publication = Box::pin(self.install_parallel(ctx, tx, pending)).await;
+            match &publication {
+                Ok(_) => pre_staged_guard.disarm(),
+                Err(err) if err.starts_with("plugin_manager/parallel_slots_busy") => {
+                    pre_staged_guard.disarm();
+                }
+                Err(_) => pre_staged_guard.cleanup_now(),
+            }
             let recovery = self.recover_policy_change().await;
             drop(serial);
-            let (notify, result) = publication?;
+            let (notify, companion_notice, mut result) = publication?;
+            if let Some(approval) = &options.approval {
+                approval.committed();
+            }
             if let Some(old) = &repair {
                 self.note_guest_repair(&old.id);
+            }
+            if let Some(notice) = companion_notice {
+                self.apply_companion_publish_notice(notice, &mut result)
+                    .await;
             }
             notify.await;
             recovery?;
@@ -658,6 +590,13 @@ impl PluginManager {
                             r.previous_version.clone()
                         }
                     });
+                    let seed_installation = seed_installation.or_else(|| {
+                        let seed = previous_entry?.seed_installation.as_ref()?;
+                        Some(crate::log_store::SeedInstallation {
+                            id: seed.id.clone(),
+                            revision: tx.next.revision,
+                        })
+                    });
                     next.packages.insert(
                         manifest.id.clone(),
                         InstalledVersionRecord {
@@ -669,6 +608,7 @@ impl PluginManager {
                             updated_at_ms: now,
                             sha256,
                             package_trust: Some(trust),
+                            seed_installation,
                         },
                     );
                     ctx.begin_commit()?;
@@ -749,7 +689,23 @@ impl PluginManager {
             })
             .await?;
         quiescence.published();
+        if let Some(approval) = &options.approval {
+            approval.committed();
+        }
         drop(serial);
+        let mut result = result;
+        if manifest.ui.native_companion.is_some() {
+            self.apply_companion_publish_notice(
+                crate::lifecycle::companion::PostPublishCompanionNotice {
+                    manifest,
+                    dir: Some(target_dir),
+                    enabled: intent.enabled,
+                    was_active,
+                },
+                &mut result,
+            )
+            .await;
+        }
         notify.await;
         Ok(result)
     }

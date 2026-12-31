@@ -15,11 +15,12 @@ Usage: agistack-host plugin <command>
   preview <index.json|package.json> [--base-url <https://...>]
   dev <dir> (host CLI only) [--host http://127.0.0.1:8000] [--once] [--accept-risk]
   pack <dir> [--locked] [--prebuilt] [--out-dir ./dist] [--overwrite]
+  bundle-automations --orchestration <signed.agipkg> --workflows <signed.agipkg> --version <version> [--out-dir ./dist]
   keygen --out <publisher.key>
   sign <package.agipkg> --key <publisher.key>
   payload-digest <package.agipkg> [--trusted-keys <keys.json>]
   verify <package.agipkg> [--trusted-keys <keys.json>] [--same-payload-as <file>]
-  publish <dir-or-agipkg> --key <publisher.key> --target <oci://...|dir://...> [--base-url <https://...>] [--index-out <index.json> --v3-output <v3/index.json> --policy <market-policy.json>] [--locked] [--title <title>] [--sign-index] [--include-prerelease] [--prebuilt] [--dry-run]
+  publish <dir-or-agipkg> --key <publisher.key> --target <oci://...|dir://...> [--base-url <https://...>] [--index-out <index.json> --v3-output <v3/index.json> --policy <market-policy.json>] [--locked] [--title <title>] [--sign-index] [--include-prerelease] [--prebuilt] [--dry-run] [--overwrite]
   index-gen --input <sources.yaml> --output <index.json> [--v2-output <v2/index.json>] [--v3-output <v3/index.json>] [--policy <market-policy.json>] [--compat-policy <host-compatibility.json>] [--title <title>] [--sign-key <publisher.key>] [--include-prerelease]
   index-verify <index.json> [--trusted-keys <keys.json>]";
 
@@ -40,6 +41,11 @@ impl Args {
                 true,
                 &["--out-dir"],
                 &["--prebuilt", "--overwrite", "--locked"],
+            ),
+            "bundle-automations" => (
+                false,
+                &["--orchestration", "--workflows", "--version", "--out-dir"],
+                &[],
             ),
             "keygen" => (false, &["--out"], &[]),
             "sign" => (true, &["--key"], &[]),
@@ -62,6 +68,7 @@ impl Args {
                     "--prebuilt",
                     "--dry-run",
                     "--locked",
+                    "--overwrite",
                 ],
             ),
             "index-gen" => (
@@ -147,7 +154,18 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
-    let args = Args::parse(tail, command)?;
+    let args = Args::parse(tail, command).map_err(|e| usage_error(command, e))?;
+    let required: &[&str] = match command.as_str() {
+        "init" => &["--template"],
+        "keygen" => &["--out"],
+        "sign" => &["--key"],
+        "publish" => &["--key", "--target"],
+        "index-gen" => &["--input", "--output"],
+        _ => &[],
+    };
+    for option in required {
+        args.require(option).map_err(|e| usage_error(command, e))?;
+    }
     match command.as_str() {
         "init" => {
             project::init(args.path(), args.require("--template")?)?;
@@ -215,6 +233,17 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 args.flags.contains("--accept-risk"),
             )
             .await?
+        }
+        "bundle-automations" => {
+            let stage = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let manifest = agipkg::automations::stage(
+                stage.path(),
+                args.require("--version")?,
+                Path::new(args.require("--orchestration")?),
+                Path::new(args.require("--workflows")?),
+            )?;
+            let out = args.opts.get("--out-dir").map_or("./dist", String::as_str);
+            pack_to(stage.path(), Path::new(out), &manifest, false)?;
         }
         "keygen" => {
             let id = agipkg::keygen(Path::new(args.require("--out")?))?;
@@ -332,6 +361,21 @@ fn payload_digest(path: &Path, keys: Option<&Path>) -> Result<serde_json::Value,
             programs.insert(name, targets);
         }
     }
+    for descriptor in [
+        verified.manifest.runtime.desktop_helper.as_ref(),
+        verified.manifest.ui.native_companion.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let targets = descriptor.program_variants.keys().collect::<Vec<_>>();
+        if programs
+            .insert(descriptor.program.as_str(), targets)
+            .is_some()
+        {
+            return Err("ambiguous bundled program identity".into());
+        }
+    }
     Ok(serde_json::json!({
         "plugin_id": verified.manifest.id,
         "archive_sha256": format!("{:x}", Sha256::digest(&bytes)),
@@ -343,11 +387,74 @@ fn payload_digest(path: &Path, keys: Option<&Path>) -> Result<serde_json::Value,
     }))
 }
 
+fn usage_error(command: &str, error: String) -> String {
+    let example = match command {
+        "publish" => "publish . --key publisher.key --target dir://dist --dry-run",
+        "init" => "init acme.hello --template declarative",
+        "keygen" => "keygen --out publisher.key",
+        "sign" => "sign dist/acme.hello-0.1.0.agipkg --key publisher.key",
+        "index-gen" => "index-gen --input sources.yaml --output index.json",
+        "check" => "check . --strict",
+        "pack" => "pack . --out-dir dist",
+        _ => return error,
+    };
+    format!("{error}\nExample: agistack-host plugin {example}")
+}
+
+fn check_publish_options(args: &Args, target: &str) -> Result<(), String> {
+    if let Some(path) = target.strip_prefix("dir://") {
+        if path.trim().is_empty() || path.chars().any(char::is_control) {
+            return Err("missing directory in --target".into());
+        }
+        if path.contains(['?', '#'])
+            || path
+                .split('/')
+                .next()
+                .is_some_and(|part| part.contains('@') && part.contains(':'))
+        {
+            return Err("Use a directory path without credentials, query or fragment.".into());
+        }
+        if let Some(index) = args.opts.get("--index-out") {
+            let base = args.require("--base-url")?;
+            agistack_plugins::validate_market_base_url(base).map_err(|_| {
+                "Use a public HTTPS --base-url without credentials, query or fragment."
+            })?;
+            let index = Path::new(index);
+            let key = Path::new(args.require("--key")?);
+            if index.extension().is_some_and(|ext| ext == "agipkg")
+                || index.is_dir()
+                || index == key
+                || index
+                    .canonicalize()
+                    .is_ok_and(|out| key.canonicalize().is_ok_and(|input| input == out))
+            {
+                return Err("Choose a separate index file with --index-out.".into());
+            }
+        } else if args.flags.contains("--sign-index") {
+            return Err("--sign-index needs --index-out and --base-url".into());
+        }
+    } else if target.starts_with("oci://") {
+        if args.opts.contains_key("--index-out")
+            || args.flags.contains("--overwrite")
+            || args.flags.contains("--sign-index")
+        {
+            return Err(
+                "--index-out, --sign-index and --overwrite are only available for dir:// targets"
+                    .into(),
+            );
+        }
+    } else {
+        return Err("unsupported publish target (expected oci://... or dir://...)".into());
+    }
+    Ok(())
+}
+
 async fn publish_package(args: &Args) -> Result<(), String> {
     let source = args.path();
     let key = Path::new(args.require("--key")?);
     let target = args.require("--target")?;
     let dry_run = args.flags.contains("--dry-run");
+    check_publish_options(args, target).map_err(|e| usage_error("publish", e))?;
 
     let work = tempfile::tempdir().map_err(|e| e.to_string())?;
     let artifact_path = if source.is_dir() {
@@ -376,6 +483,12 @@ async fn publish_package(args: &Args) -> Result<(), String> {
 
     let pre_bytes = agipkg::read_archive(&artifact_path)?;
     let pre_verified = agipkg::verify(&pre_bytes, None)?;
+    if pre_verified.manifest.id == agipkg::automations::ID && args.opts.contains_key("--index-out")
+    {
+        return Err(
+            "automations requires index-gen --v2-output. Publish without --index-out first".into(),
+        );
+    }
     let signer_id = if let Some(existing) = pre_verified.signer_key_id {
         existing
     } else {
@@ -389,7 +502,23 @@ async fn publish_package(args: &Args) -> Result<(), String> {
     );
     let digest = format!("{:x}", Sha256::digest(&bytes));
 
+    let overwrite = args.flags.contains("--overwrite");
+    if target.starts_with("oci://") {
+        agistack_plugins::validate_oci_publish_target(target, &verified.manifest.version)
+            .map_err(|_| "Invalid OCI target. Use --target oci://registry.example/acme/plugin without credentials or query parameters.")?;
+    } else if let Some(dir) = target.strip_prefix("dir://") {
+        let path = Path::new(dir);
+        if path.try_exists().map_err(|e| e.to_string())? && !path.is_dir() {
+            return Err("Choose a directory for --target dir://...".into());
+        }
+        let dest = path.join(&filename);
+        if !overwrite && dest.symlink_metadata().is_ok() && !same_package(&dest, &bytes) {
+            return Err("Kept existing package. Choose another --target directory or review the existing package before using --overwrite.".into());
+        }
+    }
+
     if dry_run {
+        eprintln!("Nothing was published. The target and index are unchanged. Review the digest before removing --dry-run.");
         println!(
             "Dry-run publish {}@{} -> {target} publisher={signer_id} sha256={digest}",
             verified.manifest.id, verified.manifest.version
@@ -423,11 +552,10 @@ async fn publish_package(args: &Args) -> Result<(), String> {
     let dest_dir = Path::new(dir_target);
     fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let dest_file = dest_dir.join(&filename);
-    let tmp = dest_dir.join(format!(".publish-{}.tmp", uuid::Uuid::new_v4()));
+    let staging = tempfile::tempdir_in(dest_dir).map_err(|e| e.to_string())?;
+    let tmp = staging.path().join("publish.tmp");
     fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    let result = save_package_file(&tmp, &dest_file, &bytes, false);
-    let _ = fs::remove_file(&tmp);
-    result?;
+    save_package_file(&tmp, &dest_file, &bytes, overwrite)?;
     println!(
         "Published {}@{} to {} publisher={signer_id} sha256={digest}",
         verified.manifest.id,
@@ -467,7 +595,7 @@ async fn publish_package(args: &Args) -> Result<(), String> {
             args.opts.get("--v3-output").map(Path::new),
             args.opts.get("--policy").map(Path::new),
         )
-        .await?;
+        .await.map_err(|_| "Package published. Index update unconfirmed. Verify the index and signature before running plugin index-gen separately.")?;
         println!("Updated market index {index_out} ({count} packages)");
     }
     Ok(())
@@ -475,6 +603,12 @@ async fn publish_package(args: &Args) -> Result<(), String> {
 
 fn pack(stage: &Path, out: &Path, manifest: &PluginManifestV2) -> Result<(), String> {
     pack_to(stage, out, manifest, false)
+}
+
+fn same_package(dest: &Path, bytes: &[u8]) -> bool {
+    dest.symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+        && agipkg::read_archive(dest).is_ok_and(|existing| existing == bytes)
 }
 
 // The completed temporary file and destination are on the same filesystem.
@@ -486,11 +620,7 @@ fn save_package_file(tmp: &Path, dest: &Path, bytes: &[u8], overwrite: bool) -> 
     match fs::hard_link(tmp, dest) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if dest
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
-                && agipkg::read_archive(dest).is_ok_and(|existing| existing == bytes)
-            {
+            if same_package(dest, bytes) {
                 return Ok(());
             }
             Err(format!("Kept existing package {}. A signed or different build may be present. Pack with --out-dir <new-directory> to keep both. Only use --overwrite to intentionally replace the existing package.",dest.display()))

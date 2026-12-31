@@ -49,6 +49,16 @@ impl EventEnvelope {
             reason: reason.into(),
         })
     }
+
+    pub(crate) fn reject_tool_proven_zero_effect(&self, reason: impl Into<String>) -> RuntimeError {
+        let Some(request) = self.tool_request.as_ref() else {
+            return RuntimeError::Other(reason.into());
+        };
+        RuntimeError::ToolRejected(ToolRejection {
+            identity: request.identity.clone(),
+            reason: reason.into(),
+        })
+    }
 }
 
 fn resolve_topic<'a, T>(handlers: &'a BTreeMap<String, T>, topic: &str) -> Option<&'a T> {
@@ -678,7 +688,7 @@ impl HostEventBus {
                         .filter(|entry| registration.as_ref().is_none_or(|id| &entry.id == id))
                         .map(|entry| {
                             audit.private |= g.protect(&path, &env, Some(&entry.owner_plugin));
-                            Arc::clone(&entry.handler)
+                            (entry.owner_plugin.clone(), Arc::clone(&entry.handler))
                         })
                         .ok_or_else(|| {
                             // A retired provider's privacy policy may have gone away.
@@ -691,7 +701,15 @@ impl HostEventBus {
                 });
                 let count = usize::from(handler.is_ok());
                 let result = match handler {
-                    Ok(handler) => handler(env.clone()).await,
+                    Ok((owner_plugin, handler)) => {
+                        caller::WithCallerFrame::new(
+                            owner_plugin,
+                            env.source_plugin.clone(),
+                            env.topic.clone(),
+                            handler(env.clone()),
+                        )
+                        .await
+                    }
                     Err(err) => Err(err),
                 };
                 self.record_result(audit, &env, TopicKind::RequestReply, count, &result);
@@ -747,38 +765,5 @@ impl HostEventBus {
 }
 
 #[cfg(test)]
-mod tool_tests {
-    use super::*;
-
-    #[test]
-    fn journal_identity_cannot_be_forwarded_or_serialized() {
-        let mut actor = PrincipalContext::anonymous("t");
-        actor.user_id = "original-actor".into();
-        let mut tool = PrincipalContext::anonymous("t");
-        tool.auth_method = "session_tool".into();
-        tool.user_id = "session:a".into();
-        let mut env = EventEnvelope::new(
-            "tools.invoke.run",
-            "runner",
-            &tool,
-            serde_json::json!({"session_id":"a"}),
-        );
-        env.tool_request = Some(ToolRequest {
-            identity: Arc::new(()),
-            native_service: true,
-            journal_principal: Some(Arc::new(actor.clone())),
-        });
-        assert_eq!(env.journal_principal(), Some(actor));
-        assert!(!format!("{env:?}").contains("original-actor"));
-        let wire = serde_json::to_string(&env).unwrap();
-        assert!(!wire.contains("original-actor"));
-        let guest: EventEnvelope = serde_json::from_str(&wire).unwrap();
-        assert_eq!(guest.journal_principal(), None);
-        let forwarded = HostEventBus::new().stamp_envelope(env);
-        assert_eq!(forwarded.journal_principal(), None);
-        assert!(!matches!(
-            forwarded.reject_tool("no"),
-            RuntimeError::ToolRejected(_)
-        ));
-    }
-}
+#[path = "request_tests.rs"]
+mod tool_tests;

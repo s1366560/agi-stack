@@ -99,3 +99,20 @@ it('strips feedback from the shared snapshot when access expires and isolates an
   expect(snapshot().previousFeedback?.text).toBe('previous notes');
   expect(snapshot().feedback).toBe('current notes');
 });
+
+it('uses only the current chat editor for a decision, falling back when chat is not mounted', async()=>{
+  const {sdk}=createTestUiSdk('agistack.plan-todo',{scope:{sessionId:'s'}});
+  const port={bind:vi.fn(),publish:vi.fn(),invoke:vi.fn().mockResolvedValue(undefined)};
+  const snapshot:PlanSnapshot={sessionId:'s',mode:'plan',todos:[],plan:{
+    session_id:'s',version:7,title:'Current',content_markdown:'Review',updated_at_ms:12,status:'pending_approval',
+  }};
+  const tab=(inChat?:boolean)=><PlanSurface sdk={sdk} planRole="tab" planPort={port} planSnapshot={{...snapshot,inChat}}/>;
+  const view=render(tab(true));
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByText('hitl.planApprove')).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'Review in chat'}));
+  expect(port.invoke).toHaveBeenCalledExactlyOnceWith('locate','s',7,12);
+  view.rerender(tab());
+  expect(screen.getByRole('textbox')).toBeTruthy();
+  expect(screen.getByText('hitl.planApprove')).toBeTruthy();
+});

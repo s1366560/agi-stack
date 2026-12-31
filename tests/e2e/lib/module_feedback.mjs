@@ -193,10 +193,16 @@ export async function exerciseModules(page, reload, dir, native) {
   assert.equal(await page.getByRole('alert').filter({ hasText: job }).count(), 0);
   await save('background');
   await action.click();
-  const issue = guest(page,'agistack.orchestration').getByRole('status').filter({ hasText: job });
+  const scheduling = guest(page, 'agistack.orchestration');
+  const tabs = page.getByRole('tablist', { name: /^(Schedules & workflows|定时任务与工作流)$/ });
+  const jobTab = { name: /^(Background Jobs|后台任务)$/ };
+  const jobsSelected = tabs.getByRole('tab', { ...jobTab, selected: true });
+  const issue = scheduling.getByRole('status').filter({ hasText: job });
+  await page.waitForURL(url => url.hash === '#/automations/schedules/jobs');
+  await jobsSelected.waitFor();
   await issue.waitFor();
   await save('jobs');
-  // The embedded workflow has a separate document and lease. Opening its
+  // Workflows has a separate document and lease. Opening its
   // notification should fetch the named run once without dispatching it.
   await chat();
   const workflow = await open(/Workflow needs attention|工作流需要检查/);
@@ -211,6 +217,7 @@ export async function exerciseModules(page, reload, dir, native) {
   };
   page.on('request',onLookup);
   await workflow.click();
+  await issue.waitFor({state:'hidden'});
   // run-1 only exists in the attention fixture. A failed lookup keeps it pending.
   await guest(page,'agistack.workflows').getByRole('status').filter({
     hasText:/Could not load this run in the selected session|无法在当前会话加载该运行记录/,
@@ -219,8 +226,17 @@ export async function exerciseModules(page, reload, dir, native) {
     hasText:/Recent failed or interrupted runs|近期失败或中断的运行/,
   }).waitFor();
   await guest(page,'agistack.workflows').getByText('run-1',{exact:false}).first().waitFor();
+  // The root opens Schedules. A pending job belongs only on the Jobs tab.
+  await page.getByTestId('nav-view-agistack.orchestration:schedules').click();
+  await page.waitForURL(url => url.hash === '#/automations/schedules');
+  await tabs.getByRole('tab', { name: /^(Schedules|定时与任务)$/, selected: true }).waitFor();
+  assert.equal(await issue.count(), 0);
+  await tabs.getByRole('tab', jobTab).click();
+  await page.waitForURL(url => url.hash === '#/automations/schedules/jobs');
+  await jobsSelected.waitFor();
+  await issue.waitFor();
   await page.evaluate(() => sessionStorage.setItem('end-fixture', '1'));
-  await issue.locator('..').getByRole('button').click();
+  await issue.locator('..').getByRole('button', { name: /^(Check again|重新检查)$/ }).click();
   await issue.waitFor({ state: 'detached' });
   page.off('request',onLookup);
   assert.equal(lookups,1);

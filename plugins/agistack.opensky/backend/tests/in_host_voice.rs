@@ -18,8 +18,6 @@ use agistack_runtime::{
     ScopedHostApi, ZeroPrivilegePlugin,
 };
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -152,13 +150,18 @@ async fn live_voice_returns_clear_setup_guidance_when_no_realtime_model_bound() 
         "expected actionable setup guidance mentioning Settings & Gemini/OpenAI Realtime, got: {combined}"
     );
 
-    // Must NOT touch mic or screen capture when no realtime model is bound.
-    let bridge_calls = h.bridge.recorded_calls();
+    // Must NOT touch native mic or screen capture when no realtime model is bound.
+    assert_eq!(
+        h.audio.mic_open_count(),
+        0,
+        "must not open native mic capture when no realtime model is bound"
+    );
     assert!(
-        !bridge_calls
+        !h.bridge
+            .recorded_calls()
             .iter()
-            .any(|c| c.method == "capture.audio_start"),
-        "must not start mic capture when no realtime model is bound"
+            .any(|c| c.method.starts_with("capture.audio_")),
+        "must never invoke legacy capture.audio_* bridge RPCs"
     );
 }
 
@@ -248,34 +251,27 @@ async fn live_voice_session_skips_identical_1hz_frames_and_executes_desktop_tool
     assert_eq!(start_body["realtime_bound"], json!(true));
     assert_eq!(start_body["sample_rate_hz"], json!(16_000));
 
-    // Verify capture.audio_start was sent with 16kHz PCM16.
-    let audio_start = h
-        .bridge
-        .recorded_calls()
-        .into_iter()
-        .find(|c| c.method == "capture.audio_start")
-        .expect("live voice start must open Host audio stream");
-    let audio_session_id = audio_start.params["session_id"]
-        .as_str()
-        .expect("capture.audio_start must specify session_id")
-        .to_string();
-    assert_eq!(audio_start.params["sample_rate_hz"], json!(16_000));
+    // Verify native mic capture opened at 16 kHz with zero Electron capture.audio_* RPCs.
+    assert_eq!(h.audio.mic_open_count(), 1);
+    assert_eq!(h.audio.last_mic_sample_rate_hz(), Some(16_000));
+    assert!(
+        !h.bridge
+            .recorded_calls()
+            .iter()
+            .any(|c| c.method.starts_with("capture.audio_")),
+        "live voice start must not invoke legacy capture.audio_* RPCs"
+    );
 
-    // Send Ready event + inject a mic PCM16 frame -> must forward to RealtimeSession.
+    // Send Ready event + inject a native mic PCM16 frame -> must forward to RealtimeSession.
     inbound_tx
         .send(Ok(RealtimeServerEvent::Ready {
             resumption_handle: Some("resume-handle-1".into()),
         }))
         .unwrap();
     let pcm = make_pcm16_tone(9_000, 320);
-    h.bridge.emit_notification(
-        "capture.audio_frame",
-        json!({
-            "session_id": audio_session_id,
-            "sample_rate_hz": 16_000,
-            "pcm_base64": BASE64_STANDARD.encode(&pcm),
-            "timestamp_ms": 1_000,
-        }),
+    assert!(
+        h.audio.emit_mic_frame(pcm),
+        "native mic stream must be active"
     );
 
     // Wait for first screen frame (at t=0) and mic audio frame to arrive in outbound.
@@ -344,6 +340,47 @@ async fn live_voice_session_skips_identical_1hz_frames_and_executes_desktop_tool
         after_changed_count, 2,
         "changed screen frame on subsequent 1Hz tick must be sent"
     );
+
+    // Stopping image sharing must not terminate the session or mute the mic.
+    let stop = call_route(
+        &h.kernel,
+        "POST",
+        "/sharing",
+        Some(json!({"enabled":false})),
+    )
+    .await;
+    assert_eq!(stop.status, 200);
+    h.driver.set_capture_frame(solid_png_frame(8, 100, 9));
+    let audio_count = || {
+        outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| matches!(f, RealtimeClientFrame::AudioPcm16 { .. }))
+            .count()
+    };
+    let count = audio_count();
+    assert!(h.audio.emit_mic_frame(vec![4; 640]));
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    assert!(audio_count() > count);
+    let images = || {
+        outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| matches!(f, RealtimeClientFrame::ImageFrame { .. }))
+            .count()
+    };
+    assert_eq!(images(), 2);
+    let resume = call_route(&h.kernel, "POST", "/sharing", Some(json!({"enabled":true}))).await;
+    assert_eq!(resume.status, 200);
+    for _ in 0..60 {
+        if images() > 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(images(), 3);
 
     // Model emits a RISKY desktop tool call clicking "Delete Account" (500, 500 -> display 1920x1080 center).
     // Display is 1920x1080 -> normalized x = 560/1920*1000 = 291.7, y = 518/1080*1000 = 479.6.
@@ -458,7 +495,7 @@ async fn live_voice_session_skips_identical_1hz_frames_and_executes_desktop_tool
         .iter()
         .any(|f| matches!(f, RealtimeClientFrame::Interrupt)));
 
-    // Emergency Stop terminates voice cleanly and sends capture.audio_stop.
+    // Emergency Stop terminates voice cleanly and stops native mic capture.
     let stop_resp = call_route(&h.kernel, "POST", "/stop", None).await;
     assert_eq!(stop_resp.status, 200);
     for _ in 0..40 {
@@ -472,11 +509,15 @@ async fn live_voice_session_skips_identical_1hz_frames_and_executes_desktop_tool
         "RealtimeSession must be closed on stop"
     );
     assert!(
-        h.bridge
+        h.audio.mic_stop_count() >= 1,
+        "native mic capture must stop when live voice stops"
+    );
+    assert!(
+        !h.bridge
             .recorded_calls()
             .iter()
-            .any(|c| c.method == "capture.audio_stop"),
-        "capture.audio_stop must be sent when live voice stops"
+            .any(|c| c.method.starts_with("capture.audio_")),
+        "zero legacy capture.audio_* RPCs may hit bridge"
     );
 }
 

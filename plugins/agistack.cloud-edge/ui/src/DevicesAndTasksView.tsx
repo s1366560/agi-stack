@@ -64,12 +64,7 @@ function issue(task: Task): CloudEdgeI18nKey | undefined {
   if (task.status === 'waiting_approval') return 'cloudEdge.approval';
   if (unconfirmed(task)) return 'cloudEdge.unconfirmed';
   if (task.status === 'waiting_intervention') {
-    switch (task.error) {
-      case 'SUPERVISOR_UNAVAILABLE': return 'cloudEdge.supervisor';
-      case 'LOOP_PAUSED': return 'cloudEdge.paused';
-      case 'AWAITING_HUMAN': return 'cloudEdge.human';
-    }
-    return 'cloudEdge.taskIssue';
+    return task.error === 'AWAITING_HUMAN' ? 'cloudEdge.human' : 'cloudEdge.taskIssue';
   }
   return task.error && task.status !== 'cancelled' ? 'cloudEdge.taskIssue' : undefined;
 }
@@ -82,12 +77,15 @@ const cancellable = (task: Task) =>
  * dispatches tasks with idempotency confirmation, and tracks cancellation state.
  */
 export function DevicesAndTasksView({ sdk }: ClientPluginViewProps) {
+  const { locale } = usePluginScope(sdk);
+  if (!can(sdk, 'read')) return <p role="status">{translateCloudEdge('cloudEdge.readAccess', locale)}</p>;
   return <Devices key={account(sdk)} sdk={sdk} />;
 }
 
 function Devices({ sdk }: { sdk: PluginUiSdk }) {
   const { t, locale } = useI18n();
-  const scopeLocale = usePluginScope(sdk).locale;
+  const { sessionId, locale: scopeLocale } = usePluginScope(sdk);
+  const [filter, setFilter] = useState<string | null>(null);
   const effectiveLocale = scopeLocale || locale;
   const hostT = locale === effectiveLocale ? t : undefined;
   const tr = (key: CloudEdgeI18nKey, params?: Record<string, string | number>) =>
@@ -111,9 +109,14 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
   const cloud = status?.runtime_profile === 'cloud';
   const reachable = !!status && canReach(status);
   const online = status && reachable ? available(devices, status) : [];
+  const destination = online.find(device => device.device_id === selected);
   const dispatch = can(sdk, 'dispatch');
+  const current = sessionId ? tasks.filter(task => task.source_session_id === sessionId) : [];
+  const filtered = !!sessionId && filter === sessionId && current.length > 0;
+  const rows = filtered ? current : current.length ? [...current, ...tasks.filter(task => task.source_session_id !== sessionId)] : tasks;
   const connect = can(sdk, 'connect');
   const locked = busy || !!error || !reachable;
+  const verified = reachable && !error;
   useWebPresence(sdk, cloud);
 
   const load = useCallback(async () => {
@@ -140,7 +143,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
       // list, even if this lookup fails. Never repeat dispatch or approval.
       const uncertain = tResp.tasks.filter(unconfirmed);
       const key = (row: Task) => JSON.stringify([
-        row.tenant_id, row.user_id, row.target_device_id, row.remote_session_id,
+        row.tenant_id, row.user_id, row.target_device_id, row.source_session_id, row.remote_session_id,
         row.task_id, row.idempotency_key, String(row.updated_at_ms),
       ]);
       const remaining = new Set(uncertain.map(key));
@@ -154,6 +157,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
           if (request !== generation.current || next?.task_id !== row.task_id ||
               next.target_device_id !== row.target_device_id || next.idempotency_key !== row.idempotency_key ||
               next.tenant_id !== row.tenant_id || next.user_id !== row.user_id ||
+              next.source_session_id !== row.source_session_id ||
               (row.remote_session_id && row.remote_session_id !== next.remote_session_id) ||
               next.updated_at_ms < row.updated_at_ms) return;
           checked.current.set(key(row), next);
@@ -164,7 +168,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
       setStatus(current);
       setSelected((previous) => {
         if (previous === undefined) {
-          return targets.find((device) => device.device_id !== current.device_id)?.device_id ?? '';
+          return targets.length === 1 && targets[0].device_id !== current.device_id ? targets[0].device_id : '';
         }
         return targets.some((device) => device.device_id === previous) ? previous : '';
       });
@@ -178,7 +182,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
       if (request === generation.current) setBusy(false);
     }
   }, [sdk]);
-  const generation = useRefresh(load, busy || error ? null : 5000, sdk.events);
+  const generation = useRefresh(load, busy || (error && error !== 'read') ? null : 5000, sdk.events);
 
   async function mutate(kind: Exclude<ErrorKind, 'read'>, operation: () => Promise<void>) {
     if (locked || processing.current) return;
@@ -266,19 +270,21 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
         </button>
       </div>
 
+      {!status && !error && <div role="status">{tr('cloudEdge.listLoading')}</div>}
       {error && (
         <div role="alert" className="pill err">
           {tr(ERROR_KEYS[error])}
+          {status && error === 'read' && ` ${tr('cloudEdge.listStale')}`}
         </div>
       )}
 
       {status && !reachable && <div role="status">{tr('cloudEdge.connectInSettings')}</div>}
 
-      <section>
+      {status && <section>
         <h4 style={{ margin: '4px 0 8px' }}>
-          {tr('cloudEdge.yourDevices', { count: devices.length })}
+          {verified ? tr('cloudEdge.yourDevices', { count: devices.length }) : tr('cloudEdge.devicesHeading')}
         </h4>
-        {status && reachable && !devices.length && (
+        {verified && !devices.length && (
           <p style={{ margin: 0, opacity: 0.75, fontSize: 13 }}>{tr('cloudEdge.noDevices')}</p>
         )}
         {devices.map((d) => {
@@ -313,9 +319,9 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
             </div>
           );
         })}
-      </section>
+      </section>}
 
-      {dispatch && (
+      {dispatch && status && (
         <section style={{ ...cardStyle, display: 'grid', gap: 8 }}>
           <h4 style={{ margin: 0 }}>{tr('cloudEdge.dispatchTitle')}</h4>
           <select
@@ -358,17 +364,24 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
               onClick={send}
               disabled={locked || !selected || !prompt.trim()}
             >
-              <Send size={14} /> {tr('cloudEdge.dispatchBtn')}
+              <Send size={14} /> {destination
+                ? tr('cloudEdge.dispatchTo', { name: deviceLabel(destination, status, tr('cloudEdge.thisDeviceViaCloud')) })
+                : tr('cloudEdge.dispatchBtn')}
             </button>
           </div>
         </section>
       )}
 
-      <section>
+      {status && <section>
         <h4 style={{ margin: '4px 0 8px' }}>
-          {tr('cloudEdge.tasksTitle', { count: tasks.length })}
+          {verified ? tr('cloudEdge.tasksTitle', { count: tasks.length }) : tr('cloudEdge.tasksHeading')}
         </h4>
-        {tasks.map((task) => {
+        {verified && current.length > 0 && current.length < tasks.length &&
+          <button type="button" className="btn sm" aria-pressed={filtered}
+            onClick={() => setFilter(filtered ? null : sessionId)}>
+            {tr('cloudEdge.sessionTasks', { count: current.length })}
+          </button>}
+        {rows.map((task) => {
           const reason = issue(task);
           const statusKey = unconfirmed(task) ? 'cloudEdge.checking' : TASK_STATUS_KEYS[task.status];
           const pillClass =
@@ -406,7 +419,14 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
                   )
                 )}
               </div>
-              <div style={{ fontSize: 12, opacity: 0.75, marginTop: 4 }}>{task.task_id}</div>
+              {verified && sessionId && task.source_session_id === sessionId && <>
+                <small>{tr('cloudEdge.thisSession')}</small>
+                {sdk.ui?.SessionRecords && <sdk.ui.SessionRecords sessionId={sessionId} />}
+              </>}
+              <details><summary>{tr('cloudEdge.identifiers')}</summary>
+                <code>{task.task_id}</code>
+                {!reason && task.remote_session_id && <div>{tr('cloudEdge.remoteSession')} <code>{task.remote_session_id}</code></div>}
+              </details>
               {task.prompt && <p style={{ margin: '6px 0' }}>{task.prompt}</p>}
               {task.final_text && (
                 <pre style={{ fontSize: 12, margin: '6px 0 0', whiteSpace: 'pre-wrap' }}>
@@ -422,7 +442,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
             </div>
           );
         })}
-      </section>
+      </section>}
 
       <ConfirmDialog
         open={pendingForget !== null}

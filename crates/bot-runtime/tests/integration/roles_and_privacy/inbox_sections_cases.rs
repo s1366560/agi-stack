@@ -269,7 +269,7 @@ async fn inbox_derives_decide_fix_suggest_and_model_blocked_without_flagging_sys
         None
     );
 
-    // Also add Decide (Question + GoalWaiting), Fix (RoomPaused), Suggest (MemoryProposal) and verify ordering & unread_by_conversation.
+    // Verify that only the explicit question, failures and memory proposal appear.
     ports.push_llm(Ok(json!({
         "arguments": {
             "action": "ask",
@@ -303,17 +303,14 @@ async fn inbox_derives_decide_fix_suggest_and_model_blocked_without_flagging_sys
     rt.room(
         &c.owner,
         BotRoom {
-            name: "PausedRoom".into(),
+            name: "ActiveRoom".into(),
             host_id: saved.id.clone(),
             members: vec![saved.id.clone()],
-            idle_paused: Some(true),
-            idle_pause_reason: Some("Stagnation limit reached".into()),
             goal: Some(BotGroupGoal {
                 id: "goal-1".into(),
                 title: "Ship v1".into(),
                 objective: "Release".into(),
                 status: BotGoalStatus::Active,
-                waiting_user: true,
                 ..Default::default()
             }),
             ..Default::default()
@@ -329,8 +326,14 @@ async fn inbox_derives_decide_fix_suggest_and_model_blocked_without_flagging_sys
         inbox.count,
         inbox.decide_count + inbox.fix_count + inbox.suggest_count
     );
-    assert!(inbox.decide_count >= 2);
-    assert!(inbox.fix_count >= 2);
+    assert_eq!(inbox.decide_count, 1);
+    assert_eq!(inbox.fix_count, 2);
+    for id in [&failed_req.task_id, &quota_req.task_id] {
+        assert!(inbox
+            .items
+            .iter()
+            .any(|item| item.kind == BotInboxKind::Failed && &item.ref_id == id));
+    }
     assert_eq!(inbox.suggest_count, 1);
     for pair in inbox.items.windows(2) {
         assert!(pair[0].group <= pair[1].group);

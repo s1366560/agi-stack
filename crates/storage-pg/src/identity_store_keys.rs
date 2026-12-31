@@ -169,12 +169,14 @@ impl PgIdentityStore {
         }
         let now = now_epoch_ms();
         let row = sqlx::query(
-            "SELECT id, tenant_id, user_id, name, key_prefix, key_hash, role, token_kind, device_id, scopes_json, expires_at_ms, revoked_at_ms, created_at_ms
-             FROM api_keys
-             WHERE key_hash = $1
-               AND token_kind = $2
-               AND revoked_at_ms IS NULL
-               AND (expires_at_ms IS NULL OR expires_at_ms > $3)",
+            "SELECT k.id, k.tenant_id, k.user_id, k.name, k.key_prefix, k.key_hash, k.role, k.token_kind, k.device_id, k.scopes_json, k.expires_at_ms, k.revoked_at_ms, k.created_at_ms
+             FROM api_keys k
+             INNER JOIN users u ON u.id = k.user_id
+             WHERE k.key_hash = $1
+               AND k.token_kind = $2
+               AND k.revoked_at_ms IS NULL
+               AND (k.expires_at_ms IS NULL OR k.expires_at_ms > $3)
+               AND u.is_active = TRUE",
         )
         .bind(clean_hash)
         .bind(clean_kind)
@@ -286,7 +288,7 @@ impl PgIdentityStore {
         Ok(done.rows_affected() as usize)
     }
 
-    /// List active (non-revoked) keys for `tenant_id` filtered by `token_kind` and optional `user_id`.
+    /// List active (non-revoked, non-expired) keys for `tenant_id` filtered by `token_kind` and optional `user_id`.
     pub async fn list_keys_by_kind(
         &self,
         tenant_id: &str,
@@ -298,6 +300,7 @@ impl PgIdentityStore {
         if clean_tenant.is_empty() || clean_kind.is_empty() {
             return Ok(Vec::new());
         }
+        let now = now_epoch_ms();
         let rows = match user_id {
             Some(uid) => {
                 let clean_uid = uid.trim();
@@ -311,11 +314,13 @@ impl PgIdentityStore {
                        AND user_id = $2
                        AND token_kind = $3
                        AND revoked_at_ms IS NULL
+                       AND (expires_at_ms IS NULL OR expires_at_ms > $4)
                      ORDER BY created_at_ms DESC, id ASC",
                 )
                 .bind(&clean_tenant)
                 .bind(clean_uid)
                 .bind(clean_kind)
+                .bind(now)
                 .fetch_all(&self.pool)
                 .await
             }
@@ -326,10 +331,12 @@ impl PgIdentityStore {
                      WHERE tenant_id = $1
                        AND token_kind = $2
                        AND revoked_at_ms IS NULL
+                       AND (expires_at_ms IS NULL OR expires_at_ms > $3)
                      ORDER BY created_at_ms DESC, id ASC",
                 )
                 .bind(&clean_tenant)
                 .bind(clean_kind)
+                .bind(now)
                 .fetch_all(&self.pool)
                 .await
             }

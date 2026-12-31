@@ -73,18 +73,24 @@ impl CuaInputTelemetry {
             )
             && matches!(self.evidence.as_str(), "dispatched" | "observed")
             && self.virtual_cursor.as_ref().is_none_or(|cursor| {
-                [cursor.x, cursor.y, cursor.width, cursor.height]
-                    .iter()
-                    .all(|value| value.is_finite())
-                    && cursor.width > 0.0
-                    && cursor.height > 0.0
-                    && cursor.width <= 1_000_000.0
-                    && cursor.height <= 1_000_000.0
-                    && cursor.x >= 0.0
-                    && cursor.x < cursor.width
-                    && cursor.y >= 0.0
-                    && cursor.y < cursor.height
+                cursor.in_bounds()
                     && self.target_window_id.as_deref() == Some(cursor.window_id.as_str())
             })
+    }
+}
+
+impl CuaVirtualCursor {
+    pub(crate) fn in_bounds(&self) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite())
+            && self.width > 0.0
+            && self.height > 0.0
+            && self.width <= 1_000_000.0
+            && self.height <= 1_000_000.0
+            && self.x >= 0.0
+            && self.x < self.width
+            && self.y >= 0.0
+            && self.y < self.height
     }
 }

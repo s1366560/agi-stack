@@ -1,11 +1,12 @@
 //! GNOME Wayland Portal/D-Bus trait, production `gdbus`/`gsettings` backend,
 //! XKB layout detector, monotonic clock, and `0o600` atomic `restore_token` store.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,6 +17,9 @@ use crate::driver::{
 use crate::linux_detect::{
     EnvSnapshot, LinuxCommandRunner, GNOME_WAYLAND_ENV_ALLOWLIST, WAYLAND_CLIPBOARD_TEXT_MIME,
 };
+
+#[path = "driver_gnome_wayland_pipewire.rs"]
+pub(super) mod pipewire;
 
 pub const GNOME_IDLE_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 pub const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
@@ -80,6 +84,7 @@ pub(crate) fn map_key_to_xkb_keysym(token: &str) -> Result<u32, String> {
 
 const DBUS_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(2);
+const GST_INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESTORE_TOKEN_LEN: usize = 4096;
 
 const ASCII_SAFE_XKB_BASES: &[&str] = &[
@@ -329,6 +334,9 @@ pub struct GnomePortalCapabilities {
 #[async_trait]
 pub trait GnomePortalBackend: Send + Sync {
     async fn portal_capabilities(&self) -> GnomePortalCapabilities;
+    async fn supports_remote_desktop(&self) -> bool {
+        self.portal_capabilities().await.remote_desktop
+    }
     async fn open_session(
         &self,
         restore_token: Option<&str>,
@@ -377,15 +385,28 @@ pub trait GnomePortalBackend: Send + Sync {
     fn spawn_allowlisted(&self, validated: &ValidatedAppLaunch) -> Result<u32, String>;
 }
 
-/// Production GNOME portal backend invoking fixed non-shell `gdbus`/`gsettings`/`wl-copy`/`wl-paste`.
+struct ActivePipeWireSession {
+    conn: zbus::Connection,
+    grant: pipewire::PipeWireStreamGrant,
+}
+
+/// Production GNOME portal backend combining async `zbus` `ScreenCast` +
+/// PipeWire single-frame capture with fixed non-shell `gdbus`/`gsettings`/`wl-copy`/`wl-paste`.
 pub struct DbusGnomePortalBackend {
     env: EnvSnapshot,
     runner: Arc<dyn LinuxCommandRunner>,
+    sessions: StdMutex<HashMap<String, ActivePipeWireSession>>,
+    pipewiresrc_probe: StdMutex<Option<Result<(), String>>>,
 }
 
 impl DbusGnomePortalBackend {
     pub fn new(env: EnvSnapshot, runner: Arc<dyn LinuxCommandRunner>) -> Self {
-        Self { env, runner }
+        Self {
+            env,
+            runner,
+            sessions: StdMutex::new(HashMap::new()),
+            pipewiresrc_probe: StdMutex::new(None),
+        }
     }
 
     fn dbus_env(&self) -> Vec<(String, String)> {
@@ -407,6 +428,59 @@ impl DbusGnomePortalBackend {
                     .xdg_runtime_dir
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    /// Verifies fixed-path `gst-launch-1.0` and caches a bounded `gst-inspect-1.0 pipewiresrc`
+    /// check confirming the PipeWire GStreamer plugin and `keepalive-time` property exist.
+    pub(crate) async fn probe_pipewire_capture_tools(&self) -> Result<(), String> {
+        if !self.runner.binary_available("gst-launch-1.0") {
+            return Err(
+                "GNOME Wayland ScreenCast PipeWire capture requires fixed-path 'gst-launch-1.0'"
+                    .into(),
+            );
+        }
+        if let Some(cached) = self
+            .pipewiresrc_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return cached;
+        }
+        let result = if !self.runner.binary_available("gst-inspect-1.0") {
+            Err(
+                "GNOME Wayland ScreenCast PipeWire capture requires fixed-path 'gst-inspect-1.0' to verify 'pipewiresrc'"
+                    .into(),
+            )
+        } else {
+            let env = self.dbus_env();
+            let args = vec!["pipewiresrc".to_string()];
+            match self
+                .runner
+                .run("gst-inspect-1.0", &args, &env, GST_INSPECT_TIMEOUT)
+                .await
+            {
+                Ok(out) => {
+                    let text = String::from_utf8_lossy(&out);
+                    if text.contains("keepalive-time") {
+                        Ok(())
+                    } else {
+                        Err(
+                            "GStreamer 'pipewiresrc' plugin lacks required 'keepalive-time' property"
+                                .into(),
+                        )
+                    }
+                }
+                Err(err) => Err(format!(
+                    "GNOME Wayland ScreenCast PipeWire capture requires GStreamer 'pipewiresrc' plugin: {err}"
+                )),
+            }
+        };
+        *self
+            .pipewiresrc_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
+        result
     }
 
     fn validate_session_handle(handle: &str) -> Result<&str, String> {
@@ -452,29 +526,64 @@ impl DbusGnomePortalBackend {
 impl GnomePortalBackend for DbusGnomePortalBackend {
     async fn portal_capabilities(&self) -> GnomePortalCapabilities {
         let idle_ready = self.has_session_bus() && self.runner.binary_available("gdbus");
-        // Fail-closed honesty: interactive RemoteDesktop/ScreenCast session setup
-        // requires a persistent D-Bus portal Request::Response signal loop.
+        let screen_cast =
+            self.has_session_bus() && pipewire::probe_screencast_portal(&self.env).await;
+        let pipewire_capture = screen_cast && self.probe_pipewire_capture_tools().await.is_ok();
+        // Native Wayland remote-desktop actuation remains honestly gated until
+        // hardware t2 - t0 passes; ScreenCast + PipeWire capture is probed live.
         GnomePortalCapabilities {
             remote_desktop: false,
-            screen_cast: false,
-            pipewire_capture: false,
+            screen_cast,
+            pipewire_capture,
             idle_monitor: idle_ready,
         }
     }
 
+    async fn supports_remote_desktop(&self) -> bool {
+        false
+    }
+
     async fn open_session(
         &self,
-        _restore_token: Option<&str>,
+        restore_token: Option<&str>,
     ) -> Result<GnomePortalSessionInfo, String> {
-        // Fail closed cleanly without firing an orphan RemoteDesktop.CreateSession call.
-        Err(
-            "GNOME Wayland RemoteDesktop/ScreenCast portal requires a persistent D-Bus signal loop"
-                .into(),
-        )
+        if !self.has_session_bus() {
+            return Err("GNOME Wayland session bus unavailable for ScreenCast portal".into());
+        }
+        if !self.runner.binary_available("gst-launch-1.0") {
+            return Err(
+                "GNOME Wayland ScreenCast PipeWire capture requires fixed-path 'gst-launch-1.0'"
+                    .into(),
+            );
+        }
+        if !pipewire::session_bus_likely_available(&self.env) {
+            return Err("GNOME Wayland D-Bus session bus socket is unavailable".into());
+        }
+        self.probe_pipewire_capture_tools().await?;
+        let (conn, grant) = pipewire::open_screencast_session(&self.env, restore_token).await?;
+        let handle_str = grant.session_handle.to_string();
+        let info = GnomePortalSessionInfo {
+            session_handle: handle_str.clone(),
+            pipewire_node_id: Some(grant.node_id),
+            stream_width: grant.width,
+            stream_height: grant.height,
+            restore_token: grant.restore_token.clone(),
+        };
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.insert(handle_str, ActivePipeWireSession { conn, grant });
+        Ok(info)
     }
 
     async fn close_session(&self, session_handle: &str) -> Result<(), String> {
         let path = Self::validate_session_handle(session_handle)?;
+        let active = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.remove(path)
+        };
+        if let Some(sess) = active {
+            return pipewire::close_screencast_session(&sess.conn, &sess.grant.session_handle)
+                .await;
+        }
         self.gdbus_call(
             PORTAL_BUS_NAME,
             path,
@@ -593,12 +702,34 @@ impl GnomePortalBackend for DbusGnomePortalBackend {
 
     async fn capture_pipewire_frame(
         &self,
-        _node_id: u32,
-        _display_id: Option<&str>,
-        _window_id: Option<&str>,
-        _format: Option<&str>,
+        node_id: u32,
+        display_id: Option<&str>,
+        window_id: Option<&str>,
+        format: Option<&str>,
     ) -> Result<CapturedFrame, String> {
-        Err("PipeWire frame grabber requires an active ScreenCast PipeWire stream".into())
+        let matched = {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions
+                .values()
+                .find(|s| s.grant.node_id == node_id)
+                .map(|s| (s.conn.clone(), s.grant.clone()))
+        };
+        let Some((conn, grant)) = matched else {
+            return Err(
+                "PipeWire frame grabber requires an active ScreenCast PipeWire stream".into(),
+            );
+        };
+        let remote_fd = pipewire::open_pipewire_remote(&conn, &grant.session_handle).await?;
+        pipewire::capture_single_pipewire_frame(
+            &self.env,
+            remote_fd,
+            grant.node_id,
+            grant.pipewire_serial,
+            display_id,
+            window_id,
+            format,
+        )
+        .await
     }
 
     async fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {

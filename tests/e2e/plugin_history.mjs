@@ -152,10 +152,11 @@ test('signed historical clients preserve their grants and only isolated interfac
     let host;
     try {
       const packages = await verifiedIndex(rootDir);
-      const model = await historical(rootDir,packages,'agistack.llm-router','0.2.4');
+      const retired = await historical(rootDir,packages,'agistack.llm-router','0.2.4');
+      const model = await historical(rootDir,packages,'agistack.llm-router','0.3.7');
       const agent = await historical(rootDir,packages,'agistack.agent-runtime','0.2.5');
       const newer = await historical(rootDir,packages,'agistack.agent-runtime','0.2.6');
-      t.diagnostic('Verified public index and three exact GitHub release signatures and digests');
+      t.diagnostic('Verified public index and four exact GitHub release signatures and digests');
       const profile = join(dataDir,'profiles','desktop');
       mkdirSync(profile,{recursive:true});
       copyFileSync(keys,join(profile,'trusted_publishers.json'));
@@ -165,6 +166,11 @@ test('signed historical clients preserve their grants and only isolated interfac
         profile:'desktop',dataDir,workspaceDir,extraArgs:['--web-dist',webDist],env,
       });
       const install = pkg=>installLocalPluginAndWait(host,pkg.path,{acceptRisk:false,allowIncompatible:false});
+      // Only the pre-realtime 0.3.7 contract is supported for router rollback.
+      // A valid signature does not grant a retired service contract.
+      const rejected = await install(retired);
+      assert.equal(rejected.status,'failed');
+      assert.match(rejected.error,/ERR_CLIENT_UPGRADE_REQUIRED.*llm-router/);
       const first = await install(model);
       assert.equal(first.status,'done',first.error);
       const readVersions = ()=>JSON.parse(readFileSync(join(profile,'installed-versions.json'),'utf8')).packages;

@@ -10,7 +10,8 @@
 use std::sync::Arc;
 
 use agistack_core::agent::loop_driver::{
-    LoopCancellation, ModelStepOutput, ModelStepRequest, ResolvedModelRoute, SurfaceModelPort,
+    LoopCancellation, ModelStepOutput, ModelStepRequest, ModelTransport, ResolvedModelRoute,
+    StepRoute, SurfaceModelPort,
 };
 #[cfg(test)]
 use agistack_core::agent::session::{CacheControlHint, DerivedRole};
@@ -26,7 +27,6 @@ use serde_json::Value;
 
 use crate::config::{ImageBlobResolver, LlmProviderConfig};
 use crate::error::{aborted_error, classify_http_error};
-use crate::error::{stream_error, LlmErrorCode};
 use crate::http_guard::{
     bridge_cancellation, read_error_snippet, send_model_request, validate_endpoint,
     LLM_MODELS_MAX_BYTES,
@@ -111,10 +111,6 @@ impl AnthropicClient {
 
 #[async_trait]
 impl SurfaceModelPort for AnthropicClient {
-    fn supervision_binding(&self) -> Option<String> {
-        self.config.endpoint_binding(&self.messages_url())
-    }
-
     async fn generate_step(
         &self,
         header: &EpochHeader,
@@ -137,6 +133,20 @@ impl SurfaceModelPort for AnthropicClient {
         on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
         cancel: Option<&LoopCancellation>,
     ) -> CoreResult<ModelStepOutput> {
+        self.stream_attempt(request, on_frame, cancel, &StepRoute::default())
+            .await
+    }
+
+    async fn stream_attempt(
+        &self,
+        request: &ModelStepRequest<'_>,
+        on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
+        cancel: Option<&LoopCancellation>,
+        route: &StepRoute,
+    ) -> CoreResult<ModelStepOutput> {
+        if let Ok(mut progress) = route.transport.lock() {
+            *progress = ModelTransport::Building;
+        }
         let bridged = bridge_cancellation(cancel);
         if bridged.token.is_cancelled() {
             return Err(aborted_error());
@@ -158,6 +168,7 @@ impl SurfaceModelPort for AnthropicClient {
             &url,
             &body,
             &bridged.token,
+            route,
             on_frame,
             |event, payload, sink| {
                 acc.apply_event(event, payload, sink)?;
@@ -173,7 +184,7 @@ impl SurfaceModelPort for AnthropicClient {
         if out.stop_reason == Some(StopReason::MaxTokens)
             && (!out.tool_calls.is_empty() || !has_visible_text)
         {
-            return Err(stream_error(LlmErrorCode::OutputLimit));
+            return Err(crate::stream::output_limit(out.usage.as_ref()));
         }
         if request.header.model.trim().is_empty() && !self.config.default_model.trim().is_empty() {
             out.resolved_route = Some(ResolvedModelRoute {

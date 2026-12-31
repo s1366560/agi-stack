@@ -119,6 +119,7 @@ struct ExchangeGuard {
     connection: Arc<Connection>,
     id: u64,
     completed: bool,
+    read_in_flight: bool,
 }
 impl Drop for ExchangeGuard {
     fn drop(&mut self) {
@@ -135,6 +136,13 @@ impl Drop for ExchangeGuard {
                 return;
             }
             if let Ok(mut pending) = self.connection.pending.lock() {
+                // A shorter caller deadline can expire after an entire read
+                // was sent. Drain that reply by ID without losing sessions.
+                // Bound abandoned requests even if the helper stops replying.
+                if self.read_in_flight && pending.values().filter(|tx| tx.is_closed()).count() < 32
+                {
+                    return;
+                }
                 pending.remove(&self.id);
             }
             self.connection.abort("request cancelled or timed out");
@@ -323,6 +331,7 @@ impl CuaClient {
                 connection: connection.clone(),
                 id,
                 completed: false,
+                read_in_flight: false,
             };
             let request_timeout = if matches!(method, "locked_use_install" | "locked_use_uninstall")
             {
@@ -343,10 +352,13 @@ impl CuaClient {
                 crate::dispatch::before_frame(params.get("request_id").and_then(Value::as_str));
                 framing::write_frame(pipe, payload.as_bytes()).await?;
                 drop(writer);
+                guard.read_in_flight = method == "getState";
                 rx.await
                     .map_err(|_| CuaError::Unreachable("helper response lost".into()))?
             })
             .await;
+            // Keep the native request timeout and malformed-reply recovery.
+            guard.read_in_flight = false;
             match exchange {
                 Ok(Ok(result)) => {
                     guard.completed = true;
@@ -767,23 +779,6 @@ impl CuaClient {
             }
         }
         result
-    }
-    pub async fn shutdown(&self) {
-        self.input_telemetry.send_replace(BTreeMap::new());
-        let connection = self.state.lock().await.take();
-        if let Some(connection) = connection {
-            connection.finish_shutdown("runtime shutdown").await;
-        }
-    }
-    pub async fn capabilities_if_connected(&self) -> Option<Result<Value, CuaError>> {
-        let connection = self
-            .state
-            .lock()
-            .await
-            .as_ref()
-            .filter(|connection| connection.alive.load(Ordering::Acquire))
-            .cloned()?;
-        Some(self.exchange(connection, "capabilities", json!({})).await)
     }
     pub async fn list_apps(&self) -> Result<Value, CuaError> {
         self.request("list_apps", json!({})).await

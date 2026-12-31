@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
+import { memoryTestSdk as createTestUiSdk } from './memoryTestSdk';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryGraphPanel } from './MemoryGraphPanel';
 
@@ -9,21 +9,22 @@ afterEach(cleanup);
 it('uses the current session for distillation and disables it again after leaving the session', async () => {
   const fetch = vi.fn(async (path: string) => {
     if (path.startsWith('/graph')) return { project_id: '', nodes: [], edges: [] };
-    if (path.startsWith('/distill/')) return { skipped: true, rationale: 'No new content' };
+    if (path.startsWith('/distill/')) return { session_id: 'a b', skipped: true, rationale: 'No new content' };
     return [];
   });
   const host = createTestUiSdk('agistack.memory-graph', { fetch });
   render(<MemoryGraphPanel sdk={host.sdk} />);
-  expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
-  const button = screen.getByRole('button', { name: 'Distill Active Session' });
-  expect(button).toBeDisabled();
+  expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+  expect(screen.queryByText('Review session')).toBeNull();
   act(() => host.setScope({ sessionId: 'a b' }));
+  fireEvent.click(screen.getByRole('button', {name:'Review session'}));
+  const button = screen.getByRole('button', { name: 'Distill Active Session' });
   fireEvent.click(button);
   expect(await screen.findByText(/Distillation skipped/)).toBeInTheDocument();
   expect(fetch.mock.calls.map(([path]) => path)).toContain('/distill/a%20b');
   expect(fetch.mock.calls.some(([path]) => path.includes('project_id=default'))).toBe(false);
   await act(async () => host.setScope({ sessionId: null }));
-  expect(button).toBeDisabled();
+  expect(screen.queryByText('Distill Active Session')).toBeNull();
 });
 
 it('keeps the graph visible and explains a missing distillation provider without rendering raw HTTP data', async () => {
@@ -57,11 +58,13 @@ it('keeps the graph visible and explains a missing distillation provider without
   const host = createTestUiSdk('agistack.memory-graph', { fetch });
   host.setScope({ sessionId: 'project-session' });
   render(<MemoryGraphPanel sdk={host.sdk} />);
+  fireEvent.click(screen.getByRole('button', {name:'Knowledge Graph'}));
   const alphaMatches = await screen.findAllByText('Alpha');
   expect(alphaMatches.length).toBeGreaterThanOrEqual(2);
   expect(screen.getByText(/Alpha depends on Beta/)).toBeInTheDocument();
   expect(screen.queryByText('uuid-alpha')).not.toBeInTheDocument();
   expect(screen.queryByText('uuid-beta')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', {name:'Review session'}));
   fireEvent.click(screen.getByRole('button', { name: 'Distill Active Session' }));
   expect(await screen.findByRole('alert')).toHaveTextContent(/enable Agent Runtime/i);
   expect(screen.queryByText(/private details/)).not.toBeInTheDocument();
@@ -106,6 +109,7 @@ it('requires ConfirmDialog approval before deleting a memory', async () => {
 });
 
 function fillDraft(zh = false) {
+  fireEvent.click(screen.getByRole('button',{name:zh?'新增记忆':'New memory'}));
   fireEvent.change(screen.getByPlaceholderText(zh ? '标题' : 'Title'), {
     target: { value: 'draft' },
   });
@@ -173,7 +177,7 @@ it('keeps an unconfirmed save local and clears the draft and outcome across sess
   expect(publishNotice).not.toHaveBeenCalled();
   await act(async () => host.setScope({ sessionId: 'b' }));
   expect(screen.queryByRole('alert')).toBeNull();
-  expect(screen.getByPlaceholderText('标题')).toHaveValue('');
+  expect(screen.queryByPlaceholderText('标题')).toBeNull();
 });
 
 it('does not show an old distillation error or skipped explanation in the next session', async () => {
@@ -184,17 +188,19 @@ it('does not show an old distillation error or skipped explanation in the next s
       if (path === '/distill/a') return new Promise((_, reject) => {
         fail = reject;
       });
-      if (path === '/distill/b') return { skipped: true, rationale: 'sensitive details' };
+      if (path === '/distill/b') return { session_id: 'b', skipped: true, rationale: 'sensitive details' };
       return path.startsWith('/graph') ? { nodes: [], edges: [] } : [];
     },
   });
   render(<MemoryGraphPanel sdk={host.sdk} />);
+  fireEvent.click(screen.getByRole('button', {name:'Review session'}));
   const button = screen.getByRole('button', { name: 'Distill Active Session' });
   fireEvent.click(button);
   await act(async () => host.setScope({ sessionId: 'b' }));
   await act(async () => fail(new Error('sensitive details')));
   expect(screen.queryByRole('alert')).toBeNull();
-  fireEvent.click(button);
+  fireEvent.click(screen.getByRole('button', {name:'Review session'}));
+  fireEvent.click(screen.getByRole('button', { name: 'Distill Active Session' }));
   await screen.findByText(/Distillation skipped/);
   expect(document.body).not.toHaveTextContent('sensitive');
 });
@@ -255,3 +261,35 @@ it('requires a successful explicit refresh before another unconfirmed save', asy
   expect(screen.queryByRole('alert')).toBeNull();
   expect(writes).toBe(1);
 });
+
+it('edits an existing memory inline via PUT /memories/{id} and refreshes the list', async () => {
+  let rows = [{ id: 'mem-1', title: 'Alpha', content: 'Old detail', tags: ['ops'] }];
+  const updates: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const host = createTestUiSdk('agistack.memory-graph', {
+    fetch: async (path, init) => {
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { title: string; content: string; tags: string[] };
+        updates.push({ path, body });
+        rows = [{ id: 'mem-1', title: body.title, content: body.content, tags: body.tags }];
+        return rows[0];
+      }
+      if (path.startsWith('/graph')) return { nodes: [], edges: [] };
+      return rows;
+    },
+  });
+  render(<MemoryGraphPanel sdk={host.sdk} />);
+  fireEvent.click(await screen.findByTestId('memory-edit-mem-1'));
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Alpha updated' } });
+  fireEvent.change(screen.getByLabelText('Memory content...'), { target: { value: 'Fresh detail' } });
+  fireEvent.change(screen.getByLabelText('Tags (comma-separated)'), { target: { value: 'ops, release' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await screen.findByText('Alpha updated');
+  expect(screen.getByText('Fresh detail')).toBeInTheDocument();
+  expect(updates).toEqual([
+    {
+      path: '/memories/mem-1',
+      body: { project_id: '', title: 'Alpha updated', content: 'Fresh detail', tags: ['ops', 'release'] },
+    },
+  ]);
+});
+

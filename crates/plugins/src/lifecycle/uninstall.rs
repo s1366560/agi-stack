@@ -26,8 +26,8 @@ impl PluginManager {
         ctx.check_cancelled()?;
 
         let serial = self.lock_profile().await?;
+        self.check_component_owner(plugin_id)?;
         let mut tx = self.begin_patch(None)?;
-        self.check_local_retirement(plugin_id)?;
         if self.has_instances(plugin_id) {
             return Err("plugin_manager/row_conflict".into());
         }
@@ -77,6 +77,13 @@ impl PluginManager {
         self.recover_config(&manifest).await?;
 
         let was_active = self.runtime().plugin_registry().is_active(plugin_id);
+        let had_desktop = super::manifest_declares_desktop_capabilities(&manifest)
+            || self
+                .kernel
+                .permissions()
+                .plugin_grants(plugin_id)
+                .iter()
+                .any(|cap| super::is_desktop_capability(cap));
         // WS handlers and SSE response bodies keep their admission until the
         // transport closes. They need revocation on publication to make progress.
         let streaming = manifest.routes.iter().any(|route| {
@@ -108,7 +115,50 @@ impl PluginManager {
             .read()
             .map_err(|_| "package ledger unavailable")?
             .clone();
+        let record = next.packages.get(plugin_id);
+        let seed = next
+            .parallel
+            .get(plugin_id)
+            .map(|release| release.installation.clone())
+            .or_else(|| record.and_then(|r| r.seed_installation.as_ref().map(|s| s.id.clone())))
+            .filter(|id| id.starts_with("seed:"));
+        if seed.is_none() {
+            self.check_local_retirement(plugin_id)?;
+        }
         let generation = self.stage_retirement(&mut next, &package)?;
+        next.pending_seed_retirement =
+            seed.as_ref()
+                .map(|installation| crate::log_store::PendingSeedRetirement {
+                    plugin_id: plugin_id.to_owned(),
+                    installation: installation.clone(),
+                });
+        let mut retirement_error = None;
+        // The distribution envelope owns no user data. Removing it releases
+        // both signed components back to standalone management atomically.
+        let detach = plugin_id == agipkg::automations::ID;
+        if detach {
+            for id in agipkg::automations::COMPONENTS {
+                let record = next
+                    .packages
+                    .get_mut(id)
+                    .ok_or("missing automation component")?;
+                if record.source != agipkg::automations::SOURCE {
+                    return Err("automation component ownership changed".into());
+                }
+                self.open_artifact(id, record)?;
+                record.source = "local".into();
+                let release = next
+                    .parallel
+                    .get_mut(id)
+                    .ok_or("missing component release")?;
+                release.revision = tx.next.revision;
+                if let Some(old) = &mut release.previous {
+                    if old.source == agipkg::automations::SOURCE {
+                        old.source = "local".into();
+                    }
+                }
+            }
+        }
         let publication = change
             .view()
             .run(async {
@@ -134,12 +184,47 @@ impl PluginManager {
                             "plugin_manager/parallel_slots_busy: policy run in progress".into()
                         );
                     }
-                    leases = self.stage_ui_revocation([plugin_id])?;
-                    let mut publication = self.lock_install_publication()?;
-                    ctx.begin_commit()?;
-                    publication.publish(tx, next)?;
-                    publication.packages.remove(plugin_id);
-                    Ok::<_, String>(())
+                    let publish = || {
+                        let mut publication = self.lock_install_publication()?;
+                        ctx.begin_commit()?;
+                        publication.publish(tx, next)?;
+                        publication.packages.remove(plugin_id);
+                        if detach {
+                            for id in agipkg::automations::COMPONENTS {
+                                if let Some(row) = publication.packages.get_mut(id) {
+                                    row.source = "local".into();
+                                }
+                            }
+                        }
+                        Ok::<_, String>(())
+                    };
+                    if let Some(installation) = &seed {
+                        // A stale replica must never revoke a successor's leases.
+                        let backend = self
+                            .ui_leases
+                            .backend()?
+                            .ok_or("shared seed backend unavailable")?;
+                        let mut published = false;
+                        let result = backend.retire_seed_installation(
+                            plugin_id,
+                            installation,
+                            Box::new(|| {
+                                publish()?;
+                                published = true;
+                                Ok(())
+                            }),
+                        );
+                        if !published {
+                            result?;
+                            return Err("shared seed retirement omitted publication".into());
+                        }
+                        // Never restore old files after a successful local commit.
+                        retirement_error = result.err();
+                        Ok(())
+                    } else {
+                        leases = self.stage_ui_revocation([plugin_id])?;
+                        publish()
+                    }
                 })();
                 if let Err(error) = commit {
                     change.rollback().await;
@@ -167,18 +252,33 @@ impl PluginManager {
                 Ok::<_, String>(notify)
             })
             .await;
-        let recovery = self.recover_policy_change().await;
+        let mut recovery = self.recover_policy_change().await;
         let notify = publication?;
+        if seed.is_some() && recovery.is_ok() && retirement_error.is_none() {
+            recovery = self.finish_seed_retirement(false).await;
+        }
         self.kernel.events().revoke_executions(plugin_id);
+        if was_active && had_desktop {
+            self.revoke_desktop_leases_if_applicable(&[plugin_id.to_string()])
+                .await;
+        }
+        if manifest.ui.native_companion.is_some() {
+            self.notify_companion_uninstalled(plugin_id).await;
+        }
         drop(serial);
         notify.await;
         recovery?;
+        if let Some(error) = retirement_error {
+            return Err(error);
+        }
         ctx.report(
             85,
             "cleanup",
             Some("Removing credentials and unreferenced files".into()),
         );
-        self.retry_retirement(plugin_id, &generation).await?;
+        if seed.is_none() {
+            self.retry_retirement(plugin_id, &generation).await?;
+        }
         self.logs.record(
             "info",
             "uninstall",
@@ -192,6 +292,71 @@ impl PluginManager {
             needs_restart: false,
             needs_reload: true,
         })
+    }
+
+    /// Called under the exclusive profile lock, after policy recovery has
+    /// compared the original ledger bytes. A crash or lost database reply
+    /// leaves an idempotent retry in the same ledger as the local removal.
+    pub(crate) async fn finish_seed_retirement(&self, retry: bool) -> Result<(), String> {
+        use crate::config::commit::RECOVERY_PENDING;
+
+        let (pending, retired) = {
+            let ledger = self.ledger.read().map_err(|_| RECOVERY_PENDING)?;
+            let Some(pending) = &ledger.pending_seed_retirement else {
+                return Ok(());
+            };
+            if self.profile_name != "cloud"
+                || !agistack_runtime::is_valid_plugin_id(&pending.plugin_id)
+                || !pending.installation.starts_with("seed:")
+                || ledger.packages.contains_key(&pending.plugin_id)
+                || ledger.parallel.contains_key(&pending.plugin_id)
+            {
+                return Err(RECOVERY_PENDING.into());
+            }
+            (
+                pending.clone(),
+                ledger.retired.get(&pending.plugin_id).cloned(),
+            )
+        };
+        let backend = self.ui_leases.backend()?.ok_or(RECOVERY_PENDING)?;
+        if retry {
+            backend.retire_seed_installation(
+                &pending.plugin_id,
+                &pending.installation,
+                Box::new(|| Ok(())),
+            )?;
+        }
+        if backend.uses_local_seed_vault() {
+            if let Some(secrets) = self.kernel.secret_port() {
+                if secrets.requires_cluster_retirement() {
+                    return Err(RECOVERY_PENDING.into());
+                }
+                secrets
+                    .purge_plugin(&pending.plugin_id)
+                    .await
+                    .map_err(|_| RECOVERY_PENDING)?;
+            } else if retired.as_ref().is_some_and(|r| r.requires_vault) {
+                return Err(RECOVERY_PENDING.into());
+            }
+        }
+        // A stale seed replica owns only its local code and any local vault.
+        // Never expose shared KV deletion or revoke a successor's credentials.
+        if let Some(row) = &retired {
+            if row.phase != crate::log_store::RetirementPhase::CleanupPending {
+                return Err(RECOVERY_PENDING.into());
+            }
+            self.revoke_exemption(&pending.plugin_id)
+                .map_err(|_| RECOVERY_PENDING)?;
+            self.cleanup_files(&pending.plugin_id, row, true)
+                .map_err(|_| RECOVERY_PENDING)?;
+        }
+        let mut ledger = self.ledger.write().map_err(|_| RECOVERY_PENDING)?;
+        let mut next = ledger.clone();
+        next.retired.remove(&pending.plugin_id);
+        next.pending_seed_retirement = None;
+        next.save(&self.ledger_path)?;
+        *ledger = next;
+        Ok(())
     }
 }
 

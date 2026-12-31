@@ -6,7 +6,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CuaError {
-    #[error("cua_incompatible_client_version: client={client} server={server}")]
+    #[error("cua_incompatible_client_version: client={client} server={server}. Update the host and CUA helper together.")]
     IncompatibleClientVersion { client: String, server: String },
     #[error("cua_helper_spawn_failed: {0}")]
     HelperSpawnFailed(String),

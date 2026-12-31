@@ -612,7 +612,7 @@ impl OpenAiResponsesAccumulator {
                 raw_arguments: acc.arguments,
             })
             .collect();
-        crate::stream::validate_calls(reason, &tool_calls)?;
+        crate::stream::validate_calls(reason, &tool_calls, self.usage.as_ref())?;
         if content.is_empty() && tool_calls.is_empty() && reason == StopReason::EndTurn {
             return Err(empty_response_error(provider, model));
         }

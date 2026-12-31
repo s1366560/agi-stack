@@ -4,6 +4,7 @@
 use super::*;
 use crate::market_index::{output::verify_index_bytes, release_policy::Policy};
 use chrono::{DateTime, Utc};
+use std::sync::{Arc, Weak};
 
 #[derive(Debug)]
 struct Snapshot {
@@ -31,6 +32,7 @@ impl Snapshot {
 pub(super) struct OfficialPolicy {
     path: PathBuf,
     current: RwLock<Result<Option<Snapshot>, String>>,
+    owner: OnceLock<Weak<crate::PluginManager>>,
 }
 
 impl OfficialPolicy {
@@ -40,6 +42,7 @@ impl OfficialPolicy {
         Self {
             path,
             current: RwLock::new(snapshot),
+            owner: OnceLock::new(),
         }
     }
 
@@ -89,6 +92,9 @@ impl OfficialPolicy {
             .map_err(|_| "market policy unavailable")?;
         if let Ok(Some(current)) = &*guard {
             if next.digest == current.digest {
+                // Retry a previously blocked cleanup on the next verified refresh.
+                drop(guard);
+                self.enforce(false);
                 return Ok(());
             }
             if next.at <= current.at {
@@ -101,21 +107,58 @@ impl OfficialPolicy {
         crate::agipkg::write_atomic(&self.path, &bytes)
             .map_err(|e| format!("market policy: {e}"))?;
         *guard = Ok(Some(next));
+        drop(guard);
+        self.enforce(true);
         Ok(())
+    }
+
+    fn enforce(&self, changed: bool) {
+        let Some(manager) = self.owner.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        if changed {
+            manager.reload_trust_store();
+        }
+        // A refresh may originate inside an install with the profile lock held.
+        // Never wait for that same lock or a lifecycle observer in this flight.
+        tokio::spawn(async move {
+            if let Err(error) = manager.apply_market_revocations().await {
+                tracing::warn!(%error, "could not finish market policy enforcement");
+            }
+        });
     }
 }
 
 impl PluginMarketService {
+    pub(crate) fn bind_policy_manager(&self, manager: &Arc<crate::PluginManager>) {
+        let _ = self.official_policy.owner.set(Arc::downgrade(manager));
+    }
+
     pub(crate) fn check_official_release(
         &self,
         manifest: &agistack_runtime::PluginManifestV2,
         trust: &crate::agipkg::PackageTrust,
         install: bool,
     ) -> Result<(), String> {
+        self.check_official_version(&manifest.id, &manifest.version, trust, install)
+    }
+
+    pub(crate) fn check_official_version(
+        &self,
+        id: &str,
+        version: &str,
+        trust: &crate::agipkg::PackageTrust,
+        install: bool,
+    ) -> Result<(), String> {
         let Some(signer) = trust.signer_key_id.as_deref() else {
             return Ok(());
         };
-        if !crate::market_packs::official_key_id().is_ok_and(|id| id == signer) {
+        static OFFICIAL_SIGNER: OnceLock<Option<String>> = OnceLock::new();
+        if OFFICIAL_SIGNER
+            .get_or_init(|| crate::market_packs::official_key_id().ok())
+            .as_deref()
+            != Some(signer)
+        {
             return Ok(());
         }
         let state = self
@@ -127,9 +170,7 @@ impl PluginMarketService {
             .as_ref()
             .map_err(|err| format!("market policy: {err}"))?
         {
-            snapshot
-                .policy
-                .allows(&manifest.id, &manifest.version, install)?;
+            snapshot.policy.allows(id, version, install)?;
         }
         Ok(())
     }
@@ -170,3 +211,7 @@ mod tests {
         assert!(OfficialPolicy::read(&state.path, Some(pk.trim())).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "live_policy_tests.rs"]
+mod live_policy_tests;

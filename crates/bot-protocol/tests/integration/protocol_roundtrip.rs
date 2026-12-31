@@ -38,8 +38,6 @@ fn optional_none_fields_are_omitted_on_serialization() {
         "board_tasks",
         "goal",
         "past_goals",
-        "idle_paused",
-        "idle_pause_reason",
         "part_cutoffs",
     ] {
         assert!(room.get(key).is_none(), "BotRoom should omit {key}");
@@ -231,4 +229,26 @@ fn new_dto_structs_roundtrip_with_populated_fields() {
         }],
         by_kind: vec![],
     });
+}
+
+#[test]
+fn batch_patch_cannot_downgrade_to_an_unconditional_model_update() {
+    let body = serde_json::json!({
+        "targets":[{"bot_id":"first","version":4}],
+        "selection":{"kind":"keep"},
+        "reasoning":"low",
+    });
+    let patch: BotBatchModelPatch = serde_json::from_value(body.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&patch).unwrap(), body);
+    let legacy: BotBatchModelRequest = serde_json::from_value(body.clone()).unwrap();
+    assert!(legacy.bot_ids.is_empty());
+    let mut mixed = body;
+    mixed["bot_ids"] = serde_json::json!(["first"]);
+    assert!(serde_json::from_value::<BotBatchModelPatch>(mixed).is_err());
+    assert!(
+        serde_json::from_value::<BotBatchModelPatch>(serde_json::json!({
+            "targets":[{"bot_id":"first"}],"selection":{"kind":"default"}
+        }))
+        .is_err()
+    );
 }

@@ -201,10 +201,13 @@ impl Job {
         let props = &mut tool["parameters"]["properties"];
         if let Some(scope) = &self.workspace_scope {
             ctx["workspace"] = json!(scope.choice());
-            if props["assignments"]["items"]["properties"].is_object() {
-                props["assignments"]["items"]["properties"]["choose_workspace"] =
-                    json!({"type":"boolean"});
-                system.push_str("\nThe workspace is fixed for this task. Bot assignments inherit it by default. For work in another project, set choose_workspace=true on that Bot assignment to let the recipient select its own authorized checkout.");
+            if ctx["targets"]
+                .as_array()
+                .is_some_and(|targets| targets.iter().any(|t| t["choose_workspace"] == true))
+                && props["assignments"]["items"]["properties"].is_object()
+            {
+                props["assignments"]["items"]["properties"]["choose_workspace"] = json!({"type":"boolean","description":"Only for recipients explicitly marked choose_workspace=true in targets. Omit to inherit."});
+                system.push_str("\nThe workspace is fixed. Only Bots marked choose_workspace=true can select another authorized checkout. Omit the option for all other recipients, including Agent and ACP.");
             }
         }
         if !self.choosing_workspace() {
@@ -242,6 +245,29 @@ impl Job {
 }
 
 impl Account {
+    pub(super) fn decision_targets(&self, j: &Job, assignments: bool) -> Vec<Value> {
+        self.targets(j)
+            .iter()
+            .map(|t| {
+                let mut row = json!({"target":t,
+                "description":t.strip_prefix("bot:").and_then(|id|self.bots.get(id))
+                    .map(|b|format!("{} {}",b.name,b.description))});
+                if assignments && self.independent_workspace(j, t) {
+                    row["choose_workspace"] = json!(true);
+                }
+                row
+            })
+            .collect()
+    }
+
+    pub(super) fn independent_workspace(&self, j: &Job, target: &str) -> bool {
+        j.workspace_scope.is_some()
+            && j.acp_selection.is_none()
+            && target
+                .strip_prefix("bot:")
+                .is_some_and(|id| self.active(id).is_ok_and(|b| b.autonomous == Some(true)))
+    }
+
     pub(super) fn select_workspace(&mut self, j: &mut Job, d: &Value) -> Result<()> {
         check(
             j.choosing_workspace(),

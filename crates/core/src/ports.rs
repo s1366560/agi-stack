@@ -39,6 +39,10 @@ pub enum CoreError {
     Llm(String),
     #[error("llm error: {0}")]
     ModelNetwork(crate::agent::session::ModelNetworkError),
+    /// Billable usage from a provider that terminated before a safe reply.
+    /// No tool arguments, partial signatures or provider errors cross this boundary.
+    #[error("llm error: OUTPUT_LIMIT: incomplete generation")]
+    OutputLimit(crate::agent::session::TokenUsage),
     #[error("embedding error: {0}")]
     Embedding(String),
     #[error("rerank error: {0}")]
@@ -53,6 +57,14 @@ pub enum CoreError {
     /// An in-process host verified that this call had no external effect.
     #[error("tool error: {0}")]
     ToolRejected(String),
+    /// A privileged adapter has verified an OS prerequisite before dispatch.
+    /// Earlier confirmed writes in a program must not be replayed.
+    #[error("{code}: Desktop permission required. Verify the original target and current state before continuing. Never replay earlier input.")]
+    DesktopPermission {
+        code: &'static str,
+        target: serde_json::Value,
+        progress: bool,
+    },
     /// A native helper acknowledged interruption; the owning host verifies user intent.
     #[error("native control interrupted")]
     NativeControlInterrupted,
@@ -67,6 +79,9 @@ pub enum CoreError {
     Checkpoint(String),
     #[error("plan error: {0}")]
     Plan(String),
+    /// A top-level turn was refused its first slot, before accepting input.
+    #[error("harness error: QUOTA_EXCEEDED: {0}")]
+    TurnQuotaExceeded(String),
     #[error("harness error: {0}")]
     Harness(String),
     #[error("event stream error: {0}")]
@@ -338,6 +353,12 @@ pub trait ToolHost: Send + Sync {
     /// Dynamic hosts must forward the identity of the selected implementation.
     fn dispatch_provider(&self, _name: &str) -> String {
         std::any::type_name::<Self>().to_owned()
+    }
+
+    /// Host-attested scope for tools which can manage their own screenshot
+    /// history. A name, schema or tool output alone never proves ownership.
+    fn screenshot_history_provider(&self, _name: &str) -> Option<String> {
+        None
     }
 
     /// Stronger than concurrency metadata or remote annotations. Only a

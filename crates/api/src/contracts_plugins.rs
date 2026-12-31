@@ -1,21 +1,30 @@
 //! Zero-privilege Plugin Hub & Lifecycle wire contracts exported via `ts-rs`
 //! to `packages/plugin-contracts/src/generated/`.
-
+mod cluster_sync;
 mod market;
+mod ops;
+mod release;
+
+pub(crate) use cluster_sync::{resolve_cluster_sync, resolve_overview_cluster_sync_and_tasks};
+pub use cluster_sync::{PluginClusterSyncDto, PluginReplicaSyncDto};
 pub use market::{
     AddTrustedPublisherRequest, BootstrapStateDto, InstallPlanDto, InstallPlanStepDto,
     MarketIndexConfigDto, MarketIndexRefreshRequest, MarketIndexRefreshResultDto,
     MarketPackSummaryDto, MarketPluginResolutionDto, MarketPluginSummaryDto,
     MarketSearchResponseDto, MarketVersionDto, PluginBatchInstallRequest,
     PluginBatchInstallResponseDto, PluginBatchUpdateRequest, PluginInstallPlanRequest,
-    PluginReleaseDto, PluginUpdateCandidateDto, PluginUpdatePreviewRequest, PluginUpdateRequestDto,
+    PluginReleaseDto, PluginUpdateCandidateDto, PluginUpdatePreviewBatchDto,
+    PluginUpdatePreviewErrorDto, PluginUpdatePreviewRequest, PluginUpdateRequestDto,
     ResolvedVersionCompatibilityDto, TrustedPublisherDto,
+};
+pub use ops::{
+    CompatibilityExemptionDto, IndexHealthCheckDto, PendingRestartItemDto, PluginDiagnosticsDto,
+    PluginLogEntryDto, SetExemptionRequest,
 };
 
 use agistack_plugins::{
-    CompatibilityExemption, CompatibilityReport, CompatibilityState, IndexHealthCheck,
-    InstalledPluginView, PendingRestartItem, PluginConfigUpdateResult, PluginDiagnosticsReport,
-    PluginInspectResult, PluginInstallRequest, PluginLogEntry, PluginTaskKind, PluginTaskSnapshot,
+    CompatibilityReport, CompatibilityState, InstalledPluginView, PluginConfigUpdateResult,
+    PluginInspectResult, PluginInstallRequest, PluginTaskKind, PluginTaskSnapshot,
     PluginTaskStatus, PluginToggleResult,
 };
 use agistack_runtime::{DeclaredPermission, FiberState, PluginRuntimeKind};
@@ -541,6 +550,9 @@ impl From<PluginInstallRequestDto> for PluginInstallRequest {
 )]
 pub struct PluginTaskDto {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub group_id: Option<String>,
     pub kind: String,
     pub plugin_id: String,
     pub spec: String,
@@ -557,12 +569,26 @@ pub struct PluginTaskDto {
     pub started_at_ms: Option<i64>,
     #[ts(type = "number | null")]
     pub finished_at_ms: Option<i64>,
+    #[ts(optional, type = "number")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_desired_revision: Option<u64>,
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_sync: Option<PluginClusterSyncDto>,
+}
+
+impl PluginTaskDto {
+    pub fn with_cluster_sync(mut self, cluster_sync: Option<PluginClusterSyncDto>) -> Self {
+        self.cluster_sync = cluster_sync;
+        self
+    }
 }
 
 impl From<PluginTaskSnapshot> for PluginTaskDto {
     fn from(t: PluginTaskSnapshot) -> Self {
         Self {
             id: t.id,
+            group_id: t.group_id,
             kind: format_task_kind(t.kind).to_string(),
             plugin_id: t.plugin_id,
             spec: t.spec,
@@ -576,168 +602,8 @@ impl From<PluginTaskSnapshot> for PluginTaskDto {
             created_at_ms: t.created_at_ms,
             started_at_ms: t.started_at_ms,
             finished_at_ms: t.finished_at_ms,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct CompatibilityExemptionDto {
-    pub plugin_id: String,
-    pub allowed_version: String,
-    pub host_api_version: String,
-    pub reason: String,
-    #[ts(type = "number")]
-    pub granted_at_ms: i64,
-}
-
-impl From<CompatibilityExemption> for CompatibilityExemptionDto {
-    fn from(e: CompatibilityExemption) -> Self {
-        Self {
-            plugin_id: e.plugin_id,
-            allowed_version: e.allowed_version,
-            host_api_version: e.host_api_version,
-            reason: e.reason,
-            granted_at_ms: e.granted_at_ms,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct SetExemptionRequest {
-    pub plugin_id: String,
-    pub allowed_version: String,
-    pub accept_risk: bool,
-    #[serde(default)]
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct PluginLogEntryDto {
-    #[ts(type = "number")]
-    pub timestamp_ms: i64,
-    pub level: String,
-    pub category: String,
-    pub plugin_id: Option<String>,
-    pub task_id: Option<String>,
-    pub message: String,
-    #[ts(type = "Record<string, unknown>")]
-    pub details: Value,
-}
-
-impl From<PluginLogEntry> for PluginLogEntryDto {
-    fn from(e: PluginLogEntry) -> Self {
-        Self {
-            timestamp_ms: e.timestamp_ms,
-            level: e.level,
-            category: e.category,
-            plugin_id: e.plugin_id,
-            task_id: e.task_id,
-            message: e.message,
-            details: e.details,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct PendingRestartItemDto {
-    pub plugin_id: String,
-    pub reason: String,
-    pub needs_restart: bool,
-    pub needs_reload: bool,
-    #[ts(type = "number")]
-    pub recorded_at_ms: i64,
-}
-
-impl From<PendingRestartItem> for PendingRestartItemDto {
-    fn from(p: PendingRestartItem) -> Self {
-        Self {
-            plugin_id: p.plugin_id,
-            reason: p.reason,
-            needs_restart: p.needs_restart,
-            needs_reload: p.needs_reload,
-            recorded_at_ms: p.recorded_at_ms,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct IndexHealthCheckDto {
-    pub id: String,
-    pub name: String,
-    pub url: String,
-    pub enabled: bool,
-    pub ok: bool,
-    pub message: String,
-}
-
-impl From<IndexHealthCheck> for IndexHealthCheckDto {
-    fn from(h: IndexHealthCheck) -> Self {
-        Self {
-            id: h.id,
-            name: h.name,
-            url: h.url,
-            enabled: h.enabled,
-            ok: h.ok,
-            message: h.message,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct PluginDiagnosticsDto {
-    pub host_api_version: String,
-    pub platform: String,
-    pub profile: String,
-    pub profile_dir: String,
-    pub profile_dir_writable: bool,
-    pub wasm_ptc_ready: bool,
-    pub active_fibers_count: usize,
-    pub active_capabilities_count: usize,
-    pub installed_packages_count: usize,
-    pub enabled_indexes_count: usize,
-    pub pending_restarts: Vec<PendingRestartItemDto>,
-    pub index_checks: Vec<IndexHealthCheckDto>,
-}
-
-impl From<PluginDiagnosticsReport> for PluginDiagnosticsDto {
-    fn from(r: PluginDiagnosticsReport) -> Self {
-        Self {
-            host_api_version: r.host_api_version,
-            platform: r.platform,
-            profile: r.profile,
-            profile_dir: r.profile_dir,
-            profile_dir_writable: r.profile_dir_writable,
-            wasm_ptc_ready: r.wasm_ptc_ready,
-            active_fibers_count: r.active_fibers_count,
-            active_capabilities_count: r.active_capabilities_count,
-            installed_packages_count: r.installed_packages_count,
-            enabled_indexes_count: r.enabled_indexes_count,
-            pending_restarts: r.pending_restarts.into_iter().map(Into::into).collect(),
-            index_checks: r.index_checks.into_iter().map(Into::into).collect(),
+            target_desired_revision: t.target_desired_revision,
+            cluster_sync: None,
         }
     }
 }
@@ -753,6 +619,9 @@ pub struct PluginOverviewDto {
     pub pending_restarts: Vec<PendingRestartItemDto>,
     pub active_ui_slots: Vec<UiSlotContributionDto>,
     pub dependency_edges: Vec<[String; 2]>,
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_sync: Option<PluginClusterSyncDto>,
 }
 
 fn format_plugin_kind(k: PluginRuntimeKind) -> &'static str {

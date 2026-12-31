@@ -26,8 +26,8 @@ use uuid::Uuid;
 use crate::runtime::HarnessRuntime;
 use crate::session_ops::normalize_tenant_id;
 
-/// Default turn reservation lease duration (5 minutes), matching `DEFAULT_RESERVATION_TTL_MS`.
-pub const DEFAULT_TURN_QUOTA_TTL_MS: i64 = 5 * 60 * 1000;
+/// Default turn reservation lease duration (45 seconds), matching the 10-second heartbeat.
+pub const DEFAULT_TURN_QUOTA_TTL_MS: i64 = 45_000;
 
 /// Default maximum wait duration for a child subagent or resuming parent waiting on a
 /// tenant concurrency slot when `limit > 0`.
@@ -40,12 +40,33 @@ pub struct TurnQuotaLease {
     pub lease_expires_at_ms: i64,
 }
 
+/// Structured per-step model token usage record emitted by [`HarnessRuntime`] for
+/// authoritative `MonthlyModelTokens` metering (D-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelTokenUsageRecord {
+    pub tenant_id: String,
+    pub user_id: Option<String>,
+    pub session_id: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub resource_ref: String,
+    pub idempotency_key: String,
+    /// Uncached input prompt tokens.
+    pub input_tokens: u64,
+    /// Generated output completion tokens.
+    pub output_tokens: u64,
+    /// Prompt cache read tokens (billed only when `count_cache_tokens == true`).
+    pub cache_read_tokens: u64,
+    /// Prompt cache creation/write tokens (billed only when `count_cache_tokens == true`).
+    pub cache_creation_tokens: u64,
+}
+
 /// Structured rejection from [`TurnQuotaPort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnQuotaRejection {
     /// Tenant is suspended, deprovisioning, or missing from authoritative identity state.
     TenantSuspended(String),
-    /// Authoritative `concurrent_turns` cap reached.
+    /// Authoritative quota cap reached.
     QuotaExceeded { message: String, limit: u64 },
     /// Reservation expired, was already settled, or lost renewal fencing.
     LeaseLost(String),
@@ -62,6 +83,13 @@ impl TurnQuotaRejection {
             }
             Self::LeaseLost(msg) => CoreError::Harness(format!("QUOTA_LEASE_LOST: {msg}")),
             Self::Unavailable(msg) => CoreError::Harness(format!("GOVERNANCE_UNAVAILABLE: {msg}")),
+        }
+    }
+
+    pub fn into_admission_core_error(self) -> CoreError {
+        match self {
+            Self::QuotaExceeded { message, .. } => CoreError::TurnQuotaExceeded(message),
+            other => other.into_core_error(),
         }
     }
 }
@@ -82,8 +110,8 @@ impl Default for TurnQuotaConfig {
     }
 }
 
-/// Authoritative backend port enforcing tenant active state and renewable `concurrent_turns`
-/// reservations across all host replicas.
+/// Authoritative backend port enforcing tenant active state, renewable `concurrent_turns`
+/// reservations, `Sessions` creation admission, and `MonthlyModelTokens` metering/gating.
 #[async_trait]
 pub trait TurnQuotaPort: Send + Sync {
     /// Verify the tenant is active and atomically reserve 1 `concurrent_turns` slot.
@@ -108,6 +136,41 @@ pub trait TurnQuotaPort: Send + Sync {
 
     /// Idempotently release an active reservation on turn completion, yield, cancellation, or drop.
     async fn release_turn_reservation(&self, reservation_id: &str);
+
+    /// Reserve 1 `Sessions` quota slot for `tenant_id` before creating a new session header.
+    /// Returns `Ok(Some(reservation_id))` when enforced, or `Ok(None)` when inactive.
+    async fn reserve_session(
+        &self,
+        _tenant_id: &str,
+        _session_id: &str,
+        _idempotency_key: &str,
+    ) -> Result<Option<String>, TurnQuotaRejection> {
+        Ok(None)
+    }
+
+    /// Commit a previously reserved quota slot after the resource is durably created.
+    async fn commit_quota_reservation(
+        &self,
+        _reservation_id: &str,
+    ) -> Result<(), TurnQuotaRejection> {
+        Ok(())
+    }
+
+    /// Release a previously reserved quota slot on error or rollback.
+    async fn release_quota_reservation(&self, _reservation_id: &str) {}
+
+    /// Check whether `tenant_id` still has remaining rolling-30d `MonthlyModelTokens` budget (D-4).
+    async fn check_monthly_token_budget(&self, _tenant_id: &str) -> Result<(), TurnQuotaRejection> {
+        Ok(())
+    }
+
+    /// Record billable model token usage for a completed LLM step into the authoritative ledger.
+    async fn record_model_token_usage(
+        &self,
+        _record: ModelTokenUsageRecord,
+    ) -> Result<(), TurnQuotaRejection> {
+        Ok(())
+    }
 }
 
 fn now_ms() -> i64 {
@@ -307,6 +370,13 @@ impl TurnQuotaHandle {
                         .into_core_error());
                     }
                     return Ok(lease);
+                }
+                // Child waits and re-acquisition after yielding may follow tool
+                // effects. Only a top-level first reservation proves no dispatch.
+                Err(TurnQuotaRejection::QuotaExceeded { message, .. })
+                    if segment == 0 && !wait_if_full =>
+                {
+                    return Err(CoreError::TurnQuotaExceeded(message));
                 }
                 Err(TurnQuotaRejection::QuotaExceeded { message, limit })
                     if wait_if_full && limit > 0 =>
@@ -596,6 +666,62 @@ impl HarnessRuntime {
             }
         }
     }
+
+    pub(crate) async fn check_monthly_token_budget_with_lease(
+        &self,
+        tenant_id: &str,
+        turn_lease: &mut Option<super::lease_fence::TurnLeaseGuard>,
+    ) -> CoreResult<()> {
+        let Some(port) = &self.turn_quota else {
+            return Ok(());
+        };
+        let norm_tenant = normalize_tenant_id(tenant_id);
+        match port.check_monthly_token_budget(&norm_tenant).await {
+            Ok(()) => Ok(()),
+            Err(rej) => {
+                if let Some(lease) = turn_lease.take() {
+                    lease.release().await;
+                }
+                Err(rej.into_admission_core_error())
+            }
+        }
+    }
+
+    pub(crate) async fn reserve_session_quota(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+    ) -> CoreResult<Option<String>> {
+        let Some(port) = &self.turn_quota else {
+            return Ok(None);
+        };
+        let norm_tenant = normalize_tenant_id(tenant_id);
+        let idem = format!(
+            "session:{norm_tenant}:{session_id}:{}",
+            Uuid::new_v4().simple()
+        );
+        port.reserve_session(&norm_tenant, session_id, &idem)
+            .await
+            .map_err(TurnQuotaRejection::into_admission_core_error)
+    }
+
+    pub(crate) async fn commit_session_quota(&self, reservation_id: Option<String>) {
+        if let (Some(port), Some(id)) = (&self.turn_quota, reservation_id) {
+            if let Err(err) = port.commit_quota_reservation(&id).await {
+                tracing::warn!(
+                    reservation_id = %id,
+                    error = ?err,
+                    "failed to commit session quota reservation after header creation"
+                );
+            }
+        }
+    }
+
+    pub(crate) async fn release_session_quota(&self, reservation_id: Option<String>) {
+        if let (Some(port), Some(id)) = (&self.turn_quota, reservation_id) {
+            port.release_quota_reservation(&id).await;
+        }
+    }
 }
 
 #[path = "turn_quota_work.rs"]
@@ -617,3 +743,7 @@ mod subagent_tests;
 #[cfg(test)]
 #[path = "turn_quota_parallel_tests.rs"]
 mod parallel_tests;
+
+#[cfg(test)]
+#[path = "token_quota_tests.rs"]
+mod token_quota_tests;

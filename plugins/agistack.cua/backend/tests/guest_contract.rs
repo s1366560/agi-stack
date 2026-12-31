@@ -13,6 +13,13 @@ use async_trait::async_trait;
 fn before_runtime_skills(version: &str) -> PluginManifestV2 {
     let mut m = manifest();
     m.version = version.into();
+    m.runtime.desktop_helper = None;
+    m.events
+        .handles
+        .retain(|e| e.topic != "cua.permission.check");
+    m.permissions
+        .required
+        .retain(|s| s != "event:handle:cua.permission.check");
     m.dependencies.clear();
     m.routes
         .retain(|r| !matches!(r.path.as_str(), "/automation" | "/access/catalog"));

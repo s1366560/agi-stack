@@ -4,6 +4,14 @@ import { parseSemver } from './semver.mjs';
 
 export const EMPTY_POLICY = Object.freeze({ schema_version: 1, releases: Object.freeze([]) });
 
+// A missing v3 endpoint can only bootstrap a legacy market. A v2 projection
+// cannot account for hidden archives or releases requiring the new ABI.
+export function assertIndexGeneration(ledger, version) {
+  if (ledger?.live_index_version === 3 && version !== 3) {
+    throw new Error('Refusing a signed market downgrade after the recorded v3 publication');
+  }
+}
+
 export function readMarketPolicy(path) {
   if (!path || !existsSync(path)) return EMPTY_POLICY;
   const policy = JSON.parse(readFileSync(path, 'utf8'));

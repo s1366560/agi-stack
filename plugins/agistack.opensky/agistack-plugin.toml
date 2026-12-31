@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.opensky"
 name = "Opensky Desktop Assistant"
-version = "0.1.0"
+version = "0.2.1"
 description = "Zero-privilege desktop assistant with floating surface bar, strict protocol directives, audited agent risk review, isolated browser control, and replayable workflows."
 category = "automation"
 keywords = ["opensky", "desktop", "assistant", "voice", "workflows", "automation"]
@@ -15,6 +15,9 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["desktop"]
+
+[compatibility.service_contracts]
+opensky = "^1.0.0"
 
 [runtime]
 kind = "wasm_module"
@@ -51,12 +54,15 @@ required = [
     "storage:journal:self",
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.desktop",
+    "event:handle:opensky.sharing.check",
     "event:subscribe:llm.model.rebound",
     "event:subscribe:llm.realtime.rebound",
     "event:subscribe:agent.session.deleted",
     "event:subscribe:host.plugin.activated",
     "event:subscribe:desktop.surface.hotkey",
     "event:subscribe:desktop.surface.tray_ask",
+    "event:subscribe:desktop.surface.voice_control",
+    "event:subscribe:desktop.surface.prompt_submitted",
     "event:subscribe:desktop.epoch.bumped",
     "route:register:/status",
     "route:register:/bar/resize",
@@ -76,6 +82,7 @@ required = [
     "route:register:/window-lock",
     "route:register:/recordings",
     "route:register:/permissions",
+    "route:register:/sharing",
     "route:register:/permissions/open-settings",
     "ui:client_module",
     "ui:view",
@@ -129,8 +136,20 @@ topic = "desktop.surface.tray_ask"
 description = "Open and focus the floating command bar when the user selects Ask from the system tray"
 
 [[events.subscribes]]
+topic = "desktop.surface.voice_control"
+description = "Start, stop, toggle, interrupt, mute, or unmute live voice from the desktop surface companion"
+
+[[events.subscribes]]
+topic = "desktop.surface.prompt_submitted"
+description = "Execute a local directive or assistant prompt submitted from the desktop surface companion"
+
+[[events.subscribes]]
 topic = "desktop.epoch.bumped"
 description = "Run emergency stop cleanup when Escape or Tray Stop bumps the desktop epoch"
+
+[[events.handles]]
+topic = "opensky.sharing.check"
+description = "Check the current desktop sharing generation before sending model media"
 
 [[events.handles]]
 topic = "tools.invoke.desktop"
@@ -335,6 +354,14 @@ description = "Start or stop a short screen recording (1-15 seconds)"
 
 [[routes]]
 response_mode = "unary"
+method = "POST"
+path = "/sharing"
+auth = "required"
+permission = "agistack.opensky:use"
+description = "Stop sharing or explicitly restore automatic screen sharing"
+
+[[routes]]
+response_mode = "unary"
 method = "GET"
 path = "/permissions"
 auth = "required"
@@ -360,7 +387,7 @@ description = "Open OS privacy settings for the specified desktop permission"
 [settings]
 placement = "settings"
 scope = "tenant"
-category = "skills-mcp"
+category = "automation"
 secret_fields = []
 
 [settings.schema]
@@ -433,17 +460,6 @@ commands = []
 external_imports = []
 
 [[ui.views]]
-id = "opensky-bar"
-title = "Opensky Bar"
-description = "Floating desktop command bar surface"
-icon = "sparkles"
-nav_group = "surface"
-order = 10
-chrome = "fullscreen"
-renderer = "client_module"
-entry = "ui/client.mjs"
-
-[[ui.views]]
 id = "opensky-workbench"
 title = "Opensky"
 description = "Manage Opensky workflows, displays, diagnostics, recordings, and desktop permissions"
@@ -457,8 +473,8 @@ entry = "ui/client.mjs"
 [[ui.slots]]
 slot = "rightbar.tab.body"
 id = "opensky-live"
-title = "Opensky Live"
-description = "Live desktop assistant timeline, numbered badges, and instant Stop control"
+title = "Opensky status"
+description = "Check the target display and window, follow activity, and stop Opensky tasks"
 order = 56
 renderer = "client_module"
 scope = "session_maybe"
@@ -488,6 +504,9 @@ order = 69
 chrome = "standard"
 renderer = "client_module"
 entry = "ui/client.mjs"
+
+[ui.native_companion]
+program = "agistack-opensky-ui"
 
 [assets]
 ui_dir = "ui"

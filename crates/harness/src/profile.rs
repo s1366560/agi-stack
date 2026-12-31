@@ -270,7 +270,7 @@ impl RuntimeProfileConfig {
         validate_enum(
             "sandbox.mode",
             &self.sandbox.mode,
-            &["docker", "os_local", "local"],
+            &["cubesandbox", "docker", "os_local", "local"],
         )?;
         if !(16..=65_536).contains(&self.sandbox.pids_limit) {
             return Err(CoreError::Plan(format!(
@@ -285,21 +285,23 @@ impl RuntimeProfileConfig {
             )));
         }
         let sandbox_mode = self.sandbox.mode.trim();
+        let is_cloud_isolated_mode = sandbox_mode.eq_ignore_ascii_case("cubesandbox")
+            || sandbox_mode.eq_ignore_ascii_case("docker");
         if profile.eq_ignore_ascii_case("cloud") {
-            if !sandbox_mode.eq_ignore_ascii_case("docker") {
+            if !is_cloud_isolated_mode {
                 return Err(CoreError::Plan(format!(
-                    "cloud profile requires sandbox.mode = 'docker' (got '{}')",
+                    "cloud profile requires sandbox.mode = 'cubesandbox' or 'docker' (got '{}')",
                     self.sandbox.mode
                 )));
             }
             if !self.sandbox.no_new_privileges {
                 return Err(CoreError::Plan(
-                    "cloud docker profile requires sandbox.no_new_privileges = true".into(),
+                    "cloud sandbox profile requires sandbox.no_new_privileges = true".into(),
                 ));
             }
             if !self.sandbox.bind_loopback_only {
                 return Err(CoreError::Plan(
-                    "cloud docker profile requires sandbox.bind_loopback_only = true".into(),
+                    "cloud sandbox profile requires sandbox.bind_loopback_only = true".into(),
                 ));
             }
             if !self
@@ -309,11 +311,11 @@ impl RuntimeProfileConfig {
                 .any(|c| c.trim().eq_ignore_ascii_case("ALL"))
             {
                 return Err(CoreError::Plan(
-                    "cloud docker profile requires sandbox.cap_drop to include 'ALL'".into(),
+                    "cloud sandbox profile requires sandbox.cap_drop to include 'ALL'".into(),
                 ));
             }
         }
-        if sandbox_mode.eq_ignore_ascii_case("docker") {
+        if sandbox_mode.eq_ignore_ascii_case("docker") || profile.eq_ignore_ascii_case("cloud") {
             let has_image = self
                 .sandbox
                 .default_image
@@ -321,7 +323,7 @@ impl RuntimeProfileConfig {
                 .is_some_and(|s| !s.trim().is_empty());
             if !has_image {
                 return Err(CoreError::Plan(
-                    "sandbox.default_image is required when sandbox.mode is 'docker'".into(),
+                    "sandbox.default_image is required for cloud/docker sandbox profiles".into(),
                 ));
             }
         }
@@ -407,13 +409,13 @@ mod tests {
 
         assert_eq!(cloud.profile, "cloud");
         assert_eq!(cloud.host.bind, "0.0.0.0:8000");
-        assert!(cloud.host.telemetry.otel_enabled);
+        assert!(!cloud.host.telemetry.otel_enabled);
         assert_eq!(cloud.storage.sessions, "postgres");
         assert_eq!(cloud.storage.memories, "postgres");
         assert_eq!(cloud.storage.vectors, "postgres");
         assert_eq!(cloud.storage.spills, "s3");
         assert_eq!(cloud.storage.graph, "neo4j_optional");
-        assert_eq!(cloud.sandbox.mode, "docker");
+        assert_eq!(cloud.sandbox.mode, "cubesandbox");
         assert_eq!(
             cloud.sandbox.default_image.as_deref(),
             Some("agistack/execd:latest")
@@ -456,6 +458,7 @@ mod tests {
                 "agistack.rightbar",
                 "agistack.dev-workspace",
                 "agistack.skills-rules",
+                "agistack.deliverables",
             ]
         );
         assert_eq!(
@@ -468,6 +471,7 @@ mod tests {
                 "agistack.cloud-edge",
                 "agistack.rightbar",
                 "agistack.skills-rules",
+                "agistack.deliverables",
             ]
         );
         assert_eq!(
@@ -495,14 +499,14 @@ mod tests {
         assert!(RuntimeProfileConfig::from_yaml_str(&bad_storage).is_err());
 
         // Invalid sandbox mode rejected.
-        let bad_mode = base_cloud.replace("mode: docker", "mode: privileged_host");
+        let bad_mode = base_cloud.replace("mode: cubesandbox", "mode: privileged_host");
         assert!(RuntimeProfileConfig::from_yaml_str(&bad_mode).is_err());
 
         // Out-of-range pids_limit rejected.
         let bad_pids = base_cloud.replace("pids_limit: 512", "pids_limit: 4");
         assert!(RuntimeProfileConfig::from_yaml_str(&bad_pids).is_err());
 
-        // Missing default_image when mode == docker rejected.
+        // Missing default_image in cloud/docker profile rejected.
         let no_image = base_cloud.replace("default_image: \"agistack/execd:latest\"", "");
         assert!(RuntimeProfileConfig::from_yaml_str(&no_image).is_err());
 
@@ -517,16 +521,19 @@ mod tests {
         let no_cap_drop = base_cloud.replace("cap_drop: [\"ALL\"]", "cap_drop: [\"NET_RAW\"]");
         assert!(RuntimeProfileConfig::from_yaml_str(&no_cap_drop).is_err());
 
-        // G1-POLISH-2: Cloud profile must reject non-docker sandbox modes (os_local / local).
-        let cloud_os_local = base_cloud.replace("mode: docker", "mode: os_local");
+        // G1-POLISH-2: Cloud profile must reject non-isolated sandbox modes (os_local / local).
+        let cloud_os_local = base_cloud.replace("mode: cubesandbox", "mode: os_local");
         assert!(RuntimeProfileConfig::from_yaml_str(&cloud_os_local).is_err());
 
-        let cloud_local = base_cloud.replace("mode: docker", "mode: local");
+        let cloud_local = base_cloud.replace("mode: cubesandbox", "mode: local");
         assert!(RuntimeProfileConfig::from_yaml_str(&cloud_local).is_err());
 
-        // G2-POLISH-1: Whitespace-padded sandbox.mode is trimmed symmetrically.
-        let padded_docker_ok = base_cloud.replace("mode: docker", "mode: \" docker \"");
+        // G2-POLISH-1: Whitespace-padded sandbox.mode is trimmed symmetrically for both docker and cubesandbox.
+        let padded_docker_ok = base_cloud.replace("mode: cubesandbox", "mode: \" docker \"");
         assert!(RuntimeProfileConfig::from_yaml_str(&padded_docker_ok).is_ok());
+
+        let padded_cube_ok = base_cloud.replace("mode: cubesandbox", "mode: \" cubesandbox \"");
+        assert!(RuntimeProfileConfig::from_yaml_str(&padded_cube_ok).is_ok());
 
         let padded_docker_no_image =
             padded_docker_ok.replace("default_image: \"agistack/execd:latest\"", "");

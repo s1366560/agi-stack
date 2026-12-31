@@ -1,5 +1,6 @@
 // Feature-aware Cargo, UI, curated, toolchain, and lockfile dependency graph
 // computing canonical reproducible Layer-1 input digests per plugin.
+import { LINUX_TARGETS, restrictedMcp } from './restricted-mcp.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -12,6 +13,8 @@ import {
   buildCargoLockIndexFromText,
   collectUiContractDepFiles,
   createBaseRefDiffContext,
+  evaluateCargoLockImpact,
+  evaluatePnpmLockImpact,
   isPluginContractTsOnlyFile,
   isPnpmLockCompleteHeader,
   isRustOnlyContractFile,
@@ -66,7 +69,12 @@ const CURATED_FILES = [
   'crates/plugins/src/execution/wasm_host.rs',
   'crates/plugins/src/execution/wasm_host/plugin_host.js',
   'crates/plugins/src/execution/wasm_host/plugin_driver.js',
-  'crates/ptc-wasm',
+  'crates/ptc-wasm/Cargo.toml',
+  'crates/ptc-wasm/assets',
+  'crates/ptc-wasm/src/lib.rs',
+  'crates/ptc-wasm/src/ptc.rs',
+  'crates/ptc-wasm/src/ptc',
+  'crates/ptc-wasm/src/host_bridge.rs',
 ];
 
 function toPosix(rel) {
@@ -117,6 +125,7 @@ function walkFiles(root, relDir, out = [], filter = () => true, excludedDirs = E
 function loadWorkspaceCrates(repoRoot, workspaceMembers) {
   const byDir = new Map();
   const byName = new Map();
+  const byBin = new Map();
   for (const member of workspaceMembers) {
     const manifestPath = path.join(repoRoot, member, 'Cargo.toml');
     if (!existsSync(manifestPath)) continue;
@@ -126,11 +135,16 @@ function loadWorkspaceCrates(repoRoot, workspaceMembers) {
     const info = { dir: toPosix(member), name, toml };
     byDir.set(info.dir, info);
     byName.set(name, info);
+    if (Array.isArray(toml.bin)) {
+      for (const bin of toml.bin) {
+        if (typeof bin?.name === 'string' && bin.name) byBin.set(bin.name, info);
+      }
+    }
   }
   const rootCargoPath = path.join(repoRoot, 'Cargo.toml');
   const rootCargo = existsSync(rootCargoPath) ? parseToml(readFileSync(rootCargoPath, 'utf8')) : {};
   const workspaceDeps = rootCargo?.workspace?.dependencies ?? {};
-  return { byDir, byName, workspaceDeps };
+  return { byDir, byName, byBin, workspaceDeps };
 }
 
 function resolveCargoClosureForTarget(
@@ -412,8 +426,10 @@ function collectOwnPackagedFiles(repoRoot, plugin, wasmBackendReachability = nul
   } else if (plugin.kind === 'wasm_module' || plugin.kind === 'wasm_js') {
     walkFiles(repoRoot, `${plugin.dir}/backend`, files, (p) => !isTestOnlyFile(p));
   }
-  if (plugin.kind === 'mcp') {
-    walkFiles(repoRoot, `${plugin.dir}/programs`, files, () => true, ASSET_EXCLUDED_DIRS);
+  if (plugin.kind === 'mcp' || plugin.uiCompanionProgram || plugin.desktopHelperProgram) {
+    // Generated binaries are build outputs. Hash source and its own lockfile.
+    const dir = restrictedMcp(plugin.manifest) ? 'program' : 'programs';
+    walkFiles(repoRoot, `${plugin.dir}/${dir}`, files, () => true, ASSET_EXCLUDED_DIRS);
   }
   if (plugin.hasUi) {
     walkFiles(repoRoot, `${plugin.dir}/ui`, files, (p) => !isTestOnlyFile(p));
@@ -482,7 +498,6 @@ export function resolvePluginGraph(repoRoot, inventory) {
       for (const rel of CURATED_FILES) {
         if (existsSync(path.join(root, rel))) extraDirs.push(rel);
       }
-      watchedExactFiles.push('Cargo.toml');
     } else if (plugin.kind === 'wasm_module') {
       const backendDir = `${plugin.dir}/backend`;
       const closure = resolveCargoClosure(root, crates, backendDir, {
@@ -492,11 +507,28 @@ export function resolvePluginGraph(repoRoot, inventory) {
       workspaceCrateDirs = closure.workspaceCrateDirs;
       externalRoots = closure.externalRoots;
       watchedExactFiles.push('rust-toolchain.toml', 'Cargo.toml');
-    } else if (plugin.kind === 'mcp') {
-      const wsSet = new Set();
-      const extSet = new Set();
-      for (const prog of plugin.mcpPrograms) {
-        const progCrate = crates.byName.get(prog);
+    }
+
+    const nativePrograms = plugin.origin === 'official'
+      ? [
+        ...(plugin.kind === 'mcp' ? plugin.mcpPrograms : []),
+        ...(plugin.uiCompanionProgram ? [plugin.uiCompanionProgram] : []),
+        ...(plugin.desktopHelperProgram ? [plugin.desktopHelperProgram] : []),
+      ]
+      : [];
+    const restricted = restrictedMcp(plugin.manifest);
+    if (restricted) {
+      watchedExactFiles.push('rust-toolchain.toml', 'scripts/build-restricted-mcp.mjs',
+        'scripts/plugin-governance/restricted-mcp.mjs');
+    } else if (nativePrograms.length > 0 || (plugin.origin === 'official' && plugin.kind === 'mcp')) {
+      // The Rust package covers Linux. Swift and C# inputs live outside Cargo.
+      if (plugin.desktopHelperProgram === 'agistack-cua-helper') {
+        extraDirs.push('apps/cua-helper/macos', 'apps/cua-helper/windows');
+      }
+      const wsSet = new Set(workspaceCrateDirs);
+      const extSet = new Set(externalRoots);
+      for (const prog of nativePrograms) {
+        const progCrate = crates.byName.get(prog) ?? crates.byBin.get(prog);
         if (!progCrate) continue;
         wsSet.add(progCrate.dir);
         const closure = resolveCargoClosure(root, crates, progCrate.dir, {
@@ -538,7 +570,7 @@ export function resolvePluginGraph(repoRoot, inventory) {
       if (info?.name) activeWorkspaceCrates.push(info.name);
     }
     const usesCargoLock = plugin.origin === 'official'
-      && (plugin.kind === 'wasm_module' || plugin.kind === 'mcp')
+      && (plugin.kind === 'wasm_module' || plugin.kind === 'mcp' || Boolean(plugin.uiCompanionProgram || plugin.desktopHelperProgram))
       && (activeWorkspaceCrates.length > 0 || externalRoots.length > 0);
     const lockRes = usesCargoLock
       ? resolveExternalLockSubgraphDetailed(lockIndex, workspaceCrateNames, externalRoots, activeWorkspaceCrates)
@@ -614,15 +646,17 @@ export function resolvePluginGraph(repoRoot, inventory) {
       toolchain: components.toolchain,
     }));
 
-    const targetVariants = plugin.kind === 'native_module' || plugin.mcpPrograms.length > 0
-      ? [...MULTI_PLATFORM_TARGETS]
-      : ['portable'];
+    const native = plugin.kind === 'native_module' || nativePrograms.length > 0;
+    const targetVariants = restricted ? [...LINUX_TARGETS] : native ? [...MULTI_PLATFORM_TARGETS] : ['portable'];
 
     nodes.set(plugin.id, {
       id: plugin.id,
       origin: plugin.origin,
       kind: plugin.kind,
       dir: plugin.dir,
+      uiCompanionProgram: plugin.uiCompanionProgram ?? null,
+      desktopHelperProgram: plugin.desktopHelperProgram ?? null,
+      restricted,
       targetVariants,
       workspaceCrateDirs,
       usesCargoLock,
@@ -675,7 +709,7 @@ export function affectedPluginsForFiles(graph, changedFiles, options = {}) {
         const sub = file.slice(node.dir.length + 1);
         if (
           (PACKAGED_ASSET_DIRS.some((d) => matchesPrefixOrFile(sub, d))
-            || (node.kind === 'mcp' && matchesPrefixOrFile(sub, 'programs')))
+            || ((node.kind === 'mcp' || Boolean(node.uiCompanionProgram || node.desktopHelperProgram)) && matchesPrefixOrFile(sub, node.restricted ? 'program' : 'programs')))
           && !hasExcludedAssetSegment(sub)
         ) {
           add(node.id, `direct:${file}`);
@@ -729,6 +763,9 @@ export function affectedPluginsForFiles(graph, changedFiles, options = {}) {
       for (const extra of node.extraDirs) {
         if (matchesPrefixOrFile(file, extra)) add(node.id, `curated_input:${extra}`);
       }
+      if (file === 'Cargo.toml' && node.origin === 'curated' && !refCtx.isWorkspaceApiVersionUnchanged()) {
+        add(node.id, 'curated_input:Cargo.toml(workspace_api_version)');
+      }
       if (
         node.watchedExactFiles.includes(file)
         || PACKAGER_DIRS.some((d) => matchesPrefixOrFile(file, d))
@@ -736,46 +773,12 @@ export function affectedPluginsForFiles(graph, changedFiles, options = {}) {
         add(node.id, `global_input:${file}`);
       }
       if (file === 'Cargo.lock' && node.usesCargoLock) {
-        const baseLock = refCtx.getBaseCargoLock();
-        if (!graph.hasCargoLock) {
-          add(node.id, 'lockfile:Cargo.lock(missing_or_invalid_head)');
-        } else if (!node.lockSubgraphComplete) {
-          add(node.id, 'lockfile:Cargo.lock(incomplete_head)');
-        } else if (!baseLock) {
-          add(node.id, 'lockfile:Cargo.lock');
-        } else {
-          const baseRes = resolveExternalLockSubgraphDetailed(
-            baseLock,
-            graph.workspaceCrateNames,
-            node.externalRoots,
-            node.activeWorkspaceCrates,
-          );
-          if (!baseRes.complete) {
-            add(node.id, 'lockfile:Cargo.lock(incomplete_base)');
-          } else if (sha256Text(JSON.stringify(baseRes.entries)) !== node.components.lockSubgraph) {
-            add(node.id, 'lockfile:Cargo.lock(subgraph_changed)');
-          }
-        }
+        const reason = evaluateCargoLockImpact(graph, node, refCtx);
+        if (reason) add(node.id, reason);
       }
       if (file === 'pnpm-lock.yaml' && node.uiBundlerDirs.length > 0) {
-        const basePnpm = refCtx.getBasePnpmLock();
-        if (!graph.hasPnpmLock) {
-          add(node.id, 'lockfile:pnpm-lock.yaml(missing_or_invalid_head)');
-        } else if (!node.uiLockSubgraphComplete) {
-          add(node.id, 'lockfile:pnpm-lock.yaml(incomplete_head)');
-        } else if (!basePnpm) {
-          add(node.id, 'lockfile:pnpm-lock.yaml');
-        } else {
-          const baseUiRes = resolveUiLockSubgraphDetailed(basePnpm, `${node.dir}/ui`, {
-            externalModules: SHARED_UI_EXTERNAL_MODULES,
-            requireBundlerImporter: graph.requireBundlerImporter,
-          });
-          if (!baseUiRes.complete) {
-            add(node.id, 'lockfile:pnpm-lock.yaml(incomplete_base)');
-          } else if (sha256Text(JSON.stringify(baseUiRes.entries)) !== node.components.uiLockSubgraph) {
-            add(node.id, 'lockfile:pnpm-lock.yaml(subgraph_changed)');
-          }
-        }
+        const reason = evaluatePnpmLockImpact(graph, node, refCtx, SHARED_UI_EXTERNAL_MODULES);
+        if (reason) add(node.id, reason);
       }
     }
   }

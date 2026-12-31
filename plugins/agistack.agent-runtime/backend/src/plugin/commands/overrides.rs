@@ -1,9 +1,7 @@
 //! Narrowing turn-override and bounded inline-attachment parsing helpers for
 //! `agent.command.send_message`.
 
-use agistack_harness::{
-    persist_inline_attachments, HarnessRuntime, InlineAttachmentInput, TurnExecutionOverrides,
-};
+use agistack_harness::{HarnessRuntime, InlineAttachmentInput, TurnExecutionOverrides};
 use agistack_plugin_sdk::native::{RuntimeError, RuntimeResult};
 use serde_json::Value;
 
@@ -57,11 +55,23 @@ pub(super) fn parse_send_overrides(payload: &Value) -> RuntimeResult<ParsedSendO
         }
     };
 
-    let inline_attachments = match payload.get("inline_attachments") {
+    let mut inline_attachments = match payload.get("inline_attachments") {
         None | Some(Value::Null) => Vec::new(),
         Some(val) => serde_json::from_value::<Vec<InlineAttachmentInput>>(val.clone())
             .map_err(|e| RuntimeError::Other(format!("invalid inline_attachments: {e}")))?,
     };
+
+    // Only the verified OpenSky sender may assign capture names after parsing.
+    for name in inline_attachments
+        .iter_mut()
+        .filter_map(|item| item.filename.as_mut())
+    {
+        if let std::borrow::Cow::Owned(upload) =
+            agistack_harness::runtime::user_upload_filename(name)
+        {
+            *name = upload;
+        }
+    }
 
     Ok(ParsedSendOverrides {
         overrides: TurnExecutionOverrides {
@@ -100,8 +110,13 @@ pub(super) async fn ingest_inline_attachments(
             "cross-tenant access denied for session '{session_id}'"
         )));
     }
-    let saved = persist_inline_attachments(store.as_ref(), session_id, inline)
-        .map_err(|e| RuntimeError::Other(e.to_string()))?;
+    let saved = agistack_harness::persist_inline_attachments_for_tenant(
+        store.as_ref(),
+        owner_tenant,
+        session_id,
+        inline,
+    )
+    .map_err(|e| super::super::auth::map_tenant_write_runtime_error(&e))?;
     attachment_ids.extend(saved);
     Ok(())
 }

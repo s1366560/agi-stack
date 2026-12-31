@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agistack_core::agent::session::SessionPersistencePort;
-use agistack_core::ports::session_document::SessionDocumentStore;
 use agistack_core::ports::{GraphStore, MemoryRepository};
 use agistack_core::SandboxMode;
 use agistack_harness::{HarnessConfig, HarnessRuntime};
@@ -29,10 +28,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cli::HostProfile;
-use crate::wiring::{SqliteScheduleAdapter, SqliteStateAdapter};
 
 pub const HOST_CONTRACTS_EXPORT_SCHEMA_VERSION: &str = "1.0";
 const CAP_EXECUTION_PROCESS: &str = "execution:process";
+const CAP_EXECUTION_PROCESS_V2: &str = "execution:process:v2";
 
 /// Single compile-time Host product version source stamped by `desktop-release.yml`
 /// via `AGISTACK_RELEASE_VERSION` (tracked by `apps/host/build.rs`).
@@ -200,7 +199,6 @@ fn hash_regular_file_sha256(path: &Path, label: &str) -> Result<(String, u64), S
 fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
     let sqlite = SqliteStore::open_in_memory()
         .map_err(|err| format!("failed to initialize in-memory sqlite store: {err}"))?;
-    let state_store = sqlite.state();
     let sessions: Arc<dyn SessionPersistencePort> = Arc::new(sqlite.sessions());
     let model_port: Arc<dyn agistack_core::agent::loop_driver::SurfaceModelPort> =
         Arc::new(agistack_llm::echo::LocalEchoModel);
@@ -209,10 +207,27 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
     let ptc_runtime = Arc::new(WasmtimePtcRuntime::new());
     let memories: Arc<dyn MemoryRepository> = Arc::new(sqlite.memories());
     let graph: Arc<dyn GraphStore> = Arc::new(sqlite.graph());
-    let plugin_documents: Arc<dyn SessionDocumentStore> = Arc::new(sqlite.plugin_documents());
     let journal: Arc<dyn agistack_runtime::ScopedJournalPort> = Arc::new(sqlite.journal());
 
     let kernel = HostKernel::new(profile.as_str());
+    let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc_runtime.clone();
+    crate::ptc_port::register(&kernel, ptc_port_ref, None)
+        .map_err(|err| format!("failed to register host.ptc.eval port: {err}"))?;
+    let mem_resolver: Arc<dyn agistack_memory_graph_contracts::storage::TenantMemoryResolver> =
+        Arc::new(
+            agistack_memory_graph_contracts::storage::StaticTenantMemoryResolver::new(
+                memories, None,
+            ),
+        );
+    crate::memory_graph_port::register(&kernel, mem_resolver, graph, None, None)
+        .map_err(|err| format!("failed to register host.memory/graph ports: {err}"))?;
+    crate::timer_service::register(&kernel, Arc::clone(&journal), None, false);
+    crate::task_port::register(&kernel, None)
+        .map_err(|err| format!("failed to register host.task port: {err}"))?;
+    crate::workspace_fs_port::register(&kernel, PathBuf::from("."), None)
+        .map_err(|err| format!("failed to register host.workspace_fs port: {err}"))?;
+    let _ = crate::plugin_assets_port::register(&kernel, None, None)
+        .map_err(|err| format!("failed to register host.plugin_assets port: {err}"))?;
     agistack_guest_adapters::Resources {
         runtime_profile: profile.as_str().to_owned(),
         workspace_root: PathBuf::from("."),
@@ -221,25 +236,11 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
         harness,
         models_registry,
         ptc_runtime,
-        memories,
-        memory_resolver: None,
-        graph,
-        vectors: None,
-        embedder: None,
         image_resolver: None,
-        legacy_plans: crate::session_document::legacy_document(
-            Arc::clone(&plugin_documents),
-            "plans",
-        ),
-        legacy_todos: crate::session_document::legacy_document(plugin_documents, "todos"),
-        session_documents: None,
-        state_persistence: Arc::new(SqliteStateAdapter(state_store)),
-        schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(
-            journal,
-            "default".to_owned(),
-        )),
-        schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: None,
+        sandbox_quota: None,
+        workspace_coordinator: None,
+        mcp_config_store: None,
         default_provider: "local".to_owned(),
         default_model: "echo".to_owned(),
         default_base_url: String::new(),
@@ -325,6 +326,7 @@ fn build_export_payload(req: ExportPayloadRequest<'_>) -> Result<HostContractsEx
     let mut capabilities = Vec::new();
     if plugin_host_binary_sha256.is_some() {
         capabilities.push(CAP_EXECUTION_PROCESS.to_owned());
+        capabilities.push(CAP_EXECUTION_PROCESS_V2.to_owned());
     }
 
     let kernel = build_in_memory_kernel(req.profile)?;
@@ -332,7 +334,7 @@ fn build_export_payload(req: ExportPayloadRequest<'_>) -> Result<HostContractsEx
         let filtered: Vec<String> = kernel
             .host_capabilities()
             .into_iter()
-            .filter(|cap| cap != CAP_EXECUTION_PROCESS)
+            .filter(|cap| cap != CAP_EXECUTION_PROCESS && cap != CAP_EXECUTION_PROCESS_V2)
             .collect();
         kernel.set_host_capabilities(filtered);
     }
@@ -489,13 +491,34 @@ mod tests {
             .contains(&CAP_EXECUTION_PROCESS.to_owned()));
         assert!(exported
             .capabilities
-            .contains(&"activation:on_tool".to_owned()));
+            .contains(&CAP_EXECUTION_PROCESS_V2.to_owned()));
         assert!(exported
             .capabilities
-            .iter()
-            .any(|c| c == "sandbox:script:execute"));
-        #[cfg(feature = "legacy-ptc")]
-        assert!(exported.service_contracts.contains_key("ptc-wasm"));
+            .contains(&"activation:on_tool".to_owned()));
+        assert!(exported.capabilities.contains(&"ui:binding:v1".to_owned()));
+        assert!(exported
+            .capabilities
+            .contains(&"wasm_abi:journal:v1".to_owned()));
+        assert!(exported
+            .capabilities
+            .contains(&agistack_runtime::CAP_HOST_PORT_PTC_EVAL.to_owned()));
+        assert!(exported
+            .capabilities
+            .contains(&agistack_runtime::CAP_HOST_PORT_MEMORY_GRAPH.to_owned()));
+        for cap in [
+            agistack_runtime::CAP_WASM_ABI_TIMER_V1,
+            agistack_runtime::CAP_WASM_ABI_INTERVAL_V1,
+            agistack_runtime::CAP_WASM_ABI_SHARED_CATALOG_V1,
+            agistack_runtime::CAP_WASM_ABI_POLICY_RETENTION_V1,
+            agistack_runtime::CAP_HOST_PORT_TASK,
+            agistack_runtime::CAP_HOST_PORT_WORKSPACE_FS,
+            agistack_runtime::CAP_HOST_PORT_PLUGIN_ASSETS,
+        ] {
+            assert!(
+                exported.capabilities.contains(&cap.to_owned()),
+                "missing advertised capability {cap}"
+            );
+        }
         assert_eq!(exported.host_binary_sha256.len(), 64);
         assert_eq!(exported.host_binary_size, 28);
         assert_eq!(
@@ -516,6 +539,55 @@ mod tests {
                 assert!(summary.fingerprint.starts_with("sha256:"));
                 assert_eq!(summary.fingerprint.len(), 7 + 64);
             }
+            for service in [
+                "cloud-edge",
+                "opensky",
+                "bot-acp",
+                #[cfg(feature = "legacy-bot-agent-bridge")]
+                "bot-agent-bridge",
+                "tools-workspace",
+                "dev-workspace",
+            ] {
+                let specs = exported
+                    .service_contracts
+                    .get(service)
+                    .unwrap_or_else(|| panic!("missing service contract summary for {service}"));
+                assert_eq!(
+                    specs.first().map(|s| s.contract_version.as_str()),
+                    Some("1.0.0"),
+                    "service {service} must advertise decoupled 1.0.0 contract"
+                );
+            }
+            for decoupled in [
+                "plan-todo",
+                "memory-graph",
+                "ptc-wasm",
+                "skills-rules",
+                "orchestration",
+                "workflows",
+            ] {
+                assert!(
+                    !exported.service_contracts.contains_key(decoupled),
+                    "decoupled standalone plugin {decoupled} must not advertise a Host service contract"
+                );
+            }
+            let has_legacy = |svc: &str, ver: &str| {
+                exported.service_contracts[svc].iter().any(|s| {
+                    s.contract_version == ver && s.legacy_versions.iter().any(|v| v == ver)
+                })
+            };
+            assert!(has_legacy("cloud-edge", "0.2.0"));
+            assert!(has_legacy("cloud-edge", "0.2.1"));
+            assert!(has_legacy("bot-acp", "0.2.1"));
+            assert!(has_legacy("bot-acp", "0.2.2"));
+            #[cfg(feature = "legacy-bot-agent-bridge")]
+            assert!(has_legacy("bot-agent-bridge", "0.2.1"));
+            #[cfg(feature = "legacy-bot-agent-bridge")]
+            assert!(has_legacy("bot-agent-bridge", "0.2.2"));
+            #[cfg(not(feature = "legacy-bot-agent-bridge"))]
+            assert!(!exported.service_contracts.contains_key("bot-agent-bridge"));
+            assert!(has_legacy("dev-workspace", "0.2.2"));
+            assert!(has_legacy("dev-workspace", "0.2.3"));
         }
     }
 
@@ -579,6 +651,9 @@ mod tests {
         assert!(!optional_ok
             .capabilities
             .contains(&CAP_EXECUTION_PROCESS.to_owned()));
+        assert!(!optional_ok
+            .capabilities
+            .contains(&CAP_EXECUTION_PROCESS_V2.to_owned()));
         assert_eq!(optional_ok.plugin_host_binary_sha256, None);
     }
 

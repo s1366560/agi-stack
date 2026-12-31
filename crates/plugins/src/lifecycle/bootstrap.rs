@@ -66,24 +66,30 @@ impl PluginManager {
         }
         if !options.disable_external_plugins {
             self.resume_retirements_locked().await;
+            let rules = super::migration::default_retirement_migrations();
+            let _ = self.migrate_retired_plugins(&rules, &["default"]).await;
         }
 
         // Collect all candidate manifests that should be enabled.
         // Tuple: (plugin_id, manifest, use_native_only).
+        // In Cloud cluster mode, local emptyDir disk packages must never mount before
+        // ReplicaSyncWorker re-verifies them against PostgreSQL `plugin_trusted_publishers`.
         let mut to_mount: Vec<(String, PluginManifestV2, bool)> = Vec::new();
-        if options.disable_external_plugins {
-            if let Ok(pkgs) = self.packages.read() {
-                for id in pkgs.keys() {
-                    self.logs.record(
-                        "info",
-                        "lifecycle",
-                        Some(id),
-                        None,
-                        format!(
-                            "Safe Mode (--disable-external-plugins): skipped external plugin '{id}' on boot"
-                        ),
-                        json!({ "safe_mode": true }),
-                    );
+        if options.disable_external_plugins || self.is_cluster_mode() {
+            if options.disable_external_plugins {
+                if let Ok(pkgs) = self.packages.read() {
+                    for id in pkgs.keys() {
+                        self.logs.record(
+                            "info",
+                            "lifecycle",
+                            Some(id),
+                            None,
+                            format!(
+                                "Safe Mode (--disable-external-plugins): skipped external plugin '{id}' on boot"
+                            ),
+                            json!({ "safe_mode": true }),
+                        );
+                    }
                 }
             }
             for (id, manifest) in self.native_manifests() {
@@ -166,7 +172,23 @@ impl PluginManager {
                         self.activate_registered(&id, None, true).await
                     };
                     match res {
-                        Ok(()) => progress = true,
+                        Ok(()) => {
+                            if !use_native_only && manifest.ui.native_companion.is_some() {
+                                if let Err(err) =
+                                    self.notify_companion_activated_if_applicable(&id).await
+                                {
+                                    self.logs.record(
+                                        "warn",
+                                        "lifecycle",
+                                        Some(&id),
+                                        None,
+                                        format!("Native companion boot activation failed: {err}"),
+                                        json!({}),
+                                    );
+                                }
+                            }
+                            progress = true;
+                        }
                         Err(err) => {
                             self.logs.record(
                                 "error",

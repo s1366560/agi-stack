@@ -4,14 +4,14 @@ description: Kubernetes operator for declarative Day-1 and Day-2 lifecycle manag
 type: application
 version: 0.2.0
 appVersion: "0.2.0"
-kubeVersion: ">=1.26.0-0"
+kubeVersion: ">=1.29.0-0"
 keywords:
   - agistack
   - operator
   - kubernetes
   - agent-runtime
-home: https://github.com/s1366560/agi-demos
+home: https://github.com/s1366560/agi-stack
 sources:
-  - https://github.com/s1366560/agi-demos
+  - https://github.com/s1366560/agi-stack
 maintainers:
   - name: AGI Stack Maintainers

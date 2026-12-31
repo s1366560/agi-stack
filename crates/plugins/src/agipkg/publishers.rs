@@ -170,6 +170,11 @@ impl TrustedPublisherStore {
         Ok(removed)
     }
 
+    /// Replace the entire profile trust allowlist atomically (used by cluster sync projection).
+    pub fn replace(&self, entries: &[TrustedPublisherEntry]) -> Result<(), String> {
+        self.save(entries)
+    }
+
     fn save(&self, entries: &[TrustedPublisherEntry]) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(err)?;

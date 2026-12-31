@@ -38,7 +38,7 @@ const USAGE = `Usage: node scripts/plugin-governance/cli.mjs <command> [options]
   pr-gate            [--root <dir>] [--base-ref <ref>] [--pr-merge] [--changed-files <a,b>] [--mode strict|warn] [--policy <file>]
   snapshot-baseline  [--root <dir>]
   precheck           [--root <dir>] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--format json|markdown] [--strict-no-manual-bump]
-  plan               [--root <dir>] [--plugin <id> | --release-group <name>] [--published-dir <dir> --candidate-dir <dir> [--plugin-cli <path>]] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--source-sha <sha>] [--format json|markdown]
+  plan               [--root <dir>] [--only <id,id,...> --published-dir <dir> | --plugin <id> | --release-group <name>] [--published-dir <dir> --candidate-dir <dir> [--only <id,id,...> --published-dir <dir> | --plugin-cli <path>]] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--source-sha <sha>] [--format json|markdown]
   apply-plan         [--root <dir>] --plan <file> [--dry-run] [--write]
   verify-plan        [--root <dir>] [--plan <file>] [--baseline <file>] [--allow-resume]
   publish-dry-run    [--root <dir>] [--plan <file>] [--baseline <file>] [--client-releases <file>] [--trusted-client-keys <file>]
@@ -83,6 +83,8 @@ function runInventory(root, opts) {
       kind: p.kind,
       has_ui: p.hasUi,
       mcp_programs: p.mcpPrograms,
+      ui_companion_program: p.uiCompanionProgram,
+      desktop_helper_program: p.desktopHelperProgram,
       version_parity_errors: p.versionParityErrors,
     })),
   };
@@ -209,7 +211,8 @@ function runPlanMode(root, opts, mode) {
     ? affectedPluginsForFiles(graph, changedFilesList, { baseRef: diffBaseRef })
     : null;
   let payloadProbe = null;
-  if (opts['candidate-dir'] !== undefined || opts['published-dir'] !== undefined) {
+  if (scope && opts.only !== undefined) throw new Error('--only cannot be combined with --plugin or --release-group');
+  if (opts['candidate-dir'] !== undefined || (opts['published-dir'] !== undefined && opts.only === undefined)) {
     if (typeof opts['candidate-dir'] !== 'string' || typeof opts['published-dir'] !== 'string') {
       throw new Error('Payload comparison requires --published-dir and --candidate-dir');
     }
@@ -220,7 +223,7 @@ function runPlanMode(root, opts, mode) {
   const detections = detectChanges({
     scope,
     payloadProbe,
-    requirePayload: mode === 'plan',
+    requirePayload: mode === 'plan' && opts.only === undefined,
     inventory: inv,
     graph,
     baseline,
@@ -236,8 +239,13 @@ function runPlanMode(root, opts, mode) {
   const hostCompatibilityPolicy = existsSync(policyPath)
     ? JSON.parse(readFileSync(policyPath, 'utf8'))
     : null;
+  if (opts.only !== undefined && (mode !== 'plan' || typeof opts.only !== 'string')) {
+    throw new Error('plan --only requires a comma-separated list of plugin IDs');
+  }
   const plan = buildReleasePlan({
     scope,
+    only: opts.only?.split(',').map(id => id.trim()),
+    publishedDir: typeof opts['published-dir'] === 'string' ? path.resolve(root, opts['published-dir']) : null,
     inventory: inv,
     graph,
     baseline,

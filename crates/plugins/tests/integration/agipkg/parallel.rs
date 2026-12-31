@@ -464,3 +464,29 @@ async fn retirement_fences_another_trusted_publisher_and_a_stale_delete() {
         .unwrap()
         .contains("retained_data_incompatible"));
 }
+
+#[tokio::test]
+async fn brief_retired_execution_drain_unblocks_third_release() {
+    use agistack_runtime::{PrincipalContext, ScopePath};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (pm, mut next) = transition(root).await;
+    let v1 = pm
+        .kernel()
+        .events()
+        .bind_execution(&ScopePath::Global, &PrincipalContext::system())
+        .unwrap();
+    next.version = "2.0.0".into();
+    let second = install(&pm, &publish(root, &next), false).await;
+    assert_eq!(second.status, PluginTaskStatus::Done, "{second:?}");
+
+    // Drop the V1 execution binding after 80ms while V3 install is starting;
+    // bounded <= 250ms drain wait must observe the drain and complete V3 cleanly.
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        drop(v1);
+    });
+    next.version = "3.0.0".into();
+    let third = install(&pm, &publish(root, &next), false).await;
+    assert_eq!(third.status, PluginTaskStatus::Done, "{third:?}");
+}

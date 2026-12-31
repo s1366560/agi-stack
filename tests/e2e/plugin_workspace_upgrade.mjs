@@ -1,6 +1,6 @@
 // Real PTYs, signed independent releases, model-driven calls and nested QuickJS.
 import assert from 'node:assert/strict';
-import {copyFileSync,mkdirSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
+import {mkdirSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import test from 'node:test';
 import {waitUntil} from './lib/env.mjs';
@@ -28,7 +28,7 @@ test('signed workspace upgrades keep the original PTY, mounted assets and nested
     await mock.close();
     kit.cleanup();
   });
-  const publisher=(id,source,target)=>release(kit,id,[[policy,source,target]],id==='skills-rules' || id==='ptc-wasm');
+  const publisher=(id,source,target)=>release(kit,id,[[policy,source,target]],false);
   const ptc=publisher('ptc-wasm','OUTPUT_PREFIX: &str = ""','OUTPUT_PREFIX: &str = "ptc2-"');
   const skills=publisher('skills-rules','SKILL_PREFIX: &str = ""','SKILL_PREFIX: &str = "skills2-"');
   const dev=publisher('dev-workspace','DEFAULT_COLS: u16 = 100','DEFAULT_COLS: u16 = 132');
@@ -70,10 +70,7 @@ rules_dir = "rules"
   const disabled=join(root,'.agents/skills/disabled');
   mkdirSync(disabled,{recursive:true});
   writeFileSync(join(disabled,'SKILL.md'),'---\nname: disabled\ndescription: disabled-probe\n---\noptional');
-  const market=join(kit.stage,'ptc-market');
-  mkdirSync(market);
-  copyFileSync(ptc[0],join(market,'ptc.agipkg'));
-  host=await startHost({...kit.options,extraArgs:['--local-market-dir',market]});
+  host=await startHost(kit.options);
   const pid=host.child.pid;
   kit.trust(host.dataDir,host.profile);
   const get=url=>host.json('GET',url);
@@ -93,7 +90,7 @@ rules_dir = "rules"
     assert.equal(task.needs_restart,false);
     assert.equal(host.child.pid,pid);
   };
-  for(const pkg of [dev[0],tools[0],skills[2],ptc[2]]) await publish(pkg);
+  for(const pkg of [dev[0],tools[0],skills[0],ptc[0]]) await publish(pkg);
   await publish(packages[0]);
   await kit.install(host,['llm-router','agent-runtime']);
   assert.equal((await host.configureMockLlm(mock)).ok,true);
@@ -126,66 +123,7 @@ rules_dir = "rules"
       return extractToolResultText(results[0]);
     };
   };
-  await preset('workspace_write');
-  const beforeMigration=await start('before-migration','run_code',program,true);
-  const denied=await installLocalPluginAndWait(host,skills[0],{acceptRisk:false});
-  assert.equal(denied.status,'failed');
-  assert.match(denied.error,/additional permissions/);
-  const review=await post('/api/v1/plugins/inspect',{spec:skills[0]});
-  assert.match(review.ui_module_migration,/^[0-9a-f]{64}$/);
-  const approve=async key=>{
-    const job=await post('/api/v1/plugins/install',{spec:skills[0],expected_sha256:review.package_sha256,
-      ui_module_migration:key});
-    return host.pollPluginTask(job.id);
-  };
-  assert.equal((await approve('0'.repeat(64))).status,'failed');
-  const migration=await approve(review.ui_module_migration);
-  assert.equal(migration.status,'done',migration.error);
-  assert.equal(migration.needs_restart,false);
-  const legacyOutput=await beforeMigration();
-  assert.match(legacyOutput,/asset-1/);
-  assert.match(legacyOutput,/alpha-content/);
-  assert.match(legacyOutput,/ptc-legacy-/);
   await preset('full_access');
-
-  // Replacing a native continuation requires a separate, signed grant review.
-  // Exercise both directions before opening the long-lived terminal sessions.
-  const ptcId='agistack.ptc-wasm';
-  const ptcUrl='/api/v1/plugins/'+ptcId;
-  const deniedScript=await installLocalPluginAndWait(host,ptc[0],{acceptRisk:false});
-  assert.equal(deniedScript.status,'failed');
-  assert.match(deniedScript.error,/additional permissions/);
-  const {items}=await get('/api/v1/plugins/market/search?index_id=agistack-local');
-  const spec=items.find(item=>item.id===ptcId)?.install_spec;
-  assert.ok(spec);
-  const reviewed=async (url,body,required,retired)=>{
-    const task=await host.pollPluginTask((await post(url,body)).id);
-    assert.equal(task.status,'done',task.error);
-    assert.equal(task.needs_restart,false);
-    assert.equal(host.child.pid,pid);
-    const grants=(await get('/api/v1/plugins')).plugins.find(p=>p.id===ptcId).permissions_granted;
-    assert.ok(grants.includes(required));
-    assert.ok(!grants.includes(retired));
-  };
-  const scriptGrant='sandbox:script:execute';
-  const serviceGrant='event:request:host.service.ptc-wasm';
-  const upgrade=async()=>{
-    const {update_review:review}=await post('/api/v1/plugins/inspect',{spec});
-    assert.deepEqual(review?.missing_permissions,[scriptGrant]);
-    await reviewed(ptcUrl+'/update',{local_spec:spec,target_version:review.target_version,
-      expected_sha256:review.expected_sha256,approved_review:review},scriptGrant,serviceGrant);
-  };
-  await upgrade();
-  const standalone=await (await start('standalone-code','run_code',program))();
-  assert.match(standalone,/alpha-content/);
-  assert.doesNotMatch(standalone,/ptc-legacy-/);
-  const {revision}=await get(ptcUrl+'/release');
-  const rollbackUrl=ptcUrl+'/rollback/'+revision;
-  const rollbackReview=await get(rollbackUrl);
-  assert.deepEqual(rollbackReview.missing_permissions,[serviceGrant]);
-  await reviewed(rollbackUrl,rollbackReview,serviceGrant,scriptGrant);
-  assert.match(await (await start('returned-code','run_code',program))(),/ptc-legacy-/);
-  await upgrade();
   const checkCatalog=async version=>{
     const list=await get(api+'skills-rules/skills');
     assert.deepEqual(list.filter(s=>s.name==='coexist').map(s=>s.description),['mounted '+version]);

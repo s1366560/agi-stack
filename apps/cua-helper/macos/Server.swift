@@ -3,7 +3,7 @@ import AppKit
 import CryptoKit
 
 typealias Object = [String: Any]
-let version = "AgiStackComputerUseIPC-3"
+let version = "AgiStackComputerUseIPC-4"
 private let frameLimit = 8 * 1024 * 1024
 
 struct Failure: Error {
@@ -64,8 +64,10 @@ struct Server {
   static func main() async throws {
     guard CommandLine.arguments.dropFirst() == ["--stdio"] else { return }
     // Initialize the WindowServer connection before any AX or ScreenCaptureKit call.
-    NSApplication.shared.setActivationPolicy(.prohibited)
+    // An accessory can own a nonactivating panel without a Dock icon.
+    NSApplication.shared.setActivationPolicy(.accessory)
     var sessions = [String: Session]()
+    defer { for session in sessions.values { session.stop() } }
     var ready = false
     // Reading off the main thread lets AppKit refresh the running-app registry.
     while let request = try? await Task.detached(operation: { try nextRequest() }).value,

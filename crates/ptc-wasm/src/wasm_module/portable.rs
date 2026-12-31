@@ -290,6 +290,15 @@ impl Instance {
     }
 
     async fn read<R: DeserializeOwned>(&mut self, packed: u64, input: (u32, u32)) -> Result<R> {
+        self.read_with_calls(packed, input, 0).await
+    }
+
+    async fn read_with_calls<R: DeserializeOwned>(
+        &mut self,
+        packed: u64,
+        input: (u32, u32),
+        host_calls_made: u32,
+    ) -> Result<R> {
         let bytes = self.output(packed)?;
         let output = unpack(packed);
         if input.0 < output.0 + output.1 && output.0 < input.0 + input.1 {
@@ -299,7 +308,13 @@ impl Instance {
             .map_err(failed)?;
         self.call(self.free, input).await?;
         self.call(self.free, output).await?;
-        value.map_err(failed)
+        value.map_err(|err| {
+            Error::new(super::GuestCallError {
+                code: err.code,
+                message: super::instance::truncate_utf8(err.message, 512),
+                host_calls_made,
+            })
+        })
     }
 
     fn callback(&mut self) -> Result<HostCall> {
@@ -316,8 +331,9 @@ impl Instance {
         )
     }
 
-    pub(super) async fn process_http(
+    pub(super) async fn process_invoke(
         &mut self,
+        kind: u32,
         mut callbacks: Callbacks,
         request: &Value,
     ) -> Result<Value> {
@@ -325,11 +341,11 @@ impl Instance {
         let input = self.write(encode(request)?).await?;
         let mut step = self
             .invoke
-            .call_resumable(&mut self.store, (2, input.0, input.1))
+            .call_resumable(&mut self.store, (kind, input.0, input.1))
             .map_err(failed)?;
         for count in 0..=MAX_HOST_CALLS {
             match self.drive(step).await? {
-                Step::Finished(output) => return self.read(output, input).await,
+                Step::Finished(output) => return self.read_with_calls(output, input, count).await,
                 Step::HostTrap(paused) if count < MAX_HOST_CALLS => {
                     let reply = callbacks.request(self.callback()?).await?;
                     let (ptr, len) = self.write(encode(&reply)?).await?;

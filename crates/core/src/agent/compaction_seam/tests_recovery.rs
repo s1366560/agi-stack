@@ -8,7 +8,7 @@ use async_trait::async_trait;
 
 use super::tests::{FailingSummarizer, FixedClock, MemPersistence};
 use super::*;
-use crate::agent::doom_loop::CostBudget;
+use crate::agent::budget::CostBudget;
 use crate::agent::loop_driver::{
     AgentLoopDriver, LoopCancellation, ModelStepOutput, ModelStepRequest, NoopLoopHook,
     SurfaceModelPort,
@@ -330,7 +330,6 @@ fn overflow_hook_falls_through_on_compaction_error_so_driver_closes_turn() {
         spill: None,
         hooks: &hook,
         clock: &clock,
-        supervisor: None,
         max_steps_per_turn: 4,
     };
     let header = EpochHeader {
@@ -424,7 +423,6 @@ fn proactive_before_model_compaction_error_completes_turn_cleanly_and_allows_for
         spill: None,
         hooks: &hook,
         clock: &clock,
-        supervisor: None,
         max_steps_per_turn: 4,
     };
     let header = EpochHeader {

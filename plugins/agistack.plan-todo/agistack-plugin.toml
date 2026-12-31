@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.plan-todo"
 name = "Plan Mode & Todo Checklist"
-version = "0.3.7"
+version = "0.3.11"
 description = "Review and approve execution plans, track tasks and resume approved work in the original session."
 category = "workflow"
 keywords = ["plan", "todo", "checklist", "approval", "workflow"]
@@ -146,6 +146,7 @@ auto_enter_plan_mode = false
 ui_dir = "ui"
 
 [ui]
+binding = { version = 1, role = "plan", target = "slot", key = "plan", slot = "rightbar.tab.body", provider = "PlanSurface" }
 isolation = "sandbox"
 
 [[ui.slots]]

@@ -62,6 +62,25 @@
   padding-block: 2px;
 }
 
+.pty-more {
+  display: contents;
+}
+
+.pty-end-row {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding-block: 4px;
+  gap: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.pty-end-row > div {
+  flex-basis: 100%;
+}
+
 .pty-name, .pty-feedback {
   display: flex;
   align-items: center;

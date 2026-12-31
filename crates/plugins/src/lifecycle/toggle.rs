@@ -27,6 +27,15 @@ impl PluginManager {
         cascade: bool,
         expected_patch_revision: Option<u64>,
     ) -> Result<PluginToggleResult, String> {
+        if plugin_id == crate::agipkg::automations::ID {
+            return Err("Manage each automation component separately".into());
+        }
+        self.ensure_writes_allowed()?;
+        if self.is_cluster_mode() {
+            return self
+                .cluster_toggle_plugin(plugin_id, enabled, cascade, expected_patch_revision)
+                .await;
+        }
         let serial = self.lock_profile().await?;
         let mut tx = self.begin_patch(expected_patch_revision)?;
         let manifest = self
@@ -181,13 +190,36 @@ impl PluginManager {
             }
             self.revoke_desktop_leases_if_applicable(&desktop_revoked)
                 .await;
+            if was_active {
+                for id in &result.affected_plugins {
+                    if self.manifest_has_native_companion(id) {
+                        self.notify_companion_disabled(id).await;
+                    }
+                }
+            }
         }
         drop(serial);
         notify.await;
+        if enabled {
+            for id in &result.affected_plugins {
+                if self.manifest_has_native_companion(id) {
+                    if let Err(err) = self.notify_companion_activated_if_applicable(id).await {
+                        self.logs.record(
+                            "warn",
+                            "lifecycle",
+                            Some(id),
+                            None,
+                            format!("Native companion activation failed on enable: {err}"),
+                            json!({}),
+                        );
+                    }
+                }
+            }
+        }
         Ok(result)
     }
 
-    pub(super) fn tracked_dependents(&self, plugin_id: &str) -> Vec<String> {
+    pub(crate) fn tracked_dependents(&self, plugin_id: &str) -> Vec<String> {
         self.cascade_disabled_dependents
             .read()
             .ok()
@@ -205,7 +237,7 @@ impl PluginManager {
         }
     }
 
-    pub(super) fn is_default_enabled(&self, plugin_id: &str) -> bool {
+    pub(crate) fn is_default_enabled(&self, plugin_id: &str) -> bool {
         let is_disk = self
             .packages
             .read()

@@ -145,7 +145,7 @@ impl PgPluginRegistryStore {
                 $1, $2, 1, 'staging', NULL,
                 $3, $4, $5, $6, $7, $8,
                 $9, $10, $11, $12,
-                $13, $14, NULL
+                $13, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT, NULL
              )
              ON CONFLICT (project_id, archive_sha256) DO NOTHING
              RETURNING *",
@@ -163,7 +163,6 @@ impl PgPluginRegistryStore {
         .bind(&input.manifest_json)
         .bind(&initial_key)
         .bind(input.archive_bytes)
-        .bind(input.now_ms)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg insert staging plugin artifact: {e}")))?;
@@ -243,14 +242,13 @@ impl PgPluginRegistryStore {
                     sqlx::query(
                         "INSERT INTO plugin_s3_gc_queue
                             (project_id, archive_sha256, storage_generation, s3_object_key, enqueued_at_ms)
-                         VALUES ($1, $2, $3, $4, $5)
+                         VALUES ($1, $2, $3, $4, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
                          ON CONFLICT (project_id, archive_sha256, storage_generation) DO NOTHING",
                     )
                     .bind(&self.project_id)
                     .bind(&existing.archive_sha256)
                     .bind(existing.storage_generation)
                     .bind(&existing.s3_object_key)
-                    .bind(input.now_ms)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| CoreError::Storage(format!("pg ensure old gen in gc queue: {e}")))?;
@@ -276,7 +274,7 @@ impl PgPluginRegistryStore {
                          manifest_json = $12,
                          s3_object_key = $13,
                          archive_bytes = $14,
-                         created_at_ms = $15,
+                         created_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT,
                          gc_after_ms = NULL
                      WHERE project_id = $1 AND archive_sha256 = $2
                      RETURNING *",
@@ -295,7 +293,6 @@ impl PgPluginRegistryStore {
                 .bind(&input.manifest_json)
                 .bind(&next_key)
                 .bind(input.archive_bytes)
-                .bind(input.now_ms)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| CoreError::Storage(format!("pg bump tombstone generation: {e}")))?;
@@ -469,6 +466,33 @@ pub(crate) async fn lock_active_artifacts_for_admission(
             .map_err(ArtifactAdmissionError::Storage)?;
     if !table_exists {
         return Ok(());
+    }
+
+    // Pair with prepare_retirement and explicit deletion before taking
+    // artifact locks. Other schemas may still be running migration 0016.
+    let can_retire: bool =
+        sqlx::query_scalar("SELECT to_regclass('plugin_data_retirements') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ArtifactAdmissionError::Storage)?;
+    if can_retire {
+        for (plugin, artifact) in &unique {
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('plugin-retire:' || $1::text, 0))")
+                .bind(plugin).execute(&mut **tx).await.map_err(ArtifactAdmissionError::Storage)?;
+            let retired: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM plugin_data_retirements WHERE plugin_id=$1)",
+            )
+            .bind(plugin)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ArtifactAdmissionError::Storage)?;
+            if retired {
+                return Err(ArtifactAdmissionError::NotActive {
+                    plugin_id: (*plugin).to_owned(),
+                    artifact: (*artifact).to_owned(),
+                });
+            }
+        }
     }
 
     let plugin_ids: Vec<&str> = unique.iter().map(|(p, _)| *p).collect();

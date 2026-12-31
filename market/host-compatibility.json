@@ -84,11 +84,255 @@
           "0.3.8"
         ]
       }
+    },
+    {
+      "id": "desktop-0.4.0",
+      "host_version": "0.4.0",
+      "client_version": "0.4.0",
+      "host_api": "0.2.0",
+      "max_schema_version": "2.2",
+      "channel": "stable",
+      "capabilities": [
+        "activation:on_tool",
+        "execution:process"
+      ],
+      "service_contracts": {
+        "agent-runtime": [
+          "1.0.0",
+          "0.2.1",
+          "0.2.2",
+          "0.2.3",
+          "0.2.4",
+          "0.2.5",
+          "0.2.6",
+          "0.2.7",
+          "0.3.0",
+          "0.3.1",
+          "0.3.2",
+          "0.3.3",
+          "0.3.4",
+          "0.3.5",
+          "0.3.6",
+          "0.3.7",
+          "0.3.8",
+          "0.3.9",
+          "0.3.10",
+          "0.3.11",
+          "0.3.12",
+          "0.3.13",
+          "0.3.14"
+        ],
+        "bot": [
+          "2.1.0",
+          "2.0.0",
+          "1.1.0",
+          "1.0.0"
+        ],
+        "bot-acp": [
+          "0.3.5"
+        ],
+        "bot-agent-bridge": [
+          "0.3.6"
+        ],
+        "cloud-edge": [
+          "0.2.11"
+        ],
+        "cloud-sandbox": [
+          "0.2.6",
+          "0.2.5"
+        ],
+        "cua": [
+          "1.0.0",
+          "0.3.2",
+          "0.3.3",
+          "0.3.4",
+          "0.3.9"
+        ],
+        "dev-workspace": [
+          "0.3.6"
+        ],
+        "llm-router": [
+          "0.3.8",
+          "0.3.7"
+        ],
+        "mcp": [
+          "1.0.0",
+          "0.3.5"
+        ],
+        "memory-graph": [
+          "0.3.6"
+        ],
+        "opensky": [
+          "0.1.0"
+        ],
+        "orchestration": [
+          "1.0.0",
+          "0.2.1",
+          "0.2.2",
+          "0.3.0",
+          "0.3.1",
+          "0.3.2",
+          "0.3.3",
+          "0.3.4",
+          "0.3.5",
+          "0.3.6",
+          "0.3.7",
+          "0.3.8"
+        ],
+        "plan-todo": [
+          "0.2.4"
+        ],
+        "ptc-wasm": [
+          "0.3.6"
+        ],
+        "skills-rules": [
+          "0.3.8"
+        ],
+        "tools-workspace": [
+          "0.3.5"
+        ],
+        "workflows": [
+          "0.3.8"
+        ]
+      }
+    },
+    {
+      "id": "desktop-0.4.1",
+      "host_version": "0.4.1",
+      "client_version": "0.4.1",
+      "host_api": "0.2.0",
+      "max_schema_version": "2.2",
+      "channel": "stable",
+      "capabilities": [
+        "activation:on_tool",
+        "execution:process"
+      ],
+      "service_contracts": {
+        "agent-runtime": [
+          "1.0.0",
+          "0.2.1",
+          "0.2.2",
+          "0.2.3",
+          "0.2.4",
+          "0.2.5",
+          "0.2.6",
+          "0.2.7",
+          "0.3.0",
+          "0.3.1",
+          "0.3.2",
+          "0.3.3",
+          "0.3.4",
+          "0.3.5",
+          "0.3.6",
+          "0.3.7",
+          "0.3.8",
+          "0.3.9",
+          "0.3.10",
+          "0.3.11",
+          "0.3.12",
+          "0.3.13",
+          "0.3.14"
+        ],
+        "bot": [
+          "2.1.0",
+          "2.0.0",
+          "1.1.0",
+          "1.0.0"
+        ],
+        "bot-acp": [
+          "0.3.6"
+        ],
+        "bot-agent-bridge": [
+          "0.3.7"
+        ],
+        "cloud-edge": [
+          "0.2.12"
+        ],
+        "cloud-sandbox": [
+          "0.2.6",
+          "0.2.5"
+        ],
+        "cua": [
+          "1.0.0",
+          "0.3.2",
+          "0.3.3",
+          "0.3.4",
+          "0.3.9"
+        ],
+        "dev-workspace": [
+          "0.3.7"
+        ],
+        "llm-router": [
+          "0.3.8",
+          "0.3.7"
+        ],
+        "mcp": [
+          "1.0.0",
+          "0.3.5"
+        ],
+        "memory-graph": [
+          "0.3.7"
+        ],
+        "opensky": [
+          "0.1.0"
+        ],
+        "orchestration": [
+          "1.0.0",
+          "0.2.1",
+          "0.2.2",
+          "0.3.0",
+          "0.3.1",
+          "0.3.2",
+          "0.3.3",
+          "0.3.4",
+          "0.3.5",
+          "0.3.6",
+          "0.3.7",
+          "0.3.8"
+        ],
+        "plan-todo": [
+          "0.2.4"
+        ],
+        "ptc-wasm": [
+          "0.3.7"
+        ],
+        "skills-rules": [
+          "0.3.9"
+        ],
+        "tools-workspace": [
+          "0.3.6"
+        ],
+        "workflows": [
+          "0.4.0"
+        ]
+      }
     }
   ],
   "legacy_v1_caps": {
-    "agistack.bot": "0.3.7"
+    "agistack.agent-runtime": "0.3.14",
+    "agistack.bot": "0.3.7",
+    "agistack.bot-acp": "0.3.6",
+    "agistack.bot-agent-bridge": "0.3.7",
+    "agistack.cloud-edge": "0.2.12",
+    "agistack.cloud-sandbox": "0.2.5",
+    "agistack.cua": "0.3.9",
+    "agistack.deliverables": "0.3.9",
+    "agistack.dev-workspace": "0.3.7",
+    "agistack.llm-router": "0.3.7",
+    "agistack.mcp": "0.3.5",
+    "agistack.memory-graph": "0.4.0",
+    "agistack.orchestration": "0.3.8",
+    "agistack.plugin-tools": "0.2.7",
+    "agistack.ptc-wasm": "0.3.7",
+    "agistack.skills-rules": "0.3.9",
+    "agistack.subagent-team": "0.5.1",
+    "agistack.tools-workspace": "0.3.6",
+    "agistack.workflows": "0.4.0"
   },
+  "legacy_v1_excluded": [
+    "agistack.automations",
+    "agistack.opensky"
+  ],
   "legacy_v1_allowed_versions": {
     "agistack.bot": [
       "0.3.7",
@@ -96,9 +340,81 @@
     ]
   },
   "legacy_v1_upgrade_notes": {
+    "agistack.agent-runtime": {
+      "en": "Newer release v0.4.0 requires AGI Stack Desktop/Host v0.4.0 supporting agent-runtime contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.14.",
+      "zh-CN": "新版本 v0.4.0 需要支持 agent-runtime v1.0 契约的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.14）。"
+    },
     "agistack.bot": {
       "en": "Newer release v0.4.0 requires a newer AGI Stack Desktop/Host supporting Bot contract v2.1 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.7.",
       "zh-CN": "新版本 v0.4.0 需要支持 Bot v2.1 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.7）。"
+    },
+    "agistack.bot-acp": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting bot-acp contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.6.",
+      "zh-CN": "新版本需要支持 bot-acp v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.6）。"
+    },
+    "agistack.bot-agent-bridge": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting bot-agent-bridge contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.7.",
+      "zh-CN": "新版本需要支持 bot-agent-bridge v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.7）。"
+    },
+    "agistack.cloud-edge": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting cloud-edge contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.2.12.",
+      "zh-CN": "新版本需要支持 cloud-edge v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.2.12）。"
+    },
+    "agistack.cloud-sandbox": {
+      "en": "Newer release v0.3.0 requires AGI Stack Desktop/Host v0.4.0 supporting cloud-sandbox contract v0.2.6 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.2.5.",
+      "zh-CN": "新版本 v0.3.0 需要支持 cloud-sandbox v0.2.6 契约的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.2.5）。"
+    },
+    "agistack.cua": {
+      "en": "Newer release v0.4.0 requires AGI Stack Desktop/Host v0.4.0 supporting cua contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.9.",
+      "zh-CN": "新版本 v0.4.0 需要支持 cua v1.0 契约的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.9）。"
+    },
+    "agistack.deliverables": {
+      "en": "Newer process-isolated releases require a newer AGI Stack Desktop/Host supporting execution:process:v2 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.9.",
+      "zh-CN": "新版进程隔离版本需要支持 execution:process:v2 的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.9）。"
+    },
+    "agistack.dev-workspace": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting dev-workspace contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.7.",
+      "zh-CN": "新版本需要支持 dev-workspace v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.7）。"
+    },
+    "agistack.llm-router": {
+      "en": "Newer release v0.4.0 requires AGI Stack Desktop/Host v0.4.0 supporting llm-router contract v0.3.8 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.7.",
+      "zh-CN": "新版本 v0.4.0 需要支持 llm-router v0.3.8 契约的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.7）。"
+    },
+    "agistack.mcp": {
+      "en": "Newer release v0.4.0 requires AGI Stack Desktop/Host v0.4.0 supporting mcp contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.5.",
+      "zh-CN": "新版本 v0.4.0 需要支持 mcp v1.0 契约的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.5）。"
+    },
+    "agistack.memory-graph": {
+      "en": "Memory & Knowledge Graph 0.5.0 and newer standalone releases require an updated AGI Stack Desktop/Host supporting memory-graph 1.0 or host_port:memory_graph; this client can install versions through 0.4.0.",
+      "zh-CN": "记忆与知识图谱 0.5.0 及新版独立插件需要支持 memory-graph 1.0 或 host_port:memory_graph 的更新版客户端；当前客户端可安装的最高版本为 0.4.0。"
+    },
+    "agistack.orchestration": {
+      "en": "Newer standalone process-isolated releases require a newer AGI Stack Desktop/Host supporting execution:process:v2 and wasm_abi:timer:v1 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.8.",
+      "zh-CN": "新版独立进程隔离版本需要支持 execution:process:v2 与 wasm_abi:timer:v1 的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.8）。"
+    },
+    "agistack.plugin-tools": {
+      "en": "Newer release v0.3.0 requires AGI Stack Desktop/Host v0.4.0 supporting Schema 2.2 on_tool activation (incompatible with v0.2.0); this client shows verified compatible versions up to v0.2.7.",
+      "zh-CN": "新版本 v0.3.0 需要支持 Schema 2.2 on_tool 激活能力的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.2.7）。"
+    },
+    "agistack.ptc-wasm": {
+      "en": "Newer standalone releases require a newer AGI Stack Desktop/Host supporting host_port:ptc_eval (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.7.",
+      "zh-CN": "新独立版本需要支持 host_port:ptc_eval 的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.7）。"
+    },
+    "agistack.skills-rules": {
+      "en": "Newer standalone releases require a newer AGI Stack Desktop/Host supporting host_port:workspace_fs, host_port:plugin_assets, and wasm_abi:interval:v1 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.9.",
+      "zh-CN": "新版独立版本需要支持 host_port:workspace_fs、host_port:plugin_assets 与 wasm_abi:interval:v1 的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.9）。"
+    },
+    "agistack.subagent-team": {
+      "en": "Newer process-isolated releases require a newer AGI Stack Desktop/Host supporting execution:process:v2 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.5.1.",
+      "zh-CN": "新版进程隔离版本需要支持 execution:process:v2 的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.5.1）。"
+    },
+    "agistack.tools-workspace": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting tools-workspace contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.6.",
+      "zh-CN": "新版本需要支持 tools-workspace v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.6）。"
+    },
+    "agistack.workflows": {
+      "en": "Newer standalone releases require a newer AGI Stack Desktop/Host supporting host_port:task, wasm_abi:shared_catalog:v1, and wasm_abi:policy_retention:v1 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.4.0.",
+      "zh-CN": "新版独立版本需要支持 host_port:task、wasm_abi:shared_catalog:v1 与 wasm_abi:policy_retention:v1 的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.4.0）。"
     }
   },
   "package_overrides": {
@@ -109,7 +425,9 @@
       },
       "verified_baselines": [
         "desktop-0.2.0",
-        "desktop-0.3.0"
+        "desktop-0.3.0",
+        "desktop-0.4.0",
+        "desktop-0.4.1"
       ]
     },
     "agistack.bot@0.3.7": {
@@ -119,7 +437,9 @@
       },
       "verified_baselines": [
         "desktop-0.2.0",
-        "desktop-0.3.0"
+        "desktop-0.3.0",
+        "desktop-0.4.0",
+        "desktop-0.4.1"
       ]
     },
     "agistack.bot@0.4.0": {
@@ -133,6 +453,27 @@
       "profiles": [
         "desktop"
       ]
+    },
+    "agistack.automations@0.1.0": {
+      "min_client_version": "0.4.5"
+    },
+    "agistack.automations@0.1.1": {
+      "min_client_version": "0.5.0"
+    },
+    "agistack.automations@0.1.2": {
+      "min_client_version": "0.5.0"
+    },
+    "agistack.workflows@0.6.0": {
+      "min_client_version": "0.4.5"
+    },
+    "agistack.workflows@0.6.1": {
+      "min_client_version": "0.4.5"
+    },
+    "agistack.workflows@0.7.0": {
+      "min_client_version": "0.5.0"
+    },
+    "agistack.workflows@0.7.1": {
+      "min_client_version": "0.5.0"
     }
   }
 }

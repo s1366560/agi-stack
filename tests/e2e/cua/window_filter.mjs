@@ -117,8 +117,10 @@ function filterState(result, handle, details) {
     .split('\n')
     .filter((line) => permitted.has(line.match(/^\s*\[(el-[^\]]+)\]/)?.[1]))
     .join('\n');
-  if (details) result.elements = rows.filter((e) => permitted.has(e.elementId));
-  else delete result.elements;
+  if (details) {
+    result.elements = rows.filter((e) => permitted.has(e.elementId));
+    for (const row of result.elements) if (!permitted.has(row.parentId)) delete row.parentId;
+  } else delete result.elements;
   return evidence;
 }
 
@@ -166,7 +168,8 @@ export function createWindowFilter(targets, rpc, audit) {
     if (!target) return blocked();
     const key = keyFor(target);
     const scoped = method !== 'getApp' && method !== 'listWindows';
-    const observation = method === 'getState' || (method === 'screenshot' && target.kind === 'browser');
+    const observation =
+      method === 'getState' || (['screenshot', 'getText'].includes(method) && target.kind === 'browser');
     // The same AX window can show another tab/document. Bracket every sensitive
     // read and check immediately before actions. These private checks go directly
     // to the native helper, never to the model or the agent-operation audit.
@@ -183,6 +186,8 @@ export function createWindowFilter(targets, rpc, audit) {
     };
     if (scoped) {
       if (!p.windowId || windows.get(key) !== p.windowId) return blocked();
+      if (method === 'getState' && p.rootElementId !== undefined && !handle.elements?.has(p.rootElementId))
+        return blocked();
       if (!observation && !allowedControl(method, p, handle.elements?.get(p.elementId))) return blocked();
       if (!(await current())) return blocked();
     }

@@ -3,6 +3,7 @@ mod dispatch_fence;
 mod knowledge_similarity;
 mod m2c_loop_tests;
 mod model_retry;
+mod output_recovery;
 mod project_schema_cloud_rpc;
 mod project_schema_contract;
 mod project_schema_projection;

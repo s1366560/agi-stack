@@ -50,6 +50,7 @@ mod tests {
                     updated_at_ms: 0,
                     sha256: sha256.clone(),
                     package_trust: None,
+                    seed_installation: None,
                     previous_version: None,
                 },
             );

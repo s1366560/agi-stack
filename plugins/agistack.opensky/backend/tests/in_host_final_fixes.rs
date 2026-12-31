@@ -3,15 +3,15 @@
 mod support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agistack_desktop_control::{
     CapturedFrame, ClipboardSnapshot, ConsentTokenRegistry, DesktopControlNode, DesktopControlPort,
     DesktopHardwareArbiter, DesktopNativeDriver, DisplayInfo, DriverCapabilities,
-    DriverDiagnostics, FakeDesktopAction, FakeDesktopDriver, FakeSurfaceBridge,
-    ForegroundWindowIdentity, HardwareActivityCounters, SurfaceBridgeTransport, WindowInfo,
-    WindowLockState,
+    DriverDiagnostics, FakeDesktopAction, FakeDesktopDriver, FakeNativeRecorderBackend,
+    FakeSurfaceBridge, ForegroundWindowIdentity, HardwareActivityCounters, NativeRecorderBackend,
+    SurfaceBridgeTransport, WindowInfo, WindowLockState,
 };
 use agistack_opensky_contracts::{
     OpenskyCommandRequest, OpenskyCommandResponse, OpenskyDisplayDto, OpenskyStatusDto,
@@ -231,80 +231,6 @@ fn binding_accel(params: &Value, id: &str) -> Option<String> {
         .get("accelerator")
         .and_then(Value::as_str)
         .map(str::to_string)
-}
-
-#[tokio::test]
-async fn idle_binds_only_toggle_bar_and_active_scopes_bind_and_unbind_escape() {
-    let h = setup_opensky(None, &[]).await;
-
-    // On publication while idle: ONLY opensky.toggle_bar is bound, NEVER bare Escape!
-    let initial_binds: Vec<_> = h
-        .bridge
-        .recorded_calls()
-        .into_iter()
-        .filter(|c| c.method == "surface.bind_hotkeys")
-        .collect();
-    assert!(
-        !initial_binds.is_empty(),
-        "on_published must bind toggle_bar hotkey"
-    );
-    for call in &initial_binds {
-        let ids = binding_ids(&call.params);
-        assert_eq!(
-            ids,
-            vec!["opensky.toggle_bar".to_string()],
-            "idle Opensky must NEVER hijack OS-wide Escape"
-        );
-    }
-
-    // Starting a learning session enters an active escape scope -> binds Escape.
-    let before_learn = h.bridge.recorded_calls().len();
-    let learn_resp = call_route(
-        &h.kernel,
-        "POST",
-        "/learning/start",
-        Some(json!({ "name": "Demo Flow" })),
-    )
-    .await;
-    assert_eq!(learn_resp.status, 200);
-
-    let learn_binds: Vec<_> = h.bridge.recorded_calls()[before_learn..]
-        .iter()
-        .filter(|c| c.method == "surface.bind_hotkeys")
-        .cloned()
-        .collect();
-    assert!(
-        learn_binds.iter().any(|c| {
-            let ids = binding_ids(&c.params);
-            ids.contains(&"opensky.toggle_bar".to_string())
-                && ids.contains(&"opensky.emergency_stop".to_string())
-                && binding_accel(&c.params, "opensky.emergency_stop").as_deref() == Some("Escape")
-        }),
-        "active learning scope must dynamically bind Escape"
-    );
-
-    // Cancelling the learning session returns to idle -> unbinds opensky.emergency_stop!
-    let before_cancel = h.bridge.recorded_calls().len();
-    let cancel_resp = call_route(&h.kernel, "POST", "/learning/cancel", None).await;
-    assert_eq!(cancel_resp.status, 200);
-
-    let unbind_calls: Vec<_> = h.bridge.recorded_calls()[before_cancel..]
-        .iter()
-        .filter(|c| c.method == "surface.unbind_hotkeys")
-        .cloned()
-        .collect();
-    assert!(
-        unbind_calls.iter().any(|c| {
-            c.params
-                .get("ids")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|v| v.as_str() == Some("opensky.emergency_stop"))
-                })
-        }),
-        "returning to idle must unbind Escape"
-    );
 }
 
 #[tokio::test]
@@ -693,21 +619,16 @@ async fn recordings_rejects_unknown_action_and_window_lock_preserves_state_on_re
     let inner = Arc::new(FakeDesktopDriver::new());
     let faulty = Arc::new(FaultyDriver::new(Arc::clone(&inner)));
     let bridge = Arc::new(FakeSurfaceBridge::new());
-    let rec_starts = Arc::new(Mutex::new(0usize));
-    let rec_starts_h = Arc::clone(&rec_starts);
-    bridge.set_handler(Arc::new(move |method, _params, _scope| {
-        if method == "capture.record_start" {
-            *rec_starts_h.lock().unwrap() += 1;
-        }
-        Ok(json!({ "ok": true }))
-    }));
-
-    let port = Arc::new(DesktopControlPort::new(
-        Arc::new(DesktopHardwareArbiter::new()),
-        Arc::new(ConsentTokenRegistry::new()),
-        Arc::clone(&faulty) as Arc<dyn DesktopNativeDriver>,
-        Arc::clone(&bridge) as Arc<dyn SurfaceBridgeTransport>,
-    ));
+    let recorder = Arc::new(FakeNativeRecorderBackend::new());
+    let port = Arc::new(
+        DesktopControlPort::new(
+            Arc::new(DesktopHardwareArbiter::new()),
+            Arc::new(ConsentTokenRegistry::new()),
+            Arc::clone(&faulty) as Arc<dyn DesktopNativeDriver>,
+            Arc::clone(&bridge) as Arc<dyn SurfaceBridgeTransport>,
+        )
+        .with_recorder_backend(Arc::clone(&recorder) as Arc<dyn NativeRecorderBackend>),
+    );
     kernel.attach_desktop_port(port as Arc<dyn ScopedDesktopPort>);
 
     let plugin = OpenskyFactory::new()
@@ -728,11 +649,11 @@ async fn recordings_rejects_unknown_action_and_window_lock_preserves_state_on_re
     )
     .await;
     assert_eq!(typo_resp.status, 400);
-    assert_eq!(
-        *rec_starts.lock().unwrap(),
-        0,
-        "typo action must never start recording"
-    );
+    assert_eq!(recorder.start_count(), 0);
+    assert!(!bridge
+        .recorded_calls()
+        .iter()
+        .any(|c| c.method.starts_with("capture.record_")));
 
     // 2. Lock window cleanly first.
     let lock_resp = call_route(
@@ -743,8 +664,10 @@ async fn recordings_rejects_unknown_action_and_window_lock_preserves_state_on_re
     )
     .await;
     assert_eq!(lock_resp.status, 200);
-    let locked_body: Value = parse_json(&lock_resp);
-    assert_eq!(locked_body["window_locked"], json!(true));
+    assert_eq!(
+        parse_json::<Value>(&lock_resp)["window_locked"],
+        json!(true)
+    );
 
     // 3. Simulate driver failure on release -> HTTP 500 AND window_locked stays true!
     faulty.fail_window_lock.store(true, Ordering::SeqCst);

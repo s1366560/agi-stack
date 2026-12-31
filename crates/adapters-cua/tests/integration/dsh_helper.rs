@@ -10,7 +10,7 @@ use std::{sync::Arc, time::Duration};
 const HELPER: &str = r#"
 import sys, struct, json, hmac, hashlib, os
 def capabilities():
-    return {'accessibility': False, 'screenRecording': False, 'systemInput': False,
+    return {'accessibility': False, 'screenRecording': False, 'systemInput': False, 'methods':['getApp','click'],
             'responsibleProcess': {'name': 'Fixture', 'pid': os.getpid(),
                 'parentPid': os.getppid(), 'path': sys.executable},
             'recoveryGuidance': 'Grant permission to the test fixture.'}
@@ -57,6 +57,49 @@ fn helper() -> (Arc<CuaClient>, Arc<HelperCuaProvider>) {
         Some("python3".into()),
     ));
     (client, provider)
+}
+
+#[tokio::test]
+async fn requesting_help_before_app_selection_describes_only_advertised_operations() {
+    let (client, provider) = helper();
+    let reg = Arc::new(CuaProviderRegistry::new());
+    reg.register("test", provider).unwrap();
+    let engine = DshCuaEngine::new(reg, Arc::new(CuaPermissionStore::in_memory()), "");
+    let help = engine.current_api_reference("s").await;
+    assert!(help.contains("win.click("));
+    for unavailable in [
+        "win.getSnapshot(",
+        "win.getText(",
+        "win.pressKey(",
+        "win.getScreenshot(",
+    ] {
+        assert!(!help.contains(unavailable));
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn raw_handle_selection_discovers_helper_limits_before_the_first_write() {
+    let (client, provider) = helper();
+    let reg = Arc::new(CuaProviderRegistry::new());
+    reg.register("test", provider).unwrap();
+    let engine = DshCuaEngine::new(reg, Arc::new(CuaPermissionStore::in_memory()), "")
+        .with_unattended_consent(true);
+    let select = DshCuaRequest {
+        method: "getApp".into(),
+        params: json!({"selector":"com.example.App"}),
+    };
+    engine.execute("s", &select).await.unwrap();
+    assert!(!engine.api_reference().contains("win.pressKey("));
+    let press = DshCuaRequest {
+        method: "pressKey".into(),
+        params: json!({"appHandle":"h","windowId":"w","key":"Enter"}),
+    };
+    assert_eq!(
+        engine.execute("s", &press).await.unwrap_err().code,
+        "UNSUPPORTED_OPERATION"
+    );
+    client.shutdown().await;
 }
 
 #[tokio::test]

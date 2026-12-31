@@ -16,6 +16,19 @@ impl PluginManager {
         self.stage_ui_revocation([id]).map(drop)
     }
 
+    /// A revoked rollback slot invalidates only leases pinning that digest.
+    /// Panels on the current release keep their existing generation.
+    pub(crate) fn revoke_ui_artifact(&self, id: &str, digest: &str) -> Result<(), String> {
+        self.ui_leases.mutate_synced(
+            || UNAVAILABLE.to_string(),
+            |rows, _| {
+                let before = rows.len();
+                rows.retain(|_, lease| lease.pins.get(id).is_none_or(|pin| pin.artifact != digest));
+                Ok((rows.len() != before, ()))
+            },
+        )
+    }
+
     pub(crate) fn stage_ui_revocation<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
@@ -113,4 +126,58 @@ impl PluginManager {
         };
         disk_unchanged && self.ui_leases.matches_persisted(&undo.remaining)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn revoked_old_dependency_removes_only_its_panel_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = PluginManager::new(
+        "test",
+        temp.path(),
+        agistack_runtime::HostKernel::new("test"),
+        Arc::new(agistack_ptc_wasm::WasmtimePtcRuntime::new()),
+    );
+    let principal = PrincipalContext::local_desktop();
+    let owner = UiLeaseOwner::new("proj", &principal, "session");
+    let _lock = manager.lock_profile().await.unwrap();
+    manager
+        .ui_leases
+        .mutate_synced(
+            || UNAVAILABLE.to_string(),
+            |rows, now| {
+                for artifact in ["old", "current"] {
+                    let pin = Pin {
+                        installation: "one".into(),
+                        artifact: artifact.into(),
+                        revision: 1,
+                        parallel: true,
+                    };
+                    rows.insert(
+                        artifact.to_string(),
+                        Lease {
+                            session: None,
+                            owner: owner.clone(),
+                            tenant_id: Some("default".into()),
+                            plugin_id: "test.panel".into(),
+                            scope: "tab-scope".into(),
+                            entry: "ui/main.mjs".into(),
+                            generation: artifact.into(),
+                            expires_at_ms: now + TTL_MS,
+                            last_active_at_ms: now,
+                            pins: BTreeMap::from([("test.dependency".into(), pin)]),
+                            configs: BTreeMap::new(),
+                        },
+                    );
+                }
+                Ok((true, ()))
+            },
+        )
+        .unwrap();
+    manager
+        .revoke_ui_artifact("test.dependency", "old")
+        .unwrap();
+    let rows = manager.ui_leases.read_synced().unwrap();
+    assert!(!rows.contains_key("old"));
+    assert!(rows.contains_key("current"));
 }

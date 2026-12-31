@@ -23,8 +23,9 @@ import { composerSlot } from './composerPopup';
 import { selectorPorts, selectorSurface } from './guestSelector';
 import { guestHydration } from './guestHydration';
 import { guestPage, pageFocus } from './guestPage';
+import { SessionRecords } from './SessionRecords';
 import { guestRoutes } from './guestRoutes';
-import { guestProvider } from './guestProvider';
+import { guestProvider, unsupportedScheduleTab } from './guestProvider';
 
 function blob(code: string) {
   return URL.createObjectURL(new Blob([code], {type:'text/javascript'}));
@@ -48,6 +49,7 @@ function mapImports(boot: FrameBoot) {
 
 const SCROLLABLE_FLOW_VIEWS = new Set([
   'agistack.mcp:mcp',
+  'agistack.skills-rules:skills',
   'agistack.memory-graph:memory',
   'agistack.orchestration:schedules',
   'agistack.subagent-team:team',
@@ -148,6 +150,7 @@ async function mount(boot: FrameBoot, port: MessagePort) {
     scope:{getSnapshot:() => scope, subscribe:fn => { subscribers.add(fn); return () => subscribers.delete(fn); }},
     ui:{
       ...pending,
+      SessionRecords: props => <SessionRecords {...props} sdk={sdk} t={t} />,
       Markdown:MarkdownBody, translate:t, navigate:id => send('navigate',id), notify:text => send('notify',text),
       publishNotice(input) {
         const {action,...notice} = input;
@@ -167,6 +170,9 @@ async function mount(boot: FrameBoot, port: MessagePort) {
         actions.delete(id);
         send('withdraw',id,reason);
       },
+      ...(boot.canRevealPluginFile
+        ? { revealPluginFile: (filePath: string) => request<boolean>('revealPluginFile', filePath) }
+        : {}),
     },
     auth:{getPrincipal:() => boot.principal},
     drafts:{open:scope => ({
@@ -262,7 +268,13 @@ async function mount(boot: FrameBoot, port: MessagePort) {
       Outlet,
     }}><PluginSdkProvider sdk={sdk}><Provider key={selectorVersion}>
       <Hydration />
-      {boot.props.viewMounted !== false && <View {...props}/>}
+      {boot.props.viewMounted !== false && (unsupportedScheduleTab(boot,ui)
+        ? <section className="card"><p role="status">{t('shell.scheduleTabUnavailable')}</p>
+            <button className="btn sm" type="button" onClick={()=>sdk.ui.navigate('agistack.orchestration:schedules')}>
+              {t('shell.openSchedules')}
+            </button>
+          </section>
+        : <View {...props}/>)}
     </Provider></PluginSdkProvider></UiSurfaceProvider>);
   }
   port.onmessage = ({data}) => {
@@ -271,10 +283,21 @@ async function mount(boot: FrameBoot, port: MessagePort) {
     else if (data.type === 'state') {
       boot.channelState = data.state;
       render();
+    } else if (data.type === 'planFocus' && planBridge) {
+      const plan=(boot.props.planSnapshot as import('@agistack/plan-todo-ui').PlanSnapshot|undefined)?.plan;
+      if (plan && plan.session_id===scope.sessionId && data.session===plan.session_id &&
+          data.version===plan.version && data.updated===plan.updated_at_ms) {
+        const target=root.querySelector<HTMLElement>('[data-testid="plan-review-card"] textarea, [data-testid="plan-dispatch"]');
+        if (target) {
+          if (target.tagName!=='TEXTAREA') target.tabIndex=-1;
+          target.focus();
+        }
+      }
     } else if (data.type === 'plan' && planBridge) {
       void planBridge.execute(data.id,data.method,data.args);
     } else if (data.type === 'scope') {
       scope = data.scope;
+      if (Array.isArray(data.commands)) boot.commands = data.commands;
       document.documentElement.dataset.theme = data.theme;
       subscribers.forEach(fn => fn());
       render();

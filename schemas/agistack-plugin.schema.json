@@ -7,6 +7,10 @@
   "required": ["schema_version", "id", "name", "version", "runtime"],
   "additionalProperties": false,
   "$defs": {
+    "bindingName": {
+      "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,96}$",
+      "not": { "enum": ["__proto__", "prototype", "constructor"] }
+    },
     "externalRequest": {
       "pattern": "^event:request:[A-Za-z0-9_.-]+$",
       "not": { "pattern": "^event:request:host(\\.|$)" }
@@ -24,9 +28,11 @@
     "processGrant": {
       "type": "string",
       "anyOf": [
-        { "enum": ["ui:view", "ui:client_module"] },
+        { "enum": ["ui:view", "ui:client_module", "storage:kv:self", "storage:journal:self", "timer:self"] },
         { "pattern": "^ui:slot:[^*]+$" },
         { "pattern": "^route:register:/[^*]*$" },
+        { "pattern": "^event:(publish|subscribe|handle|intercept):[A-Za-z0-9_.-]+$", "not": { "pattern": "^event:(publish|subscribe|handle|intercept):host(\\.|$)" } },
+        { "enum": ["event:request:host.ptc.eval", "event:request:host.memory", "event:request:host.graph", "event:request:ptc.callback.*"] },
         { "$ref": "#/$defs/externalRequest" }
       ]
     },
@@ -77,7 +83,17 @@
         { "required": ["activation"], "properties": { "activation": { "const": "on_request" } } }
       ] } } },
       "then": {
-        "required": ["routes", "permissions"],
+        "required": ["permissions"],
+        "allOf": [
+          {
+            "if": { "properties": { "permissions": { "properties": {
+              "required": { "contains": { "const": "event:request:ptc.callback.*" } }
+            } } } },
+            "then": { "properties": { "permissions": { "properties": {
+              "required": { "contains": { "const": "event:request:host.ptc.eval" } }
+            } } } }
+          }
+        ],
         "properties": {
           "schema_version": { "enum": ["2.2", "3.0"] },
           "runtime": {
@@ -87,7 +103,6 @@
               "execution": { "const": "process" },
               "activation": { "const": "on_request" },
               "parallel": { "const": true },
-              "tools": { "maxItems": 0 },
               "allowed_host_tools": { "maxItems": 0 },
               "mcp_servers": { "maxItems": 0 }
             }
@@ -96,29 +111,24 @@
             "required": ["required"],
             "properties": {
               "required": {
-                "contains": { "pattern": "^route:register:/" },
                 "items": { "$ref": "#/$defs/processGrant" }
               },
-              "optional": { "items": { "$ref": "#/$defs/processOptionalGrant" } },
-              "declares": { "maxItems": 0 }
+              "optional": { "items": { "$ref": "#/$defs/processOptionalGrant" } }
             }
           },
-          "provides": { "items": { "pattern": "^capability:" } },
+          "provides": { "items": { "pattern": "^(capability|tool):" } },
           "routes": {
-            "minItems": 1,
             "items": { "properties": {
-              "method": { "const": "GET" },
+              "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
               "auth": { "const": "required" },
               "response_mode": { "const": "unary" }
             } }
           },
-          "events": { "additionalProperties": { "maxItems": 0 } },
           "projections": { "maxItems": 0 },
           "assets": {
             "properties": { "ui_dir": true },
             "additionalProperties": { "type": "null" }
           },
-          "settings": { "$ref": "#/$defs/defaultSettings" },
           "ui": { "properties": {
             "slots": {
               "items": {
@@ -130,8 +140,7 @@
                 }
               }
             },
-            "settings_view": { "type": "null" },
-            "commands": { "items": { "properties": { "event_topic": { "type": "null" } } } }
+            "native_companion": false
           } }
         }
       }
@@ -156,7 +165,8 @@
                 "items": { "properties": { "name": { "pattern": "^[A-Za-z0-9_-]+$" } } }
               },
               "allowed_host_tools": { "maxItems": 0 },
-              "mcp_servers": { "maxItems": 0 }
+              "mcp_servers": { "maxItems": 0 },
+              "intervals": { "maxItems": 0 }
             }
           },
           "provides": { "minItems": 1, "uniqueItems": true, "items": { "pattern": "^tool:[A-Za-z0-9_-]+$" } },
@@ -197,9 +207,67 @@
             "properties": {
               "settings_view": { "type": "null" },
               "isolation": false,
-              "notifications": false
+              "notifications": false,
+              "native_companion": false
             },
             "additionalProperties": { "maxItems": 0 }
+          }
+        }
+      }
+    },
+    {
+      "if": { "required": ["runtime"], "properties": { "runtime": { "required": ["desktop_helper"] } } },
+      "then": {
+        "required": ["permissions"],
+        "properties": {
+          "runtime": {
+            "required": ["parallel", "kind"],
+            "properties": {
+              "kind": { "const": "wasm_module" },
+              "parallel": { "const": true },
+              "activation": false,
+              "execution": false,
+              "mcp_servers": { "maxItems": 0 }
+            }
+          },
+          "ui": { "properties": { "native_companion": false } },
+          "permissions": {
+            "required": ["required"],
+            "properties": {
+              "required": {
+                "contains": { "pattern": "^event:request:host[.]service[.][^*]+$" },
+                "maxContains": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "required": ["ui"], "properties": { "ui": { "required": ["native_companion"] } } },
+      "then": {
+        "required": ["compatibility", "permissions"],
+        "properties": {
+          "compatibility": {
+            "required": ["platforms"],
+            "properties": {
+              "platforms": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1,
+                "items": { "const": "desktop" }
+              }
+            }
+          },
+          "runtime": {
+            "required": ["parallel"],
+            "properties": { "parallel": { "const": true } }
+          },
+          "permissions": {
+            "required": ["required"],
+            "properties": {
+              "required": { "contains": { "const": "desktop:surface" } }
+            }
           }
         }
       }
@@ -212,7 +280,7 @@
       "sdk_api_version": false,
       "artifact_hashes": false,
       "multi_instance": { "const": false },
-      "ui": { "properties": { "isolation": false, "notifications": false, "slots": { "items": { "properties": { "tab": false } } } } },
+      "ui": { "properties": { "isolation": false, "binding": false, "notifications": false, "native_companion": false, "slots": { "items": { "properties": { "tab": false } } } } },
       "runtime": {
         "properties": {
           "kind": { "not": { "const": "wasm_module" } },
@@ -243,6 +311,20 @@
         "data_read_min": { "type": "integer", "minimum": 1 },
         "data_read_max": { "type": "integer", "minimum": 1 },
         "data_write": { "type": "integer", "minimum": 1 },
+        "delegations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "provider", "permission", "topic"],
+            "properties": {
+              "source": { "type": "string", "minLength": 1 },
+              "provider": { "type": "string", "minLength": 1 },
+              "permission": { "type": "string", "minLength": 1 },
+              "topic": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
         "provides": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } },
         "requires": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } }
       }
@@ -349,6 +431,10 @@
       },
       "additionalProperties": false,
       "properties": {
+        "desktop_helper": {
+          "$ref": "#/properties/ui/properties/native_companion",
+          "description": "Signed desktop helper delivered only to the bound native adapter of a parallel Wasm service."
+        },
         "parallel": {
           "type": "boolean",
           "default": false,
@@ -428,6 +514,72 @@
               "minimum": 1048576,
               "maximum": 268435456,
               "description": "Schema 2.1 WASM linear memory limit in bytes. Defaults to 16777216."
+            }
+          }
+        },
+        "intervals": {
+          "type": "array",
+          "default": [],
+          "maxItems": 4,
+          "description": "Declarative Host-managed periodic interval ticks dispatched to declared handle topics.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "topic", "interval_ms"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9_.-]+$"
+              },
+              "topic": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]+$",
+                "not": { "pattern": "^host(\\.|$)" }
+              },
+              "interval_ms": {
+                "type": "integer",
+                "minimum": 1000
+              }
+            }
+          }
+        },
+        "policy_retention": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["journal_category", "active_states", "terminal_states"],
+          "description": "Declarative journal retention metadata for standalone dual-slot policy-retaining Wasm plugins.",
+          "properties": {
+            "journal_category": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9_.-]+$"
+            },
+            "active_states": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9_.-]+$"
+              }
+            },
+            "terminal_states": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9_.-]+$"
+              }
             }
           }
         }
@@ -556,6 +708,7 @@
             "properties": {
               "topic": { "type": "string" },
               "short_circuit": { "type": "boolean", "default": false },
+              "phase": { "type": "string", "enum": ["pre", "post"], "default": "pre" },
               "priority": { "type": "integer", "default": 0 },
               "description": { "type": "string", "default": "" }
             }
@@ -647,8 +800,25 @@
     "ui": {
       "type": "object",
       "additionalProperties": false,
+      "dependentRequired": { "binding": ["isolation"] },
       "properties": {
         "isolation": { "const": "sandbox", "description": "UI runs in host-bounded documents." },
+        "binding": {
+          "type": "object", "additionalProperties": false,
+          "required": ["version", "role", "target", "key"],
+          "description": "An integration on an existing sandbox entry. The host chooses the owner and checks grants.",
+          "properties": {
+            "version": { "const": 1 },
+            "role": { "$ref": "#/$defs/bindingName" },
+            "target": { "enum": ["view", "slot", "settings"] },
+            "key": { "$ref": "#/$defs/bindingName" },
+            "slot": { "$ref": "#/$defs/bindingName" },
+            "provider": { "$ref": "#/$defs/bindingName" }
+          },
+          "if": { "properties": { "target": { "const": "slot" } } },
+          "then": { "required": ["slot"] },
+          "else": { "properties": { "slot": false } }
+        },
         "notifications": {
           "type": "object", "additionalProperties": false, "required": ["types"],
           "properties": {
@@ -672,6 +842,37 @@
             "properties": { "actions": { "minItems": 1 }, "reasons": { "minItems": 1 } }
           },
           "else": { "properties": { "pending_source": false } }
+        },
+        "native_companion": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["program"],
+          "description": "Signed native desktop UI companion binary packaged under programs/<os>-<arch>/<program>.",
+          "properties": {
+            "program": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,96}$",
+              "description": "Executable base name for the signed native companion binary."
+            },
+            "program_variants": {
+              "type": "object",
+              "description": "Packager-generated map of <os>-<arch> to SHA-256, byte size (<= 9 MiB), and chunk count.",
+              "propertyNames": {
+                "pattern": "^[a-z0-9_]+-[a-z0-9_]+$",
+                "maxLength": 64
+              },
+              "additionalProperties": {
+                "type": "object",
+                "required": ["sha256", "size", "chunks"],
+                "additionalProperties": false,
+                "properties": {
+                  "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                  "size": { "type": "integer", "minimum": 1, "maximum": 9437184 },
+                  "chunks": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          }
         },
         "external_imports": {
           "type": "array", "default": [], "uniqueItems": true,

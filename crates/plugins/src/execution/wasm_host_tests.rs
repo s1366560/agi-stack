@@ -92,6 +92,7 @@ async fn executes_wasm_tool_route_and_event_with_live_config() {
     .unwrap();
 
     let spec = PluginRuntimeSpec {
+        desktop_helper: None,
         execution: None,
         activation: None,
         parallel: false,
@@ -113,6 +114,8 @@ async fn executes_wasm_tool_route_and_event_with_live_config() {
             max_wall_ms: Some(5_000),
             max_memory_bytes: None,
         },
+        intervals: Vec::new(),
+        policy_retention: None,
     };
 
     let cfg = Arc::new(Volatile::new(json!({ "prefix": "Welcome" })));

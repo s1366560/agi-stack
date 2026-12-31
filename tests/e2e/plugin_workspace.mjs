@@ -285,6 +285,7 @@ test('signed workspace tools, PTY, MCP sidecars, nested PTC and memory', async t
     AGISTACK_LSP_COMMAND: existsSync(clangd) ? clangd : undefined,
     AGISTACK_LSP_LANGUAGE: 'c', AGISTACK_LSP_ARGS: undefined,
   });
+  writeFileSync(env.AGISTACK_CUA_HELPER_BIN, 'unavailable');
   // The first attempt is intentionally unavailable. Use a private, missing
   // binary so a developer's running browser bridge is never contacted.
   kit.trust(kit.options.dataDir,'desktop');
@@ -498,6 +499,7 @@ test('signed multi-repo workspace keeps the session worktree across workspace sw
   assert.equal(denied.status, 403);
   assert.deepEqual(originalChanges.map(c=>c.folder_root), [second]);
   assert.equal(changes.length, 1);
+  assert.equal(changes[0].can_revert, true);
   const {folder_root, path, revision: version, file_version} = changes[0];
   assert.equal(folder_root, tree.path);
   assert.equal(path, probe);

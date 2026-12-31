@@ -8,21 +8,33 @@
 //! - [`MockCloudSandboxProvider`]: deterministic isolated tempdir provider for tests
 
 pub mod cubesandbox;
+mod cubesandbox_client;
 mod cubesandbox_config;
+mod cubesandbox_connect;
+#[cfg(test)]
+mod cubesandbox_connect_tests;
 mod cubesandbox_http;
 mod cubesandbox_parse;
 pub mod docker_provider;
 pub mod mock_provider;
 pub mod provider;
 pub mod provider_workspace;
+pub mod quota_port;
+mod session_coordinated;
+mod session_coordinated_reconnect;
 mod session_durable;
 mod session_fallback;
 mod session_lifecycle;
 pub mod session_manager;
+mod session_tokenless;
 mod session_transition;
+mod session_workspace_ops;
+mod session_workspace_snapshots;
 pub mod workspace_reconcile;
+pub mod workspace_store_port;
 
 pub use cubesandbox::{CubeSandboxConfig, CubeSandboxProvider};
+pub use cubesandbox_config::{default_envd_ready_timeout_ms, DEFAULT_ENVD_READY_TIMEOUT_MS};
 pub use docker_provider::{DockerCloudSandboxConfig, DockerCloudSandboxProvider};
 pub use mock_provider::MockCloudSandboxProvider;
 pub use provider::{
@@ -39,18 +51,36 @@ pub use provider_workspace::{
     VolumeMountSpec, WorkspacePersistenceMode, MAX_VM_SNAPSHOT_NAME_LEN, MAX_VOLUME_ID_LEN,
     MAX_VOLUME_PRIVATE_DATA_BYTES,
 };
+pub use quota_port::{
+    SandboxInstanceRecord, SandboxQuotaLease, SandboxQuotaPort, SandboxQuotaReserveRequest,
+    DEFAULT_SANDBOX_MEMORY_MB, DEFAULT_SANDBOX_QUOTA_TTL_MS, DEFAULT_SANDBOX_VCPU_MILLIS,
+};
 pub use session_manager::{
     BoundCloudSandboxHandle, DegradationCallback, DegradationEvent, SandboxFallbackStatus,
     SandboxLifecycleMode, SessionSandboxConfig, SessionSandboxLease, SessionSandboxManager,
     DEFAULT_FALLBACK_COOLDOWN_MS,
 };
 pub use session_transition::{RuntimeManagerSnapshot, RuntimeTransitionGuard};
+pub use session_workspace_ops::{
+    DeleteCoordinatedWorkspaceOutcome, RecoverReconcilingWorkspaceOutcome,
+};
+pub use session_workspace_snapshots::{
+    CreateCoordinatedSnapshotOutcome, RecordCoordinatedVolumeVersionSpec,
+};
 pub use workspace_reconcile::{
     apply_workspace_create_metadata, reconcile_readonly_create_intent_stateful,
     reconcile_workspace_attachments, reconcile_workspace_attachments_stateful, PendingCreateIntent,
     ReadOnlyIntentReconcileRequest, ReconcileClearReason, ReconcileProgress,
     WorkspaceReconcileOutcome, WorkspaceReconcileRequest, META_ACCESS_MODE, META_CREATE_INTENT_ID,
     META_LEASE_EPOCH, META_PROJECT_ID, META_TENANT_ID, META_VOLUME_ID, META_WORKSPACE_ID,
+};
+pub use workspace_store_port::{
+    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, MarkReconcilingSpec,
+    PersistenceStatusUpdate, ReconcilingWorkspaceRecord, SandboxTokenSecretPort,
+    UpdateActiveSandboxStateSpec, WorkspaceActorContext, WorkspaceCoordinationPort,
+    WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord, WorkspaceSessionBinding,
+    WorkspaceVmSnapshotRecord, WorkspaceVolumeGcRecord, WorkspaceVolumeVersionRecord,
+    DEFAULT_WORKSPACE_LEASE_TTL_MS,
 };
 
 #[cfg(test)]
@@ -176,7 +206,8 @@ mod tests {
             )
             .route(
                 "/process.Process/Start",
-                post(|Json(body): Json<Value>| async move {
+                post(|body: axum::body::Bytes| async move {
+                    let body = crate::cubesandbox_connect_tests::decode_start(&body);
                     let cmd = body["process"]["args"][2]
                         .as_str()
                         .unwrap_or("")
@@ -203,10 +234,36 @@ mod tests {
                 .post(
                     |State(st): State<Arc<Mutex<MockCubeState>>>,
                      Query(q): Query<HashMap<String, String>>,
+                     headers: HeaderMap,
                      body: axum::body::Bytes| async move {
+                        if headers.get("content-type").and_then(|h| h.to_str().ok())
+                            != Some("application/octet-stream")
+                        {
+                            return StatusCode::BAD_REQUEST;
+                        }
+                        assert_eq!(q["username"], "root");
+                        assert_eq!(headers["x-access-token"], "tok-cube-secret");
+                        assert!(!headers.contains_key("x-api-key"));
                         let path = q.get("path").cloned().unwrap_or_default();
                         st.lock().await.files.insert(path, body.to_vec());
                         StatusCode::OK
+                    },
+                ),
+            )
+            .route(
+                "/filesystem.Filesystem/Stat",
+                post(
+                    |State(st): State<Arc<Mutex<MockCubeState>>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        assert_eq!(headers["authorization"], "Basic cm9vdDo=");
+                        assert!(!headers.contains_key("x-api-key"));
+                        let path = body["path"].as_str().unwrap();
+                        let state = st.lock().await;
+                        let Some(bytes) = state.files.get(path) else {
+                            return Json(json!({"entry":{"size":"broken"}}));
+                        };
+                        Json(json!({"entry":{"type":"FILE_TYPE_FILE","size":bytes.len().to_string()}}))
                     },
                 ),
             )
@@ -224,7 +281,7 @@ mod tests {
                                     "name": p.rsplit('/').next().unwrap_or(p),
                                     "path": p,
                                     "type": "file",
-                                    "size": b.len()
+                                    "size": b.len().to_string()
                                 })
                             })
                             .collect();
@@ -244,6 +301,69 @@ mod tests {
             addr.port(),
             state,
         )
+    }
+
+    #[tokio::test]
+    async fn cubesandbox_envd_binary_files_and_protojson_sizes() {
+        let (api_url, port, state) = spawn_mock_cubesandbox().await;
+        let provider = CubeSandboxProvider::new(CubeSandboxConfig {
+            api_url,
+            api_key: Some("control-plane-only".into()),
+            proxy_node_ip: Some("127.0.0.1".into()),
+            proxy_port: port,
+            ..Default::default()
+        })
+        .unwrap();
+        let vm = provider
+            .create_sandbox(SandboxCreateSpec {
+                tenant_id: "tenant".into(),
+                session_id: "session".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let request = |op, path: &str, content_base64| SandboxFsRequest {
+            op,
+            path: path.into(),
+            session_id: None,
+            sandbox_id: None,
+            provider: None,
+            content_base64,
+            recursive: false,
+            no_auto_provision: false,
+            max_bytes: None,
+        };
+        let id = &vm.sandbox_id;
+        let file = "/workspace/文件 + #.bin";
+        for bytes in [&b"\xff\x00\x80\r\n"[..], &[]] {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let write = request(SandboxFsOp::WriteFile, file, Some(encoded.clone()));
+            let written = provider.fs_op(id, write).await.unwrap();
+            assert_eq!(written.size_bytes, bytes.len() as u64);
+            assert_eq!(state.lock().await.files[file], bytes);
+            let read = provider
+                .fs_op(id, request(SandboxFsOp::ReadFile, file, None))
+                .await
+                .unwrap();
+            assert_eq!(read.content_base64, Some(encoded));
+            let stat = provider
+                .fs_op(id, request(SandboxFsOp::Stat, file, None))
+                .await
+                .unwrap();
+            assert_eq!(stat.size_bytes, written.size_bytes);
+            let list = provider
+                .fs_op(id, request(SandboxFsOp::ListDir, "/workspace", None))
+                .await
+                .unwrap();
+            assert_eq!(list.entries.len(), 1);
+            assert_eq!(list.entries[0].size_bytes, written.size_bytes);
+        }
+        let malformed = request(SandboxFsOp::Stat, "/workspace/invalid-metadata", None);
+        assert!(matches!(
+            provider.fs_op(id, malformed).await,
+            Err(SandboxProviderError::Execution(_))
+        ));
+        provider.destroy_sandbox(id).await.unwrap();
     }
 
     #[tokio::test]
@@ -310,6 +430,8 @@ mod tests {
                             provider: None,
                             content_base64: Some(b64.clone()),
                             recursive: false,
+                            no_auto_provision: false,
+                            max_bytes: None,
                         },
                     )
                     .await
@@ -326,6 +448,8 @@ mod tests {
                             provider: None,
                             content_base64: None,
                             recursive: false,
+                            no_auto_provision: false,
+                            max_bytes: None,
                         },
                     )
                     .await
@@ -376,6 +500,8 @@ mod tests {
                     provider: None,
                     content_base64: Some(b64),
                     recursive: false,
+                    no_auto_provision: false,
+                    max_bytes: None,
                 },
             )
             .await

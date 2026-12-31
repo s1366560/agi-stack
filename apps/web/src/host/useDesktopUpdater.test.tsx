@@ -85,7 +85,8 @@ describe('useDesktopUpdater', () => {
       ),
       checkForUpdates: vi.fn(),
       downloadUpdate: vi.fn(),
-      installAndRestart: vi.fn().mockResolvedValue(true),
+      installAndRestart: vi.fn().mockResolvedValue(false),
+      onRestartCheck: vi.fn(() => () => {}),
       setPreferences: vi.fn(),
       openReleasePage: vi.fn(),
       onStateChange: vi.fn((cb) => {
@@ -126,6 +127,15 @@ describe('useDesktopUpdater', () => {
 
     await notices.read().current[0].action?.run();
     expect(updater.installAndRestart).toHaveBeenCalledTimes(1);
+    expect(updater.installAndRestart).toHaveBeenCalledWith('0.3.0');
+    expect(openSettings).not.toHaveBeenCalled();
+    act(() => {
+      listener?.(makeState({ phase: 'error', errorCode: 'install_failed', errorMessage:'private path' }));
+    });
+    expect(notices.read().current[0]?.title).toMatch(/installer/i);
+    expect(notices.read().current[0]?.title).not.toContain('private');
+    await notices.read().current[0]?.action?.run();
+    expect(openSettings).toHaveBeenCalledWith('general');
 
     // Transition back to not-available withdraws notice
     act(() => {

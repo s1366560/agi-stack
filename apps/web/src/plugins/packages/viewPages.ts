@@ -13,20 +13,32 @@ const empty = new Map<string, Ticket>();
  * the actual module import, including its error boundary and local retry. */
 export function useViewPages(
   assembly: UiAssemblyDto,
-  providers: readonly { id: string; active: boolean }[],
+  providers: readonly { id: string; active: boolean; pageUpdate?: boolean; lease?: UiLeaseDto }[],
   authority?: string,
   activeView?: string,
   overlay?: string,
 ) {
   const adapters = providers.filter(provider => provider.active).map(provider => provider.id).join(',');
+  // An open provider keeps its module. A view first published by the new
+  // version must acquire its own authorized entry when the user opens it.
+  const additions = assembly.views.filter(row => {
+    const owner = providers.find(p => p.active && p.id === row.plugin_id);
+    if (!owner?.pageUpdate || !owner.lease) return false;
+    const { assembly: pinned, entry } = owner.lease;
+    return pinned.slots?.some(slot => slot.plugin_id === row.plugin_id && slot.module_url === entry &&
+      slot.id === row.view.id) && !pinned.views.some(view =>
+        view.plugin_id === row.plugin_id && view.full_view_id === row.full_view_id);
+  }).map(row => row.full_view_id).join(',');
   const catalog = useMemo(() => {
     const rows = new Map<string, { id: string; url?: string }>();
     const managed = new Set(adapters.split(','));
+    const added = new Set(additions.split(','));
     for (const row of assembly.views) {
       const { plugin_id: id, full_view_id: key } = row;
-      if (!assembly.active_plugins.includes(id) || assembly.session_plugins?.includes(id) || managed.has(id)) continue;
+      if (!assembly.active_plugins.includes(id) || assembly.session_plugins?.includes(id)) continue;
+      if (managed.has(id) && !added.has(key)) continue;
       const parallel = assembly.parallel_plugins?.includes(id);
-      const explicit = assembly.on_demand_views?.includes(key);
+      const explicit = added.has(key) || assembly.on_demand_views?.includes(key);
       // Older parallel views have no activation metadata. Settings editors
       // and provider adapters already own their leases.
       if (!explicit && (!parallel || !row.view.entry || row.view.renderer !== 'client_module' ||
@@ -36,7 +48,7 @@ export function useViewPages(
       rows.set(key, { id, url: authorized || undefined });
     }
     return rows;
-  }, [assembly, adapters]);
+  }, [assembly, adapters, additions]);
 
   const watches = useMemo<Watches>(() => new Map(), [authority]);
   const [state, set] = useState<{ watches: Watches; tickets: Map<string, Ticket> }>();

@@ -20,6 +20,10 @@ pub struct PgTenantRow {
     pub slug: String,
     pub plan: String,
     pub settings_json: Value,
+    #[serde(default)]
+    pub default_locale: Option<String>,
+    #[serde(default)]
+    pub default_timezone: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -31,6 +35,10 @@ pub struct PgUserRow {
     pub password_hash: String,
     pub display_name: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub preferred_locale: Option<String>,
+    #[serde(default)]
+    pub preferred_timezone: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -96,7 +104,7 @@ impl PgIdentityStore {
         .map_err(|e| CoreError::Storage(format!("pg ensure tenant insert: {e}")))?;
 
         let row = sqlx::query(
-            "SELECT id, name, slug, plan, settings_json, created_at_ms, updated_at_ms
+            "SELECT id, name, slug, plan, settings_json, default_locale, default_timezone, created_at_ms, updated_at_ms
              FROM tenants WHERE id = $1",
         )
         .bind(&clean_id)
@@ -122,7 +130,7 @@ impl PgIdentityStore {
                name = EXCLUDED.name,
                plan = EXCLUDED.plan,
                updated_at_ms = EXCLUDED.updated_at_ms
-             RETURNING id, name, slug, plan, settings_json, created_at_ms, updated_at_ms",
+             RETURNING id, name, slug, plan, settings_json, default_locale, default_timezone, created_at_ms, updated_at_ms",
         )
         .bind(&tenant_id)
         .bind(name.trim())
@@ -142,7 +150,7 @@ impl PgIdentityStore {
     pub async fn get_tenant(&self, id: &str) -> CoreResult<Option<PgTenantRow>> {
         let clean_id = normalize_tenant(id).to_ascii_lowercase();
         let row = sqlx::query(
-            "SELECT id, name, slug, plan, settings_json, created_at_ms, updated_at_ms
+            "SELECT id, name, slug, plan, settings_json, default_locale, default_timezone, created_at_ms, updated_at_ms
              FROM tenants WHERE id = $1",
         )
         .bind(&clean_id)
@@ -154,7 +162,7 @@ impl PgIdentityStore {
 
     pub async fn list_tenants(&self) -> CoreResult<Vec<PgTenantRow>> {
         let rows = sqlx::query(
-            "SELECT id, name, slug, plan, settings_json, created_at_ms, updated_at_ms
+            "SELECT id, name, slug, plan, settings_json, default_locale, default_timezone, created_at_ms, updated_at_ms
              FROM tenants
              ORDER BY created_at_ms ASC, id ASC",
         )
@@ -183,7 +191,7 @@ impl PgIdentityStore {
         let row = sqlx::query(
             "INSERT INTO users (id, email, password_hash, display_name, is_active, created_at_ms, updated_at_ms)
              VALUES ($1, $2, $3, $4, TRUE, $5, $5)
-             RETURNING id, email, password_hash, display_name, is_active, created_at_ms, updated_at_ms",
+             RETURNING id, email, password_hash, display_name, is_active, preferred_locale, preferred_timezone, created_at_ms, updated_at_ms",
         )
         .bind(clean_id)
         .bind(&normalized_email)
@@ -236,7 +244,7 @@ impl PgIdentityStore {
         let user_row = sqlx::query(
             "INSERT INTO users (id, email, password_hash, display_name, is_active, created_at_ms, updated_at_ms)
              VALUES ($1, $2, $3, $4, TRUE, $5, $5)
-             RETURNING id, email, password_hash, display_name, is_active, created_at_ms, updated_at_ms",
+             RETURNING id, email, password_hash, display_name, is_active, preferred_locale, preferred_timezone, created_at_ms, updated_at_ms",
         )
         .bind(&clean_user_id)
         .bind(&clean_email)
@@ -371,7 +379,7 @@ impl PgIdentityStore {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT id, email, password_hash, display_name, is_active, created_at_ms, updated_at_ms
+            "SELECT id, email, password_hash, display_name, is_active, preferred_locale, preferred_timezone, created_at_ms, updated_at_ms
              FROM users WHERE email = $1",
         )
         .bind(normalized)
@@ -387,7 +395,7 @@ impl PgIdentityStore {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT id, email, password_hash, display_name, is_active, created_at_ms, updated_at_ms
+            "SELECT id, email, password_hash, display_name, is_active, preferred_locale, preferred_timezone, created_at_ms, updated_at_ms
              FROM users WHERE id = $1",
         )
         .bind(clean_id)
@@ -399,7 +407,7 @@ impl PgIdentityStore {
 
     pub async fn list_users(&self) -> CoreResult<Vec<PgUserRow>> {
         let rows = sqlx::query(
-            "SELECT id, email, password_hash, display_name, is_active, created_at_ms, updated_at_ms
+            "SELECT id, email, password_hash, display_name, is_active, preferred_locale, preferred_timezone, created_at_ms, updated_at_ms
              FROM users
              ORDER BY created_at_ms ASC, id ASC",
         )
@@ -415,7 +423,7 @@ impl PgIdentityStore {
             return Ok(Vec::new());
         }
         let rows = sqlx::query(
-            "SELECT DISTINCT u.id, u.email, u.password_hash, u.display_name, u.is_active, u.created_at_ms, u.updated_at_ms
+            "SELECT DISTINCT u.id, u.email, u.password_hash, u.display_name, u.is_active, u.preferred_locale, u.preferred_timezone, u.created_at_ms, u.updated_at_ms
              FROM users u
              INNER JOIN memberships m ON m.user_id = u.id
              WHERE m.tenant_id = $1
@@ -479,7 +487,10 @@ impl PgIdentityStore {
             return Ok(None);
         }
         let role: Option<String> = sqlx::query_scalar(
-            "SELECT role FROM memberships WHERE tenant_id = $1 AND user_id = $2",
+            "SELECT m.role
+             FROM memberships m
+             INNER JOIN users u ON u.id = m.user_id
+             WHERE m.tenant_id = $1 AND m.user_id = $2 AND u.is_active = TRUE",
         )
         .bind(&clean_tenant)
         .bind(clean_user)
@@ -526,8 +537,10 @@ impl PgIdentityStore {
         Ok(rows.iter().map(map_membership).collect())
     }
 
-    /// Return only active organizations for this account. Re-read membership,
-    /// role and account status on each login, including an explicit choice.
+    /// Return login-eligible organizations for this active account. Re-read membership,
+    /// role, account status, and authoritative `platform_role_bindings` on each login:
+    /// non-superadmin users only see active tenants, whereas effective `PlatformSuperadmin`
+    /// principals may still log into suspended tenants.
     pub async fn login_memberships(
         &self,
         user_id: &str,
@@ -537,7 +550,15 @@ impl PgIdentityStore {
             "SELECT t.id, t.name, m.role FROM memberships m
              JOIN tenants t ON t.id = m.tenant_id
              JOIN users u ON u.id = m.user_id
-             WHERE m.user_id = $1 AND u.is_active AND u.password_hash = $2 AND t.status = 'active'
+             LEFT JOIN platform_role_bindings p ON p.user_id = u.id
+             WHERE m.user_id = $1
+               AND u.is_active = TRUE
+               AND u.password_hash = $2
+               AND (
+                   t.status = 'active'
+                   OR (p.user_id IS NOT NULL AND p.revoked_at_ms IS NULL AND p.role = 'platform_superadmin')
+                   OR (p.user_id IS NULL AND m.role = 'superadmin')
+               )
              ORDER BY t.name, t.id",
         )
         .bind(user_id)
@@ -675,25 +696,29 @@ pub(crate) fn validate_non_empty(value: &str, field: &str) -> CoreResult<String>
     Ok(trimmed.to_string())
 }
 
-fn map_tenant(row: &sqlx::postgres::PgRow) -> PgTenantRow {
+pub(crate) fn map_tenant(row: &sqlx::postgres::PgRow) -> PgTenantRow {
     PgTenantRow {
         id: row.get("id"),
         name: row.get("name"),
         slug: row.get("slug"),
         plan: row.get("plan"),
         settings_json: row.get("settings_json"),
+        default_locale: row.get("default_locale"),
+        default_timezone: row.get("default_timezone"),
         created_at_ms: row.get("created_at_ms"),
         updated_at_ms: row.get("updated_at_ms"),
     }
 }
 
-fn map_user(row: &sqlx::postgres::PgRow) -> PgUserRow {
+pub(crate) fn map_user(row: &sqlx::postgres::PgRow) -> PgUserRow {
     PgUserRow {
         id: row.get("id"),
         email: row.get("email"),
         password_hash: row.get("password_hash"),
         display_name: row.get("display_name"),
         is_active: row.get("is_active"),
+        preferred_locale: row.get("preferred_locale"),
+        preferred_timezone: row.get("preferred_timezone"),
         created_at_ms: row.get("created_at_ms"),
         updated_at_ms: row.get("updated_at_ms"),
     }

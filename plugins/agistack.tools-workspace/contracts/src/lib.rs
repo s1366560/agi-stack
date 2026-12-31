@@ -117,7 +117,7 @@ pub fn definition(name: &str) -> Option<(&'static str, Value)> {
             }),
         )),
         "web_fetch" => Some((
-            "Fetch a public HTTP/HTTPS resource with SSRF private-network blocking.",
+            "Fetch a public HTTP/HTTPS resource with SSRF private-network blocking. Check status and truncated before relying on body. A spill_id refers to a stored response, not an inline body. A transport failure gives a stage and retryable hint.",
             json!({
                 "type": "object",
                 "additionalProperties": false,

@@ -290,6 +290,31 @@ impl SubagentCoordinator {
             .await
     }
 
+    /// Cancel every active subagent across all managed trees during Host shutdown
+    /// and return active child and root session IDs so waiters and slots drain cleanly.
+    pub(crate) fn cancel_all_active(&self) -> Vec<String> {
+        let Ok(guard) = self.state.lock() else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for (root_id, managed) in &guard.trees {
+            let mut had_active = false;
+            for rec in managed.tree.summaries() {
+                if rec.status == SubagentStatus::Active {
+                    had_active = true;
+                    if let Some(full) = managed.tree.resolve(&rec.path) {
+                        full.cancellation.cancel();
+                    }
+                    ids.push(rec.child_session_id);
+                }
+            }
+            if had_active {
+                ids.push(root_id.clone());
+            }
+        }
+        ids
+    }
+
     pub async fn on_session_deleted_for_tenant(
         &self,
         runtime: &HarnessRuntime,
@@ -488,12 +513,6 @@ impl HarnessRuntime {
         target: &str,
         expected_tenant: Option<&str>,
     ) -> CoreResult<Vec<String>> {
-        if let Some(id) = self
-            .end_paused_subagent(caller_session_id, target, expected_tenant)
-            .await?
-        {
-            return Ok(vec![id]);
-        }
         self.subagents
             .cancel_subagent_for_tenant(self, caller_session_id, target, expected_tenant, None)
             .await

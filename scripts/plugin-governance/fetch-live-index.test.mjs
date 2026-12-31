@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fetchLiveIndex } from './fetch-live-index.mjs';
 
-test('live index bootstrap falls back only on v3 index 404, never on signature or transport failure', async () => {
+test('live index bootstrap falls back only on v3 index 404/410, never on signature or transport failure', async () => {
   const requests = [];
   function fetchMock(status, signature = 200) {
     return (url) => {
@@ -13,6 +13,7 @@ test('live index bootstrap falls back only on v3 index 404, never on signature o
     };
   }
   assert.equal(JSON.parse((await fetchLiveIndex(fetchMock(404))).index).version, 2);
+  assert.equal(JSON.parse((await fetchLiveIndex(fetchMock(410))).index).version, 2);
   requests.length = 0;
   assert.equal(JSON.parse((await fetchLiveIndex(fetchMock(200))).index).version, 3);
   await assert.rejects(fetchLiveIndex(fetchMock(503)), /503/);

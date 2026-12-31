@@ -94,13 +94,14 @@ jobs:
       - name: Assemble signed program inputs
         if: needs.programs.outputs.source == 'build'
         env:
-          SELECTED: ${{ needs.programs.outputs.selected }}
-        run: node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts" "$SELECTED"
+          NATIVE_IDS: ${{ needs.programs.outputs.native_ids }}
+        run: node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts" --plugins "$NATIVE_IDS"
 
       - name: Build and check the packaged identity before loading credentials
         run: |
           set -euo pipefail
           DIST="$(mktemp -d "$RUNNER_TEMP/plugin-release.XXXXXXXX")"
+          node scripts/build-restricted-mcp.mjs "$PLUGIN_DIR" --install
           ./target/debug/agistack-plugin plugin pack "$PLUGIN_DIR" --locked --out-dir "$DIST"
           files=("$DIST"/*.agipkg)
           test "${#files[@]}" = 1 && test -f "${files[0]}" || exit 1

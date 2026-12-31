@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/i18n",
     "crates/workspace-policy",
     "plugins/agistack.agent-runtime/backend",
     "plugins/agistack.agent-runtime/contracts",
@@ -80,18 +81,22 @@ members = [
     "crates/adapters-mem",
     "crates/adapters-browser",
     "crates/adapters-cua",
+    "crates/desktop-surface-protocol",
     "crates/desktop-control",
     "crates/plugins",
     "crates/api",
     "apps/execd",
     "apps/browser-mcp",
     "apps/cua-mcp",
+    "apps/cua-helper/linux",
     "apps/lsp-mcp",
+    "apps/opensky-ui",
     "apps/host",
     "apps/plugin-host",
     "apps/plugin-cli",
     "apps/guest-adapters",
     "apps/operator",
+    "apps/admin-api",
     "tests/snapshots",
     "tests/bench",
     "tests/bench/guest/backend",
@@ -138,6 +143,69 @@ strip = "symbols"
 
 [profile.dev.package.agistack-lsp-mcp]
 strip = "symbols"
+
+[profile.dev.package.agistack-cua-helper]
+opt-level = "z"
+debug = 0
+strip = "symbols"
+
+[profile.dev.package.agistack-opensky-ui]
+opt-level = "z"
+debug = 0
+strip = "symbols"
+
+# Keep the dev sibling of agistack-opensky-ui under the 9 MiB native companion
+# packager limit without touching profile.release or shared host crates.
+[profile.dev.package.cosmic-text]
+opt-level = "z"
+[profile.dev.package.harfrust]
+opt-level = "z"
+[profile.dev.package.skrifa]
+opt-level = "z"
+[profile.dev.package.read-fonts]
+opt-level = "z"
+[profile.dev.package.font-types]
+opt-level = "z"
+[profile.dev.package.ttf-parser]
+opt-level = "z"
+[profile.dev.package.swash]
+opt-level = "z"
+[profile.dev.package.zeno]
+opt-level = "z"
+[profile.dev.package.yazi]
+opt-level = "z"
+[profile.dev.package.tiny-skia]
+opt-level = "z"
+[profile.dev.package.tiny-skia-path]
+opt-level = "z"
+[profile.dev.package.fontdb]
+opt-level = "z"
+[profile.dev.package.fontconfig-parser]
+opt-level = "z"
+[profile.dev.package.roxmltree]
+opt-level = "z"
+[profile.dev.package.quick-xml]
+opt-level = "z"
+[profile.dev.package.zbus]
+opt-level = "z"
+[profile.dev.package.zbus_utils]
+opt-level = "z"
+[profile.dev.package.zocket]
+opt-level = "z"
+[profile.dev.package.zruntime]
+opt-level = "z"
+[profile.dev.package.x11rb]
+opt-level = "z"
+[profile.dev.package.x11rb-protocol]
+opt-level = "z"
+[profile.dev.package.wayland-client]
+opt-level = "z"
+[profile.dev.package.wayland-backend]
+opt-level = "z"
+[profile.dev.package.wayland-protocols]
+opt-level = "z"
+[profile.dev.package.wayland-protocols-wlr]
+opt-level = "z"
 
 [profile.test]
 debug = 1

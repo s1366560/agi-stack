@@ -73,6 +73,7 @@ fn make_backup_env(
         cluster_image: "ghcr.io/s1366560/agistack-host:v0.3.0".into(),
         include_s3_artifacts: true,
         database_url: "postgres://agi:secret-pg@pg.svc:5432/agistack".into(),
+        pg_project_id: "default".into(),
         vault_master_key: Some(vault_key.into()),
         source_s3: Some(test_s3_config("artifacts", Some("prod-data"))),
         backup_s3: test_s3_config("backups", Some("nightly")),
@@ -98,8 +99,10 @@ fn make_restore_env(
         restore_s3_artifacts: true,
         purge_s3_prefix_before_restore: false,
         ignore_vault_key_mismatch: false,
+        ignore_s3_prefix_mismatch: false,
         validate_only: false,
         database_url: "postgres://agi:secret-pg@pg.svc:5432/agistack".into(),
+        pg_project_id: "default".into(),
         vault_master_key: Some(vault_key.into()),
         source_s3: Some(test_s3_config("artifacts", Some("prod-data"))),
         backup_s3: test_s3_config("backups", Some("nightly")),
@@ -476,7 +479,7 @@ async fn synthetic_multi_object_dataset_roundtrips_through_mutation_and_guarded_
         .expect("synthetic dataset guarded-purge restore succeeds");
     assert!(rs_summary.ok);
     assert_eq!(rs_summary.s3_object_count, Some(20));
-    assert_eq!(rs_summary.s3_purged_count, Some(21)); // 19 surviving + 2 orphans
+    assert_eq!(rs_summary.s3_purged_count, Some(2)); // 2 surplus orphans purged after upserting all 20 objects
     assert_eq!(pg.restore_calls.load(Ordering::SeqCst), 1);
 
     let mut expected_after = expected_dataset;

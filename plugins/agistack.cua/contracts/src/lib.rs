@@ -112,6 +112,32 @@ pub struct CuaSystemInputConfigDto {
     pub supported: bool,
 }
 
+/// Rounded coordinates in the corresponding virtual cursor's own window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub struct CuaPointerDto {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Optional last receipt for a selected session, restricted to the desktop owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub struct CuaInputStateDto {
+    pub application: String,
+    pub method: String,
+    pub system: bool,
+    pub effect: String,
+    pub overlay: bool,
+    pub pointer: Option<CuaPointerDto>,
+    pub held: usize,
+    pub uncertain: bool,
+}
+
 /// Plugin runtime status payload returned by `GET /api/v1/p/agistack.cua/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -125,6 +151,9 @@ pub struct CuaStatusDto {
     pub helper_bin: String,
     pub system_input_blocked: bool,
     pub active_sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub input: Option<CuaInputStateDto>,
 }
 
 /// Request payload for `POST /access/system-input`.

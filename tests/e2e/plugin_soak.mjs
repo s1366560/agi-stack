@@ -223,7 +223,8 @@ test('one Chrome document releases both generations across signed upgrades and r
       report.final=await verify([]);
       report.summary=Object.fromEntries(Object.entries(series).map(([name,rows])=>[name,summarize(rows)]));
       for(const row of [report.idleBefore,...series.single,...series.dual,...series.released,report.final]){
-        for(const key of ['panelCookies','reachableSdks','reachableBodies','reachableModels']){
+        assert.equal(row.panelCookies,Math.min(row.leases,1),'panelCookies retention during '+(row.direction ?? 'baseline')+' round '+(row.round ?? 0));
+        for(const key of ['reachableSdks','reachableBodies','reachableModels']){
           assert.equal(row[key],row.leases,key+' retention during '+(row.direction ?? 'baseline')+' round '+(row.round ?? 0));
         }
       }

@@ -274,5 +274,9 @@ impl ScopedHostApi {
 mod tests;
 
 #[cfg(test)]
+#[path = "desktop_surface_tests.rs"]
+mod surface_tests;
+
+#[cfg(test)]
 #[path = "realtime_tests.rs"]
 mod realtime_tests;

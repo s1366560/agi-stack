@@ -1,7 +1,6 @@
 //! Event-driven lifecycle emission from Bot bridges to `HostEventBus`.
 use agistack_bot_protocol::{
-    BotApproval, BotApprovalKind, BotDomainEvent, BotEventPayload, BotFileChange,
-    TOPIC_BRIDGE_EVENT_V2,
+    BotApproval, BotApprovalKind, BotDomainEvent, BotEventPayload, TOPIC_BRIDGE_EVENT_V2,
 };
 use agistack_plugin_sdk::native::{PrincipalContext, ScopedHostApi};
 use serde_json::Value;
@@ -151,83 +150,67 @@ impl EventContext {
                             target: self.target.clone(),
                             ..Default::default()
                         }),
-                        changes: parse_changes(value),
+                        changes: crate::parse_changes(value),
                     },
                 )
                 .await;
             }
-            "running" if !text.trim().is_empty() => {
-                self.emit(
-                    "progress",
-                    BotEventPayload::TaskProgress {
-                        text,
-                        progress_code: None,
-                        announce: false,
-                    },
-                )
-                .await;
+            "running" => {
+                if let Some(payload) = running_progress(value) {
+                    self.emit("progress", payload).await;
+                }
             }
             _ => {}
         }
     }
 
     pub async fn emit_terminal_value(&self, value: &Value, elapsed_ms: i64) {
-        let status = value["status"].as_str().unwrap_or("unknown");
-        let text = value["text"].as_str().unwrap_or_default().to_string();
-        let code = value["code"].as_str().unwrap_or_default().to_string();
-        let side_effects = value["side_effects_possible"].as_bool().unwrap_or(false);
-        let (stage, payload) = match status {
-            "completed" => (
-                "completed",
-                BotEventPayload::TaskCompleted {
-                    result: text,
-                    evidence: None,
-                    changes: parse_changes(value),
-                    tokens: 0,
-                },
-            ),
-            "cancelled" => ("cancelled", BotEventPayload::TaskCancelled { reason: text }),
-            "failed" => (
-                "failed",
-                BotEventPayload::TaskFailed {
-                    code,
-                    message: text,
-                    retryable: !side_effects,
-                    side_effects_possible: side_effects,
-                },
-            ),
-            _ if code == "timeout" || text.to_ascii_lowercase().contains("timed out") => (
-                "timeout",
-                BotEventPayload::TaskTimedOut {
-                    elapsed_ms,
-                    side_effects_possible: true,
-                },
-            ),
-            _ => (
-                "orphaned",
-                BotEventPayload::TaskOrphaned {
-                    reason: if text.is_empty() {
-                        "External worker stopped without a terminal receipt".into()
-                    } else {
-                        text
-                    },
-                    last_heartbeat_ms: Some(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as i64,
-                    ),
-                    side_effects_possible: value["side_effects_possible"].as_bool().unwrap_or(true),
-                },
-            ),
-        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let (stage, payload) = crate::terminal_payload(value, elapsed_ms, now_ms);
         self.emit(stage, payload).await;
     }
 }
 
-fn parse_changes(value: &Value) -> Option<Vec<BotFileChange>> {
-    value
-        .get("changes")
-        .and_then(|v| serde_json::from_value::<Vec<BotFileChange>>(v.clone()).ok())
-        .filter(|v| !v.is_empty())
+/// Map a `running` watch value to `TaskProgress`, keeping the optional
+/// structural progress code supplied by the bridge.
+fn running_progress(value: &Value) -> Option<BotEventPayload> {
+    let text = value["text"].as_str().unwrap_or_default();
+    (!text.trim().is_empty()).then(|| BotEventPayload::TaskProgress {
+        text: text.to_string(),
+        progress_code: value["progress_code"].as_str().map(String::from),
+        announce: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn running_progress_forwards_code_and_skips_blank_text() {
+        let v = crate::progress_update("Finished read", Some("peer_tool_finished"));
+        match running_progress(&v) {
+            Some(BotEventPayload::TaskProgress {
+                text,
+                progress_code,
+                announce,
+            }) => {
+                assert_eq!(text, "Finished read");
+                assert_eq!(progress_code.as_deref(), Some("peer_tool_finished"));
+                assert!(!announce);
+            }
+            other => panic!("unexpected payload {other:?}"),
+        }
+        match running_progress(&crate::update("running", "plain")) {
+            Some(BotEventPayload::TaskProgress { progress_code, .. }) => {
+                assert_eq!(progress_code, None)
+            }
+            other => panic!("unexpected payload {other:?}"),
+        }
+        assert!(running_progress(&json!({"status":"running","text":"  "})).is_none());
+    }
 }

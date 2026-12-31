@@ -12,7 +12,6 @@ const guards = require('../dist/securityGuards.js');
 const recovery = require('../dist/hostRecovery.js');
 const hostProcess = require('../dist/hostProcess.js');
 const surfaceBridge = require('../dist/surfaceBridge.js');
-const surfaceWindows = require('../dist/surfaceWindows.js');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -24,28 +23,23 @@ function writeExecutableScript(dir, name, jsSource) {
   return scriptPath;
 }
 
-test('shouldInjectIpcSecret_allows_main_and_bar_only_and_rejects_auxiliary_windows_and_subframes', () => {
+test('shouldInjectIpcSecret_allows_main_window_only_and_rejects_auxiliary_windows_and_subframes', () => {
   const trustedOrigin = 'http://127.0.0.1:41234';
   const trustedOrigins = guards.buildTrustedOrigins(trustedOrigin);
 
   const mainFrame = { url: `${trustedOrigin}/`, origin: trustedOrigin };
   mainFrame.top = mainFrame;
 
-  const barFrame = { url: `${trustedOrigin}/#/surface/demo.surface/bar`, origin: trustedOrigin };
-  barFrame.top = barFrame;
+  const otherFrame = { url: `${trustedOrigin}/aux`, origin: trustedOrigin };
+  otherFrame.top = otherFrame;
 
-  const approvalFrame = { url: 'data:text/html;charset=utf-8,approval', origin: 'null' };
-  approvalFrame.top = approvalFrame;
-
-  const overlayFrame = { url: `${trustedOrigin}/overlay`, origin: trustedOrigin };
-  overlayFrame.top = overlayFrame;
-
-  const mainSubFrame = { url: `${trustedOrigin}/api/v1/plugins/ext.demo/assets/index.html`, origin: 'null', top: mainFrame };
-  const barSubFrame = { url: `${trustedOrigin}/api/v1/plugins/demo.surface/assets/frame.html`, origin: 'null', top: barFrame };
+  const mainSubFrame = {
+    url: `${trustedOrigin}/api/v1/plugins/ext.demo/assets/index.html`,
+    origin: 'null',
+    top: mainFrame,
+  };
 
   const mainWin = { destroyed: false, webContentsId: 10, mainFrame };
-  const barWin = { destroyed: false, webContentsId: 20, mainFrame: barFrame };
-  const trustedWindows = [mainWin, barWin];
 
   // Allowed: mainWindow mainFrame, xhr, webSocket
   for (const [resourceType, url] of [
@@ -62,7 +56,7 @@ test('shouldInjectIpcSecret_allows_main_and_bar_only_and_rejects_auxiliary_windo
           frame: mainFrame,
           requestHeaders: { Origin: trustedOrigin },
         },
-        trustedWindows,
+        mainWin,
         trustedOrigins,
       ),
       true,
@@ -70,132 +64,34 @@ test('shouldInjectIpcSecret_allows_main_and_bar_only_and_rejects_auxiliary_windo
     );
   }
 
-  // Allowed: floatingBarWindow mainFrame, xhr, webSocket
-  for (const [resourceType, url] of [
-    ['mainFrame', `${trustedOrigin}/#/surface/demo.surface/bar`],
-    ['xhr', `${trustedOrigin}/api/v1/ui/assembly`],
-    ['webSocket', 'ws://127.0.0.1:41234/api/v1/events/stream'],
-  ]) {
-    assert.equal(
-      guards.shouldInjectIpcSecret(
-        {
-          webContentsId: 20,
-          resourceType,
-          url,
-          frame: barFrame,
-          requestHeaders: { origin: trustedOrigin },
-        },
-        trustedWindows,
-        trustedOrigins,
-      ),
-      true,
-      `barWin ${resourceType} must be allowed`,
-    );
-  }
+  // Denied: any non-main auxiliary window even on trusted URLs/origins
+  assert.equal(
+    guards.shouldInjectIpcSecret(
+      {
+        webContentsId: 30,
+        resourceType: 'xhr',
+        url: `${trustedOrigin}/api/v1/plugins`,
+        frame: otherFrame,
+        requestHeaders: { Origin: trustedOrigin },
+      },
+      mainWin,
+      trustedOrigins,
+    ),
+    false,
+    'auxiliary window must be rejected',
+  );
 
-  // Backward-compatible single-window call still works
+  // Denied: subframes on mainWindow
   assert.equal(
     guards.shouldInjectIpcSecret(
       {
         webContentsId: 10,
         resourceType: 'xhr',
         url: `${trustedOrigin}/api/v1/plugins`,
-        frame: mainFrame,
-        requestHeaders: { Origin: trustedOrigin },
+        frame: mainSubFrame,
+        requestHeaders: {},
       },
       mainWin,
-      trustedOrigins,
-    ),
-    true,
-  );
-
-  // Denied: approvalWindow (id 30) and overlayWindow (id 40) even on trusted URLs/origins
-  for (const [id, frame] of [
-    [30, approvalFrame],
-    [40, overlayFrame],
-  ]) {
-    assert.equal(
-      guards.shouldInjectIpcSecret(
-        {
-          webContentsId: id,
-          resourceType: 'xhr',
-          url: `${trustedOrigin}/api/v1/plugins`,
-          frame,
-          requestHeaders: { Origin: trustedOrigin },
-        },
-        trustedWindows,
-        trustedOrigins,
-      ),
-      false,
-      `auxiliary window ${id} must be rejected`,
-    );
-  }
-
-  // Denied: subframes on both mainWindow and floatingBarWindow
-  for (const [id, frame] of [
-    [10, mainSubFrame],
-    [20, barSubFrame],
-  ]) {
-    assert.equal(
-      guards.shouldInjectIpcSecret(
-        {
-          webContentsId: id,
-          resourceType: 'xhr',
-          url: `${trustedOrigin}/api/v1/plugins`,
-          frame,
-          requestHeaders: {},
-        },
-        trustedWindows,
-        trustedOrigins,
-      ),
-      false,
-    );
-    assert.equal(
-      guards.shouldInjectIpcSecret(
-        {
-          webContentsId: id,
-          resourceType: 'subFrame',
-          url: `${trustedOrigin}/api/v1/plugins/x/assets/a.html`,
-          frame: id === 10 ? mainFrame : barFrame,
-          requestHeaders: {},
-        },
-        trustedWindows,
-        trustedOrigins,
-      ),
-      false,
-    );
-  }
-
-  // Denied: Origin: null and untrusted Origin header on floatingBarWindow
-  for (const badHeaders of [{ Origin: 'null' }, { origin: 'null' }, { Origin: 'https://evil.example' }]) {
-    assert.equal(
-      guards.shouldInjectIpcSecret(
-        {
-          webContentsId: 20,
-          resourceType: 'xhr',
-          url: `${trustedOrigin}/api/v1/plugins`,
-          frame: barFrame,
-          requestHeaders: badHeaders,
-        },
-        trustedWindows,
-        trustedOrigins,
-      ),
-      false,
-    );
-  }
-
-  // Denied: destroyed floatingBarWindow while live mainWindow still succeeds
-  const partialTrusted = [mainWin, { ...barWin, destroyed: true }];
-  assert.equal(
-    guards.shouldInjectIpcSecret(
-      {
-        webContentsId: 20,
-        resourceType: 'xhr',
-        url: `${trustedOrigin}/api/v1/plugins`,
-        frame: barFrame,
-        requestHeaders: { Origin: trustedOrigin },
-      },
-      partialTrusted,
       trustedOrigins,
     ),
     false,
@@ -204,15 +100,49 @@ test('shouldInjectIpcSecret_allows_main_and_bar_only_and_rejects_auxiliary_windo
     guards.shouldInjectIpcSecret(
       {
         webContentsId: 10,
+        resourceType: 'subFrame',
+        url: `${trustedOrigin}/api/v1/plugins/x/assets/a.html`,
+        frame: mainFrame,
+        requestHeaders: {},
+      },
+      mainWin,
+      trustedOrigins,
+    ),
+    false,
+  );
+
+  // Denied: Origin: null and untrusted Origin header
+  for (const badHeaders of [{ Origin: 'null' }, { origin: 'null' }, { Origin: 'https://evil.example' }]) {
+    assert.equal(
+      guards.shouldInjectIpcSecret(
+        {
+          webContentsId: 10,
+          resourceType: 'xhr',
+          url: `${trustedOrigin}/api/v1/plugins`,
+          frame: mainFrame,
+          requestHeaders: badHeaders,
+        },
+        mainWin,
+        trustedOrigins,
+      ),
+      false,
+    );
+  }
+
+  // Denied: destroyed mainWindow
+  assert.equal(
+    guards.shouldInjectIpcSecret(
+      {
+        webContentsId: 10,
         resourceType: 'xhr',
         url: `${trustedOrigin}/api/v1/plugins`,
         frame: mainFrame,
         requestHeaders: { Origin: trustedOrigin },
       },
-      partialTrusted,
+      { ...mainWin, destroyed: true },
       trustedOrigins,
     ),
-    true,
+    false,
   );
 
   // Case-insensitive header stripping removes spoofed secret headers
@@ -221,101 +151,14 @@ test('shouldInjectIpcSecret_allows_main_and_bar_only_and_rejects_auxiliary_windo
     'x-agistack-ipc-secret',
   );
   assert.deepEqual(cleaned, { Accept: '*/*' });
-});
 
-test('assertFloatingBarIpcSender_rejects_main_and_other_windows_and_main_ipc_rejects_bar', async () => {
-  const origin = 'http://127.0.0.1:45555';
-  const trustedOrigins = guards.buildTrustedOrigins(origin);
-  const mainFrame = { url: `${origin}/chat`, origin };
-  const barFrame = { url: `${origin}/#/surface/demo.surface/bar`, origin };
-  const barSubFrame = { url: `${origin}/sub`, origin, top: barFrame };
-  const otherFrame = { url: `${origin}/other`, origin };
-
-  const mainWin = { destroyed: false, webContentsId: 12, mainFrame };
-  const barWin = { destroyed: false, webContentsId: 22, mainFrame: barFrame };
-
-  // Floating bar guard accepts ONLY live barWin mainFrame on trusted origin
-  assert.doesNotThrow(() => {
-    guards.assertFloatingBarIpcSender({ sender: { id: 22 }, senderFrame: barFrame }, barWin, trustedOrigins);
-  });
-
-  // Floating bar guard rejects mainWindow, auxiliary windows, subframes, destroyed barWin, untrusted origins
+  // Main privileged IPC guard strictly rejects non-main windows and subframes
   assert.throws(() => {
-    guards.assertFloatingBarIpcSender({ sender: { id: 12 }, senderFrame: mainFrame }, barWin, trustedOrigins);
+    guards.assertTrustedIpcSender({ sender: { id: 30 }, senderFrame: otherFrame }, mainWin, trustedOrigins);
   });
   assert.throws(() => {
-    guards.assertFloatingBarIpcSender({ sender: { id: 33 }, senderFrame: otherFrame }, barWin, trustedOrigins);
+    guards.assertTrustedIpcSender({ sender: { id: 10 }, senderFrame: mainSubFrame }, mainWin, trustedOrigins);
   });
-  assert.throws(() => {
-    guards.assertFloatingBarIpcSender({ sender: { id: 22 }, senderFrame: barSubFrame }, barWin, trustedOrigins);
-  });
-  assert.throws(() => {
-    guards.assertFloatingBarIpcSender(
-      { sender: { id: 22 }, senderFrame: barFrame },
-      { ...barWin, destroyed: true },
-      trustedOrigins,
-    );
-  });
-  assert.throws(() => {
-    const evilFrame = { url: 'https://evil.example/#/surface/demo.surface/bar', origin: 'https://evil.example' };
-    guards.assertFloatingBarIpcSender(
-      { sender: { id: 22 }, senderFrame: evilFrame },
-      { destroyed: false, webContentsId: 22, mainFrame: evilFrame },
-      trustedOrigins,
-    );
-  });
-
-  // Main privileged IPC guard strictly rejects floatingBarWindow
-  assert.throws(() => {
-    guards.assertTrustedIpcSender({ sender: { id: 22 }, senderFrame: barFrame }, mainWin, trustedOrigins);
-  });
-
-  // bindFloatingBarIpc registers strictly the 3 non-privileged channels and enforces bar sender
-  const handlers = new Map();
-  const fakeIpc = {
-    handle(channel, fn) {
-      handlers.set(channel, fn);
-    },
-  };
-  const actions = [];
-  surfaceWindows.bindFloatingBarIpc(
-    fakeIpc,
-    () => barWin,
-    () => trustedOrigins,
-    {
-      resize: (w, h) => {
-        actions.push(['resize', w, h]);
-        return { ok: true };
-      },
-      hide: () => {
-        actions.push(['hide']);
-        return { ok: true };
-      },
-    },
-    () => {
-      actions.push(['focus-main']);
-    },
-  );
-
-  assert.deepEqual(
-    [...handlers.keys()].sort(),
-    ['surface:bar-hide', 'surface:bar-resize', 'surface:focus-main'],
-  );
-
-  // Main window cannot invoke floating bar channels
-  await assert.rejects(async () => {
-    await handlers.get('surface:bar-hide')({ sender: { id: 12 }, senderFrame: mainFrame });
-  });
-
-  // Floating bar succeeds on the 3 non-privileged channels
-  await handlers.get('surface:bar-resize')({ sender: { id: 22 }, senderFrame: barFrame }, { width: 520, height: 84 });
-  await handlers.get('surface:bar-hide')({ sender: { id: 22 }, senderFrame: barFrame });
-  await handlers.get('surface:focus-main')({ sender: { id: 22 }, senderFrame: barFrame });
-  assert.deepEqual(actions, [
-    ['resize', 520, 84],
-    ['hide'],
-    ['focus-main'],
-  ]);
 });
 
 test('surfaceBridge_rejects_origin_header_bad_path_or_wrong_bearer_token_and_tears_down_on_close', async (t) => {

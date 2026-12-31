@@ -98,7 +98,7 @@ describe('SchedulesPanel', () => {
       expect(registeredWorkflows).toHaveLength(1);
     });
     expect(registeredWorkflows[0]).toMatchObject({
-      id: 'wf-audit',
+      custom_id: 'wf-audit',
       name: 'Audit Pipeline',
       steps: [
         expect.objectContaining({ kind: 'approval_gate', prompt:'Approve running "Audit Pipeline"?' }),
@@ -106,16 +106,19 @@ describe('SchedulesPanel', () => {
       ],
     });
 
-    // Create a schedule via agistack.orchestration route
+    // A recurring schedule requires an explicit choice.
+    fireEvent.change(screen.getByLabelText('kind'), { target: { value: 'every' } });
     fireEvent.change(screen.getByPlaceholderText(/Schedule title/i), {
       target: { value: 'Hourly Sync' },
     });
     fireEvent.change(screen.getByLabelText('Task instructions'),{target:{value:'Sync reports'}});
+    fireEvent.change(screen.getByLabelText('Schedule time or interval'), {target:{value:'3600'}});
     const create=screen.getByRole('button', { name: /Create/i });
     await waitFor(()=>expect(create).toBeEnabled());
     fireEvent.click(create);
     await waitFor(() => {
       expect(createdSchedules).toHaveLength(1);
+      expect(createdSchedules[0]).toMatchObject({timing:{kind:'every',seconds:3600}});
     });
   });
 });

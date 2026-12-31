@@ -14,6 +14,7 @@ pub(super) fn paused(frame: &Value, prompt: Option<u32>) -> bool {
     prompt.is_some_and(|id| frame["id"] == id)
         && frame.get("method").is_none()
         && frame.get("error").is_none()
+        && frame["result"]["pauseCode"].is_null()
         && matches!(
             frame["result"]["stopReason"].as_str(),
             Some("awaitinghuman" | "awaiting_human")

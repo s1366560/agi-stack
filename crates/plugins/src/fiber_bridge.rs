@@ -19,6 +19,8 @@ pub struct PluginReleaseView {
     pub revision: u64,
     pub artifact: String,
     pub previous_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
     pub unavailable_optional: Vec<String>,
 }
 
@@ -198,6 +200,20 @@ impl PluginUpdateReviewDto {
             || !self.missing_permissions.is_empty()
             || self.signer_key_id != self.previous_signer_key_id
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUpdatePreviewError {
+    pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUpdatePreviewBatch {
+    pub reviews: Vec<PluginUpdateReviewDto>,
+    pub errors: Vec<PluginUpdatePreviewError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

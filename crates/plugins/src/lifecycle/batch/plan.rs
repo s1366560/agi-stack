@@ -46,6 +46,9 @@ impl PluginManager {
 
         for change in changes {
             let id = &change.row_id;
+            if id == crate::agipkg::automations::ID {
+                return Err("Manage each automation component separately".into());
+            }
             if !seen.insert(id) || (change.config.is_none() && change.expected_revision.is_some()) {
                 return Err(INVALID.into());
             }

@@ -39,6 +39,7 @@ export interface DesktopUpdatePreferences {
 }
 
 export interface DesktopUpdateState {
+  reviewing?: boolean;
   currentVersion: string;
   capability: DesktopUpdateCapabilityMode;
   phase: DesktopUpdateStatusPhase;
@@ -58,7 +59,8 @@ export interface DesktopUpdaterBridge {
   getState: () => Promise<DesktopUpdateState>;
   checkForUpdates: () => Promise<DesktopUpdateState>;
   downloadUpdate: () => Promise<DesktopUpdateState>;
-  installAndRestart: () => Promise<boolean>;
+  installAndRestart: (version?:string) => Promise<boolean>;
+  onRestartCheck?: (inspect:(scope?:'host-restart'|'page-reload')=>Promise<{token:string;items:string[];blocked:boolean}>) => ()=>void;
   setPreferences: (
     patch: Partial<DesktopUpdatePreferences>,
   ) => Promise<DesktopUpdatePreferences>;
@@ -76,6 +78,7 @@ export interface AgiStackDesktopBridge {
   pickWorkspace?: () => Promise<string | null>;
   pickWorkspaceFolders?: () => Promise<string[]>;
   revealPath?: (targetPath: string) => Promise<boolean>;
+  revealPluginFile?: (pluginId: string, targetPath: string) => Promise<boolean>;
   /**
    * Opens a validated workspace file with the OS default application only.
    * Passing an explicit non-empty `appName` is unsupported and returns `false`
@@ -86,20 +89,15 @@ export interface AgiStackDesktopBridge {
   setLocale?: (locale: string) => Promise<boolean>;
   onWorkspacePicked?: (cb: (workspacePath: string, selected?: string[]) => void) => () => void;
   onFoldersAdded?: (cb: (folderPaths: string[]) => void) => () => void;
+  setMenuCommands?: (commands:string[]) => Promise<boolean>;
   onMenuCommand?: (cb: (command: string) => void) => () => void;
+  restartHost?: () => Promise<boolean>;
   updater?: DesktopUpdaterBridge;
-}
-
-export interface AgiStackSurfaceBarBridge {
-  resize: (width: number, height: number) => Promise<boolean>;
-  hide: () => Promise<boolean>;
-  focusMain: () => Promise<boolean>;
 }
 
 declare global {
   interface Window {
     agistackDesktop?: AgiStackDesktopBridge;
-    agistackSurfaceBar?: AgiStackSurfaceBarBridge;
   }
 }
 

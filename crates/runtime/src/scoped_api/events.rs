@@ -544,21 +544,21 @@ impl ScopedHostApi {
     ) -> RuntimeResult<String> {
         let denied = || RuntimeError::Other("no matching provider".into());
         self.require_capability(tenant, &format!("event:request:{topic}"))?;
-        if !self
-            .manifest
-            .dependencies
-            .iter()
-            .any(|d| d.target == capability)
-        {
-            return Err(denied());
-        }
         let id = self
             .kernel
             .events()
             .handler_owner(self.scope(), topic)
             .ok_or_else(denied)?;
         let provider = self.kernel.active_manifest(&id).ok_or_else(denied)?;
-        if !provider.provides.iter().any(|item| item == capability)
+        let accepts = self.manifest.dependencies.iter().any(|d| {
+            (d.target == capability || d.target == id)
+                && self.manifest.accepts_protocol(&d.target, &provider)
+                && d.version_range.as_ref().is_none_or(|range| {
+                    crate::dependency_version_satisfies(&provider.version, range)
+                })
+        });
+        if !accepts
+            || !provider.provides.iter().any(|item| item == capability)
             || !provider
                 .events
                 .handles

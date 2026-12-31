@@ -35,7 +35,12 @@ fn ephemeral_config_enforces_hardening_and_sandbox_modes() {
     assert_eq!(hc.network_mode.as_deref(), Some("none"));
     assert_eq!(hc.readonly_rootfs, Some(true));
     assert_eq!(hc.memory, Some(DEFAULT_EPHEMERAL_MEMORY_BYTES));
+    assert_eq!(hc.memory_swap, Some(DEFAULT_EPHEMERAL_MEMORY_BYTES));
     assert_eq!(hc.nano_cpus, Some(DEFAULT_EPHEMERAL_NANO_CPUS));
+    assert!(
+        hc.tmpfs.as_ref().and_then(|m| m.get("/tmp")).is_some(),
+        "readonly rootfs must provide bounded /tmp tmpfs"
+    );
     let mounts = hc.mounts.as_ref().unwrap();
     assert_eq!(mounts.len(), 1);
     assert_eq!(mounts[0].typ, Some(MountTypeEnum::BIND));
@@ -53,12 +58,22 @@ fn ephemeral_config_enforces_hardening_and_sandbox_modes() {
     assert_eq!(rw_cfg.network_disabled, Some(false));
     let rw_hc = rw_cfg.host_config.as_ref().unwrap();
     assert_eq!(rw_hc.network_mode.as_deref(), Some("bridge"));
-    assert_eq!(rw_hc.readonly_rootfs, Some(false));
+    assert_eq!(rw_hc.memory, Some(DEFAULT_EPHEMERAL_MEMORY_BYTES));
+    assert_eq!(rw_hc.memory_swap, Some(DEFAULT_EPHEMERAL_MEMORY_BYTES));
+    assert_eq!(rw_hc.readonly_rootfs, Some(true));
+    let rw_tmpfs = rw_hc
+        .tmpfs
+        .as_ref()
+        .and_then(|m| m.get("/tmp"))
+        .expect("WorkspaceWrite must mount bounded /tmp tmpfs with readonly_rootfs");
+    assert!(rw_tmpfs.contains("size=64m"));
+    assert!(rw_tmpfs.contains("nosuid"));
+    assert!(rw_tmpfs.contains("nodev"));
     assert_eq!(rw_hc.mounts.as_ref().unwrap()[0].read_only, Some(false));
 }
 
 #[test]
-fn ephemeral_config_applies_custom_docker_hardening_policy() {
+fn ephemeral_config_applies_custom_docker_hardening_policy_and_egress_network() {
     let ws = tempfile::tempdir().unwrap();
     let ws_canon = std::fs::canonicalize(ws.path()).unwrap();
 
@@ -67,20 +82,76 @@ fn ephemeral_config_applies_custom_docker_hardening_policy() {
         no_new_privileges: true,
         pids_limit: 512,
         bind_loopback_only: true,
+        egress_network: Some("agistack-egress".into()),
     };
-    let spec = EphemeralCommandSpec::new("agistack/execd:latest", &ws_canon, vec!["echo".into()])
-        .with_hardening(&policy);
-    let cfg = build_ephemeral_container_config(&spec, &ws_canon).unwrap();
-    let hc = cfg.host_config.as_ref().unwrap();
+    policy.validate().unwrap();
+
+    // When allow_network == false, network_mode MUST stay "none" even when egress_network is set.
+    let spec_offline =
+        EphemeralCommandSpec::new("agistack/execd:latest", &ws_canon, vec!["echo".into()])
+            .with_hardening(&policy);
+    let cfg_offline = build_ephemeral_container_config(&spec_offline, &ws_canon).unwrap();
+    let hc_offline = cfg_offline.host_config.as_ref().unwrap();
     assert_eq!(
-        hc.cap_drop.as_deref(),
+        hc_offline.cap_drop.as_deref(),
         Some(&["ALL".to_string(), "NET_RAW".to_string()][..])
     );
     assert_eq!(
-        hc.security_opt.as_deref(),
+        hc_offline.security_opt.as_deref(),
         Some(&["no-new-privileges:true".to_string()][..])
     );
-    assert_eq!(hc.pids_limit, Some(512));
+    assert_eq!(hc_offline.pids_limit, Some(512));
+    assert_eq!(hc_offline.network_mode.as_deref(), Some("none"));
+
+    // When allow_network == true, configured egress_network overrides default "bridge".
+    let mut spec_online = spec_offline;
+    spec_online.allow_network = true;
+    let cfg_online = build_ephemeral_container_config(&spec_online, &ws_canon).unwrap();
+    let hc_online = cfg_online.host_config.as_ref().unwrap();
+    assert_eq!(hc_online.network_mode.as_deref(), Some("agistack-egress"));
+
+    // Privileged network namespaces ("host", "container:*") must be rejected fail-closed.
+    for forbidden in ["host", "HOST", "container:other", "bad net"] {
+        let bad_policy = DockerHardeningPolicy {
+            egress_network: Some(forbidden.into()),
+            ..DockerHardeningPolicy::default()
+        };
+        assert!(
+            bad_policy.validate().is_err(),
+            "expected egress_network '{forbidden}' to be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ping_with_timeout_bounds_hanging_docker_daemon_within_one_second() {
+    use tokio::net::TcpListener;
+
+    // Accept TCP connections and never reply so Docker ping hangs unless bounded.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            sockets.push(stream);
+        }
+    });
+
+    let rt = DockerContainerRuntime::from_http_endpoint(&format!("http://{addr}"), 30).unwrap();
+    let started = Instant::now();
+    let err = rt
+        .ping_with_timeout(Duration::from_millis(250))
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected timeout error, got: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "ping_with_timeout took too long: {elapsed:?}"
+    );
 }
 
 #[test]

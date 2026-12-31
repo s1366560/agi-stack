@@ -14,7 +14,10 @@ use agistack_memory_graph_contracts::storage;
 #[cfg(feature = "in-host")]
 mod tools;
 #[cfg(feature = "in-host")]
-pub use storage::{StaticTenantMemoryResolver, TenantMemoryResolver};
+pub use storage::{
+    StaticTenantGraphResolver, StaticTenantMemoryResolver, TenantGraphResolver,
+    TenantMemoryResolver,
+};
 
 #[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]
 mod guest;

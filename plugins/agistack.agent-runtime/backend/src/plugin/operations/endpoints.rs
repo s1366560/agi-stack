@@ -1,6 +1,6 @@
 //! HTTP and WebSocket commands share one canonical input and CAS namespace.
 //! Legacy requests omit operation_id and retain their original response shape.
-use super::super::{events, policy};
+use super::super::{auth, events, policy};
 use super::{error, Command, Operations, Status, Store};
 use agistack_contracts::recovery::{EffectStatus, FailureDomain, FailureInfo, OperationReceipt};
 use agistack_harness::event_contracts::{
@@ -59,18 +59,13 @@ fn response(result: RuntimeResult<OperationReceipt>, operation_id: Option<&str>)
 }
 
 fn write_response(result: RuntimeResult<OperationReceipt>, operation_id: Option<&str>) -> Response {
-    if let Ok(receipt) = &result {
-        if receipt.status == Status::Failed
-            && receipt.failure.as_ref().is_some_and(|f| {
-                f.code == "MODEL_UNAVAILABLE"
-                    && f.domain == FailureDomain::Model
-                    && f.effect == EffectStatus::None
-            })
-        {
-            let mut body = json!(receipt);
-            body["error"] = json!("MODEL_UNAVAILABLE");
-            return Response::json(503, &body).with_header("Cache-Control", "no-store");
-        }
+    if let Some(response) = result
+        .as_ref()
+        .ok()
+        .filter(|r| r.status == Status::Failed)
+        .and_then(|r| auth::admission_http_error(r.failure.as_ref()?, Some(r)))
+    {
+        return response;
     }
     response(result, operation_id)
 }
@@ -183,6 +178,17 @@ impl Operations {
                     if receipt.status == Status::Rejected {
                         return Err(error("STALE_OPERATION"));
                     }
+                    // The WS transport already translates this rejection to a
+                    // correlated terminal error. The failed receipt stays queryable.
+                    if receipt.status == Status::Failed
+                        && receipt.failure.as_ref().is_some_and(|f| {
+                            f.domain == FailureDomain::Permission
+                                && f.code == "QUOTA_EXCEEDED"
+                                && f.effect == EffectStatus::None
+                        })
+                    {
+                        return Err(error("QUOTA_EXCEEDED"));
+                    }
                     serde_json::to_value(receipt).map_err(|_| error("OPERATION_STORAGE"))
                 }
             },
@@ -232,26 +238,8 @@ impl Operations {
                     principal: req.principal.clone(),
                     journal,
                 };
-                match (id, req.query_param("view"), req.query_param("session_id")) {
-                    ("pending", Some("tool-reviews"), None) | ("pending-notices", None, None) => {
-                        match ops
-                            .pending(&store, req.query_param("cursor"), req.query_param("limit"))
-                            .await
-                        {
-                            Ok(page) if id == "pending-notices" => {
-                                Response::ok_json(&super::pending::notices(page))
-                                    .with_header("Cache-Control", "no-store")
-                            }
-                            Ok(page) => {
-                                Response::ok_json(&page).with_header("Cache-Control", "no-store")
-                            }
-                            Err(err) => response(Err(err), None),
-                        }
-                    }
-                    (_, Some("pending-notice"), Some(sid)) => {
-                        response(ops.pending_record(&store, sid, id).await, Some(id))
-                    }
-                    (_, None, Some(sid)) => match ops.query(&store, sid, id).await {
+                match (req.query_param("view"), req.query_param("session_id")) {
+                    (None, Some(sid)) => match ops.query(&store, sid, id).await {
                         Ok(receipt)
                             if req.query_param("include_final_text") == Some("true")
                                 && receipt.status == Status::Completed
@@ -287,31 +275,13 @@ impl Operations {
                             principal: req.principal.clone(),
                             journal: journal?,
                         };
-                        if req.body.len() > 32 * 1024 {
-                            return Err(error("INVALID_OPERATION"));
-                        }
                         match req.query_param("action") {
-                            Some("supervision_retry") => {
-                                let input =
-                                    req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
-                                Box::pin(ops.retry_supervision(&store, id, input)).await
-                            }
-                            Some("supervision") => {
-                                let input =
-                                    req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
-                                ops.supervise(&store, id, input).await
-                            }
                             Some("resume") if req.body.len() <= 4096 => {
                                 let input =
                                     req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
                                 ops.resume(&store, id, input).await
                             }
-                            None => {
-                                let input =
-                                    req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
-                                ops.review(&store, id, input).await
-                            }
-                            Some(_) => Err(error("INVALID_OPERATION")),
+                            _ => Err(error("INVALID_OPERATION")),
                         }
                     }
                     .await,

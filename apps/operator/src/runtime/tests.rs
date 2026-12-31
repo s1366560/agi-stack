@@ -33,7 +33,7 @@ fn s(v: &str) -> String {
 
 /// In-memory Kubernetes Lease store enforcing `resourceVersion` optimistic concurrency.
 #[derive(Default)]
-struct FakeLeasePort {
+pub(super) struct FakeLeasePort {
     state: Mutex<FakeLeaseState>,
 }
 
@@ -44,17 +44,25 @@ struct FakeLeaseState {
 }
 
 impl FakeLeasePort {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::default()
     }
 
-    fn stored(&self, ns: &str, name: &str) -> Option<Lease> {
+    pub(super) fn stored(&self, ns: &str, name: &str) -> Option<Lease> {
         self.state
             .lock()
             .unwrap()
             .leases
             .get(&(ns.to_string(), name.to_string()))
             .cloned()
+    }
+
+    pub(super) fn remove(&self, ns: &str, name: &str) -> Option<Lease> {
+        self.state
+            .lock()
+            .unwrap()
+            .leases
+            .remove(&(ns.to_string(), name.to_string()))
     }
 }
 
@@ -275,7 +283,7 @@ async fn lease_election_refuses_to_steal_live_lease_held_by_other() {
         outcome,
         LeaseOutcome::HeldByOther {
             holder_id: "pod-a".to_string(),
-            expires_at: t0() + ChronoDuration::seconds(15),
+            expires_at: now + ChronoDuration::seconds(15),
         }
     );
 
@@ -307,11 +315,19 @@ async fn lease_election_takes_over_expired_lease() {
         LeaseConfig::new("agistack-operator-leader", "op-ns", "pod-b"),
     );
 
-    pod_a.try_acquire_or_renew(t0()).await.unwrap();
+    let m0 = tokio::time::Instant::now();
+    pod_a.try_acquire_or_renew_at(t0(), m0).await.unwrap();
 
-    // 16s >= 15s lease duration => pod-b takes over the expired lease and increments transitions.
+    // First observation records local monotonic anchor without stealing.
+    let first_obs = pod_b.try_acquire_or_renew_at(t0(), m0).await.unwrap();
+    assert!(matches!(first_obs, LeaseOutcome::HeldByOther { .. }));
+
+    // 16s >= 15s local monotonic lease duration => pod-b takes over and increments transitions.
     let takeover_at = t0() + ChronoDuration::seconds(16);
-    let outcome = pod_b.try_acquire_or_renew(takeover_at).await.unwrap();
+    let outcome = pod_b
+        .try_acquire_or_renew_at(takeover_at, m0 + Duration::from_secs(16))
+        .await
+        .unwrap();
     assert_eq!(outcome, LeaseOutcome::Acquired { transitions: 1 });
 
     let stored = port
@@ -614,6 +630,7 @@ async fn controller_entry_wrappers_update_reconcile_and_error_metrics() {
         api: fake.clone(),
         config: ControllerConfig::default(),
         metrics: Arc::clone(&metrics),
+        backoff: Arc::new(super::ObjectBackoffTracker::new()),
     });
 
     // Cluster reconcile succeeds on valid minimal cluster -> reconciles=1, errors=0.
@@ -670,6 +687,54 @@ async fn controller_entry_wrappers_update_reconcile_and_error_metrics() {
     assert!(rs_res.is_err());
     assert_eq!(metrics.reconciles(ControllerKind::Restore), 1);
     assert_eq!(metrics.errors(ControllerKind::Restore), 1);
+
+    // AdminPortal reconcile succeeds on valid stored CR -> reconciles=1, errors=0.
+    let portal: crate::crd::AgiStackAdminPortal = serde_json::from_value(json!({
+        "apiVersion": "agistack.io/v1alpha1",
+        "kind": "AgiStackAdminPortal",
+        "metadata": { "name": "portal", "namespace": "default", "uid": "uid-portal", "generation": 1 },
+        "spec": {
+            "image": { "repository": "ghcr.io/s1366560/agistack-admin", "tag": "0.2.0" },
+            "auth": { "secretKeyRef": { "name": "auth-sec", "key": "secretKey" } },
+            "database": { "urlSecretRef": { "name": "pg-sec", "key": "databaseUrl" } }
+        }
+    }))
+    .expect("admin portal fixture");
+    let stored_portal = fake.put_admin_portal(portal);
+    let _ = super::reconcile_admin_portal_entry(Arc::new(stored_portal), Arc::clone(&ctx))
+        .await
+        .expect("admin portal reconcile succeeds");
+    assert_eq!(metrics.reconciles(ControllerKind::AdminPortal), 1);
+    assert_eq!(metrics.errors(ControllerKind::AdminPortal), 0);
+
+    // CubeSandbox External reconcile succeeds on valid stored CR -> reconciles=1, errors=0.
+    let cs: crate::crd::AgiStackCubeSandbox = serde_json::from_value(json!({
+        "apiVersion": "agistack.io/v1alpha1",
+        "kind": "AgiStackCubeSandbox",
+        "metadata": { "name": "cube", "namespace": "default", "uid": "uid-cube", "generation": 1 },
+        "spec": {
+            "mode": "External",
+            "domain": "cube.internal",
+            "externalApiUrl": "https://cube.internal:3000"
+        }
+    }))
+    .expect("cubesandbox fixture");
+    let stored_cs = fake.put_cubesandbox(cs);
+    let _ = super::reconcile_cubesandbox_entry(Arc::new(stored_cs), Arc::clone(&ctx))
+        .await
+        .expect("cubesandbox reconcile succeeds");
+    assert_eq!(metrics.reconciles(ControllerKind::CubeSandbox), 1);
+    assert_eq!(metrics.errors(ControllerKind::CubeSandbox), 0);
+
+    // Watch health tracks AdminPortal and CubeSandbox independently for /readyz.
+    for kind in [ControllerKind::AdminPortal, ControllerKind::CubeSandbox] {
+        for _ in 0..3 {
+            metrics.record_watch_error(kind);
+        }
+        assert!(!metrics.is_watch_healthy());
+        metrics.record_watch_ok(kind);
+        assert!(metrics.is_watch_healthy());
+    }
 }
 
 #[test]

@@ -6,6 +6,8 @@
 //! transport lifetimes so HTTP unary/detached requests, WebSocket commands, resumes, and
 //! subagent executions share one renewable, cancellation-fenced lease lifecycle.
 
+use agistack_contracts::recovery::FailureDomain;
+use agistack_runtime::PrincipalContext;
 use async_trait::async_trait;
 
 /// Structured data-plane governance rejection returned before dispatching plugin handlers.
@@ -13,10 +15,28 @@ use async_trait::async_trait;
 pub enum GovernanceDenial {
     /// Tenant is `suspended`, `deprovisioning`, or does not exist in the authoritative identity table.
     TenantSuspended(String),
+    /// JWT session has been revoked, expired, or does not exist in `user_sessions`.
+    SessionRevoked(String),
+    /// User is inactive (`users.is_active = false`) or lacks active membership in the tenant.
+    UserInactive(String),
     /// Tenant exceeded an authoritative quota limit (e.g. `concurrent_turns`).
     QuotaExceeded(String),
     /// Fail-closed backend storage error during governance check.
     Unavailable(String),
+}
+
+/// Authoritative principal access outcome returned by [`TenantGovernanceGuard::verify_principal_access`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedPrincipalAccess {
+    pub is_platform_superadmin: bool,
+}
+
+/// Host-managed quota dimensions enforced directly in `crates/api` before creating resources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiQuotaDimension {
+    Members,
+    ApiKeys,
+    UiLeases,
 }
 
 /// Pluggable data-plane governance guard wired by `apps/host` in Cloud PostgreSQL mode.
@@ -24,10 +44,53 @@ pub enum GovernanceDenial {
 pub trait TenantGovernanceGuard: Send + Sync {
     /// Ensure `tenant_id` exists and is currently `active` (not `suspended` or `deprovisioning`).
     async fn ensure_tenant_active(&self, tenant_id: &str) -> Result<(), GovernanceDenial>;
+
+    /// Persist a minted login session in the authoritative `user_sessions` table.
+    async fn record_login_session(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        tenant_id: &str,
+        token_hash: &str,
+        expires_at_ms: i64,
+    ) -> Result<(), GovernanceDenial>;
+
+    /// Revoke an active login session by `session_id`, returning `true` if a row was revoked.
+    async fn revoke_login_session(&self, session_id: &str) -> Result<bool, GovernanceDenial>;
+
+    /// Authoritatively verify user active status, membership, tenant status, JWT session
+    /// validity, and D-3 effective platform superadmin privilege.
+    async fn verify_principal_access(
+        &self,
+        principal: &PrincipalContext,
+        session_id: Option<&str>,
+    ) -> Result<VerifiedPrincipalAccess, GovernanceDenial>;
+
+    /// Reserve `amount` units of a host-managed quota dimension before creating a resource.
+    /// Returns `Ok(Some(reservation_id))` when enforced (caller must commit on success or
+    /// release on error), or `Ok(None)` when quota enforcement is inactive.
+    async fn reserve_api_quota(
+        &self,
+        _tenant_id: &str,
+        _dimension: ApiQuotaDimension,
+        _amount: u64,
+        _resource_ref: &str,
+        _idempotency_key: &str,
+    ) -> Result<Option<String>, GovernanceDenial> {
+        Ok(None)
+    }
+
+    /// Commit a previously reserved API quota slot after the resource is durably created.
+    async fn commit_api_quota(&self, _reservation_id: &str) -> Result<(), GovernanceDenial> {
+        Ok(())
+    }
+
+    /// Release a previously reserved API quota slot on failure or rollback.
+    async fn release_api_quota(&self, _reservation_id: &str) {}
 }
 
-/// Returns true when a Cloud multi-tenant route mutates process-global sandbox infrastructure
-/// that must strictly require a platform superadmin principal.
+/// Returns true when a Cloud multi-tenant route mutates or probes process-global sandbox
+/// infrastructure that must strictly require a platform superadmin principal.
 pub(crate) fn requires_cloud_platform_superadmin(
     require_auth: bool,
     plugin_id: &str,
@@ -37,35 +100,172 @@ pub(crate) fn requires_cloud_platform_superadmin(
     require_auth
         && plugin_id == "agistack.cloud-sandbox"
         && method == "POST"
-        && relative_path.trim_matches('/') == "configure"
+        && matches!(relative_path.trim_matches('/'), "configure" | "test")
 }
 
-/// Enforce active tenant status for any authenticated non-superadmin request when a
-/// [`TenantGovernanceGuard`] is wired into [`crate::state::ApiState`].
-pub(crate) async fn enforce_tenant_active(
+/// Enforce authoritative Data Plane governance and apply D-3 effective platform superadmin
+/// promotion/downgrade onto `principal`, returning structured [`GovernanceDenial`] on failure.
+pub(crate) async fn check_principal_governance(
     state: &crate::state::ApiState,
-    principal: &agistack_runtime::PrincipalContext,
-) -> Option<axum::response::Response> {
-    if !state.require_auth || principal.auth_method == "none" || principal.is_platform_superadmin()
+    principal: &mut PrincipalContext,
+    session_id: Option<&str>,
+) -> Result<(), GovernanceDenial> {
+    if !state.require_auth
+        || matches!(
+            principal.auth_method.as_str(),
+            "none" | "local_ipc" | "system" | "local_dev"
+        )
     {
-        return None;
+        return Ok(());
     }
-    let guard = state.governance_guard.as_ref()?;
-    match guard.ensure_tenant_active(&principal.tenant_id).await {
+    let Some(guard) = state.governance_guard.as_ref() else {
+        return Ok(());
+    };
+    let access = match guard.verify_principal_access(principal, session_id).await {
+        Ok(access) => access,
+        Err(denial) => {
+            record_governance_denial_metric(state, &denial, Some(principal.auth_method.as_str()));
+            return Err(denial);
+        }
+    };
+    let effective_superadmin = access.is_platform_superadmin
+        && (principal.auth_method == "jwt"
+            || (principal.auth_method != "device_token"
+                && principal.role.eq_ignore_ascii_case("superadmin")));
+    let member_perms = state
+        .kernel
+        .permissions()
+        .default_permissions_for_role("member");
+    let superadmin_perms = state
+        .kernel
+        .permissions()
+        .default_permissions_for_role("superadmin");
+    principal.apply_effective_platform_superadmin(
+        effective_superadmin,
+        member_perms,
+        superadmin_perms,
+    );
+    Ok(())
+}
+
+/// Record governance denial metrics (and session-revoked auth failure when applicable).
+pub(crate) fn record_governance_denial_metric(
+    state: &crate::state::ApiState,
+    denial: &GovernanceDenial,
+    auth_method: Option<&str>,
+) {
+    state
+        .metrics
+        .record_governance_denial(crate::metrics::GovernanceDenialReason::from_denial(denial));
+    if matches!(denial, GovernanceDenial::SessionRevoked(_)) {
+        let method = auth_method
+            .map(crate::metrics::AuthMethodLabel::from_auth_method)
+            .unwrap_or(crate::metrics::AuthMethodLabel::Jwt);
+        state
+            .metrics
+            .record_auth_failure(method, crate::metrics::AuthFailureReason::Revoked);
+    }
+}
+
+/// Record both governance denial and dimension-specific quota denial metrics for API quota gates.
+pub(crate) fn record_api_quota_denial(
+    state: &crate::state::ApiState,
+    dimension: ApiQuotaDimension,
+    denial: &GovernanceDenial,
+) {
+    record_governance_denial_metric(state, denial, None);
+    if matches!(denial, GovernanceDenial::QuotaExceeded(_)) {
+        state
+            .metrics
+            .record_quota_denial(crate::metrics::QuotaDimensionLabel::from_api_dimension(
+                dimension,
+            ));
+    }
+}
+
+/// Enforce authoritative Data Plane governance for an HTTP/upgrade principal, returning an
+/// Axum HTTP error response on denial and updating `principal` in place on success.
+pub(crate) async fn enforce_principal_governance(
+    state: &crate::state::ApiState,
+    principal: &mut PrincipalContext,
+    session_id: Option<&str>,
+) -> Option<axum::response::Response> {
+    enforce_principal_governance_for_locale(
+        state,
+        principal,
+        session_id,
+        agistack_i18n::SupportedLocale::En,
+    )
+    .await
+}
+
+/// Locale-aware variant of [`enforce_principal_governance`].
+pub(crate) async fn enforce_principal_governance_for_locale(
+    state: &crate::state::ApiState,
+    principal: &mut PrincipalContext,
+    session_id: Option<&str>,
+    locale: agistack_i18n::SupportedLocale,
+) -> Option<axum::response::Response> {
+    match check_principal_governance(state, principal, session_id).await {
         Ok(()) => None,
-        Err(denial) => Some(denial_to_response(denial)),
+        Err(denial) => Some(denial_to_response_for_locale(denial, locale)),
     }
+}
+
+/// Convert a [`GovernanceDenial`] into a structured Axum `(StatusCode, Json)` error tuple.
+pub(crate) fn denial_to_json_err(
+    denial: GovernanceDenial,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    denial_to_json_err_for_locale(denial, agistack_i18n::SupportedLocale::En)
+}
+
+/// Locale-aware conversion of [`GovernanceDenial`] into `(StatusCode, Json)`.
+pub(crate) fn denial_to_json_err_for_locale(
+    denial: GovernanceDenial,
+    locale: agistack_i18n::SupportedLocale,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let key = denial_message_key(&denial);
+    let (code, err_name, detail) = denial_parts(denial);
+    let message = match locale {
+        agistack_i18n::SupportedLocale::En => detail,
+        other => agistack_i18n::render_message(other, key, &[]),
+    };
+    (
+        code,
+        axum::Json(serde_json::json!({
+            "error": err_name,
+            "code": err_name,
+            "message": message,
+        })),
+    )
 }
 
 /// Convert a [`GovernanceDenial`] into a structured Axum HTTP response.
 pub(crate) fn denial_to_response(denial: GovernanceDenial) -> axum::response::Response {
+    denial_to_response_for_locale(denial, agistack_i18n::SupportedLocale::En)
+}
+
+/// Locale-aware conversion of [`GovernanceDenial`] into an HTTP response with
+/// `Content-Language` and `Vary: Accept-Language`.
+pub(crate) fn denial_to_response_for_locale(
+    denial: GovernanceDenial,
+    locale: agistack_i18n::SupportedLocale,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let (code, err_name, msg) = denial_parts(denial);
-    (
-        code,
-        axum::Json(serde_json::json!({ "error": err_name, "message": msg })),
-    )
-        .into_response()
+    let mut resp = denial_to_json_err_for_locale(denial, locale).into_response();
+    crate::routes_host_preferences::attach_locale_headers(&mut resp, locale);
+    resp
+}
+
+fn denial_message_key(denial: &GovernanceDenial) -> agistack_i18n::ServerMessageKey {
+    use agistack_i18n::ServerMessageKey;
+    match denial {
+        GovernanceDenial::TenantSuspended(_) => ServerMessageKey::GovernanceTenantSuspended,
+        GovernanceDenial::SessionRevoked(_) => ServerMessageKey::AuthSessionRevoked,
+        GovernanceDenial::UserInactive(_) => ServerMessageKey::AuthUserInactive,
+        GovernanceDenial::QuotaExceeded(_) => ServerMessageKey::GovernanceQuotaExceeded,
+        GovernanceDenial::Unavailable(_) => ServerMessageKey::GovernanceUnavailable,
+    }
 }
 
 /// Decompose a [`GovernanceDenial`] into `(StatusCode, error_code, message)`.
@@ -75,6 +275,8 @@ pub(crate) fn denial_parts(
     use axum::http::StatusCode;
     match denial {
         GovernanceDenial::TenantSuspended(m) => (StatusCode::FORBIDDEN, "tenant_suspended", m),
+        GovernanceDenial::SessionRevoked(m) => (StatusCode::UNAUTHORIZED, "session_revoked", m),
+        GovernanceDenial::UserInactive(m) => (StatusCode::FORBIDDEN, "user_inactive", m),
         GovernanceDenial::QuotaExceeded(m) => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded", m),
         GovernanceDenial::Unavailable(m) => {
             (StatusCode::SERVICE_UNAVAILABLE, "governance_unavailable", m)
@@ -82,615 +284,35 @@ pub(crate) fn denial_parts(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-    use std::sync::{Arc, RwLock};
-
-    use agistack_contracts::{ClientWireCommand, ServerWireFrame};
-    use agistack_plugins::PluginManager;
-    use agistack_runtime::{
-        route_handler, DeclaredPermission, EffectStack, HostKernel, PluginFactory,
-        PluginHttpResponse, PluginManifestV2, PluginRouteSpec, PluginRuntimeKind, RouteAuthMode,
-        RuntimeError, RuntimeResult, ScopedHostApi, ZeroPrivilegePlugin,
-    };
-    use agistack_vault_auth::{sign_session_token, AuthClaims, TenantRole, TenantUserStore};
-    use async_trait::async_trait;
-    use axum::body::Body;
-    use axum::http::{header, Request, StatusCode};
-    use futures::{SinkExt, StreamExt};
-    use serde_json::json;
-    use tokio_tungstenite::tungstenite::Message as WsMsg;
-    use tower::ServiceExt;
-
-    use crate::governance::{
-        requires_cloud_platform_superadmin, GovernanceDenial, TenantGovernanceGuard,
-    };
-    use crate::tests::NoopWasmJsExecutor;
-    use crate::{build_router, ApiState};
-
-    struct FakeGuard {
-        suspended: RwLock<BTreeSet<String>>,
-    }
-
-    #[async_trait]
-    impl TenantGovernanceGuard for FakeGuard {
-        async fn ensure_tenant_active(&self, tenant_id: &str) -> Result<(), GovernanceDenial> {
-            if self.suspended.read().expect("lock").contains(tenant_id) {
-                return Err(GovernanceDenial::TenantSuspended(format!(
-                    "tenant '{tenant_id}' is suspended"
-                )));
-            }
-            Ok(())
+/// Decompose a [`GovernanceDenial`] into canonical WebSocket wire `(FailureDomain, code, message)`.
+pub(crate) fn ws_denial_parts(denial: GovernanceDenial) -> (FailureDomain, &'static str, String) {
+    match denial {
+        GovernanceDenial::TenantSuspended(m) => (FailureDomain::Permission, "TENANT_SUSPENDED", m),
+        GovernanceDenial::SessionRevoked(m) => (FailureDomain::Permission, "SESSION_REVOKED", m),
+        GovernanceDenial::UserInactive(m) => (FailureDomain::Permission, "USER_INACTIVE", m),
+        GovernanceDenial::QuotaExceeded(m) => (FailureDomain::Permission, "QUOTA_EXCEEDED", m),
+        GovernanceDenial::Unavailable(m) => {
+            (FailureDomain::Coordination, "GOVERNANCE_UNAVAILABLE", m)
         }
-    }
-
-    struct StubPlugin {
-        manifest: PluginManifestV2,
-    }
-
-    #[async_trait]
-    impl ZeroPrivilegePlugin for StubPlugin {
-        fn manifest(&self) -> PluginManifestV2 {
-            self.manifest.clone()
-        }
-
-        async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
-            for r in &self.manifest.routes {
-                host.routes_register(
-                    &r.method,
-                    &r.path,
-                    route_handler(|_| async {
-                        PluginHttpResponse::ok_json(&json!({ "ok": true }))
-                    }),
-                )?;
-            }
-            Ok(())
-        }
-    }
-
-    struct StubFactory {
-        manifest: PluginManifestV2,
-    }
-
-    impl PluginFactory for StubFactory {
-        fn manifest(&self) -> PluginManifestV2 {
-            self.manifest.clone()
-        }
-
-        fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
-            Arc::new(StubPlugin {
-                manifest: self.manifest.clone(),
-            })
-        }
-    }
-
-    fn make_manifest(id: &str, method: &str, path: &str, perm: &str) -> PluginManifestV2 {
-        let mut m = PluginManifestV2::new(id, id, "1.0.0", PluginRuntimeKind::NativeModule);
-        m.permissions.required = vec![format!("route:register:{path}")];
-        m.permissions.declares = vec![DeclaredPermission {
-            id: perm.into(),
-            description: "test perm".into(),
-            default_roles: vec!["owner".into(), "admin".into(), "member".into()],
-        }];
-        m.routes = vec![PluginRouteSpec {
-            method: method.into(),
-            path: path.into(),
-            auth: RouteAuthMode::Required,
-            permission: Some(perm.into()),
-            response_mode: agistack_runtime::RouteResponseMode::Unary,
-            description: "stub".into(),
-            request_schema: None,
-            response_schema: None,
-        }];
-        m
-    }
-
-    fn mint_jwt(secret: &[u8], tenant_id: &str, user_id: &str, role: TenantRole) -> String {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock")
-            .as_secs();
-        sign_session_token(
-            &AuthClaims {
-                user_id: user_id.into(),
-                tenant_id: tenant_id.into(),
-                email: format!("{user_id}@example.test"),
-                role,
-                issued_at_secs: now,
-                expires_at_secs: now + 3600,
-                session_id: format!("sess-{user_id}"),
-            },
-            secret,
-        )
-        .expect("sign token")
-    }
-
-    #[test]
-    fn route_matchers_cover_cloud_sandbox_configure_and_trailing_slashes() {
-        assert!(requires_cloud_platform_superadmin(
-            true,
-            "agistack.cloud-sandbox",
-            "POST",
-            "/configure"
-        ));
-        assert!(requires_cloud_platform_superadmin(
-            true,
-            "agistack.cloud-sandbox",
-            "POST",
-            "/configure/"
-        ));
-        assert!(!requires_cloud_platform_superadmin(
-            false,
-            "agistack.cloud-sandbox",
-            "POST",
-            "/configure"
-        ));
-        assert!(!requires_cloud_platform_superadmin(
-            true,
-            "agistack.cloud-sandbox",
-            "GET",
-            "/configure"
-        ));
-    }
-
-    #[tokio::test]
-    async fn cloud_sandbox_configure_requires_platform_superadmin_in_cloud_mode() {
-        let dir = std::env::temp_dir().join(format!("agistack-gov-sbx-{}", uuid::Uuid::new_v4()));
-        let kernel = HostKernel::new("cloud");
-        let pm = PluginManager::new("cloud", &dir, kernel.clone(), Arc::new(NoopWasmJsExecutor));
-        pm.register_native_plugin(Arc::new(StubFactory {
-            manifest: make_manifest(
-                "agistack.cloud-sandbox",
-                "POST",
-                "/configure",
-                "agistack.cloud-sandbox:configure",
-            ),
-        }));
-        pm.bootstrap_all(&["agistack.cloud-sandbox".into()]).await;
-
-        let identity = Arc::new(TenantUserStore::open_in_memory().unwrap());
-        identity.ensure_tenant("tenant-alpha", "Alpha").unwrap();
-        let (admin_u, _) = identity
-            .create_user(
-                "admin@alpha.test",
-                "Alpha Admin",
-                "Pass1234!",
-                "tenant-alpha",
-                TenantRole::Admin,
-            )
-            .unwrap();
-        let (super_u, _) = identity
-            .create_user(
-                "super@example.test",
-                "Super",
-                "Pass1234!",
-                "tenant-alpha",
-                TenantRole::Superadmin,
-            )
-            .unwrap();
-
-        let secret = b"test-host-jwt-secret-key-at-least-32-chars".to_vec();
-        let state = ApiState::new("cloud", kernel, pm, identity)
-            .with_require_auth(true)
-            .with_jwt_secret(secret.clone());
-        let app = build_router(state, None);
-
-        let admin_tok = mint_jwt(&secret, "tenant-alpha", &admin_u.id, TenantRole::Admin);
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/p/agistack.cloud-sandbox/configure")
-                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-        let super_tok = mint_jwt(&secret, "tenant-alpha", &super_u.id, TenantRole::Superadmin);
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/p/agistack.cloud-sandbox/configure")
-                    .header(header::AUTHORIZATION, format!("Bearer {super_tok}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn governance_guard_blocks_suspended_tenants_on_dynamic_plugin_routes() {
-        let dir = std::env::temp_dir().join(format!("agistack-gov-turn-{}", uuid::Uuid::new_v4()));
-        let kernel = HostKernel::new("cloud");
-        let pm = PluginManager::new("cloud", &dir, kernel.clone(), Arc::new(NoopWasmJsExecutor));
-        pm.register_native_plugin(Arc::new(StubFactory {
-            manifest: make_manifest(
-                "agistack.agent-runtime",
-                "POST",
-                "/sessions/{id}/messages",
-                "agistack.agent-runtime:run",
-            ),
-        }));
-        pm.bootstrap_all(&["agistack.agent-runtime".into()]).await;
-
-        let identity = Arc::new(TenantUserStore::open_in_memory().unwrap());
-        identity.ensure_tenant("tenant-alpha", "Alpha").unwrap();
-        identity.ensure_tenant("tenant-beta", "Beta").unwrap();
-        let (alpha_u, _) = identity
-            .create_user(
-                "u@alpha.test",
-                "Alpha User",
-                "Pass1234!",
-                "tenant-alpha",
-                TenantRole::Member,
-            )
-            .unwrap();
-        let (beta_u, _) = identity
-            .create_user(
-                "u@beta.test",
-                "Beta User",
-                "Pass1234!",
-                "tenant-beta",
-                TenantRole::Member,
-            )
-            .unwrap();
-
-        let guard = Arc::new(FakeGuard {
-            suspended: RwLock::new(BTreeSet::from(["tenant-beta".to_string()])),
-        });
-        let secret = b"test-host-jwt-secret-key-at-least-32-chars".to_vec();
-        let state = ApiState::new("cloud", kernel, pm, identity)
-            .with_require_auth(true)
-            .with_jwt_secret(secret.clone())
-            .with_governance_guard(guard);
-        let app = build_router(state, None);
-
-        // Suspended tenant-beta -> 403 Forbidden
-        let beta_tok = mint_jwt(&secret, "tenant-beta", &beta_u.id, TenantRole::Member);
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/p/agistack.agent-runtime/sessions/s1/messages")
-                    .header(header::AUTHORIZATION, format!("Bearer {beta_tok}"))
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-        // Active tenant-alpha -> 200 OK
-        let alpha_tok = mint_jwt(&secret, "tenant-alpha", &alpha_u.id, TenantRole::Member);
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/p/agistack.agent-runtime/sessions/s1/messages")
-                    .header(header::AUTHORIZATION, format!("Bearer {alpha_tok}"))
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn suspended_tenant_blocked_across_host_login_ws_ticket_and_sse_routes() {
-        let dir = std::env::temp_dir().join(format!("agistack-gov-host-{}", uuid::Uuid::new_v4()));
-        let kernel = HostKernel::new("cloud");
-        let pm = PluginManager::new("cloud", &dir, kernel.clone(), Arc::new(NoopWasmJsExecutor));
-        let identity = Arc::new(TenantUserStore::open_in_memory().unwrap());
-        identity.ensure_tenant("tenant-alpha", "Alpha").unwrap();
-        identity.ensure_tenant("tenant-beta", "Beta").unwrap();
-        let (alpha_u, _) = identity
-            .create_user(
-                "ok@alpha.test",
-                "Alpha User",
-                "Pass1234!",
-                "tenant-alpha",
-                TenantRole::Member,
-            )
-            .unwrap();
-        let (beta_u, _) = identity
-            .create_user(
-                "blocked@beta.test",
-                "Beta User",
-                "Pass1234!",
-                "tenant-beta",
-                TenantRole::Member,
-            )
-            .unwrap();
-
-        let guard = Arc::new(FakeGuard {
-            suspended: RwLock::new(BTreeSet::from(["tenant-beta".to_string()])),
-        });
-        let secret = b"test-host-jwt-secret-key-at-least-32-chars".to_vec();
-        let state = ApiState::new("cloud", kernel, pm, identity)
-            .with_require_auth(true)
-            .with_jwt_secret(secret.clone())
-            .with_governance_guard(guard);
-        let app = build_router(state, None);
-
-        // 1. Suspended tenant login -> 403 Forbidden (active tenant login -> 200 OK).
-        let login_beta = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/auth/login")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "email": "blocked@beta.test",
-                            "password": "Pass1234!",
-                            "tenant_id": "tenant-beta"
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(login_beta.status(), StatusCode::FORBIDDEN);
-
-        let login_alpha = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/auth/login")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "email": "ok@alpha.test",
-                            "password": "Pass1234!",
-                            "tenant_id": "tenant-alpha"
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(login_alpha.status(), StatusCode::OK);
-
-        // 2. Existing JWT for suspended tenant blocked across auth_guard (/auth/me, /ws/ticket)
-        //    and SSE endpoints (/events/stream, /p/{id}/events/stream).
-        let beta_tok = mint_jwt(&secret, "tenant-beta", &beta_u.id, TenantRole::Member);
-        let alpha_tok = mint_jwt(&secret, "tenant-alpha", &alpha_u.id, TenantRole::Member);
-
-        for (method, uri) in [
-            ("GET", "/api/v1/auth/me"),
-            ("POST", "/api/v1/ws/ticket"),
-            ("GET", "/api/v1/events/stream?topic=wire.*"),
-            (
-                "GET",
-                "/api/v1/p/agistack.agent-runtime/events/stream?topic=test.*",
-            ),
-        ] {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(uri)
-                        .header(header::AUTHORIZATION, format!("Bearer {beta_tok}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                resp.status(),
-                StatusCode::FORBIDDEN,
-                "expected 403 tenant_suspended on {method} {uri}"
-            );
-        }
-
-        // Active tenant still gets 200 on /api/v1/auth/me and /api/v1/ws/ticket.
-        for (method, uri) in [("GET", "/api/v1/auth/me"), ("POST", "/api/v1/ws/ticket")] {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(uri)
-                        .header(header::AUTHORIZATION, format!("Bearer {alpha_tok}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                resp.status(),
-                StatusCode::OK,
-                "expected 200 on {method} {uri}"
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn live_ws_blocks_commands_after_mid_session_tenant_suspension_and_maps_quota_error() {
-        let dir = std::env::temp_dir().join(format!("agistack-gov-ws-{}", uuid::Uuid::new_v4()));
-        let kernel = HostKernel::new("cloud");
-        let pm = PluginManager::new("cloud", &dir, kernel.clone(), Arc::new(NoopWasmJsExecutor));
-        pm.register_native_plugin(Arc::new(StubFactory {
-            manifest: make_manifest(
-                "agistack.agent-runtime",
-                "POST",
-                "/sessions/{id}/messages",
-                "agistack.agent-runtime:write",
-            ),
-        }));
-        pm.bootstrap_all(&["agistack.agent-runtime".into()]).await;
-
-        let fx = EffectStack::new();
-        kernel
-            .events()
-            .handle(
-                "agistack.agent-runtime",
-                "agent.command.authorize",
-                Arc::new(|env| {
-                    Box::pin(async move {
-                        Ok(json!({
-                            "session_id": env.payload["session_id"],
-                            "tenant_id": env.tenant_id
-                        }))
-                    })
-                }),
-                &fx,
-            )
-            .unwrap();
-        kernel
-            .events()
-            .handle(
-                "agistack.agent-runtime",
-                "agent.command.send_message",
-                Arc::new(|_| {
-                    Box::pin(async move {
-                        Err(RuntimeError::Other(
-                            "QUOTA_EXCEEDED: tenant 'tenant-alpha' exceeded 'concurrent_turns' quota"
-                                .into(),
-                        ))
-                    })
-                }),
-                &fx,
-            )
-            .unwrap();
-
-        let identity = Arc::new(TenantUserStore::open_in_memory().unwrap());
-        identity.ensure_tenant("tenant-alpha", "Alpha").unwrap();
-        let (alpha_u, _) = identity
-            .create_user(
-                "ws@alpha.test",
-                "Alpha WS",
-                "Pass1234!",
-                "tenant-alpha",
-                TenantRole::Member,
-            )
-            .unwrap();
-
-        let guard = Arc::new(FakeGuard {
-            suspended: RwLock::new(BTreeSet::new()),
-        });
-        let secret = b"test-host-jwt-secret-key-at-least-32-chars".to_vec();
-        let state = ApiState::new("cloud", kernel, pm, identity)
-            .with_require_auth(true)
-            .with_jwt_secret(secret.clone())
-            .with_governance_guard(Arc::clone(&guard) as Arc<dyn TenantGovernanceGuard>);
-        let app = build_router(state, None);
-
-        // Mint WS ticket while tenant-alpha is active.
-        let alpha_tok = mint_jwt(&secret, "tenant-alpha", &alpha_u.id, TenantRole::Member);
-        let ticket_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/ws/ticket")
-                    .header(header::AUTHORIZATION, format!("Bearer {alpha_tok}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ticket_resp.status(), StatusCode::OK);
-        let ticket_bytes = axum::body::to_bytes(ticket_resp.into_body(), 16 * 1024)
-            .await
-            .unwrap();
-        let ticket_json: serde_json::Value = serde_json::from_slice(&ticket_bytes).unwrap();
-        let ticket = ticket_json["ticket"].as_str().unwrap().to_string();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let url = format!("ws://{addr}/api/v1/ws?ticket={ticket}");
-        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-
-        // 1. Active tenant hitting backend quota limit receives structured QUOTA_EXCEEDED error.
-        let cmd_quota = ClientWireCommand::SendMessage {
-            session_id: "sess-ws-1".into(),
-            message: "hello".into(),
-            preset_id: None,
-            attachment_ids: vec![],
-            operation_id: None,
-        };
-        ws.send(WsMsg::Text(serde_json::to_string(&cmd_quota).unwrap()))
-            .await
-            .unwrap();
-        let frame1_text = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .into_text()
-            .unwrap();
-        let frame1: ServerWireFrame = serde_json::from_str(&frame1_text).unwrap();
-        match frame1 {
-            ServerWireFrame::Error { failure, .. } => {
-                assert_eq!(
-                    failure.as_ref().map(|f| f.code.as_str()),
-                    Some("QUOTA_EXCEEDED")
-                );
-            }
-            other => panic!("expected QUOTA_EXCEEDED error frame, got {other:?}"),
-        }
-
-        // 2. Suspend tenant-alpha mid-connection -> subsequent WS SendMessage rejected with TENANT_SUSPENDED.
-        guard
-            .suspended
-            .write()
-            .expect("lock")
-            .insert("tenant-alpha".to_string());
-        let cmd_suspended = ClientWireCommand::SendMessage {
-            session_id: "sess-ws-1".into(),
-            message: "after suspend".into(),
-            preset_id: None,
-            attachment_ids: vec![],
-            operation_id: Some("op-after-suspend".into()),
-        };
-        ws.send(WsMsg::Text(serde_json::to_string(&cmd_suspended).unwrap()))
-            .await
-            .unwrap();
-        let frame2_text = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .into_text()
-            .unwrap();
-        let frame2: ServerWireFrame = serde_json::from_str(&frame2_text).unwrap();
-        match frame2 {
-            ServerWireFrame::Error { failure, .. } => {
-                assert_eq!(
-                    failure.as_ref().map(|f| f.code.as_str()),
-                    Some("TENANT_SUSPENDED")
-                );
-            }
-            other => panic!("expected TENANT_SUSPENDED error frame, got {other:?}"),
-        }
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "governance_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "governance_pr1a_auth_tests.rs"]
+pub(crate) mod governance_pr1a_auth_tests;
+
+#[cfg(test)]
+#[path = "governance_pr1a_streams_tests.rs"]
+mod governance_pr1a_streams_tests;
+
+#[cfg(test)]
+#[path = "governance_pr1a_hardening_tests.rs"]
+mod governance_pr1a_hardening_tests;
+
+#[cfg(test)]
+#[path = "governance_pr2a_quota_tests.rs"]
+mod governance_pr2a_quota_tests;

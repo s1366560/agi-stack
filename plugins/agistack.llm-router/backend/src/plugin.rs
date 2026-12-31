@@ -9,6 +9,7 @@ mod llm_catalog_routes;
 pub mod llm_secrets;
 mod policy;
 pub mod realtime;
+mod replica;
 pub use llm_and_tools::{LlmRouterFactory, LlmRouterPlugin, LLM_PLUGIN_ID};
 pub use policy::{
     llm_allow_loopback_for_profile, ordered_catalog_provider_ids, PRIORITY_PROVIDERS,

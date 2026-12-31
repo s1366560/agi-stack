@@ -83,10 +83,8 @@ pub enum BotInboxKind {
     Question,
     WorkspaceChoice,
     PolicyBlock,
-    GoalWaiting,
     Failed,
     MissingModel,
-    RoomPaused,
     MemoryProposal,
     #[default]
     #[serde(other)]
@@ -144,3 +142,43 @@ dto!(BotBatchModelResult {
     pub failed: u32,
     pub results: Vec<BotBatchModelItemResult>,
 });
+
+// Versioned targets intentionally have no legacy bot_ids. Older hosts reject
+// these requests as empty instead of interpreting absent model fields as resets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[ts(
+    export,
+    export_to = "../../../plugins/agistack.bot/contracts/src/generated/"
+)]
+#[serde(deny_unknown_fields)]
+pub struct BotBatchModelTarget {
+    pub bot_id: String,
+    pub version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[ts(
+    export,
+    export_to = "../../../plugins/agistack.bot/contracts/src/generated/"
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum BotBatchModelSelection {
+    Keep,
+    Default,
+    Set { provider: String, model: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[ts(
+    export,
+    export_to = "../../../plugins/agistack.bot/contracts/src/generated/"
+)]
+#[serde(deny_unknown_fields)]
+pub struct BotBatchModelPatch {
+    pub targets: Vec<BotBatchModelTarget>,
+    pub selection: BotBatchModelSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reasoning: Option<String>,
+}
