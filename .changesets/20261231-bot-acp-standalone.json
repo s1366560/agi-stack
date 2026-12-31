@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261231-bot-acp-standalone",
+  "summary": "Deliver the ACP protocol and approval state machine in a signed Wasm package.",
+  "changes": [
+    {
+      "plugin_id": "agistack.bot-acp",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Use scoped duplex channels, durable dispatch receipts and version-bound continuations."
+    }
+  ]
+}

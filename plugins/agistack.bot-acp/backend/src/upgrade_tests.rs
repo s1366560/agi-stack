@@ -12,7 +12,7 @@ use std::{path::Path, sync::Arc};
 fn the_packaged_acp_policy_is_parallel_and_the_native_fallback_is_not() {
     let contract = AcpBridge.guest_contract();
     assert!(contract.runtime.parallel);
-    assert_eq!(contract.version, crate::manifest().version);
+    assert_eq!(contract.version, crate::legacy_bridge_manifest().version);
     assert!(!PluginFactory::manifest(&AcpBridge).runtime.parallel);
 }
 

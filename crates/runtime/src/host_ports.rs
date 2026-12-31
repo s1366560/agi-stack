@@ -292,6 +292,7 @@ pub struct HostSandboxProviderMetadata {
 /// `Arc<dyn Any + Send + Sync>` so `agistack-runtime` stays 100% `wasm32-unknown-unknown` clean.
 #[derive(Clone)]
 pub struct HostSandboxProviderBinding {
+    pub(crate) generation: u64,
     pub metadata: HostSandboxProviderMetadata,
     handle: Arc<dyn Any + Send + Sync>,
 }
@@ -313,6 +314,7 @@ impl HostSandboxProviderBinding {
         handle: Arc<T>,
     ) -> Self {
         Self {
+            generation: 0,
             metadata: HostSandboxProviderMetadata {
                 owner_plugin: owner_plugin.into(),
                 provider_id: provider_id.into(),
@@ -360,6 +362,16 @@ pub struct SandboxSkillDiscoveryResult {
 /// Host-owned execution confinement port (OS bwrap/Landlock/Seatbelt, Docker, or pluggable cloud sandbox).
 #[async_trait]
 pub trait ScopedSandboxPort: Send + Sync {
+    /// A guest selects a provisioned endpoint and uses an opaque, scoped handle.
+    async fn duplex_call(
+        &self,
+        _host: &crate::ScopedHostApi,
+        _principal: &PrincipalContext,
+        _operation: Value,
+    ) -> RuntimeResult<Value> {
+        Err(RuntimeError::Other("duplex channels unavailable".into()))
+    }
+
     /// Readiness only. Never pull an image or start a container for discovery.
     async fn docker_image_available(&self, _image: &str) -> RuntimeResult<bool> {
         Ok(false)

@@ -150,6 +150,15 @@ impl HostScopedSandboxAdapter {
 
 #[async_trait]
 impl ScopedSandboxPort for HostScopedSandboxAdapter {
+    async fn duplex_call(
+        &self,
+        host: &ScopedHostApi,
+        principal: &PrincipalContext,
+        operation: serde_json::Value,
+    ) -> RuntimeResult<serde_json::Value> {
+        self.endpoints.duplex_call(host, principal, operation).await
+    }
+
     async fn endpoints(
         &self,
         host: &ScopedHostApi,

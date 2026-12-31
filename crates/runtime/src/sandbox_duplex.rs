@@ -10,6 +10,7 @@ use crate::{
 };
 
 pub const DUPLEX_CAPABILITY: &str = "sandbox:duplex";
+pub const HOST_DUPLEX: &str = "host.sandbox_duplex";
 pub const MAX_FRAME: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
@@ -40,6 +41,8 @@ pub struct SandboxEndpoint {
     pub timeout_ms: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxOpen {
     pub name: String,
     pub binding: String,
@@ -71,7 +74,46 @@ fn unavailable() -> RuntimeError {
     RuntimeError::Other("sandbox session unavailable".into())
 }
 
+// The guest selects an endpoint, never the authority that lets it open one.
+// Resumes may be forwarded to another generation through a private event.
+fn matches_caller(
+    origin: &crate::ResourceOrigin,
+    p: &PrincipalContext,
+    operation: &serde_json::Value,
+) -> bool {
+    let crate::ResourceOrigin::Event(env) = origin else {
+        return false;
+    };
+    if env.user_id != p.user_id || env.tenant_id != p.tenant_id {
+        return false;
+    }
+    match operation["op"].as_str() {
+        Some("open" | "list") => {
+            operation["access"]["source"] == env.source_plugin
+                && operation["access"]["topic"] == env.topic
+        }
+        Some("resume" | "checkpoint" | "send" | "read" | "close") => true,
+        _ => false,
+    }
+}
+
 impl ScopedHostApi {
+    pub(crate) async fn sandbox_duplex_call(
+        &self,
+        p: &PrincipalContext,
+        operation: serde_json::Value,
+        origin: &crate::ResourceOrigin,
+    ) -> RuntimeResult<serde_json::Value> {
+        if !matches_caller(origin, p, &operation) {
+            return Err(unavailable());
+        }
+        self.verify_duplex(p)?;
+        let port = self.kernel.sandbox_port().ok_or_else(unavailable)?;
+        let result = port.duplex_call(self, p, operation).await?;
+        self.verify_duplex(p)?;
+        Ok(result)
+    }
+
     fn verify_duplex(&self, p: &PrincipalContext) -> RuntimeResult<()> {
         if self.effects.state() != EffectState::Active {
             return Err(unavailable());
@@ -168,4 +210,32 @@ impl Drop for ScopedSandboxHandle {
             self.disposer.unlink();
         }
     }
+}
+
+#[test]
+fn endpoint_selection_is_bound_to_the_invoking_request() {
+    let principal = PrincipalContext::system();
+    let mut operation =
+        serde_json::json!({"op":"open","access":{"source":"origin","topic":"launch"}});
+    let env = crate::EventEnvelope::new("launch", "origin", &principal, serde_json::Value::Null);
+    let origin = crate::ResourceOrigin::Event(Arc::new(env));
+    assert!(matches_caller(&origin, &principal, &operation));
+    assert!(!matches_caller(
+        &crate::ResourceOrigin::None,
+        &principal,
+        &operation
+    ));
+    operation["access"]["source"] = serde_json::json!("other");
+    assert!(!matches_caller(&origin, &principal, &operation));
+    operation["access"]["source"] = serde_json::json!("origin");
+    operation["op"] = serde_json::json!("list");
+    operation["access"]["topic"] = serde_json::json!("other");
+    assert!(!matches_caller(&origin, &principal, &operation));
+    let mut other = principal.clone();
+    other.user_id.push('x');
+    assert!(!matches_caller(
+        &origin,
+        &other,
+        &serde_json::json!({"op":"resume"})
+    ));
 }

@@ -1,5 +1,5 @@
-//! Stateless ACP presentation and one-shot choices. No endpoint credentials,
-//! file snapshot, executable path, process or journal handle enters Wasm.
+//! Stateless ACP presentation and one-shot choices. Operator credentials and
+//! executable configuration stay behind the scoped transport.
 use serde_json::{json, Value};
 
 #[path = "plugin/acp/cursor.rs"]

@@ -302,7 +302,8 @@ impl ScopedHostApi {
             self.resource_handler(&topic)?;
             reply
         } else if topic == crate::sandbox_duplex::HOST_DUPLEX {
-            self.sandbox_duplex_call(principal, env.payload).await
+            self.sandbox_duplex_call(principal, env.payload, &origin)
+                .await
         } else {
             self.kernel.events().request_in(self.scope(), env).await
         };

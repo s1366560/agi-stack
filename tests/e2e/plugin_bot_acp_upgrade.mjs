@@ -1,7 +1,7 @@
 // Run with node --test tests/e2e/plugin_bot_acp_upgrade.mjs after building the Host.
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import {waitUntil} from './lib/env.mjs';
@@ -78,7 +78,8 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
         match=>match.startsWith('const') ? 'const PROMPT_PREFIX: &str = "[V2] ";'
           : 'update("completed", &format!("[V2 result] {text}"))'],
     ],true);
-    host = await startHost(kit.options);
+    host = await startHost({...kit.options,extraArgs:['--local-market-dir',dirname(v1)]});
+    const pid = host.child.pid;
     await kit.install(host,['llm-router','bot']);
     const get = path => host.json('GET',path);
     const post = (path,json={}) => host.json('POST',path,{json});
@@ -148,9 +149,38 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
     };
 
     const prior = await delegate('initial-channel');
-    await publish(v1);
+    // An unreviewed transport change must leave live sessions untouched.
+    const denied=await installLocalPluginAndWait(host,v1,{acceptRisk:false});
+    assert.equal(denied.status,'failed');
+    assert.equal(denied.error,'parallel release requires additional permissions');
     assert.ok(alive(prior.pid));
     await approve(prior);
+    const index='agistack-local';
+    await post('/api/v1/plugins/market/indexes/refresh',{index_id:index});
+    const {items}=await get('/api/v1/plugins/market/search?index_id='+index);
+    const bridge='agistack.bot-acp';
+    const spec=items.find(row=>row.id===bridge)?.install_spec;
+    assert.ok(spec,'expected the signed ACP client in the local market');
+    const {update_review:review}=await post('/api/v1/plugins/inspect',{spec});
+    assert.equal(review.plugin_id,bridge);
+    assert.deepEqual([...review.missing_permissions].sort(),[
+      'event:handle:bot.acp.channel.v1','event:request:bot.acp.channel.v1','event:request:host.sandbox_duplex',
+    ]);
+    const upgrade=await post(plugin+'/update',{
+      local_spec:spec,approved_review:review,target_version:review.target_version,
+      expected_sha256:review.expected_sha256,
+    });
+    const applied=await host.pollPluginTask(upgrade.id);
+    assert.equal(applied.status,'done',applied.error);
+    assert.equal(applied.needs_restart,false);
+    assert.equal(host.child.pid,pid);
+    const installed=async ()=>(await get('/api/v1/plugins')).plugins.find(p=>p.id===bridge);
+    const migrated=await installed();
+    assert.equal(migrated.state,'active',migrated.last_error);
+    assert.deepEqual(migrated.permissions_granted.filter(p=>p.startsWith('event:request:host.')),[
+      'event:request:host.sandbox_duplex',
+    ]);
+    assert.ok((await get(bot+'/capabilities')).targets.includes(target));
     const original = await delegate('original-channel');
     assert.ok(!original.text.startsWith('[V2] '));
     await publish(v2);
@@ -205,11 +235,11 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
     await publish(v2);
     const active = await delegate('revoke-after-update');
     assert.ok(alive(revoked.pid) && alive(active.pid));
-    await host.json('PUT',plugin+'/permissions',{json:{granted_permissions:[
-      'event:request:host.service.bot-acp','event:handle:bot.acp.v1',
-      'event:subscribe:host.plugin.deactivated','storage:journal:self',
-      'storage:kv:self','sandbox:duplex','secret:self',
-    ]}});
+    const grants=(await installed()).permissions_granted;
+    assert.ok(grants.includes('process:acp'));
+    await host.json('PUT',plugin+'/permissions',{json:{
+      granted_permissions:grants.filter(grant=>grant!=='process:acp'),
+    }});
     await waitUntil(()=>!alive(revoked.pid) && !alive(active.pid),
       {timeoutMs:10_000,label:'both revoked ACP processes exit'});
     assert.ok(!(await get(bot+'/capabilities')).targets.includes(target));

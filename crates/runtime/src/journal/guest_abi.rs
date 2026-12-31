@@ -14,12 +14,17 @@ use crate::{EventEnvelope, PrincipalContext, RuntimeError, RuntimeResult, Scoped
 /// journal and timer binding inside a guest invocation.
 #[derive(Clone, Default)]
 pub struct JournalCaller {
+    origin: crate::ResourceOrigin,
     principal: Option<PrincipalContext>,
     delegated_handler: Option<String>,
     session_deleted_origin: Option<(String, String)>,
 }
 
 impl JournalCaller {
+    pub fn resource_origin(&self) -> crate::ResourceOrigin {
+        self.origin.clone()
+    }
+
     pub fn none() -> Self {
         Self::default()
     }
@@ -56,7 +61,9 @@ impl ScopedHostApi {
     ) -> RuntimeResult<ScopedJournal> {
         // Constructing a handle does not access any data. Operations on it
         // still go through check_scope and cannot run before publication.
-        if self.private_candidate() && self.has_stream_policy() {
+        if self.private_candidate()
+            && (self.has_stream_policy() || self.manifest().requires_resource_rpc())
+        {
             self.kernel
                 .permissions()
                 .check_plugin_capability(self.plugin_id(), self.mount_tenant(), JOURNAL_CAPABILITY)
@@ -134,6 +141,11 @@ impl ScopedHostApi {
             env.journal_principal()
         };
         JournalCaller {
+            origin: if self.manifest().requires_resource_rpc() {
+                crate::ResourceOrigin::Event(std::sync::Arc::new(env.clone()))
+            } else {
+                crate::ResourceOrigin::None
+            },
             delegated_handler,
             principal,
             session_deleted_origin,
@@ -147,11 +159,20 @@ impl ScopedHostApi {
             JournalCaller::none()
         } else {
             JournalCaller {
+                origin: crate::ResourceOrigin::None,
                 principal: Some(principal.clone()),
                 delegated_handler: None,
                 session_deleted_origin: None,
             }
         }
+    }
+
+    pub fn guest_caller_from_request(&self, request: &crate::PluginHttpRequest) -> JournalCaller {
+        let mut caller = self.journal_caller_from_route(&request.principal);
+        if self.manifest().requires_resource_rpc() {
+            caller.origin = crate::ResourceOrigin::Route(std::sync::Arc::new(request.clone()));
+        }
+        caller
     }
 
     /// Bind this plugin's scoped journal to `caller` for `permission`.
