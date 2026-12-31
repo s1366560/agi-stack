@@ -19,6 +19,7 @@ pub(super) struct Source {
     pub spec: String,
     pub remote: Option<ResolvedRemotePackage>,
     pub binding: String,
+    pub bundle_member: Option<String>,
 }
 
 pub(super) struct Sources<'a> {
@@ -79,6 +80,26 @@ impl<'a> Sources<'a> {
                         manifests.insert(pkg.manifest.id.clone(), pkg.manifest);
                     }
                 }
+                for &group in agipkg::bundle::GROUPS {
+                    let Some(path) = agipkg::bundle::seed(&dir, group[0]) else {
+                        continue;
+                    };
+                    let Ok(bundle) = agipkg::read_archive(&path)
+                        .and_then(|bytes| agipkg::bundle::verify(&bytes, trusted_keys))
+                    else {
+                        continue;
+                    };
+                    if !bundle.trusted || bundle.root != group[0] {
+                        continue;
+                    }
+                    for (id, bytes) in bundle.members {
+                        if find_seed_archive(&dir, &id).is_none() {
+                            if let Ok(pkg) = agipkg::verify(&bytes, trusted_keys) {
+                                manifests.insert(id, pkg.manifest);
+                            }
+                        }
+                    }
+                }
                 manifests.into_values().collect()
             })
             .await
@@ -129,11 +150,27 @@ impl<'a> Sources<'a> {
             .seed
             .as_deref()
             .and_then(|dir| find_seed_archive(dir, id));
+        let mut bundle_member = None;
         let (spec, remote, bytes) = if let Some(path) = path {
             let spec = path.to_str().ok_or("invalid seed path")?.to_owned();
             let bytes = tokio::task::spawn_blocking(move || read_local_archive_bounded(&path))
                 .await
                 .map_err(|_| "failed to read seed package")??;
+            (spec, None, bytes)
+        } else if let Some(path) = self
+            .seed
+            .as_deref()
+            .and_then(|dir| agipkg::bundle::seed(dir, id))
+        {
+            let spec = path.to_str().ok_or("invalid bundle path")?.to_owned();
+            let profile = manager.profile_dir.clone();
+            let member = id.to_owned();
+            let bytes = tokio::task::spawn_blocking(move || {
+                agipkg::bundle::read_member(&path, &profile, &member)
+            })
+            .await
+            .map_err(|_| "failed to read seed bundle")??;
+            bundle_member = Some(id.to_owned());
             (spec, None, bytes)
         } else {
             let remote = self.remote(id).await?;
@@ -173,6 +210,7 @@ impl<'a> Sources<'a> {
             source: Some(Source {
                 spec,
                 remote,
+                bundle_member,
                 binding: preview.package_sha256.ok_or("missing inspection digest")?,
             }),
         })

@@ -1,0 +1,35 @@
+.result-panel {
+  position: absolute;
+  z-index: 12;
+  inset: 0 0 0 auto;
+  width: min(100%, clamp(440px, 46vw, 1000px));
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  border-left: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-popover);
+  overflow-wrap: anywhere;
+  isolation: isolate;
+}
+@media (max-width: 760px) { .result-panel { width: 100% } }
+.result-panel header, .result-controls, .result-path {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  padding: 10px 14px; border-bottom: 1px solid var(--border-hairline);
+}
+.result-panel small {display: block; color: var(--text-muted); font-size: 12px}
+.result-panel pre { white-space: pre-wrap; word-break: break-word; line-height: 1.6 }
+.result-content { flex: 1; padding: 14px; min-height: 0; overflow: auto; font-size: 14px }
+.result-content details { margin-bottom: 8px }
+.result-content summary { cursor: pointer }
+.result-view { height: 100%; min-height: 250px; display: flex; flex-direction: column; gap: 8px }
+.result-view iframe { flex: 1; border: 0; background: Canvas; width: 100% }
+.result-controls {padding: 0 0 8px; font-size: 13px}
+.result-scroll {flex: 1; overflow: auto; min-height: 0; overscroll-behavior: contain}
+.result-scroll canvas {display: block; margin: auto}
+.result-scroll table { border-spacing: 0; background: var(--bg-canvas, Canvas); font-size: 13px }
+.result-scroll :is(td, th) { white-space: pre-wrap; min-width: 5em; max-width: 30em; padding: 5px 8px; border: solid var(--border-hairline); border-width: 0 1px 1px 0 }
+.result-scroll th { position: sticky; background: var(--bg-sidebar, Canvas); font-weight: 500; color: var(--text-secondary) }
+.result-scroll thead th { top: 0; z-index: 1 }
+.result-scroll tbody th { left: 0; min-width: 3em }
+.result-scroll thead th:first-child { left: 0; z-index: 2 }

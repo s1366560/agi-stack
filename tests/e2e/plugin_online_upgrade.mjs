@@ -3,11 +3,12 @@
 // index specs, with all compatibility, authorization and trust checks enabled.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createEphemeralDirs, randomSecret } from './lib/env.mjs';
 import { startHost } from './lib/host_process.mjs';
+import { installedLedger } from './lib/installed_versions.mjs';
 import { startMockLlm } from './lib/mock_llm.mjs';
 import { publicMarketArgs, onlineProfileEnv, verifiedIndex, verifiedPackage } from './lib/public_market.mjs';
 import { startCloudWithSuperadmin } from './lib/scenario_helpers.mjs';
@@ -127,7 +128,7 @@ test('live automation bundle adopts independent releases and resumes their pendi
       definitions: await get(flows + '?session_id=' + session_id),
       runs: await get(runs),
     });
-    const ledger = () => JSON.parse(readFileSync(join(dataDir, 'profiles', 'desktop', 'installed-versions.json'), 'utf8'));
+    const ledger = () => installedLedger(join(dataDir, 'profiles', 'desktop', 'installed-versions.json'));
     const rows = async () => new Map((await get(control)).plugins.map(row => [row.id, row]));
     const release = (id, version) => {
       const entry = catalog.find(pkg => pkg.id === id)?.versions.find(v => v.version === version);

@@ -306,6 +306,12 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
         }
         if (['memory.review','memory.audit','memory.submit','memory.checked'].includes(a as string) &&
             (surface !== 'views' || !gesture?.())) throw Error('Activation required');
+        if (a === 'execution.target.status') {
+          if (surface !== 'slot' || slot !== 'composer.toolbar' || name !== 'ExecutionTargetSelector'
+            || sdk.pluginId !== 'agistack.cloud-edge' || !record(b) || !sdk.commands.available(a)) break;
+          return sdk.commands.execute(a, { ...b, frame: signal });
+        }
+        if (a === 'delivery.preview' && !gesture?.()) break;
         if (typeof a === 'string' && sdk.commands.available(a) && (b === undefined || record(b))) {
           if (a === 'file.review' && b) {
             const accepted = await sdk.commands.execute<boolean>(a,b);

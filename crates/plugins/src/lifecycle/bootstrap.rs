@@ -65,7 +65,7 @@ impl PluginManager {
             return;
         }
         if !options.disable_external_plugins {
-            let rules = super::migration::default_retirement_migrations();
+            let rules = self.retirement_migrations_for_boot();
             let _ = self.migrate_retired_plugins(&rules, &["default"]).await;
         }
 

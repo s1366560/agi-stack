@@ -67,3 +67,30 @@ crates-plugins = { path = "../../../crates/plugins" }`,
   assert.throws(() => checkPluginWorkspace(cargoMetadata(root)), (err) =>
     err.message.includes('plugins/plan/backend') && err.message.includes('crates/plugins'));
 });
+
+test('products retain independent Wasm guests and cannot import a sibling implementation', t => {
+  const root = workspace(t, {
+    'plugins/agistack.main/backend': '[lib]\ncrate-type = ["cdylib"]',
+    'plugins/agistack.extra/backend': '[lib]\ncrate-type = ["cdylib"]',
+  });
+  const runtime = path.join(root, 'crates/runtime/src');
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(path.join(runtime, 'families.rs'),
+    'pub const PLUGIN_FAMILIES: &[&[&str]] = &[&["agistack.main", "agistack.extra"]];');
+  for (const id of ['agistack.main', 'agistack.extra']) {
+    writeFileSync(path.join(root, 'plugins', id, 'agistack-plugin.toml'),
+      `id = "${id}"\nversion = "0.1.0"\n[runtime]\nkind = "wasm_module"\nentry = "backend/plugin.wasm"\n`);
+  }
+  const backend = id => path.join(root, 'plugins', 'agistack.' + id, 'backend');
+  const packages = ['main', 'extra'].map(id => ({
+    manifest_path: path.join(backend(id), 'Cargo.toml'),
+    targets: [{ crate_types: ['cdylib'] }], dependencies: [],
+  }));
+  const metadata = { workspace_root: root, packages };
+  assert.doesNotThrow(() => checkPluginWorkspace(metadata));
+  packages[1].targets[0].crate_types = ['rlib'];
+  assert.throws(() => checkPluginWorkspace(metadata), /agistack.extra.*cdylib/);
+  packages[1].targets[0].crate_types = ['cdylib'];
+  packages[0].dependencies.push({ path: backend('extra') });
+  assert.throws(() => checkPluginWorkspace(metadata), /agistack.main.backend.*agistack.extra.backend/);
+});

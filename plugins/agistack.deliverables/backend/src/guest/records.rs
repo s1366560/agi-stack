@@ -1,7 +1,7 @@
 //! Append-only sequence per session. New releases share one transaction
 //! boundary. A cursor counts an immutable prefix until the session is deleted.
 use super::*;
-use agistack_deliverables_contracts::DeliverablePage;
+use crate::page::Page;
 use std::collections::BTreeMap;
 
 async fn records(host: &GuestHostApi, sid: &str) -> Result<(String, Vec<String>), PluginError> {
@@ -44,6 +44,9 @@ pub(super) async fn append(
     if saved
         != (DeliverableDto {
             created_at_ms: saved.created_at_ms,
+            // Preserve the first committed file even when a replay happens
+            // after a workspace switch, edit or removal.
+            attachment: saved.attachment.clone(),
             ..item
         })
     {
@@ -69,13 +72,32 @@ pub(super) async fn read(
     sid: &str,
     query: &BTreeMap<String, String>,
 ) -> Result<PluginHttpResponse, PluginError> {
-    let paged = query.contains_key("limit") || query.contains_key("cursor");
-    let (Ok(offset), Ok(limit)) = (
-        query.get("cursor").map_or(Ok(0), |s| s.parse::<usize>()),
-        query.get("limit").map_or(Ok(64), |s| s.parse::<usize>()),
-    ) else {
-        return Ok(error_json(400, "invalid cursor or limit"));
-    };
+    if let Some(id) = query.get("id") {
+        let (prefix, keys) = records(host, sid).await?;
+        let missing = || error_json(404, "deliverable not found");
+        if let Some(key) = keys.iter().find(|key| {
+            key.strip_prefix(&prefix)
+                .and_then(|suffix| suffix.split_once(':'))
+                .is_some_and(|(index, item)| index.len() == 16 && item == id)
+        }) {
+            let item = read_card(host, sid, key).await?;
+            return if item.id == *id {
+                ok_json(&item)
+            } else {
+                Ok(missing())
+            };
+        }
+        return match legacy_items(host, sid)
+            .await?
+            .into_iter()
+            .find(|item| item.session_id == sid && item.id == *id)
+        {
+            Some(item) => ok_json(&item),
+            None => Ok(missing()),
+        };
+    }
+    let newest = query.get("newest").is_some_and(|s| s == "true");
+    let paged = newest || query.contains_key("limit") || query.contains_key("cursor");
     let legacy = legacy_items(host, sid).await?;
     let (_, keys) = records(host, sid).await?;
     // Read the most recently appended card directly, even when a full
@@ -86,36 +108,33 @@ pub(super) async fn read(
             None => ok_json(&legacy.last().as_slice()),
         };
     }
-    let total = keys.len() + legacy.len();
-    if offset > total || !(1..=64).contains(&limit) {
+    let Some(mut page) = Page::new(
+        keys.len() + legacy.len(),
+        query.get("cursor").map(String::as_str),
+        query.get("limit").map(String::as_str),
+        newest,
+    ) else {
         return Ok(error_json(400, "invalid cursor or limit"));
-    }
-    let mut items = Vec::new();
-    let mut bytes = 0;
-    for i in offset..total.min(offset + limit) {
+    };
+    while let Some(i) = page.index() {
         let item = match legacy.get(i) {
             Some(item) => item.clone(),
             None => read_card(host, sid, &keys[i - legacy.len()]).await?,
         };
-        bytes += json!(item).to_string().len();
-        if bytes > 320 * 1024 {
+        if !page.push(item) {
             break;
         }
-        items.push(item);
     }
-    let next = offset + items.len();
-    if next < total && (!paged || items.is_empty()) {
+    let page = page.finish();
+    if page.next_cursor.is_some() && (!paged || page.items.is_empty()) {
         return Ok(error_json(
             413,
             "use limit and cursor to read large histories",
         ));
     }
     if paged {
-        ok_json(&DeliverablePage {
-            items,
-            next_cursor: (next < total).then_some(next),
-        })
+        ok_json(&page)
     } else {
-        ok_json(&items)
+        ok_json(&page.items)
     }
 }

@@ -151,19 +151,19 @@ it('loads only the newest delivery, then reads history on demand without repeati
   const latest={id:'b',title:'Report',content:'Report body',kind:'text',session_id:'s'};
   const first={...latest,id:'a',title:'Draft',content:'Draft body'};
   const fetch=vi.fn(async(path:string)=>{
-    if(path.endsWith('latest=true'))return [latest];
-    if(path.endsWith('limit=32'))return {items:[first],next_cursor:1};
-    if(path.endsWith('cursor=1'))return {items:[latest],next_cursor:null};
+    if(path.endsWith('newest=true&limit=1'))return {newest:true, items:[latest],next_cursor:1};
+    if(path.endsWith('cursor=1'))return {newest:true, items:[first],next_cursor:null};
     throw Error();
   });
   const {sdk}=createTestUiSdk('agistack.deliverables',{scope:{sessionId:'s'},fetch});
   render(<DeliverablesProvider sdk={sdk}><ChangesDeliverablesPanel sdk={sdk}/></DeliverablesProvider>);
   expect(await screen.findByText('Report body')).toBeVisible();
-  expect(fetch.mock.calls.map(([path])=>path)).toEqual(['/sessions/s/deliverables?latest=true']);
+  expect(fetch.mock.calls.map(([path])=>path)).toEqual(['/sessions/s/deliverables?newest=true&limit=1']);
   fireEvent.click(screen.getByText('Show history'));
   expect(await screen.findByText('Draft body')).toBeVisible();
   expect(screen.getAllByText('Report body')).toHaveLength(1);
-  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText('Show history')).toBeNull();
 });
 
 it('keeps a failed delivery request distinct from no deliveries and retries just that read', async()=>{
@@ -183,7 +183,7 @@ it('keeps a failed delivery request distinct from no deliveries and retries just
 
 it('keeps the latest delivery after a transient history error and clears it on denial',async()=>{
   const latest={id:'id',title:'Report',content:'Report body',kind:'text',session_id:'s'};
-  const fetch=vi.fn().mockResolvedValueOnce([latest])
+  const fetch=vi.fn().mockResolvedValueOnce({newest:true,items:[latest],next_cursor:1})
     .mockRejectedValueOnce(Object.assign(Error(),{status:503}))
     .mockRejectedValueOnce(Object.assign(Error(),{status:403}));
   const {sdk}=createTestUiSdk('agistack.deliverables',{scope:{sessionId:'s'},fetch});
@@ -296,4 +296,20 @@ it('uses a scoped deep link once before following later selections from the othe
   expect(screen.getByText('+a')).toBeVisible();
   await act(async()=>setScope({fileReview:{...review(0),writable:false}}));
   expect(screen.queryByRole('button',{name:'Revert'})).toBeNull();
+});
+
+it.each(['main','sidebar'])('opens the precise saved version instead of the current workspace path in %s',async view=>{
+  const report={id:'new',title:'Report',kind:'file_ref',path:'draft.docx',content:'Revised',session_id:'s'};
+  const fetch=vi.fn().mockResolvedValueOnce({newest:true,items:[report],next_cursor:1})
+    .mockResolvedValueOnce({newest:true,items:[{...report,id:'old',content:'Original'}],next_cursor:null});
+  const execute=vi.fn().mockResolvedValue(undefined);
+  const {sdk}=createTestUiSdk('agistack.deliverables',{scope:{sessionId:'s'},fetch,commands:{available:()=>true,execute}});
+  render(<DeliverablesProvider sdk={sdk}>{view==='main' ? <ChangesDeliverablesPanel sdk={sdk}/>
+    : <ChangesReviewTab sdk={sdk} revision={1}/>}</DeliverablesProvider>);
+  if(view==='sidebar') fireEvent.click(await screen.findByText(/Latest delivery/));
+  fireEvent.click(await screen.findByText('Show history'));
+  await screen.findByText('Original');
+  const buttons=screen.getAllByRole('button',{name:'View Report'});
+  fireEvent.click(buttons[1]);
+  expect(execute).toHaveBeenCalledExactlyOnceWith('delivery.preview',{session:'s',id:'old'});
 });

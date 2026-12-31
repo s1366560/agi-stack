@@ -485,3 +485,41 @@ async fn batch_conflicts_reject_every_task_before_the_worker_can_start() {
         PluginTaskStatus::Done
     );
 }
+
+#[tokio::test]
+async fn publishing_a_product_cannot_be_reported_as_cancelled() {
+    let queue = PluginTaskQueue::new();
+    let client = queue.clone();
+    let task = queue
+        .enqueue(
+            PluginTaskKind::Install,
+            "agent",
+            "product",
+            move |ctx| async move {
+                ctx.begin_publication()?;
+                // Simulate cancellation while the installer publishes or notifies.
+                client.cancel(ctx.task_id())?;
+                Ok(TaskCompletion::default())
+            },
+        )
+        .unwrap();
+    let result = queue.wait_for(&task.id, 2_000).await.unwrap();
+    assert_eq!(result.status, PluginTaskStatus::Done);
+
+    let client = queue.clone();
+    let task = queue
+        .enqueue(
+            PluginTaskKind::Install,
+            "plan",
+            "product",
+            move |ctx| async move {
+                client.cancel(ctx.task_id())?;
+                ctx.begin_publication()?;
+                Ok(TaskCompletion::default())
+            },
+        )
+        .unwrap();
+    let result = queue.wait_for(&task.id, 2_000).await.unwrap();
+    assert_eq!(result.status, PluginTaskStatus::Cancelled);
+    assert_eq!(result.error.as_deref(), Some("task cancelled by user"));
+}

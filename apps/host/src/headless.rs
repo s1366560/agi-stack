@@ -42,6 +42,9 @@ fn write_reply(reply: &Value, single: bool, mut output: impl Write) -> std::io::
         if let Some(text) = reply.get("final_text").and_then(Value::as_str) {
             writeln!(output, "{text}")?;
         }
+        for card in reply["deliverables"].as_array().into_iter().flatten() {
+            writeln!(output, "{card}")?;
+        }
     }
     Ok(())
 }
@@ -156,6 +159,15 @@ mod tests {
                 assert!(output.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn interactive_deliveries_preserve_real_ids_and_escape_control_characters() {
+        let card = json!({"session_id":"s","id":"deliv-42","title":"report\nsecond"});
+        let response = json!({"session_id":"s", "reason":"completed", "deliverables":[card]});
+        let mut output = Vec::new();
+        write_reply(&response, false, &mut output).unwrap();
+        assert_eq!(output, format!("{card}\n").as_bytes());
     }
 
     #[test]

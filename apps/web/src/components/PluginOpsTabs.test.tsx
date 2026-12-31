@@ -52,6 +52,9 @@ it('translates task progress and known stages while preserving identifiers, logs
   expect(screen.getByText('运行中（85%）')).toBeVisible();
   expect(screen.getByText('当前阶段：挂载插件')).toBeVisible();
   expect(screen.getByText('Original message')).toBeVisible();
+  view.rerender(ui({ ...task, stage: 'publishing' }));
+  expect(screen.getByText('当前阶段：正在保存安装记录')).toBeVisible();
+  expect(screen.queryByRole('button', { name: '取消' })).toBeNull();
   view.rerender(ui({ ...task, stage: 'new-stage' }));
   expect(screen.getByText('当前阶段：new-stage')).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: '取消' }));

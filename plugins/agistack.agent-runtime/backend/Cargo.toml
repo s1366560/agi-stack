@@ -25,6 +25,7 @@ in-host = [
     "dep:base64",
     "dep:serde",
     "dep:sha2",
+    "dep:tempfile",
     "dep:tokio",
     "dep:tracing",
     "dep:uuid",
@@ -44,7 +45,8 @@ base64 = { version = "0.22", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = "1"
 sha2 = { version = "0.10", optional = true }
-tokio = { version = "1", features = ["macros", "sync", "rt", "time"], optional = true }
+tempfile = { version = "3", optional = true }
+tokio = { version = "1", features = ["macros", "sync", "rt", "time", "process", "fs"], optional = true }
 tracing = { version = "0.1", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 

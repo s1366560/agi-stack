@@ -9,6 +9,7 @@ import { basename, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { prepareLocalMarket } from '../../../scripts/plugin-local.mjs';
 import { REPO_ROOT, waitUntil } from '../lib/env.mjs';
+import { installedVersions } from '../lib/installed_versions.mjs';
 import {
   publicDesktop,
   publicHostVersion,
@@ -306,7 +307,7 @@ async function install(page, market, t) {
   await page.getByTestId('nav-view-agistack.cua:computer-use').waitFor({ timeout: entries ? 150000 : 90000 });
   const { plugins } = await api(page, '/api/v1/plugins');
   assert.equal(plugins.find((p) => p.id === id)?.state, 'active');
-  const packages = JSON.parse(readFileSync(join(profile, 'installed-versions.json'), 'utf8')).packages;
+  const packages = installedVersions(join(profile, 'installed-versions.json'));
   verifyInstallation({
     defaults,
     digest,

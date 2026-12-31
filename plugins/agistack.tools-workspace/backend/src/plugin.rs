@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 mod bot_ports;
+mod delivery;
 mod policy;
 mod scoped_sandbox_fs;
 mod scoped_subprocess;
@@ -369,6 +370,18 @@ impl ZeroPrivilegePlugin for WorkspaceToolsPlugin {
                             .and_then(Value::as_str)
                             .map(str::to_string);
 
+                        if name == "read" {
+                            if let (Some(sid), Some(id), Some(path)) = (
+                                session_id.as_deref(),
+                                env.payload["call_id"].as_str(),
+                                args["path"].as_str(),
+                            ) {
+                                if agistack_harness::attachments::capture_expected(sid, id, path) {
+                                    return delivery::capture(&host_inner, &tools_c, &env, path)
+                                        .await;
+                                }
+                            }
+                        }
                         if host_inner.sandbox_uses_remote_fs(session_id.as_deref())
                             && scoped_sandbox_fs::is_remote_fs_tool(&name)
                         {

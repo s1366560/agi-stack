@@ -1,8 +1,4 @@
-//! Authoritative Zero-Privilege `PluginManager` owning strictly the Host plugin
-//! lifecycle: native_module + disk package registry, topological activation,
-//! Fail-Closed permission grant management, layered `profile.patch.yaml`, SemVer
-//! `compatibility.json` exemptions, serialized FIFO install/update/uninstall queue,
-//! UI assembly aggregation, static UI asset serving, JSONL logs, and diagnostics.
+//! Authority for native and external plugin installations and profile transactions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -12,12 +8,15 @@ use agistack_runtime::{
     Context, FiberState, HostKernel, PluginManifestV2, WasmJsExecutorPort, ZeroPrivilegePlugin,
 };
 
+#[cfg(test)]
+mod installations;
 use crate::config::transaction::ProfileState;
 use crate::fiber_bridge::InstalledPackageState;
 use crate::log_store::{InstalledVersionsLedger, PendingRestartItem, PluginLogStore};
 use crate::manifest::{CompatibilityReport, CompatibilityStore};
 use crate::market::PluginMarketService;
 use crate::task_queue::PluginTaskQueue;
+pub(crate) use agistack_runtime::OwnerTable as Installations;
 use agistack_runtime::PluginFactory;
 
 pub use crate::fiber_bridge::{
@@ -80,14 +79,14 @@ pub struct PluginManager {
     pub(crate) process_preflights:
         std::sync::Mutex<BTreeMap<String, crate::execution::process::ProcessPreflight>>,
     pub(crate) ptc: Arc<dyn WasmJsExecutorPort>,
-    pub(crate) native_factories: RwLock<BTreeMap<String, Arc<dyn PluginFactory>>>,
+    pub(crate) native_factories: RwLock<Installations<Arc<dyn PluginFactory>>>,
     pub(crate) default_enabled: RwLock<BTreeSet<String>>,
     pub(crate) patch: RwLock<ProfileState>,
     update_view: UpdateFeed,
     pub(crate) config_serial: tokio::sync::Mutex<()>,
     pub(crate) compatibility: RwLock<CompatibilityStore>,
     pub(crate) ledger: RwLock<InstalledVersionsLedger>,
-    pub(crate) packages: RwLock<BTreeMap<String, InstalledPackageState>>,
+    pub(crate) packages: RwLock<Installations<InstalledPackageState>>,
     pub(crate) pending_restarts: RwLock<Vec<PendingRestartItem>>,
     pub(crate) cascade_disabled_dependents: RwLock<BTreeMap<String, Vec<String>>>,
     pub(crate) market: Arc<PluginMarketService>,
@@ -292,14 +291,14 @@ impl PluginManager {
             process_preflights: Default::default(),
             reviewed_archives: Default::default(),
             ptc,
-            native_factories: RwLock::new(BTreeMap::new()),
+            native_factories: RwLock::default(),
             default_enabled: RwLock::new(BTreeSet::new()),
             patch: RwLock::new(patch),
             update_view: tokio::sync::watch::channel(None).0,
             config_serial: tokio::sync::Mutex::new(()),
             compatibility: RwLock::new(compatibility),
             ledger: RwLock::new(ledger),
-            packages: RwLock::new(BTreeMap::new()),
+            packages: RwLock::default(),
             pending_restarts: RwLock::new(Vec::new()),
             cascade_disabled_dependents: RwLock::new(initial_cascade),
             market,

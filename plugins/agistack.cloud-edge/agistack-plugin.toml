@@ -300,6 +300,7 @@ external_imports = []
 id = "execution-target-selector"
 title = "Execution Target"
 slot = "composer.toolbar"
+export_name = "ExecutionTargetSelector"
 scope = "session_maybe"
 renderer = "client_module"
 entry = "ui/client.mjs"

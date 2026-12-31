@@ -611,7 +611,7 @@ export function finalizeTimelineTurns(
           item.reasoning.some((r) => r.streaming));
       for (const tool of item.tools) {
         allTools.push(tool);
-        if (tool.card?.view?.card === 'diff') {
+        if (tool.status === 'succeeded' && !tool.isError && tool.effect !== 'unknown' && !tool.isAborted && tool.card?.view?.card === 'diff') {
           const folderRoot = changeFolder(tool);
           const key = JSON.stringify([folderRoot,tool.card.view.path]);
           const prev = diffMap.get(key);

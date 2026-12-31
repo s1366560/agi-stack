@@ -4,7 +4,7 @@ import { useI18n } from '@/i18n/localeRuntime';
 import { changesView } from '@/plugins/packages/navigation';
 import type { useSettingsNavigation } from '../settings/navigation';
 import { resolveRouteToViewId, type HostParsedRoute } from './urlRouter';
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {Chat} from '../frame/agentSurface';
 
 type Request = {session:string;view:string;scope:string};
@@ -66,9 +66,27 @@ export function useShellRoutes({
   },[activeViewId, setActiveViewId, showNotice, t]);
   const {select:selectRouteSession, waiting:waitingSession} =
     useRouteSession(chat, activeViewId, grants, activeScopeKey, routeUnavailable, chatUnavailable);
+  // A delivery route can wait for the existing session selection, but it
+  // must not render until the chat confirms the matching active scope.
+  const [result,setResult] = useState<Request & {id:string}>();
+  const live = useRef({activeViewId,grants,activeScopeKey});
+  live.current = {activeViewId,grants,activeScopeKey};
+  const preview = useCallback((session:string,id:string)=>{
+    const {activeViewId:view,grants:scope,activeScopeKey:current} = live.current;
+    if (session !== current || !/^[\w-]{1,128}$/.test(id)) return;
+    selectRouteSession(undefined);
+    setResult(old=>old?.session===session && old.id===id && old.view===view && old.scope===scope
+      ? undefined : {session,view,scope,id});
+  },[selectRouteSession]);
+  const routeResult = result?.view===activeViewId && result.scope===grants &&
+    result.session===(waitingSession ?? activeScopeKey) ? result.id : undefined;
+  useLayoutEffect(()=>{
+    if (!routeResult) setResult(undefined);
+  },[routeResult,result]);
   const applyHostRoute = useCallback(
     (route: HostParsedRoute) => {
       selectRouteSession(undefined);
+      setResult(undefined);
       if (route.kind === 'settings') {
         closePalette();
         showSettingsRoute(route.category, route.viewId ? {viewId:route.viewId, tab:''} : undefined);
@@ -90,11 +108,14 @@ export function useShellRoutes({
       }
       setActiveViewId(targetView);
       if (route.sessionId) {
-        selectRouteSession({session:route.sessionId,view:targetView,scope:grants});
+        const request = {session:route.sessionId,view:targetView,scope:grants};
+        selectRouteSession(request);
+        if (route.resultId) setResult({...request,id:route.resultId});
       }
     },
     [canvasViews, showSettingsRoute, setActiveViewId, showNotice, t, grants, selectRouteSession, workflowSlot, closePalette],
   );
 
-  return {waitingSession, applyHostRoute};
+  return {waitingSession, applyHostRoute, preview, routeResult,
+    resultId:waitingSession ? undefined : routeResult, closePreview:()=>setResult(undefined)};
 }

@@ -13,6 +13,7 @@ export type AgentState = Pick<AgentPorts,'workspaceRevision'|'skillsRevision'|'m
   workspaceInfo?:WorkspaceInfoDto|null;
   session:string|null;headerWidth:number;
   turnTail?:string;
+  preview?:string; canPreview?:boolean; canReviewChanges?:boolean;
   plan:boolean; active:boolean; covered:boolean; timeline:Timeline;
   sidebar:boolean; rightbar:boolean; canChanges:boolean; canRight:boolean; canBottom:boolean;
   canConfigureModel?: boolean;

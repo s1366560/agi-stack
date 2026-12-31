@@ -322,6 +322,10 @@ fn private_verified_answers_can_deliver_requested_file_or_page() {
     assert_eq!(material.title, "report.md");
     assert_eq!(material.content, "# Report");
     assert_eq!(material.source, format!("task:{}", j.task.task_id));
+    let reference = a.events.last().unwrap().payload.artifact.as_ref().unwrap();
+    assert_eq!(reference.id, material.id);
+    assert_eq!(reference.version, material.version);
+    assert!(reference.content.is_empty() && reference.excerpt.is_empty());
     assert_eq!(j.task.state, BotState::Completed);
 }
 

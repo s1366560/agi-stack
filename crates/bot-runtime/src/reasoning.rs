@@ -712,14 +712,24 @@ impl Account {
                         .as_str()
                         .is_some_and(|s| !s.trim().is_empty()) =>
             {
-                if let Some(artifact) = d.get("artifact").filter(|value| !value.is_null()) {
+                let artifact = if let Some(artifact) = d.get("artifact").filter(|v| !v.is_null()) {
                     if !allows_artifact(j) {
                         return Err("artifact requires a private user request".into());
                     }
-                    self.store_artifact(j, artifact)?;
-                }
+                    Some(self.store_artifact(j, artifact)?)
+                } else {
+                    None
+                };
                 self.propose_memory(j, d);
+                let before = self.events.len();
                 self.finish(j, BotState::Completed, text);
+                if let Some(reference) = artifact {
+                    let result = self.events[before..]
+                        .iter_mut()
+                        .find(|e| e.kind == BotKind::Result && e.task_id == j.task.task_id)
+                        .ok_or("missing artifact delivery")?;
+                    result.payload.artifact = Some(reference);
+                }
                 if j.task.memory_receipt.is_none() {
                     self.save_summary(j, d);
                 }

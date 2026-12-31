@@ -244,10 +244,10 @@ agistack-host plugin verify "$pkg" --trusted-keys trusted-keys.json
 
 ### 首次安装
 
-`default_plugins` 定义首次安装的包。所有 Profile 都安装 `agistack.llm-router`、`agistack.agent-runtime`、`agistack.tools-workspace` 和 `agistack.skills-rules`。Cloud 和 Desktop 在后台安装这些包及 `agistack.cloud-edge`、`agistack.rightbar` 和 `agistack.deliverables`。Cloud 另装 `agistack.cloud-sandbox`，Desktop 另装 `agistack.dev-workspace`。Headless 与 ACP 等待安装完成后再接受首个请求。已有 Profile 可在市场单独安装侧栏，也可选择 Developer Workstation 组合包。文件、终端、变更和计划标签需要相应的业务插件声明入口，已安装旧包需单独升级。
+`default_plugins` 定义首次安装的包。所有 Profile 都安装 `agistack.llm-router`、`agistack.agent-runtime`、`agistack.tools-workspace`、`agistack.skills-rules` 和 `agistack.deliverables`。Cloud 和 Desktop 在后台安装这些包及 `agistack.rightbar`、`agistack.cloud-edge`。Cloud 还安装 `agistack.cloud-sandbox`，Desktop 还安装 `agistack.dev-workspace`。Headless 与 ACP 等待安装完成后再接受首个请求。已有 Profile 可在市场单独安装侧栏，也可选择 Developer Workstation 组合包。文件、终端、变更和计划标签需要相应的业务插件声明入口，已安装旧包需单独升级。
 
-1. 用 `--seed-plugins-dir <路径>` 或环境变量 `AGISTACK_SEED_PLUGINS_DIR` 指向宿主可读的签名制品目录，启动参数优先。先匹配 `<id>.agipkg`，否则选择 `<id>-<版本>.agipkg` 中最高的稳定语义版本。只有缺包时才访问内置官方签名索引。已找到的包校验失败会直接报错。
-2. 仓库开发可运行 `make plugin-seeds`，按输出设置两个临时目录变量并选择 Cloud 或 Desktop 启动命令。脚本读取各 Profile 的默认清单，合并去重后构建签名包，并额外提供可选的计划插件。仅将临时发布者公钥写入新目录的各个 Profile，结束时删除临时私钥。
+1. 用 `--seed-plugins-dir <路径>` 或环境变量 `AGISTACK_SEED_PLUGINS_DIR` 指向宿主可读的签名制品目录，启动参数优先。先匹配 `<id>.agipkg`，否则选择 `<id>-<版本>.agipkg` 中最高的稳定语义版本。独立包缺失时再查找所属的 `<主插件 ID>.agibundle`，只安装此 Profile 需要的成员。只有两种制品都缺失时才访问内置官方签名索引。已找到的包校验失败会直接报错。
+2. 仓库开发可运行 `make plugin-seeds`，按输出设置两个临时目录变量并选择 Cloud 或 Desktop 启动命令。默认构建覆盖所有 Profile 首装需求及可选组合的签名制品，仅将临时发布者公钥写入新目录的各个 Profile。使用 `make plugin-seeds PLUGIN=all` 构建完整发行目录。结束时删除临时私钥。
 3. 已有安装目录、配置补丁或版本记录的 Profile 不自动补装。首次安装状态保存在 `<data-dir>/profiles/<profile>/.bootstrap-state.json`，中断后从未成功的步骤继续。管理员通过 `GET /api/v1/plugins/bootstrap` 查询进度，修复错误后通过 `POST /api/v1/plugins/bootstrap/retry` 重试。已成功的步骤在用户停用、卸载后不会重做。
 4. `--skip-default-plugins` 仅跳过本次自动安装。显式传入 `--plugin-package` 时也跳过默认列表。安全模式 `--disable-external-plugins` 同时禁止启动补装、首装重试和市场批量安装。这些选项不会清除先前进度。
 
@@ -269,4 +269,55 @@ LLM_PROVIDER=local LLM_MODEL=echo AGISTACK_MODELS_DEV_OFFLINE=1 agistack-host \
   --prompt "Hello"
 ```
 
-四种 Profile 均支持重复传入本地 `--plugin-package`。预检会验证签名、兼容性、路由传输和必需依赖。使用 `event:request:host.service.*` 的包必须明确声明一个具体服务，并且始终需要受信发布者。启动参数仅补装缺失的包，跳过已安装项，切换和升级使用管理接口。预检成功后按依赖逐包提交，实际挂载失败只回滚该包。`--disable-external-plugins` 优先于补装。`make headless` 使用临时密钥和目录执行同一流程。
+四种 Profile 均支持重复传入本地 `--plugin-package`，可混用 `.agipkg` 和 `.agibundle`，不得重复指定同一成员。预检会验证签名、兼容性、路由传输和必需依赖。使用 `event:request:host.service.*` 的包必须明确声明一个具体服务，并且始终需要受信发布者。启动参数仅补装缺失的包，跳过已安装项，切换和升级使用管理接口。预检成功后按依赖逐包提交，实际挂载失败只回滚该包。`--disable-external-plugins` 优先于补装。`make headless` 使用临时密钥和目录执行同一流程。
+
+### 查看 Agent 交付的文件
+
+新建 Profile 会安装交付功能。已有部署需更新宿主和 Web 端，并安装或更新 `agistack.agent-runtime`、`agistack.deliverables` 和 `agistack.tools-workspace`。管理员可保留原来的停用选择。只安装会话组合包不会自动补齐工作区读取工具。
+
+Agent 调用 `present_deliverable` 交付文件时，系统沿用本次会话的读取权限，保存不超过 16 MiB 的文件快照。回复下方的“查看”打开交付时的版本。只有路径的历史记录会标明未保存快照，在可定位的工作区可另选“打开当前文件”。文件快照和原件下载都受会话权限约束。
+
+- DOCX 和 PPTX 在 Linux 宿主内转换为分页 PDF。默认使用 `/usr/bin/soffice`。自定义安装可将 `AGISTACK_LIBREOFFICE_DIR` 设为包含 `program/soffice.bin` 和 `program/soffice` 的受信安装根目录的绝对路径。请使用独立的程序目录，转换进程会以只读方式挂载整个目录。
+- 运行镜像包含 LibreOffice、字体、Bubblewrap 和 `prlimit`。部署环境还需允许运行用户创建隔离命名空间。若策略禁止或转换失败，用户仍能下载原件。系统不会切换到在线服务，也不会取消隔离重试。
+- XLSX 和 CSV 在浏览器中只读展示。XLSX 可切换可见工作表。表格读取已保存的值，不执行宏或重算公式。
+- 交互网页默认离线。每个目标站点单独授权，仅允许无凭据的 HTTPS GET，目标需支持 CORS。撤销授权会中止请求。选择“下次再询问”后，网页再次发起请求才会询问。关闭预览会清除本页授权。
+
+### 插件合并与旧版回退
+
+宿主把 Agent 会话、交付和机器人桥接登记为一个插件。计划与子 Agent 团队共用第二个插件，定时任务与工作流归入已发布的 Automations 插件。即使从单独的旧包安装，宿主的工厂、安装表、内核运行作用域和活动清单也按这三个根登记。全量源码中的 26 个组件对应 21 个插件。只安装其中一个组件时，不会为其他组件生成授权或安装记录。
+
+首次正常启动时，宿主先恢复未完成的旧事务，再在 Profile 锁内迁移 `installed-versions.json`。每个根只保留一条安装记录，`packages[根 ID].components[旧 ID]` 保存各组件原有的版本、来源、签名和前一发行版。操作前在同目录保留原文件备份，文件名中包含方向和内容摘要。若记录损坏、身份冲突或无法落盘，宿主会停止变更。安全模式启动不会主动迁移。
+
+存储、密钥、授权、配置、会话绑定和路由继续使用原组件 ID。已停用项保持停用，既有的可选权限不会扩散到同组其他功能。管理接口 `GET /api/v1/plugins` 为兼容旧客户端继续返回逐组件行，`installation_id` 标识所属插件。故障项单独展示也只计一次。单项升级和版本回滚仍会校验原组件签名、兼容性和当前授权。
+
+如需手动迁移或降级，先停止共用该数据目录的所有宿主。按实际 Profile 选用对应命令。
+
+```sh
+agistack-host plugin migrate "$AGISTACK_DATA_DIR" --profile desktop
+agistack-host plugin migrate "$AGISTACK_DATA_DIR" --profile desktop --rollback
+```
+
+两行分别用于升级和降级。降级时使用新版命令将**当前**记录转换成旧版结构，再启动旧宿主。这样保留迁移后产生的变更。请勿把早期备份直接覆盖回去。转换只改变安装记录的布局，不会替换插件代码或降级业务数据库。若要运行的旧宿主不支持当前插件版本，请先用新版宿主逐项回滚不兼容的插件。再次用新宿主正常启动时会自动重新合并。
+
+### 合并分发与兼容安装
+
+`plugin bundle` 从签名模块目录创建新的分发目录。当前 26 个一方模块生成 21 个文件，其中 18 个独立包保持原始字节，另外三组按下表分发。Automations 沿用已签名的原版封装，接管原有组件仍需明确确认。
+
+| 文件 | 单独授权的模块 |
+| --- | --- |
+| `agistack.agent-runtime.agibundle` | agent-runtime、deliverables、bot-agent-bridge |
+| `agistack.plan-todo.agibundle` | plan-todo、subagent-team |
+| `agistack.automations-<版本>.agipkg` | orchestration、workflows |
+
+```sh
+agistack-host plugin bundle signed --out-dir distribution --key "$PUBLISHER_KEY"
+agistack-host plugin verify distribution/agistack.agent-runtime.agibundle --trusted-keys trusted-keys.json
+```
+
+输入目录中每个 ID 只保留一个发行版本，参与组合的组必须齐全。组合包的签名覆盖成员 ID 与各成员整包摘要。所有成员必须由同一组合包发布者签名。保留原始 `.agipkg` 供旧宿主、单装、升级与回滚使用。宿主安装时分别验证签名、权限、依赖和兼容性。通过 `--plugin-package` 指定组合包时预检全部成员。同一组中多个待安装的并行 Wasm 组件在同一事务中试加载，最后一次性发布，同组任何组件验证或激活失败都不会提交半套新安装。已安装和已禁用的成员保持原状。旧版串行包和分开请求的单包按各自的事务安装。
+
+在线市场默认列表中，同一来源的可装成员齐全时可一起查看权限并安装。展开组合卡可单独安装。已安装页将同一组合中正常运行的成员收在一行。展开后分别管理版本、权限、停用和卸载。有故障、更新或进行中任务的成员单独显示，按类型筛选也会列出每个成员。
+
+首次启动只加载 Profile 指定的模块。例如 Cloud 和 Desktop 会加载会话与交付文件，机器人桥接需单独启用。已完成首次启动的旧 Profile 保留原安装选择，可从市场补装缺少的成员。
+
+市场批量预览和安装支持 `pack:agistack.agent-runtime`、`pack:agistack.plan-todo`、`pack:agistack.automations`。会话和计划的组合请求展开成员，裸 ID 继续单装。Automations 请求只安装根包，启用及接管规则见[自动化迁移指南](automation-package.md)。在线市场使用原签名索引里的独立制品，本地种子可从组合包读取指定成员。更新、回滚、租户授权和数据仍使用原模块 ID。

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { installedVersions } from './installed_versions.mjs';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { heldTurns } from './public_upgrade_stream.mjs';
@@ -138,7 +139,7 @@ export function publicHost({ t, host, auth, profile, dataDir }) {
   const pid = host.child.pid;
   const installedDigests = new Map();
   const ledger = join(dataDir, 'profiles', profile, 'installed-versions.json');
-  const records = () => existsSync(ledger) ? JSON.parse(readFileSync(ledger, 'utf8')).packages : {};
+  const records = () => existsSync(ledger) ? installedVersions(ledger) : Object.create(null);
   const release = id => get(plugins + '/' + id + '/release');
   function running() {
     assert.equal(host.child.pid, pid);

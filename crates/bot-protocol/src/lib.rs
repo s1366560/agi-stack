@@ -349,6 +349,9 @@ pub enum BotKind {
 dto!(BotPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)] pub progress_code: Option<String>,
+    // Only verified private replies may carry metadata. The versioned body stays in the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)] pub artifact: Option<BotMaterial>,
     pub text: String, pub objective: String, pub deliverables: Vec<String>,
 });
 

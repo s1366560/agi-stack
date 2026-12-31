@@ -1,17 +1,18 @@
 //! Event-driven zero-privilege `Context`, `Fiber`, and `Plugin` lifecycle (`wasm32-clean`).
 //!
-//! - Every plugin mounts into a tracked [`Fiber`] backed by a reversible [`EffectStack`].
+//! - Each product has one lifetime in the owning scope. Component [`Fiber`]
+//!   handles release only their own reversible [`EffectStack`].
 //! - Dependencies are declared via [`PluginMetadata::inject`] and satisfied by active
 //!   plugin IDs or declared capabilities in [`PluginMetadata::provides`].
 //! - If `apply()` fails, every partial effect is unwound in LIFO order.
 //! - `unload_plugin()` tears down active dependents first in reverse-topological order.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::effect::EffectStack;
+use crate::effect::{EffectHandle, EffectStack};
 use crate::plugin::{FiberInfo, FiberState, PluginMetadata, PluginRegistry};
 use crate::volatile::{SettingsNamespaceSpec, SettingsRegistry, Volatile};
 
@@ -45,10 +46,55 @@ pub enum RuntimeError {
 
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
 
-/// Handle to a mounted plugin fiber. Disposing the fiber unwinds every
-/// subscription, route, event handler, and settings cell in LIFO order.
+/// One context cleanup entry per product. The root is shared by cloned
+/// registry drafts while component stacks retain their own activation IDs.
+#[derive(Default, Debug)]
+pub(crate) struct FiberRoot {
+    lifetime: EffectStack,
+    parent: Mutex<Option<EffectHandle>>,
+}
+
+impl FiberRoot {
+    fn attach(self: &Arc<Self>, parent: &EffectStack, member: &Fiber) -> bool {
+        let mut link = self.parent.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = link.as_ref() {
+            if !existing.is_active() {
+                return false;
+            }
+        } else {
+            let lifetime = self.lifetime.clone();
+            let Some(handle) = parent.try_push_async(move || async move {
+                lifetime.dispose().await;
+            }) else {
+                return false;
+            };
+            *link = Some(handle);
+        }
+        let cleanup = member.clone();
+        let Some(handle) = self.lifetime.try_push_async(move || async move {
+            cleanup.dispose().await;
+        }) else {
+            return false;
+        };
+        drop(link);
+        let root = Arc::clone(self);
+        member.effects.push_sync(move || {
+            let mut link = root.parent.lock().unwrap_or_else(|e| e.into_inner());
+            handle.unlink();
+            if root.lifetime.is_empty() {
+                if let Some(parent) = link.take() {
+                    parent.unlink();
+                }
+            }
+        });
+        true
+    }
+}
+
+/// A component handle. Disposing one never grants access to sibling effects.
 #[derive(Clone, Debug)]
 pub struct Fiber {
+    root: Arc<FiberRoot>,
     id: String,
     name: String,
     effects: EffectStack,
@@ -56,6 +102,15 @@ pub struct Fiber {
 }
 
 impl Fiber {
+    pub fn owner_id(&self) -> &str {
+        crate::plugin_owner(&self.id)
+    }
+
+    /// A product mounted in another host or tenant never shares a root.
+    pub fn same_root(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.root, &other.root)
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -97,6 +152,7 @@ impl Fiber {
 pub struct Context {
     label: Arc<String>,
     effects: EffectStack,
+    scope_effects: EffectStack,
     settings: SettingsRegistry,
     plugins: PluginRegistry,
 }
@@ -119,6 +175,7 @@ impl Context {
     ) -> Self {
         Self {
             label: Arc::new(label.into()),
+            scope_effects: effects.clone(),
             effects,
             settings,
             plugins: PluginRegistry::new(),
@@ -159,7 +216,12 @@ impl Context {
         self.plugins.list()
     }
 
-    /// Inspect a single plugin fiber by ID.
+    /// Inspect the root and its component lifetimes through any family ID.
+    pub fn fiber_root_info(&self, plugin_id: &str) -> Option<FiberInfo> {
+        self.plugins.root_info(plugin_id)
+    }
+
+    /// Inspect the exact component by ID, even for the namesake member.
     pub fn fiber_info(&self, plugin_id: &str) -> Option<FiberInfo> {
         self.plugins.get(plugin_id)
     }
@@ -190,13 +252,12 @@ impl Context {
         let plugin_id = metadata.id.clone();
         let plugin_name = metadata.name.clone();
 
-        if self
+        let root = self
             .plugins
             .begin_mount(metadata.clone(), (*self.label).clone())
-            .is_err()
-        {
-            return Err(RuntimeError::DuplicatePlugin { plugin: plugin_id });
-        }
+            .map_err(|_| RuntimeError::DuplicatePlugin {
+                plugin: plugin_id.clone(),
+            })?;
 
         // Verify all declared `inject` dependencies before invoking `apply`.
         for dep in &metadata.inject {
@@ -217,6 +278,7 @@ impl Context {
         let fiber_ctx = Self {
             label: Arc::clone(&self.label),
             effects: fiber_effects.clone(),
+            scope_effects: self.scope_effects.clone(),
             settings: self.settings.clone(),
             plugins: self.plugins.clone(),
         };
@@ -233,30 +295,34 @@ impl Context {
 
         self.plugins.mark_active(&plugin_id, fiber_effects.clone());
 
-        let parent_cleanup = fiber_effects.clone();
-        let cleanup_id = plugin_id.clone();
-        let cleanup_registry = self.plugins.clone();
-        let Some(parent_handle) = self.effects.try_push_async(move || async move {
-            let _ = cleanup_registry.mark_unloading(&cleanup_id, Some(&parent_cleanup));
-            parent_cleanup.dispose().await;
-            cleanup_registry.mark_disposed(&cleanup_id, &parent_cleanup);
-        }) else {
-            fiber_effects.dispose().await;
-            self.plugins.mark_disposed(&plugin_id, &fiber_effects);
-            return Err(RuntimeError::Other(
-                "context disposed while mounting".into(),
-            ));
-        };
-        fiber_effects.push_sync(move || {
-            parent_handle.unlink();
-        });
-
-        Ok(Fiber {
+        let handle = Fiber {
+            root,
             id: plugin_id,
             name: plugin_name,
             effects: fiber_effects,
             registry: self.plugins.clone(),
-        })
+        };
+        if !handle.root.attach(&self.scope_effects, &handle) {
+            handle.dispose().await;
+            return Err(RuntimeError::Other(
+                "context disposed while mounting".into(),
+            ));
+        }
+        // An explicit nested mount also inherits its caller's lifetime. A
+        // failing outer apply must not leave the nested component behind.
+        if !self.effects.same_stack(&self.scope_effects) {
+            let nested = handle.clone();
+            let Some(link) = self.effects.try_push_async(move || async move {
+                nested.dispose().await;
+            }) else {
+                handle.dispose().await;
+                return Err(RuntimeError::Other("parent disposed while mounting".into()));
+            };
+            handle.effects.push_sync(move || {
+                link.unlink();
+            });
+        }
+        Ok(handle)
     }
 
     /// Unload a mounted plugin and all active plugins that depend on it in strict

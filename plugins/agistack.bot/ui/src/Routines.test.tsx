@@ -59,6 +59,16 @@ function setup(items: BotRoutine[] = [], runs: BotRun[] = [], conflict?: BotRout
 }
 
 describe('Personal Bot routines', () => {
+  it('opens directly on a disabled routine for this chat without submitting a message', async () => {
+    const { sdk } = createTestUiSdk('agistack.bot');
+    const fetch = vi.spyOn(sdk.routes,'fetch').mockResolvedValue([]);
+    render(<Routines sdk={sdk} conversation="bot:host" tasks={[]} data={{revision:1,bots:[],rooms:[],messages:[],tasks:[]}}
+      inspect={vi.fn()} refresh={vi.fn()} controlledOpen startCreating hideTrigger />);
+    expect(await screen.findByLabelText('Name')).toBeVisible();
+    expect(screen.getByLabelText('Enable on save')).not.toBeChecked();
+    expect(fetch.mock.calls.every(([path]) => path === '/routines')).toBe(true);
+  });
+
   it('configures daily and weekly reports with automation off by default', async () => {
     const { writes, refresh } = setup();
     fireEvent.click(await screen.findByRole('button', {name: /Routines/}));

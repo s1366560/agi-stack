@@ -53,9 +53,10 @@ impl Plugin for ZeroPrivilegeFiberAdapter {
         let plugin_id = self.manifest.id.clone();
         // Context has reserved this ID and checked dependencies. A rejected
         // duplicate must never be able to replace another fiber's grants.
-        self.kernel
+        let restore_grants = self
+            .kernel
             .permissions
-            .set_plugin_grants(&plugin_id, self.grants.clone());
+            .stage_plugin_grants(&plugin_id, &self.grants);
         let ns = format!("plugin:{plugin_id}");
         let settings = self.kernel.effective_settings(&self.manifest);
         let schema = settings
@@ -179,7 +180,14 @@ impl Plugin for ZeroPrivilegeFiberAdapter {
             .context()
             .plugin_registry()
             .attach_effects(&plugin_id, ctx.effects());
-        self.plugin.activate(&scoped_api).await?;
+        if let Err(error) = self.plugin.activate(&scoped_api).await {
+            // Cleanup requests (disconnect, unmount) use the activating
+            // component's grants. Drain its idempotent stack before restoring
+            // the previous policy, never the parent or a sibling's stack.
+            ctx.effects().dispose().await;
+            restore_grants();
+            return Err(error);
+        }
 
         // Track active manifest transactionally with monotonic registration_id so
         // concurrent drafts and stale disposers never clobber newer registrations.

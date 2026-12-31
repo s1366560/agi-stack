@@ -27,7 +27,7 @@ use agistack_plugins::{
     PluginInspectResult, PluginInstallRequest, PluginTaskKind, PluginTaskSnapshot,
     PluginTaskStatus, PluginToggleResult,
 };
-use agistack_runtime::{DeclaredPermission, FiberState, PluginRuntimeKind};
+use agistack_runtime::{plugin_owner, DeclaredPermission, FiberState, PluginRuntimeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -142,6 +142,9 @@ pub struct InstalledPluginDto {
     pub plugin_id: Option<String>,
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<String>,
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_instance: Option<bool>,
     pub id: String,
     pub name: String,
@@ -187,10 +190,12 @@ pub struct InstalledPluginDto {
 
 impl From<InstalledPluginView> for InstalledPluginDto {
     fn from(v: InstalledPluginView) -> Self {
+        let owner = v.plugin_id.as_ref().map_or(plugin_owner(&v.id), |_| &v.id);
         Self {
             release: v.release.map(Into::into),
             execution: v.execution.map(Into::into),
             plugin_id: v.plugin_id,
+            installation_id: Some(owner.into()),
             multi_instance: v.multi_instance.then_some(true),
             id: v.id,
             name: v.name,

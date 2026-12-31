@@ -351,7 +351,7 @@ impl PluginManager {
                 return state;
             }
             match self
-                .install_default(&id, seed.as_deref(), &mut catalog)
+                .install_default(&id, seed.as_deref(), &mut catalog, &state)
                 .await
             {
                 Ok(()) => state.installed_plugins.push(id),

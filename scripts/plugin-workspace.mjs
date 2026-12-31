@@ -1,15 +1,13 @@
 // Check the declared Cargo graph, including renamed, optional and target-specific edges.
 // Paths identify workspace owners independently of their public package names.
-import { execFileSync } from 'node:child_process';
+import { cargoMetadata } from './lib/cargo-metadata.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadWorkspaceInventory } from './plugin-governance/inventory.mjs';
+import { FAMILY_TABLE } from './plugin-governance/products.mjs';
 
-export function cargoMetadata(root) {
-  return JSON.parse(execFileSync('cargo', ['metadata', '--no-deps', '--format-version', '1'], {
-    cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
-  }));
-}
+export { cargoMetadata };
 
 export function checkPluginWorkspace(metadata) {
   const root = metadata.workspace_root;
@@ -29,6 +27,20 @@ export function checkPluginWorkspace(metadata) {
     }
   }
 
+  if (existsSync(path.join(root, FAMILY_TABLE))) {
+    const { products, byId } = loadWorkspaceInventory(root);
+    for (const product of products.filter(p => p.format === 'agibundle')) {
+      for (const id of product.modules) {
+        if (byId.get(id).kind !== 'wasm_module') continue;
+        const dir = `plugins/${id}/backend`;
+        if (!packages.get(dir)?.targets.some(target => target.crate_types.includes('cdylib'))) {
+          errors.add(`${dir} must retain its own cdylib guest in ${product.archive}`);
+        }
+      }
+    }
+  }
+
+  // Keep the module as the private code boundary, including within a bundle.
   for (const origin of packages.keys()) {
     if (!origin.startsWith('plugins/')) continue;
     const [, owner, kind] = origin.split('/');

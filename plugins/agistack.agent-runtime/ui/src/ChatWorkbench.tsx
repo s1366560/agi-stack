@@ -116,7 +116,7 @@ export function ChatWorkbench({
   const { t, locale } = useI18n();
   const { waitingForSession, restoreIssue, retryRestore, handleLoadOlderEvents, localSession, editDraft } = useAgentRuntime();
   const routes = sdk.routes;
-  const { mode: savedMode, pendingApproval: hasPendingPlan, planGate, todoCount, changeMode, PlanReviewCard, workspace, media } = useAgentPorts();
+  const { preview, canReviewChanges, mode: savedMode, pendingApproval: hasPendingPlan, planGate, todoCount, changeMode, PlanReviewCard, workspace, media } = useAgentPorts();
   const executionMode = localSession?.mode ?? savedMode;
   const onChangeExecutionMode = localSession && changeMode
     ? (mode:'execute'|'plan') => editDraft?.({mode}) : changeModeOverride ?? changeMode;
@@ -655,6 +655,7 @@ export function ChatWorkbench({
                       return <TimelineTurnView
                         key={`turn-${turn.turn}`}
                         turn={displayTurn}
+                        session={activeSessionId} preview={preview}
                         progress={activeSessionId && !awaitingHuman && turn === lastTurn
                           ? <TurnProgress events={events} turn={turn.turn} status={turn.status} endReason={turn.endReason}
                               sessionId={activeSessionId} operationId={boundId} routes={routes} navigate={view => sdk.ui.navigate(view)} />
@@ -662,7 +663,7 @@ export function ChatWorkbench({
                         isLatestTurn={idx === timelineTurns.length - 1}
                         attachmentMetaById={attachmentMetaById}
                         onOpenFile={onOpenFile}
-                        onOpenChanges={onOpenChanges}
+                        onOpenChanges={canReviewChanges === false ? undefined : onOpenChanges}
                         onFork={() => onFork(turnForkBoundarySeq(turn))}
                         onRetry={boundRecovery ? undefined : retries.retry}
                         onRewrite={retries.rewrite}

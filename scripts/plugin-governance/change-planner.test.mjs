@@ -515,7 +515,7 @@ test('static mode rejects non-graduate empty changeset bumps when stored package
 });
 
 test('changing either component releases the automation envelope once', (t) => {
-  const fx = createSyntheticWorkspace(t);
+  const fx = createSyntheticWorkspace(t, { automations: true });
   for (const id of ['agistack.orchestration', 'agistack.workflows', 'agistack.automations']) {
     fx.write(`plugins/${id}/agistack-plugin.toml`, `id = "${id}"\nname = "Example"\nversion = "0.1.0"\n[runtime]\nkind = "declarative"\n`);
   }

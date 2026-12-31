@@ -12,7 +12,15 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub use crate::composite_tools::{capture_expected, provide_capture};
+
 pub const SESSION_SEARCH_TOOL: &str = "session_search";
+
+/// Remote snapshots use the same confinement as guest workspace reads, even
+/// when the native workspace tools have a broader sandbox execution grant.
+pub fn confined_delivery_path(raw: &str) -> agistack_runtime::RuntimeResult<String> {
+    agistack_runtime::sanitize_confined_workspace_path("agistack.tools-workspace", raw, false)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentMeta {
@@ -234,4 +242,79 @@ impl ToolHost for SessionQueryTools {
             .collect();
         Ok(json!({ "query": args.query, "count": rows.len(), "hits": rows }).to_string())
     }
+}
+
+/// Compact references for non-GUI clients. The current turn can contain several
+/// cards. Old turns and failed tool invocations must never be shown as its work.
+pub async fn turn_deliverables(
+    runtime: &crate::HarnessRuntime,
+    sid: &str,
+    turn: u32,
+) -> CoreResult<Vec<serde_json::Value>> {
+    use agistack_core::agent::session::SessionEventPayload;
+    use agistack_deliverables_contracts::PRESENT_DELIVERABLE_TOOL;
+    let snapshot = runtime.snapshot(sid).await?;
+    let mut remaining: std::collections::BTreeSet<_> = snapshot
+        .tool_cards
+        .iter()
+        .filter(|card| card.turn == turn && !card.is_error && card.name == PRESENT_DELIVERABLE_TOOL)
+        .map(|card| (card.step, card.call_id.clone()))
+        .collect();
+    let mut end = snapshot.event_count as u64;
+    let mut refs = Vec::new();
+    while end > 0 && !remaining.is_empty() {
+        let start = end.saturating_sub(128);
+        let page = runtime.load_events_range(sid, start, Some(end)).await?;
+        for ev in page.iter().rev() {
+            if let SessionEventPayload::ToolResult {
+                turn: t,
+                step,
+                call_id,
+                is_error: false,
+                content,
+                error: None,
+                ..
+            } = &ev.payload
+            {
+                if *t == turn && remaining.remove(&(*step, call_id.clone())) {
+                    refs.extend(receipt_reference(sid, content));
+                }
+            }
+        }
+        end = start;
+    }
+    refs.reverse();
+    Ok(refs)
+}
+
+fn receipt_reference(
+    sid: &str,
+    content: &[agistack_core::agent::session::ContentBlock],
+) -> Option<serde_json::Value> {
+    let [agistack_core::agent::session::ContentBlock::Text { text }] = content else {
+        return None;
+    };
+    let item: agistack_deliverables_contracts::DeliverableDto = serde_json::from_str(text).ok()?;
+    if item.session_id != sid || item.id.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "session_id": sid, "id": item.id, "title": item.title, "kind": item.kind,
+        "path": item.path, "attachment_id": item.attachment.map(|file| file.id),
+    }))
+}
+
+#[test]
+fn console_references_never_repeat_bodies_or_cross_sessions() {
+    use agistack_core::agent::session::ContentBlock;
+    let content = [ContentBlock::Text {
+        text: json!({"id":"deliv-42","title":"Research",
+        "session_id":"one","content":"private","path":"out.md","kind":"report","created_at_ms":0})
+        .to_string(),
+    }];
+    assert!(receipt_reference("two", &content).is_none());
+    let row = receipt_reference("one", &content).unwrap();
+    assert_eq!(row["id"], "deliv-42");
+    assert_eq!(row["path"], "out.md");
+    assert!(row.get("content").is_none());
 }

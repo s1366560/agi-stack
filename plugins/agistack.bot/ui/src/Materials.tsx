@@ -139,7 +139,23 @@ export function MaterialEditor({ initial, allowLinks, close, save }: Props & { i
   </Modal>;
 }
 
-export function MaterialPreview({ item, sdk, allowLinks, save, close }: Props & {
+export function DeliveredMaterial({ item, sdk, conversation, taskId }: {
+  item: BotMaterial; sdk: PluginUiSdk; conversation: string; taskId: string;
+}) {
+  const [open, setOpen] = useState(false);
+  if (!conversation.startsWith('bot:') || item.conversation_id !== conversation ||
+      item.source !== 'task:' + taskId || !['file','page'].includes(item.kind) || !item.id || !(item.version > 0)) return null;
+  const Icon = item.kind === 'file' ? File : FileText;
+  return <>
+    <button type="button" className="bot-entry bot-row" onClick={() => setOpen(true)}>
+      <Icon size={15} /><strong className="bot-cut">{item.title}</strong><span>v{item.version}</span>
+    </button>
+    {open && <MaterialPreview item={item} sdk={sdk} allowLinks={false} close={() => setOpen(false)} />}
+  </>;
+}
+
+export function MaterialPreview({ item, sdk, allowLinks, save, close }: Omit<Props,'save'> & {
+  save?: Props['save'];
   item: BotMaterial; sdk: PluginUiSdk;
 }) {
   const { bt, locale } = useBotI18n();
@@ -156,6 +172,7 @@ export function MaterialPreview({ item, sdk, allowLinks, save, close }: Props & 
     setError('');
     try {
       const next = await http.current.fetch<BotMaterial>(path + '&version=' + number, { signal, cache: 'no-store' });
+      if (next.id !== item.id || next.conversation_id !== item.conversation_id || next.version !== number) throw new Error();
       if (!signal?.aborted) setDoc(next);
     } catch (e) {
       if (!signal?.aborted) setError(errorText(e));
@@ -170,6 +187,7 @@ export function MaterialPreview({ item, sdk, allowLinks, save, close }: Props & 
   }, [path, item.version]);
 
   async function refresh() {
+    if (!save || !allowLinks) return;
     setWorking(true);
     setError('');
     try {
@@ -187,7 +205,7 @@ export function MaterialPreview({ item, sdk, allowLinks, save, close }: Props & 
         <time>{new Date(doc.created_at).toLocaleString(locale)}</time>
         <span className="pill">v{doc.version}</span>
       </div>
-      {doc.source && <code className="bot-text">{doc.source}</code>}
+      {doc.source && !doc.source.startsWith('task:') && <code className="bot-text">{doc.source}</code>}
       {error && <p role="alert">{error}</p>}
       <pre className="bot-material-text">{working ? bt('bot.common.loading') : doc.content}</pre>
       <details><summary>{bt('bot.materials.snapshotDigest')}</summary><code className="bot-text">{doc.digest}</code></details>

@@ -13,15 +13,19 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::profile("desktop")
+    }
+
+    fn profile(profile: &'static str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let seed = dir.path().join("seed");
         fs::create_dir(&seed).unwrap();
         let key = dir.path().join("publisher.key");
         agipkg::keygen(&key).unwrap();
         let manager = PluginManager::new(
-            "desktop",
+            profile,
             dir.path(),
-            HostKernel::new("desktop"),
+            HostKernel::new(profile),
             Arc::new(agistack_ptc_wasm::WasmtimePtcRuntime::new()),
         );
         // Never issue an external request, including for unknown or missing IDs.
@@ -625,3 +629,5 @@ async fn plan_does_not_misreport_policy_denial_as_a_missing_dependency() {
     })
     .await;
 }
+
+mod bundles;

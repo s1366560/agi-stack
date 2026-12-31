@@ -107,6 +107,7 @@ impl DeliverablesService {
             kind,
             content,
             path,
+            attachment: None,
             created_at_ms: Utc::now().timestamp_millis(),
         };
         let mut guard = self
@@ -179,7 +180,7 @@ impl ToolHost for DeliverablesTools {
                     "required": ["title", "kind"],
                     "properties": {
                         "title": { "type": "string", "minLength": 1 },
-                        "kind": { "type": "string", "enum": ["markdown", "code", "html", "file_ref", "diff"] },
+                        "kind": { "type": "string" },
                         "content": { "type": "string" },
                         "path": { "type": "string" },
                         "read_from_workspace": { "type": "boolean" }
@@ -221,7 +222,7 @@ impl ToolHost for DeliverablesTools {
             args.content,
             args.path,
         )?;
-        serde_json::to_string(&item).map_err(|e| CoreError::Tool(e.to_string()))
+        Ok(crate::receipt(&item))
     }
 }
 

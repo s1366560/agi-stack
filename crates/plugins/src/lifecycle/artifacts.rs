@@ -204,9 +204,22 @@ impl PluginManager {
     }
 
     pub(crate) fn store_artifact(&self, src: &Path, digest: &str) -> Result<(), String> {
+        if let Some(created) = self.stage_artifact(src, digest)? {
+            created.keep();
+        }
+        Ok(())
+    }
+
+    /// Under the profile lock only the creator may discard a staged directory.
+    pub(super) fn stage_artifact(
+        &self,
+        src: &Path,
+        digest: &str,
+    ) -> Result<Option<TempDirCleanup>, String> {
         let target = self.artifact_dir(digest)?;
         if target.try_exists().map_err(|e| e.to_string())? {
-            return unchanged(&target, digest);
+            unchanged(&target, digest)?;
+            return Ok(None);
         }
         let tmp = target.with_file_name(format!(".prepare-{}", uuid::Uuid::new_v4()));
         let _cleanup = TempDirCleanup::new(tmp.clone());
@@ -214,7 +227,7 @@ impl PluginManager {
         unchanged(&tmp, digest)?;
         fs::rename(&tmp, &target).map_err(|e| format!("prepare artifact: {e}"))?;
         self.artifact_cache.invalidate_dir(&target);
-        Ok(())
+        Ok(Some(TempDirCleanup::new(target)))
     }
 
     /// Cold-path full verification against disk digest and publisher trust store.
