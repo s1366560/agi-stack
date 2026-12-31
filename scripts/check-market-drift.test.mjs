@@ -201,14 +201,18 @@ test('evaluateMarketDrift returns needsPublish=false on zero drift and detects e
   );
 });
 
-test('readCuratedPluginManifests parses all 4 repo curated sources (7 exported versions) and fails closed on catalog drift or parser mismatch', (t) => {
+test('readCuratedPluginManifests parses current curated exports and fails closed on catalog drift or parser mismatch', (t) => {
   const curated = readCuratedPluginManifests(REPO_ROOT);
   assert.equal(curated.length, 4);
   const byId = new Map(curated.map((c) => [c.id, c]));
-  assert.deepEqual(byId.get('agistack-plugin-json-tools')?.exportedVersions, ['2.0.0', '2.0.1']);
-  assert.deepEqual(byId.get('agistack-plugin-text-metrics')?.exportedVersions, ['2.0.0', '2.0.1']);
-  assert.deepEqual(byId.get('agistack-plugin-release-pack')?.exportedVersions, ['2.0.0', '2.0.1']);
-  assert.deepEqual(byId.get('agistack-plugin-nextgen-preview')?.exportedVersions, ['9.0.0-alpha.1']);
+  for (const name of ['json-tools', 'text-metrics', 'release-pack']) {
+    const entry = byId.get(`agistack-plugin-${name}`);
+    assert.match(entry.version, /^\d+\.\d+\.\d+$/);
+    assert.deepEqual(entry.exportedVersions, [entry.version]);
+  }
+  const preview = byId.get('agistack-plugin-nextgen-preview');
+  assert.match(preview.version, /^9\.0\.0-alpha\.\d+$/);
+  assert.deepEqual(preview.exportedVersions, [preview.version]);
   for (const entry of curated) {
     assert.deepEqual(entry.versionParityErrors, []);
   }

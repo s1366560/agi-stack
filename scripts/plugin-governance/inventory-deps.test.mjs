@@ -47,7 +47,9 @@ test('loadWorkspaceInventory discovers all 27 official plugins and 4 curated pac
 
   const jsonTools = inv.byId.get('agistack-plugin-json-tools');
   assert.equal(jsonTools.origin, 'curated');
-  assert.deepEqual(jsonTools.exportedVersions, ['2.0.0', '2.0.1']);
+  assert.deepEqual(jsonTools.versionParityErrors, []);
+  assert.match(jsonTools.version, /^\d+\.\d+\.\d+$/);
+  assert.deepEqual(jsonTools.exportedVersions, [jsonTools.version]);
 });
 
 test('resolvePluginGraph matches exact real-repo wasm32 and native MCP workspace dependency matrix', () => {

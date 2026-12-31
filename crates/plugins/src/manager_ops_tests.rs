@@ -19,14 +19,17 @@ async fn inspect_spec_prefers_newer_remote_market_release_over_curated_fallback(
 
     with_global_policy_async(net_policy, || async {
         let dir = tempfile::tempdir().unwrap();
-        let pkg_src = dir.path().join("text-metrics-2.0.1");
+        let builtin = crate::builtin_catalog::find_curated_plugin("agistack-plugin-text-metrics").unwrap();
+        let current = semver::Version::parse(&builtin.version).unwrap();
+        let remote_version = semver::Version::new(current.major, current.minor, current.patch + 1).to_string();
+        let pkg_src = dir.path().join("text-metrics");
         std::fs::create_dir_all(pkg_src.join("backend")).unwrap();
         let manifest = json!({
             "schema_version": "2.1",
             "id": "agistack-plugin-text-metrics",
             "name": "Text Metrics & Token Estimator",
-            "version": "2.0.1",
-            "description": "Signed v2.0.1 market release",
+            "version": remote_version,
+            "description": "Signed newer market release",
             "category": "productivity",
             "compatibility": { "host_api": "^0.2.0", "platforms": ["*"] },
             "runtime": { "kind": "wasm_js", "entry": "backend/index.js" },
@@ -46,7 +49,8 @@ async fn inspect_spec_prefers_newer_remote_market_release_over_curated_fallback(
         let key_path = dir.path().join("publisher.key");
         agipkg::keygen(&key_path).unwrap();
         let pub_text = std::fs::read_to_string(key_path.with_extension("pub")).unwrap();
-        let pkg_file = dir.path().join("agistack-plugin-text-metrics-2.0.1.agipkg");
+        let filename = format!("agistack-plugin-text-metrics-{remote_version}.agipkg");
+        let pkg_file = dir.path().join(&filename);
         agipkg::pack(&pkg_src, &pkg_file).unwrap();
         agipkg::sign(&pkg_file, &key_path).unwrap();
         let signed_pkg = std::fs::read(&pkg_file).unwrap();
@@ -64,7 +68,7 @@ async fn inspect_spec_prefers_newer_remote_market_release_over_curated_fallback(
             .add(&pub_text, Some("Test Publisher".to_string()))
             .unwrap();
 
-        let pkg_route = "/agistack-plugin-text-metrics-2.0.1.agipkg".to_string();
+        let pkg_route = format!("/{filename}");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound_addr = listener.local_addr().unwrap();
         let pkg_url = format!("http://{bound_addr}{pkg_route}");
@@ -73,15 +77,15 @@ async fn inspect_spec_prefers_newer_remote_market_release_over_curated_fallback(
             "packages": [{
                 "id": "agistack-plugin-text-metrics",
                 "name": "Text Metrics & Token Estimator",
-                "version": "2.0.1",
-                "description": "Signed v2.0.1 market release",
+                "version": remote_version,
+                "description": "Signed newer market release",
                 "author": "AGI Stack Official",
                 "category": "productivity",
                 "kind": "wasm_js",
                 "engine_range": "^0.2.0",
                 "platforms": ["*"],
                 "versions": [{
-                    "version": "2.0.1",
+                    "version": remote_version,
                     "signer_key_id": pub_record.key_id,
                     "download_url": pkg_url,
                     "sha256": pkg_sha,
@@ -145,8 +149,8 @@ async fn inspect_spec_prefers_newer_remote_market_release_over_curated_fallback(
             .await
             .expect("inspect_spec must succeed");
         assert_eq!(
-            report.version, "2.0.1",
-            "inspect_spec must inspect the remote market v2.0.1 package (matching install), not builtin v2.0.0"
+            report.version, remote_version,
+            "inspection must select the newer signed market release"
         );
         assert!(report.package_sha256.is_some());
         assert_eq!(
