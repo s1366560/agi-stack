@@ -18,6 +18,9 @@ agistack-desktop-input = { path = "../../../crates/desktop-input", optional = tr
 serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+agistack-agent-runtime-contracts = { version = "0.2.0", path = "../../agistack.agent-runtime/contracts" }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 agistack-automation-control = { version = "0.2.0", path = "../../../crates/automation-control" }
 agistack-adapters-cua = { version = "0.2.0", path = "../../../crates/adapters-cua" }
 agistack-ptc-wasm = { version = "0.2.0", path = "../../../crates/ptc-wasm" }

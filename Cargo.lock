@@ -493,12 +493,15 @@ name = "agistack-cua-plugin"
 version = "0.5.1"
 dependencies = [
  "agistack-adapters-cua",
+ "agistack-agent-runtime-contracts",
  "agistack-automation-control",
  "agistack-desktop-input",
  "agistack-plugin-sdk",
  "agistack-ptc-wasm",
  "agistack-runtime",
  "async-trait",
+ "base64 0.22.1",
+ "image",
  "serde_json",
  "tempfile",
  "tokio",
