@@ -299,6 +299,7 @@ name = "agistack-bot-bridge"
 version = "0.2.0"
 dependencies = [
  "agistack-bot-protocol",
+ "agistack-i18n",
  "agistack-plugin-sdk",
  "async-trait",
  "serde",
@@ -333,6 +334,7 @@ dependencies = [
  "agistack-bot-contracts",
  "agistack-bot-protocol",
  "agistack-contracts",
+ "agistack-i18n",
  "agistack-runtime",
  "agistack-schedule",
  "agistack-storage-pg",

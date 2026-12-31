@@ -10,27 +10,30 @@ use axum::extract::{Extension, Path, State};
 use axum::Json;
 use serde_json::json;
 
-use crate::auth::{require_superadmin, AdminPrincipal, AuditTarget, RequestTraceId};
+use crate::auth::{require_superadmin, AdminPrincipal, AuditTarget, RequestLocale, RequestTraceId};
 use crate::error::{AdminError, AdminResult};
+use crate::routes::audit::localize_audit_events;
 use crate::state::{AppState, AuditDetails, ConfirmRedeemRequest};
 
 /// `GET /admin/api/v1/overview`
 pub async fn overview(
     State(state): State<AppState>,
     Extension(principal): Extension<AdminPrincipal>,
+    Extension(locale): Extension<RequestLocale>,
 ) -> AdminResult<Json<AdminOverviewDto>> {
     let tenants = state.auth_store.list_tenants().await?;
     let users = state.auth_store.list_users(None).await?;
     let active_reservations = state.quota_ledger.count_active_reservations_all().await?;
     let active_sandboxes = state.external_store.count_active_sandboxes_all().await?;
     let providers = state.external_store.list_providers().await?;
-    let (recent_audit, _) = state
+    let (mut recent_audit, _) = state
         .audit_store
         .query(&AuditQueryFilter {
             limit: 20,
             ..Default::default()
         })
         .await?;
+    localize_audit_events(&mut recent_audit, locale.0);
 
     let operator_status = state.operator_port.operator_status().await.ok();
     let ns_filter = principal.effective_namespace_filter(state.watch_namespace.as_deref());

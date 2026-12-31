@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 agistack-bot-contracts = { path = "../../plugins/agistack.bot/contracts" }
 agistack-contracts = { path = "../contracts" }
+agistack-i18n = { path = "../i18n" }
 agistack-runtime = { path = "../runtime" }
 agistack-bot-protocol = { path = "../bot-protocol" }
 agistack-schedule = { path = "../schedule" }

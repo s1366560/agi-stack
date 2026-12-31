@@ -275,7 +275,12 @@ export function OverviewView() {
                         <td className="admin-mono">
                           {ev.actor_user_id} ({ev.actor_role})
                         </td>
-                        <td className="admin-mono">{ev.action}</td>
+                        <td className="admin-mono">
+                          <div>{ev.action}</div>
+                          {ev.localized_summary ? (
+                            <div className="admin-muted">{ev.localized_summary}</div>
+                          ) : null}
+                        </td>
                         <td className="admin-mono">
                           {ev.resource_type}:{ev.resource_id}
                         </td>

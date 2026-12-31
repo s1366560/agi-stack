@@ -68,7 +68,25 @@ describe('Admin Portal i18n, preferences, and Accept-Language propagation', () =
       operator_status: null,
       clusters: [],
       providers: [],
-      recent_audit: [],
+      recent_audit: [
+        {
+          event_id: 'aud_1',
+          occurred_at_ms: 1735540000000,
+          trace_id: 'tr_1',
+          actor_user_id: 'u-sa',
+          actor_role: 'platform_superadmin',
+          actor_tenant_id: 'tenant-alpha',
+          target_tenant_id: 'acme',
+          action: 'tenant.suspend',
+          resource_type: 'tenant',
+          resource_id: 'acme',
+          access_kind: 'write',
+          outcome: 'allowed',
+          reason: null,
+          summary: {},
+          localized_summary: '停用租户：tenant“acme”（允许）',
+        },
+      ],
     });
     const prefSpy = vi.spyOn(adminApi, 'updatePreferences').mockResolvedValue({
       preferred_locale: 'zh-CN',
@@ -88,6 +106,8 @@ describe('Admin Portal i18n, preferences, and Accept-Language propagation', () =
     render(<App />);
     await waitFor(() => {
       expect(screen.getByText('Platform Overview')).toBeInTheDocument();
+      expect(screen.getByText('tenant.suspend')).toBeInTheDocument();
+      expect(screen.getByText('停用租户：tenant“acme”（允许）')).toBeInTheDocument();
     });
 
     fireEvent.change(screen.getByTestId('admin-locale-select'), { target: { value: 'zh-CN' } });

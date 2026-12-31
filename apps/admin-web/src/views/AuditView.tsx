@@ -255,6 +255,9 @@ export function AuditView() {
                         </div>
                       </td>
                       <td>
+                        {ev.localized_summary ? (
+                          <div className="admin-muted">{ev.localized_summary}</div>
+                        ) : null}
                         <Button
                           type="button"
                           size="sm"

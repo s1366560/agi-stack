@@ -45,6 +45,11 @@ pub struct PlatformAuditEventDto {
     pub reason: Option<String>,
     #[ts(type = "Record<string, unknown>")]
     pub summary: serde_json::Value,
+    /// Presentation-only localized summary rendered on read from canonical `action`/`outcome`;
+    /// never persisted to the immutable audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub localized_summary: Option<String>,
 }
 
 /// Paginated response for `/admin/api/v1/audit`.

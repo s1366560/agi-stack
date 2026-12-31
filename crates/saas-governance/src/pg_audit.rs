@@ -100,6 +100,7 @@ impl PlatformAuditStore for PgPlatformAuditStore {
             outcome: event.outcome,
             reason: event.reason,
             summary,
+            localized_summary: None,
         })
     }
 
@@ -181,6 +182,7 @@ impl PlatformAuditStore for PgPlatformAuditStore {
                 },
                 reason: r.get("reason"),
                 summary: r.get("summary_json"),
+                localized_summary: None,
             })
             .collect();
         Ok((events, total.max(0) as u64))

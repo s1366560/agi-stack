@@ -6,8 +6,8 @@ use agistack_plugins::{
 };
 use agistack_runtime::{
     CatalogPermissionEntry, EventAuditEntry, PluginRouteSpec, PluginUiCommandSpec,
-    PluginUiRenderer, PluginUiSlotSpec, PluginUiViewSpec, RegisteredRouteInfo,
-    RouteAuthMode, SecurityAuditRecord, SettingsScope, TopicCatalogEntry, TopicKind,
+    PluginUiRenderer, PluginUiSlotSpec, PluginUiViewSpec, RegisteredRouteInfo, RouteAuthMode,
+    SecurityAuditRecord, SettingsScope, TopicCatalogEntry, TopicKind,
 };
 use agistack_vault_auth::{ApiKeySummary, TenantMembershipRecord, TenantRecord, UserRecord};
 use serde::{Deserialize, Serialize};

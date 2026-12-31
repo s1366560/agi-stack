@@ -129,6 +129,7 @@ impl PlatformAuditStore for InMemoryPlatformAuditStore {
             outcome: event.outcome,
             reason: event.reason,
             summary: redact_audit_json(&event.summary),
+            localized_summary: None,
         };
         let mut guard = self
             .events

@@ -101,6 +101,9 @@ jobs:
       - name: Check architectural constraints
         run: node scripts/check-arch-constraints.mjs
 
+      - name: Check i18n dictionary & catalog parity
+        run: node scripts/check-i18n-parity.mjs
+
       - name: Check toolchain consistency
         run: node scripts/check-toolchains.mjs
 

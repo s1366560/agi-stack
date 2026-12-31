@@ -198,12 +198,14 @@ async fn admin_api_negotiates_locale_localizes_errors_and_persists_preferences()
         .unwrap()
         .contains("时区"));
 
-    // 8. Canonical English audit action is preserved regardless of user locale.
-    let (audit_status, _, audit_body) = send_json(
+    // 8. Canonical English audit action is preserved regardless of user locale, while
+    // `localized_summary` renders on read according to the caller's effective locale.
+    let (audit_status, _, audit_body) = send_json_lang(
         &h.api,
         Method::GET,
         "/admin/api/v1/audit?action=admin.preferences.update",
         Some(&token),
+        Some("zh-CN"),
         None,
     )
     .await;
@@ -211,4 +213,35 @@ async fn admin_api_negotiates_locale_localizes_errors_and_persists_preferences()
     let items = audit_body["events"].as_array().unwrap();
     assert!(!items.is_empty());
     assert_eq!(items[0]["action"], "admin.preferences.update");
+    let zh_summary = items[0]["localized_summary"].as_str().unwrap();
+    assert!(zh_summary.contains("更新语言与时区偏好"));
+    assert!(zh_summary.contains("允许"));
+
+    // Switch caller preference back to English and verify the exact same stored audit event
+    // renders its presentation `localized_summary` in English without altering `action`.
+    let (en_pref_status, _, _) = send_json_lang(
+        &h.api,
+        Method::PATCH,
+        "/admin/api/v1/auth/preferences",
+        Some(&token),
+        Some("en"),
+        Some(json!({ "preferred_locale": "en" })),
+    )
+    .await;
+    assert_eq!(en_pref_status, StatusCode::OK);
+    let (audit_en_status, _, audit_en_body) = send_json_lang(
+        &h.api,
+        Method::GET,
+        "/admin/api/v1/audit?action=admin.preferences.update",
+        Some(&token),
+        Some("en"),
+        None,
+    )
+    .await;
+    assert_eq!(audit_en_status, StatusCode::OK);
+    let en_items = audit_en_body["events"].as_array().unwrap();
+    assert_eq!(en_items[0]["action"], "admin.preferences.update");
+    let en_summary = en_items[0]["localized_summary"].as_str().unwrap();
+    assert!(en_summary.contains("Update locale/timezone preferences"));
+    assert!(en_summary.contains("allowed"));
 }
