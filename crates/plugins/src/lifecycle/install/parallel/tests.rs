@@ -180,3 +180,40 @@ fn a_drained_adapter_can_name_an_existing_slot_but_not_retarget_it() {
         &old, &next, &allowed
     ));
 }
+
+#[test]
+fn each_catalog_module_can_take_a_compatible_patch_and_revert_with_its_peers_unchanged() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let catalog: Vec<PluginManifestV2> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|dir| dir.unwrap().path().join("agistack-plugin.toml"))
+        .filter(|path| path.is_file())
+        .map(|path| toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap())
+        .collect();
+    assert!(!catalog.is_empty());
+    for base in &catalog {
+        assert!(base.runtime.parallel, "{}", base.id);
+        let version = crate::SemVer::parse(&base.version).unwrap();
+        let mut patch = base.clone();
+        patch.version = format!("{}.{}.{}", version.major, version.minor, version.patch + 1);
+        for (from, to, rollback) in [(base, &patch, false), (&patch, base, true)] {
+            assert_eq!(
+                classify_replacement(from, to, &[], rollback),
+                Ok(ReplacementMode::Normal),
+                "{} -> {}",
+                from.id,
+                to.version
+            );
+            validate_data_transition(from, to).unwrap();
+            validate_consumers(from, to, &catalog).unwrap();
+            check_dependencies(
+                to,
+                &catalog,
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}", to.id));
+        }
+    }
+}
