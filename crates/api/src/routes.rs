@@ -243,6 +243,7 @@ fn build_cors_layer(origins: &[String], allow_loopback_default: bool) -> CorsLay
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::ACCEPT,
+            header::ACCEPT_LANGUAGE,
             header::CACHE_CONTROL,
             header::PRAGMA,
             header::IF_NONE_MATCH,
@@ -259,6 +260,7 @@ fn build_cors_layer(origins: &[String], allow_loopback_default: bool) -> CorsLay
             HeaderName::from_static("last-event-id"),
         ])
         .expose_headers([
+            header::CONTENT_LANGUAGE,
             header::RETRY_AFTER,
             HeaderName::from_static("x-has-more"),
             HeaderName::from_static("x-oldest-seq"),
@@ -379,22 +381,35 @@ async fn auth_guard(
         .and_then(|v| v.to_str().ok());
     let api_key_hdr = headers.get("x-api-key").and_then(|v| v.to_str().ok());
     let path = request.uri().path().to_string();
+    let req_locale = crate::routes_host_preferences::resolve_request_locale(&headers);
 
     let Some(mut resolved) =
         state.resolve_principal_with_session(auth_hdr, ipc_hdr, api_key_hdr, &path)
     else {
         let (method, reason) = state.classify_auth_failure(auth_hdr, ipc_hdr, api_key_hdr, None);
         state.metrics.record_auth_failure(method, reason);
-        return (
+        let msg = agistack_i18n::render_message(
+            req_locale,
+            agistack_i18n::ServerMessageKey::AuthUnauthorized,
+            &[],
+        );
+        let mut resp = (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing or invalid credentials" })),
+            Json(json!({
+                "error": "missing or invalid credentials",
+                "code": "unauthorized",
+                "message": msg,
+            })),
         )
             .into_response();
+        crate::routes_host_preferences::attach_locale_headers(&mut resp, req_locale);
+        return resp;
     };
-    if let Some(resp) = crate::governance::enforce_principal_governance(
+    if let Some(resp) = crate::governance::enforce_principal_governance_for_locale(
         &state,
         &mut resolved.principal,
         resolved.session_id.as_deref(),
+        req_locale,
     )
     .await
     {

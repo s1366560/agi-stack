@@ -10,12 +10,14 @@ mod data_plane_tests;
 pub mod error;
 pub mod external_resources;
 pub mod mem_auth;
+mod mem_auth_prefs;
 mod mem_auth_users;
 pub mod mem_quota;
 #[cfg(test)]
 mod p3_parity_tests;
 pub mod pg_audit;
 pub mod pg_auth;
+mod pg_auth_prefs;
 mod pg_auth_users;
 pub mod pg_external;
 pub mod pg_quota;

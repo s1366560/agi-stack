@@ -645,7 +645,7 @@ async fn multi_replica_stores_enforce_offline_validation_and_fast_path_guards() 
 
 #[test]
 fn migration_0018_hardening_invariants_and_min_version() {
-    assert_eq!(crate::MIN_REQUIRED_MIGRATION_VERSION, 19);
+    assert_eq!(crate::MIN_REQUIRED_MIGRATION_VERSION, 20);
     let sql = crate::MIGRATION_0018_SQL;
     for expected in [
         "ALTER TABLE client_ui_leases",
@@ -672,4 +672,28 @@ fn migration_0018_hardening_invariants_and_min_version() {
         migrator.migrations.iter().any(|m| m.version == 19),
         "embedded migrator must include migration version 19"
     );
+    assert!(
+        migrator.migrations.iter().any(|m| m.version == 20),
+        "embedded migrator must include migration version 20"
+    );
+    let sql_20 = crate::MIGRATION_0020_SQL;
+    for forbidden in ["DROP TABLE", "DROP COLUMN", "TRUNCATE", "NOT NULL"] {
+        assert!(
+            !sql_20.to_ascii_uppercase().contains(forbidden),
+            "migration 0020 must be strictly expand-only nullable DDL, found '{forbidden}'"
+        );
+    }
+    for required in [
+        "ALTER TABLE tenants",
+        "ADD COLUMN IF NOT EXISTS default_locale TEXT",
+        "ADD COLUMN IF NOT EXISTS default_timezone TEXT",
+        "ALTER TABLE users",
+        "ADD COLUMN IF NOT EXISTS preferred_locale TEXT",
+        "ADD COLUMN IF NOT EXISTS preferred_timezone TEXT",
+    ] {
+        assert!(
+            sql_20.contains(required),
+            "migration 0020 missing required DDL clause: {required}"
+        );
+    }
 }

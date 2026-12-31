@@ -4,6 +4,8 @@
 mod common;
 #[path = "admin_suite/d1_d2_and_resources.rs"]
 mod d1_d2_and_resources;
+#[path = "admin_suite/i18n_preferences.rs"]
+mod i18n_preferences;
 #[path = "admin_suite/rbac_and_confirm.rs"]
 mod rbac_and_confirm;
 #[path = "admin_suite/scope_and_prevalidation.rs"]

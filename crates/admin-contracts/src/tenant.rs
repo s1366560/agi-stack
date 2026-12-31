@@ -90,6 +90,12 @@ pub struct AdminTenantDto {
     pub name: String,
     pub status: AdminTenantStatus,
     pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_timezone: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
     #[ts(type = "number")]
@@ -114,6 +120,12 @@ pub struct CreateAdminTenantRequest {
     #[serde(default)]
     pub tier: Option<String>,
     #[serde(default)]
+    #[ts(optional)]
+    pub default_locale: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub default_timezone: Option<String>,
+    #[serde(default)]
     pub cluster_binding: Option<UpsertTenantClusterBindingRequest>,
 }
 
@@ -127,6 +139,12 @@ pub struct UpdateAdminTenantRequest {
     pub tier: Option<String>,
     #[serde(default)]
     pub status: Option<AdminTenantStatus>,
+    #[serde(default, deserialize_with = "crate::auth::deserialize_patch_string")]
+    #[ts(optional, type = "string | null")]
+    pub default_locale: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::auth::deserialize_patch_string")]
+    #[ts(optional, type = "string | null")]
+    pub default_timezone: Option<Option<String>>,
     #[serde(default)]
     pub confirm_token: Option<String>,
     #[serde(default)]

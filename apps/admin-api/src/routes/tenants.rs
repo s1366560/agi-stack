@@ -170,6 +170,17 @@ pub async fn create_tenant(
         .create_tenant(&req.id, &req.name, tier)
         .await?;
 
+    if req.default_locale.is_some() || req.default_timezone.is_some() {
+        tenant = state
+            .auth_store
+            .update_tenant_preferences(
+                &tenant.id,
+                req.default_locale.as_deref().map(Some),
+                req.default_timezone.as_deref().map(Some),
+            )
+            .await?;
+    }
+
     if let Some(binding_req) = req.cluster_binding {
         let binding = state
             .auth_store
@@ -193,7 +204,12 @@ pub async fn create_tenant(
                 resource_id: &tenant.id,
                 target_tenant_id: Some(&tenant.id),
             },
-            AuditDetails::allowed_write(json!({ "name": tenant.name, "tier": tenant.tier })),
+            AuditDetails::allowed_write(json!({
+                "name": tenant.name,
+                "tier": tenant.tier,
+                "default_locale": tenant.default_locale,
+                "default_timezone": tenant.default_timezone,
+            })),
         )
         .await;
 
@@ -295,7 +311,7 @@ pub async fn update_tenant(
             .await?;
     }
 
-    let updated = state
+    let mut updated = state
         .auth_store
         .update_tenant(
             &tenant_id,
@@ -304,6 +320,17 @@ pub async fn update_tenant(
             req.status,
         )
         .await?;
+
+    if req.default_locale.is_some() || req.default_timezone.is_some() {
+        updated = state
+            .auth_store
+            .update_tenant_preferences(
+                &tenant_id,
+                req.default_locale.as_ref().map(|o| o.as_deref()),
+                req.default_timezone.as_ref().map(|o| o.as_deref()),
+            )
+            .await?;
+    }
 
     state
         .record_audit(
@@ -319,6 +346,8 @@ pub async fn update_tenant(
                 "name": updated.name,
                 "tier": updated.tier,
                 "status": updated.status.as_str(),
+                "default_locale": updated.default_locale,
+                "default_timezone": updated.default_timezone,
             })),
         )
         .await;

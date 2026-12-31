@@ -100,6 +100,8 @@ fn map_tenant(row: PgTenantRow) -> TenantRecord {
     TenantRecord {
         id: row.id,
         name: row.name,
+        default_locale: row.default_locale,
+        default_timezone: row.default_timezone,
         created_at_ms: row.created_at_ms,
     }
 }
@@ -109,6 +111,8 @@ fn map_user(row: PgUserRow) -> UserRecord {
         id: row.id,
         email: row.email,
         display_name: row.display_name,
+        preferred_locale: row.preferred_locale,
+        preferred_timezone: row.preferred_timezone,
         created_at_ms: row.created_at_ms,
     }
 }
@@ -605,6 +609,90 @@ impl IdentityBackend for PgIdentityBackend {
                 )
                 .await
                 .map_err(|e| e.to_string())
+        })
+    }
+
+    fn get_user_locale_preferences(
+        &self,
+        user_id: &str,
+    ) -> Result<agistack_vault_auth::LocalePreferencesRecord, String> {
+        let store = self.store.clone();
+        let uid = user_id.to_string();
+        block_on_cloud_io(async move {
+            let (locale, timezone) = store
+                .get_user_preferences(&uid)
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or((None, None));
+            Ok(agistack_vault_auth::LocalePreferencesRecord { locale, timezone })
+        })
+    }
+
+    fn set_user_locale_preferences(
+        &self,
+        user_id: &str,
+        locale: Option<Option<&str>>,
+        timezone: Option<Option<&str>>,
+    ) -> Result<agistack_vault_auth::LocalePreferencesRecord, String> {
+        let store = self.store.clone();
+        let uid = user_id.to_string();
+        let loc_owned = locale.map(|inner| inner.map(str::to_string));
+        let tz_owned = timezone.map(|inner| inner.map(str::to_string));
+        block_on_cloud_io(async move {
+            let row = store
+                .update_user_preferences(
+                    &uid,
+                    loc_owned.as_ref().map(|o| o.as_deref()),
+                    tz_owned.as_ref().map(|o| o.as_deref()),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(agistack_vault_auth::LocalePreferencesRecord {
+                locale: row.preferred_locale,
+                timezone: row.preferred_timezone,
+            })
+        })
+    }
+
+    fn get_tenant_locale_preferences(
+        &self,
+        tenant_id: &str,
+    ) -> Result<agistack_vault_auth::LocalePreferencesRecord, String> {
+        let store = self.store.clone();
+        let tid = tenant_id.to_string();
+        block_on_cloud_io(async move {
+            let (locale, timezone) = store
+                .get_tenant_preferences(&tid)
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or((None, None));
+            Ok(agistack_vault_auth::LocalePreferencesRecord { locale, timezone })
+        })
+    }
+
+    fn set_tenant_locale_preferences(
+        &self,
+        tenant_id: &str,
+        locale: Option<Option<&str>>,
+        timezone: Option<Option<&str>>,
+    ) -> Result<agistack_vault_auth::LocalePreferencesRecord, String> {
+        let store = self.store.clone();
+        let tid = tenant_id.to_string();
+        let loc_owned = locale.map(|inner| inner.map(str::to_string));
+        let tz_owned = timezone.map(|inner| inner.map(str::to_string));
+        block_on_cloud_io(async move {
+            let row = store
+                .update_tenant_preferences(
+                    &tid,
+                    loc_owned.as_ref().map(|o| o.as_deref()),
+                    tz_owned.as_ref().map(|o| o.as_deref()),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(agistack_vault_auth::LocalePreferencesRecord {
+                locale: row.default_locale,
+                timezone: row.default_timezone,
+            })
         })
     }
 }

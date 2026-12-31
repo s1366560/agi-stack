@@ -9,6 +9,7 @@ pub mod durable_inbox;
 pub mod graph_store;
 pub mod identity_store;
 mod identity_store_keys;
+mod identity_store_prefs;
 pub mod journal;
 pub mod memory_store;
 pub mod plugin_documents;
@@ -114,7 +115,7 @@ pub const MIGRATION_0013_SQL: &str =
 pub const MIGRATION_0016_SQL: &str = include_str!("../migrations/0016_cloud_plugin_registry.sql");
 
 /// Minimum applied `_sqlx_migrations` version required by this release.
-pub const MIN_REQUIRED_MIGRATION_VERSION: i64 = 19;
+pub const MIN_REQUIRED_MIGRATION_VERSION: i64 = 20;
 
 /// Static SQL for migration `0018` (SaaS governance hardening: UI lease tenant attribution,
 /// tenant status constraint, double-confirm redemption ledger, and retention indexes).
@@ -124,6 +125,10 @@ pub const MIGRATION_0018_SQL: &str =
 /// Static SQL for migration `0019` (RFC 0002 Stage 3 Cloud multi-replica agent workspaces,
 /// single-writer fencing leases, separated VM snapshot & volume version ledgers, and GC queue).
 pub const MIGRATION_0019_SQL: &str = include_str!("../migrations/0019_cloud_agent_workspaces.sql");
+
+/// Static SQL for migration `0020` (SaaS internationalization preferences: nullable tenant
+/// `default_locale`/`default_timezone` and user `preferred_locale`/`preferred_timezone` columns).
+pub const MIGRATION_0020_SQL: &str = include_str!("../migrations/0020_saas_i18n_preferences.sql");
 
 /// Connection handle to the AGI Stack PostgreSQL database.
 #[derive(Clone)]

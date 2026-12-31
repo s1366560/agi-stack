@@ -108,6 +108,7 @@ name = "agistack-admin-api"
 version = "0.2.0"
 dependencies = [
  "agistack-admin-contracts",
+ "agistack-i18n",
  "agistack-net-guard",
  "agistack-saas-governance",
  "agistack-storage-pg",
@@ -184,6 +185,7 @@ name = "agistack-api"
 version = "0.2.0"
 dependencies = [
  "agistack-contracts",
+ "agistack-i18n",
  "agistack-net-guard",
  "agistack-plugins",
  "agistack-runtime",
@@ -1331,6 +1333,7 @@ name = "agistack-saas-governance"
 version = "0.2.0"
 dependencies = [
  "agistack-admin-contracts",
+ "agistack-i18n",
  "agistack-vault-auth",
  "async-trait",
  "base64 0.22.1",
@@ -1534,6 +1537,7 @@ name = "agistack-storage-pg"
 version = "0.2.0"
 dependencies = [
  "agistack-core",
+ "agistack-i18n",
  "agistack-runtime",
  "agistack-storage-migrations",
  "async-trait",
@@ -1672,6 +1676,7 @@ name = "agistack-vault-auth"
 version = "0.2.0"
 dependencies = [
  "aes-gcm",
+ "agistack-i18n",
  "base64 0.22.1",
  "bcrypt",
  "getrandom 0.2.17",

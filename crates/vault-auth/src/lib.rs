@@ -24,6 +24,6 @@ pub use secrets::{
     try_generate_device_token, verify_password, SecretError, DEVICE_TOKEN_PREFIX,
 };
 pub use tenant_store::{
-    ApiKeySummary, TenantMembershipRecord, TenantRecord, TenantUserStore, UserRecord,
-    VerifiedApiKey,
+    ApiKeySummary, LocalePreferencesRecord, TenantMembershipRecord, TenantRecord, TenantUserStore,
+    UserRecord, VerifiedApiKey,
 };

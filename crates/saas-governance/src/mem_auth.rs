@@ -19,13 +19,15 @@ use crate::error::{now_ms, GovernanceError, GovernanceResult};
 
 #[derive(Clone)]
 pub(crate) struct MemTenant {
-    id: String,
-    name: String,
-    tier: String,
-    status: AdminTenantStatus,
-    created_at_ms: i64,
-    updated_at_ms: i64,
-    suspended_at_ms: Option<i64>,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) tier: String,
+    pub(crate) status: AdminTenantStatus,
+    pub(crate) default_locale: Option<String>,
+    pub(crate) default_timezone: Option<String>,
+    pub(crate) created_at_ms: i64,
+    pub(crate) updated_at_ms: i64,
+    pub(crate) suspended_at_ms: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -35,6 +37,8 @@ pub(crate) struct MemUser {
     pub(crate) display_name: String,
     pub(crate) password_hash: String,
     pub(crate) is_active: bool,
+    pub(crate) preferred_locale: Option<String>,
+    pub(crate) preferred_timezone: Option<String>,
     pub(crate) created_at_ms: i64,
 }
 
@@ -176,7 +180,7 @@ impl InMemoryPlatformAuthStore {
         })
     }
 
-    fn build_tenant_dto(g: &MemAuthState, t: &MemTenant) -> AdminTenantDto {
+    pub(crate) fn build_tenant_dto(g: &MemAuthState, t: &MemTenant) -> AdminTenantDto {
         let now = now_ms();
         let member_count = g.memberships.keys().filter(|(tid, _)| tid == &t.id).count() as u64;
         let active_api_key_count = g
@@ -192,6 +196,8 @@ impl InMemoryPlatformAuthStore {
             name: t.name.clone(),
             status: t.status,
             tier: t.tier.clone(),
+            default_locale: t.default_locale.clone(),
+            default_timezone: t.default_timezone.clone(),
             created_at_ms: t.created_at_ms,
             updated_at_ms: t.updated_at_ms,
             suspended_at_ms: t.suspended_at_ms,
@@ -343,6 +349,10 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
             tenant_status: tenant.status,
             tenant_role: role,
             platform_role,
+            preferred_locale: user.preferred_locale.clone(),
+            preferred_timezone: user.preferred_timezone.clone(),
+            tenant_default_locale: tenant.default_locale.clone(),
+            tenant_default_timezone: tenant.default_timezone.clone(),
         })
     }
 
@@ -394,6 +404,10 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
             tenant_status: tenant.status,
             tenant_role: role.clone(),
             platform_role,
+            preferred_locale: user.preferred_locale.clone(),
+            preferred_timezone: user.preferred_timezone.clone(),
+            tenant_default_locale: tenant.default_locale.clone(),
+            tenant_default_timezone: tenant.default_timezone.clone(),
         }))
     }
 
@@ -537,6 +551,8 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
                 tier.trim().to_string()
             },
             status: AdminTenantStatus::Active,
+            default_locale: None,
+            default_timezone: None,
             created_at_ms: now,
             updated_at_ms: now,
             suspended_at_ms: None,
@@ -714,5 +730,23 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
 
     async fn revoke_platform_role(&self, user_id: &str) -> GovernanceResult<bool> {
         self.mem_revoke_platform_role(user_id)
+    }
+
+    async fn update_user_preferences(
+        &self,
+        user_id: &str,
+        preferred_locale: Option<Option<&str>>,
+        preferred_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<(Option<String>, Option<String>)> {
+        self.mem_update_user_preferences(user_id, preferred_locale, preferred_timezone)
+    }
+
+    async fn update_tenant_preferences(
+        &self,
+        tenant_id: &str,
+        default_locale: Option<Option<&str>>,
+        default_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<AdminTenantDto> {
+        self.mem_update_tenant_preferences(tenant_id, default_locale, default_timezone)
     }
 }

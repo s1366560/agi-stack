@@ -37,6 +37,10 @@ pub fn host_admin_routes() -> Router<ApiState> {
         .merge(host_auth_routes())
         .route("/tenants", get(list_tenants).post(create_tenant))
         .route(
+            "/tenants/{id}/preferences",
+            axum::routing::patch(crate::routes_host_preferences::update_tenant_preferences),
+        )
+        .route(
             "/tenants/{id}/members",
             get(list_memberships).post(assign_membership),
         )
@@ -97,7 +101,7 @@ pub(crate) fn bad_req(msg: String) -> (StatusCode, Json<Value>) {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
 }
 
-fn ensure_tenant_access(
+pub(crate) fn ensure_tenant_access(
     principal: &PrincipalContext,
     target_tenant_id: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {

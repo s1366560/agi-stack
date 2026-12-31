@@ -4,4 +4,4 @@ import type { UpsertTenantClusterBindingRequest } from "./UpsertTenantClusterBin
 /**
  * Request to create a new SaaS tenant (platform superadmin only).
  */
-export type CreateAdminTenantRequest = { id: string, name: string, tier: string | null, cluster_binding: UpsertTenantClusterBindingRequest | null, };
+export type CreateAdminTenantRequest = { id: string, name: string, tier: string | null, default_locale?: string, default_timezone?: string, cluster_binding: UpsertTenantClusterBindingRequest | null, };

@@ -22,6 +22,10 @@ pub struct VerifiedIdentity {
     pub tenant_status: AdminTenantStatus,
     pub tenant_role: String,
     pub platform_role: Option<PlatformRoleDto>,
+    pub preferred_locale: Option<String>,
+    pub preferred_timezone: Option<String>,
+    pub tenant_default_locale: Option<String>,
+    pub tenant_default_timezone: Option<String>,
 }
 
 /// Platform role binding record from `platform_role_bindings`.
@@ -193,4 +197,18 @@ pub trait PlatformAuthStore: Send + Sync {
     ) -> GovernanceResult<PlatformRoleBinding>;
 
     async fn revoke_platform_role(&self, user_id: &str) -> GovernanceResult<bool>;
+
+    async fn update_user_preferences(
+        &self,
+        user_id: &str,
+        preferred_locale: Option<Option<&str>>,
+        preferred_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<(Option<String>, Option<String>)>;
+
+    async fn update_tenant_preferences(
+        &self,
+        tenant_id: &str,
+        default_locale: Option<Option<&str>>,
+        default_timezone: Option<Option<&str>>,
+    ) -> GovernanceResult<AdminTenantDto>;
 }
