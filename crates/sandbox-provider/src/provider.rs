@@ -218,6 +218,12 @@ pub trait CloudSandboxProvider: Send + Sync {
         ))
     }
 
+    /// Opaque per-create identity for a tokenless instance created by this exact
+    /// provider in this process. Never synthesize it on lookup or external hydration.
+    fn local_tokenless_origin(&self, _sandbox_id: &str) -> Option<uuid::Uuid> {
+        None
+    }
+
     /// Rehydrate an externally-provisioned sandbox (with decrypted `envd` token) into the local
     /// provider cache for cross-Pod warm handoff.
     fn register_external_instance(&self, _instance: SandboxInstance) -> SandboxProviderResult<()> {

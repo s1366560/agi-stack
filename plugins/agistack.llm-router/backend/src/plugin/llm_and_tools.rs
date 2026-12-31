@@ -16,7 +16,7 @@ use agistack_plugin_sdk::native::{
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use super::{binding::active_binding, bot_ports};
+use super::{binding::matches_binding, bot_ports};
 use crate::plugin::llm_allow_loopback_for_profile;
 use crate::plugin::llm_catalog_routes::{
     register_llm_routes, LlmRouteDeps, ACTIVE_BINDING_STORAGE_KEY,
@@ -172,7 +172,7 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
         };
         // A candidate must restore the exact persisted selection. Defaults
         // are for a first boot, never a substitute for malformed saved data.
-        if restoring && stored_binding.as_ref() != Some(&active_binding(&p, &m, boot_base)) {
+        if restoring && !matches_binding(boot_cfg, &p, &m, boot_base) {
             return Err(restore_error());
         }
         let bound_endpoint = Arc::new(RwLock::new(endpoint));
@@ -465,6 +465,7 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
 
         let is_cloud = host.runtime_profile().eq_ignore_ascii_case("cloud");
         let deps = LlmRouteDeps {
+            applied_binding: Arc::new(Mutex::new(stored_binding)),
             bound_endpoint,
             active_meta,
             active_base_url,
@@ -478,6 +479,9 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
             image_resolver: self.image_resolver.clone(),
             allow_loopback,
         };
+        if is_cloud {
+            deps.follow_selection(host)?;
+        }
         bot_ports::register_model(host, deps.clone())?;
         register_llm_routes(host, deps, is_cloud)?;
 

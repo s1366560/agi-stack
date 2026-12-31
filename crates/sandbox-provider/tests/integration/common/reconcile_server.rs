@@ -34,6 +34,10 @@ pub struct ReconcileWireState {
     pub fail_list_on_call: Option<usize>,
     pub fail_create_503: bool,
     pub fail_health_503: bool,
+    pub tokenless: bool,
+    pub pause_calls: usize,
+    pub fail_pause_503: bool,
+    pub template_alias: Option<String>,
     pub fail_delete_503: bool,
     pub create_calls: usize,
     pub stuck_sandbox_ids: HashSet<String>,
@@ -84,6 +88,7 @@ pub async fn spawn_reconcile_server() -> (String, u16, Arc<Mutex<ReconcileWireSt
         .route("/volumes/{id}", delete(h_delete_vol))
         .route("/sandboxes", get(h_list_sbx).post(h_create_sbx))
         .route("/sandboxes/{id}", get(h_get_sbx).delete(h_delete_sbx))
+        .route("/sandboxes/{id}/pause", post(h_pause_sbx))
         .route("/health", get(h_health))
         .route("/files", get(h_envd_read).post(h_envd_write))
         .with_state(Arc::clone(&state));
@@ -228,17 +233,46 @@ async fn h_create_sbx(
             access_token: tok.clone(),
         },
     );
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "sandboxID": id,
-            "templateID": tpl,
-            "envdAccessToken": tok,
-            "domain": "cube.local",
-            "volumeMounts": mounts,
-            "metadata": metadata,
-        })),
-    )
+    let mut response = json!({
+        "sandboxID": id,
+        "templateID": tpl,
+        "domain": "cube.local",
+        "volumeMounts": mounts,
+    });
+    if g.template_alias.is_some() {
+        // CubeAPI v0.9.1 echoes the alias on create, then exposes the resolved ID on GET.
+        response["alias"] = json!(tpl);
+        response.as_object_mut().unwrap().remove("volumeMounts");
+        g.sandboxes.get_mut(&id).unwrap().template_id = "tpl-original".into();
+    }
+    if g.tokenless {
+        // v0.9.1 can omit both fields at create time and add routing metadata on GET.
+        let extra = &mut g.sandboxes.get_mut(&id).unwrap().metadata;
+        extra.insert("cube.master.host".into(), "mock".into());
+        extra.insert("cube.numa_node".into(), "0".into());
+        extra.insert("cube.product".into(), "mock".into());
+        extra.insert("X-Caller".into(), "fixture".into());
+    } else {
+        response["envdAccessToken"] = json!(tok);
+        response["metadata"] = json!(metadata);
+    }
+    (StatusCode::CREATED, Json(response))
+}
+
+async fn h_pause_sbx(
+    State(st): State<Arc<Mutex<ReconcileWireState>>>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    let mut state = st.lock().await;
+    state.pause_calls += 1;
+    if state.fail_pause_503 {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    let Some(sbx) = state.sandboxes.get_mut(&id) else {
+        return StatusCode::NOT_FOUND;
+    };
+    sbx.state = "paused".into();
+    StatusCode::NO_CONTENT
 }
 
 async fn h_get_sbx(
@@ -252,6 +286,7 @@ async fn h_get_sbx(
             Json(json!({
                 "sandboxID": s.sandbox_id,
                 "templateID": s.template_id,
+                "alias": g.template_alias,
                 "state": s.state,
                 "volumeMounts": s.mounts,
                 "metadata": s.metadata,
@@ -304,7 +339,7 @@ async fn h_envd_read(
         return (StatusCode::NOT_FOUND, Vec::new());
     };
     if headers.get("x-access-token").and_then(|v| v.to_str().ok())
-        != Some(sbx.access_token.as_str())
+        != (!g.tokenless).then_some(sbx.access_token.as_str())
     {
         return (StatusCode::UNAUTHORIZED, Vec::new());
     }
@@ -334,7 +369,7 @@ async fn h_envd_write(
     let path = q.get("path").cloned().unwrap_or_default();
     let target = g.sandboxes.get(&sbx_id).and_then(|sbx| {
         if headers.get("x-access-token").and_then(|v| v.to_str().ok())
-            != Some(sbx.access_token.as_str())
+            != (!g.tokenless).then_some(sbx.access_token.as_str())
         {
             return None;
         }

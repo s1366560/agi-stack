@@ -4,13 +4,12 @@
 //! Uses exclusively `ScopedHostApi::secret_{get,set,delete}` and `ScopedHostApi::model_bind`.
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use agistack_harness::event_contracts::TOPIC_LLM_REBIND;
 use agistack_llm::ModelsDevCatalog;
 use agistack_llm_router_contracts::{ConfigureLlmProviderRequest, ConfigureLlmProviderResponse};
 use agistack_plugin_sdk::native::{
-    route_handler, EffectState, PluginHttpResponse, RuntimeError, RuntimeResult, ScopedHostApi,
+    route_handler, PluginHttpResponse, RuntimeError, RuntimeResult, ScopedHostApi,
 };
 use serde_json::json;
 
@@ -24,7 +23,6 @@ use crate::plugin::{
     binding::{active_binding, PreviousBinding},
     llm_catalog_dto::LlmRouteDeps,
 };
-use agistack_llm_router_contracts::BoundModelHandle;
 
 fn map_runtime_error(context: &str, err: RuntimeError) -> PluginHttpResponse {
     let status = match &err {
@@ -84,10 +82,7 @@ pub fn register_llm_config_routes(
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
 
-                    let super::llm_secrets::RouterModel {
-                        selection: (resolved_provider, resolved_model, port, intel),
-                        endpoint,
-                    } = match build_model_from_settings_via_host(
+                    let resolved = match build_model_from_settings_via_host(
                         &canonical,
                         model_override,
                         base_override,
@@ -105,6 +100,7 @@ pub fn register_llm_config_routes(
                         Err(err) => return PluginHttpResponse::error(400, err),
                     };
 
+                    let (ref resolved_provider, ref resolved_model, _, intel) = resolved.selection;
                     let target =
                         EndpointKey::for_model(&catalog, &canonical, model_override, base_override);
                     let key = fresh_key.filter(|_| needs_vault_save);
@@ -116,7 +112,7 @@ pub fn register_llm_config_routes(
                     } else {
                         resolved_provider.as_str()
                     });
-                    let model_meta = prov_meta.and_then(|p| p.models.get(&resolved_model));
+                    let model_meta = prov_meta.and_then(|p| p.models.get(resolved_model));
                     let provider_name = if is_responses {
                         "OpenAI Responses".to_string()
                     } else {
@@ -143,15 +139,18 @@ pub fn register_llm_config_routes(
                     if body.activate {
                         let context_limit = super::llm_catalog_dto::active_context_limit(
                             &catalog,
-                            &resolved_provider,
-                            &resolved_model,
+                            resolved_provider,
+                            resolved_model,
                         );
                         let binding = active_binding(
-                            &resolved_provider,
-                            &resolved_model,
+                            resolved_provider,
+                            resolved_model,
                             base_override.unwrap_or(""),
+                            is_cloud,
                         );
-                        let undo = match PreviousBinding::persist(&h, binding, &target, key).await {
+                        let undo = match PreviousBinding::persist(&h, binding.clone(), &target, key)
+                            .await
+                        {
                             Ok(undo) => undo,
                             Err(err) => {
                                 return map_runtime_error(
@@ -160,38 +159,13 @@ pub fn register_llm_config_routes(
                                 )
                             }
                         };
-                        let commit = {
-                            let _guard = d_c
-                                .rebind_commit_lock
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if h.effects().state() != EffectState::Active {
-                                Err(RuntimeError::Other("service inactive".into()))
-                            } else {
-                                h.model_bind(
-                                    resolved_provider.clone(),
-                                    resolved_model.clone(),
-                                    intel,
-                                    context_limit.map(|n| n as usize),
-                                    Arc::new(BoundModelHandle(port)),
-                                )
-                                .map(|()| {
-                                    let next_gen =
-                                        d_c.rebind_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                                    *d_c.active_meta.write().unwrap_or_else(|e| e.into_inner()) =
-                                        (resolved_provider.clone(), resolved_model.clone(), intel);
-                                    *d_c.active_base_url
-                                        .write()
-                                        .unwrap_or_else(|e| e.into_inner()) =
-                                        base_override.unwrap_or("").to_string();
-                                    *d_c.bound_endpoint
-                                        .write()
-                                        .unwrap_or_else(|e| e.into_inner()) = endpoint;
-                                    d_c.committed_gen.store(next_gen, Ordering::Release);
-                                    next_gen
-                                })
-                            }
-                        };
+                        let commit = d_c.install_selection(
+                            &h,
+                            &resolved,
+                            base_override.unwrap_or(""),
+                            context_limit,
+                            binding,
+                        );
                         let my_gen = match commit {
                             Ok(generation) => generation,
                             Err(err) => {

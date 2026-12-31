@@ -15,7 +15,7 @@ use crate::provider_workspace::{RemotePersistenceStatus, VolumeMountSpec};
 /// Configuration for [`crate::CubeSandboxProvider`].
 ///
 /// Custom `Debug` implementation redacts `api_key` so credentials never leak to logs.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CubeSandboxConfig {
     /// Control-plane base URL (e.g. `http://127.0.0.1:3000` for CubeSandbox or `https://api.e2b.app`).
     pub api_url: String,
@@ -149,6 +149,7 @@ pub(crate) struct CubeCreateResponse {
     pub sandbox_id: String,
     #[serde(rename = "templateID", default)]
     pub template_id: Option<String>,
+    pub alias: Option<String>,
     #[serde(rename = "envdAccessToken", default)]
     pub envd_access_token: Option<String>,
     #[serde(default)]
@@ -167,6 +168,7 @@ pub(crate) struct CubeSandboxInfo {
     pub sandbox_id: String,
     #[serde(rename = "templateID", default)]
     pub template_id: Option<String>,
+    pub alias: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]

@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use agistack_runtime::{ScopedSecretPort, ScopedStoragePort};
+use agistack_runtime::{
+    PluginDependencySpec, PluginManifestV2, PluginRuntimeKind, ScopedSecretPort, ScopedStoragePort,
+};
 use serde_json::json;
 
 use super::test_support::*;
@@ -11,6 +13,118 @@ use super::test_support_mocks::*;
 use crate::agipkg;
 use crate::cluster_backend::*;
 use crate::fiber_bridge::PluginUpdateRequest;
+
+#[tokio::test]
+async fn cluster_grants_survive_repeated_sync_and_reload_dependents_on_real_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = tmp.path().join("pub.key");
+    agipkg::keygen(&key).unwrap();
+    let state = MockStateStore::new("proj-test", "cloud");
+    let blobs = Arc::new(MockBlobStore::default());
+    let broker = MockSyncBroker::new();
+    let kv = Arc::new(InMemKvAndSecrets::default());
+    let replica = |id: &str| {
+        make_cluster_manager(
+            &tmp.path().join(id),
+            id,
+            state.clone(),
+            blobs.clone(),
+            broker.clone(),
+            kv.clone(),
+        )
+    };
+    let writer = replica("writer");
+    let publisher = std::fs::read_to_string(tmp.path().join("pub.pub")).unwrap();
+    writer
+        .add_trusted_publisher_cluster(&publisher, None)
+        .await
+        .unwrap();
+
+    // The consumer sorts before its provider in the desired snapshot.
+    let mut provider = PluginManifestV2::new(
+        "test.provider",
+        "Provider",
+        "1.0.0",
+        PluginRuntimeKind::Declarative,
+    );
+    provider.permissions.required =
+        vec!["storage:kv:self".into(), "event:publish:test.ready".into()];
+    provider.permissions.optional = vec!["event:publish:test.extra".into()];
+    let mut consumer = PluginManifestV2::new(
+        "test.consumer",
+        "Consumer",
+        "1.0.0",
+        PluginRuntimeKind::Declarative,
+    );
+    consumer.dependencies.push(PluginDependencySpec {
+        target: provider.id.clone(),
+        version_range: None,
+        optional: false,
+    });
+    for manifest in [&provider, &consumer] {
+        let pkg = sign_test_manifest(tmp.path(), manifest, "v1", &key);
+        writer
+            .enqueue_install_cluster(
+                install_req(pkg.display().to_string()),
+                crate::ClusterInstallOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(writer.run_cluster_task_once().await.unwrap());
+    }
+
+    let peer = replica("peer");
+    let cold = peer.reconcile_from_cluster_once().await.unwrap();
+    let registry = peer.runtime().plugin_registry();
+    let generations =
+        || [&provider.id, &consumer.id].map(|id| registry.active_generation(id).unwrap());
+    let initial = generations();
+    let repeated = peer.reconcile_from_cluster_once().await.unwrap();
+    assert_eq!(repeated.applied_revision, cold.applied_revision);
+    assert_eq!(repeated.phase, ClusterSyncPhase::Synced);
+    assert_eq!(generations(), initial);
+
+    let mut grants = provider.permissions.required.clone();
+    grants.push(grants[0].clone());
+    writer
+        .update_plugin_permissions(&provider.id, grants.clone())
+        .await
+        .unwrap();
+    peer.reconcile_from_cluster_once().await.unwrap();
+    assert_eq!(generations(), initial);
+
+    grants.extend(provider.permissions.optional.clone());
+    writer
+        .update_plugin_permissions(&provider.id, grants)
+        .await
+        .unwrap();
+    peer.reconcile_from_cluster_once().await.unwrap();
+    let updated = generations();
+    assert_ne!(updated[0], initial[0]);
+    assert_ne!(updated[1], initial[1]);
+    assert!(peer
+        .kernel()
+        .permissions()
+        .plugin_grants(&provider.id)
+        .contains(&provider.permissions.optional[0]));
+    peer.reconcile_from_cluster_once().await.unwrap();
+    assert_eq!(generations(), updated);
+
+    // A broken artifact must never delay revocation of a previously mounted grant.
+    writer
+        .update_plugin_permissions(&provider.id, provider.permissions.required.clone())
+        .await
+        .unwrap();
+    state.insert_unreachable_package("test.offline");
+    assert!(peer.reconcile_from_cluster_once().await.is_err());
+    assert!(!registry.is_active(&provider.id));
+    assert!(!registry.is_active(&consumer.id));
+    assert!(!peer
+        .kernel()
+        .permissions()
+        .plugin_grants(&provider.id)
+        .contains(&provider.permissions.optional[0]));
+}
 
 #[tokio::test]
 async fn cluster_install_upgrade_rollback_revoked_publisher_and_engineering_call_1_uninstall() {

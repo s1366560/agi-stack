@@ -17,7 +17,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::*;
 use crate::cubesandbox_http::{cube_exec_connect_timeout, parse_envd_process_response_bounded};
@@ -120,7 +120,8 @@ async fn oversized_multiline_and_single_line_ndjson_preserve_nonzero_exit_code()
             .route("/health", get(|| async { StatusCode::NO_CONTENT }))
             .route(
                 "/process.Process/Start",
-                post(move |Json(body): Json<Value>| {
+                post(move |body: axum::body::Bytes| {
+                    let body = crate::cubesandbox_connect_tests::decode_start(&body);
                     let c_b64 = chunk_b64.clone();
                     let s_b64 = single_b64.clone();
                     async move {
@@ -242,7 +243,8 @@ fn reconfigure_clears_instances_only_when_api_url_changes() {
             pause_snapshot_id: None,
             pause_remote_status: None,
             metadata: BTreeMap::new(),
-        },
+        }
+        .into(),
     );
 
     // Same normalized api_url (without trailing slash) preserves live instances & envd token.
@@ -311,7 +313,8 @@ async fn exec_connect_timeout_strictly_below_exec_timeout_returns_transport_not_
                 pause_snapshot_id: None,
                 pause_remote_status: None,
                 metadata: BTreeMap::new(),
-            },
+            }
+            .into(),
         );
 
         let err = provider

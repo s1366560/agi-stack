@@ -328,7 +328,7 @@ async fn fallback_degradation_updates_status_and_publishes_degraded_event() {
 
 #[tokio::test]
 async fn configure_preserves_live_cubesandbox_session_and_docker_provider_instance() {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -346,13 +346,23 @@ async fn configure_preserves_live_cubesandbox_session_and_docker_provider_instan
             };
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            if n == 0 {
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
                 continue;
             }
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let req_line = req.lines().next().unwrap_or("");
+            let mut len = 0;
+            for line in reader.by_ref().lines().map_while(Result::ok) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            assert!(len <= 8192);
+            let mut request_body = vec![0u8; len];
+            reader.read_exact(&mut request_body).unwrap();
             let (status, body) = if req_line.starts_with("POST /sandboxes ") {
                 (
                     "201 Created",
@@ -377,8 +387,14 @@ async fn configure_preserves_live_cubesandbox_session_and_docker_provider_instan
             } else if req_line.starts_with("GET /health ") {
                 ("204 No Content", String::new())
             } else if req_line.starts_with("POST /process.Process/Start ") {
-                let body_str = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                // Streaming Start has a binary Connect envelope before the JSON message.
+                assert!(request_body.len() >= 5);
+                assert_eq!(request_body[0], 0);
+                assert_eq!(
+                    u32::from_be_bytes(request_body[1..5].try_into().unwrap()) as usize,
+                    request_body.len() - 5
+                );
+                let parsed: Value = serde_json::from_slice(&request_body[5..]).unwrap();
                 let cmd = parsed["process"]["args"][2].as_str().unwrap_or("");
                 (
                     "200 OK",

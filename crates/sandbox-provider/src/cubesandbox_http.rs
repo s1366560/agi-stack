@@ -30,13 +30,14 @@ pub(crate) const MAX_CUBE_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_CUBE_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_CUBE_ERR_BYTES: usize = 16 * 1024;
 const MAX_CUBE_WIRE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TOTAL_STREAM_DRAIN_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_STREAM_DRAIN_BYTES: usize = 64 * 1024 * 1024;
 const UNARY_TAIL_BYTES: usize = 4096;
 
 pub(crate) enum EnvdStreamOutcome {
     Completed(ParsedEnvdExec),
     TimedOut { observed_pid: Option<u32> },
     Transport(String),
+    Execution(String),
 }
 
 /// Operator-configured CubeSandbox endpoint scope permitting VPC/private-network
@@ -203,14 +204,27 @@ pub(crate) async fn read_bounded_err_text(resp: reqwest::Response) -> String {
 }
 
 /// Stream an `envd` `/process.Process/Start` HTTP response with a hard wall-clock deadline and
-/// bounded in-memory buffers (`<= max_output_bytes`), incrementally parsing NDJSON frames so
-/// `start.pid` and terminal `end.exitCode` are preserved even on oversized output.
+/// bounded output buffers. Older emulators can still return unary JSON or NDJSON.
 pub(crate) async fn stream_and_parse_envd_process(
     mut resp: reqwest::Response,
     deadline: tokio::time::Instant,
     max_output_bytes: usize,
 ) -> EnvdStreamOutcome {
     let max_output_bytes = max_output_bytes.max(1024);
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.split(';').next())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if mime == crate::cubesandbox_connect::CONNECT_JSON {
+        return crate::cubesandbox_connect::read_stream(resp, deadline, max_output_bytes).await;
+    }
+    if mime.starts_with("application/connect+") {
+        return EnvdStreamOutcome::Execution("unsupported envd Connect content type".into());
+    }
     let unary_wire_limit = max_output_bytes
         .saturating_mul(3)
         .saturating_add(64 * 1024)

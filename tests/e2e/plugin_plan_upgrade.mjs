@@ -140,6 +140,13 @@ async function run(t,storage) {
   const restored=await open('plan-a');
   assert.equal(restored.lease_id,a.lease_id);
   assert.equal(rev(restored),rev(a));
+  // Re-authentication requires reacquiring the lease. Only local generations are boot-scoped.
+  if (storage.DATABASE_URL) {
+    assert.match(restored.generation, /^cloud-.+/);
+    assert.equal(restored.generation,a.generation);
+  } else {
+    assert.notEqual(restored.generation,a.generation);
+  }
   const other=await open('plan-a','second-window');
   assert.equal(rev(other),rev(a));
   mock.enqueueTurn({text:'Resumed A'});

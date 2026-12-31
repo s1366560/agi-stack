@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::{CubeSandboxProvider, CONTROL_PLANE_TIMEOUT};
 use crate::cubesandbox_client::validate_cube_path_id;
-use crate::cubesandbox_config::CubeVolumeMountDto;
+use crate::cubesandbox_config::{CubeCreateResponse, CubeVolumeMountDto};
 use crate::cubesandbox_http::{
     classify_cube_http_error, read_bounded_err_text, CubeEndpointScope, MAX_CUBE_JSON_BYTES,
 };
@@ -51,7 +51,16 @@ impl CubeSandboxProvider {
             Some(remote) => {
                 let merged = self.merge_remote_with_cache(sandbox_id, remote);
                 if let Ok(mut guard) = self.instances.write() {
-                    guard.insert(sandbox_id.to_string(), merged.clone());
+                    let cached = guard
+                        .entry(sandbox_id.to_string())
+                        .or_insert_with(|| merged.clone().into());
+                    if cached.instance.sandbox_id != merged.sandbox_id
+                        || cached.instance.volume_mounts != merged.volume_mounts
+                        || merged.state != SandboxState::Running
+                    {
+                        cached.tokenless_origin = None;
+                    }
+                    cached.instance = merged.clone();
                 }
                 Ok(Some(merged))
             }
@@ -131,7 +140,7 @@ impl CubeSandboxProvider {
         live.state = SandboxState::Running;
         live.last_used_at_ms = now_ms();
         if let Ok(mut guard) = self.instances.write() {
-            guard.insert(sandbox_id.to_string(), live.clone());
+            guard.insert(sandbox_id.to_string(), live.clone().into());
         }
         Ok(live)
     }
@@ -176,30 +185,63 @@ impl CubeSandboxProvider {
 
     /// Verify actual returned/queried volume mounts satisfy the durable creation contract.
     /// Never fabricates mounts from the request when `require_durable_volume == true`.
-    pub(super) async fn cube_verify_and_finalize_created_mounts(
+    async fn cube_verify_durable_creation(
         &self,
-        sandbox_id: &str,
+        created: &mut CubeCreateResponse,
+        requested_template: &str,
         workdir: &str,
         expected_mounts: &[VolumeMountSpec],
-        created_mounts: Vec<CubeVolumeMountDto>,
     ) -> SandboxProviderResult<Vec<VolumeMountSpec>> {
-        if !created_mounts.is_empty() {
-            let actual: Vec<VolumeMountSpec> = created_mounts
+        let sandbox_id = &created.sandbox_id;
+        // CubeAPI v0.9.1 echoes the requested alias in POST.templateID. Pin the
+        // resolved ID on the creation GET, before publishing a tokenless lease.
+        let tokenless = created.envd_access_token.is_none();
+        let resolve_alias = tokenless && created.alias.as_deref() == Some(requested_template);
+        if tokenless
+            && created
+                .template_id
+                .as_deref()
+                .is_some_and(|id| id != requested_template)
+        {
+            return Err(self
+                .cube_cleanup_noncompliant_sandbox(
+                    sandbox_id,
+                    "unexpected template ID on create".into(),
+                )
+                .await);
+        }
+        if !created.volume_mounts.is_empty() {
+            let actual: Vec<VolumeMountSpec> = std::mem::take(&mut created.volume_mounts)
                 .into_iter()
                 .map(VolumeMountSpec::from)
                 .collect();
-            return match verify_durable_volume_mounts_contract(&actual, expected_mounts, workdir) {
-                Ok(verified) => Ok(verified),
-                Err(err) => Err(self
-                    .cube_cleanup_noncompliant_sandbox(sandbox_id, err.to_string())
-                    .await),
-            };
+            match verify_durable_volume_mounts_contract(&actual, expected_mounts, workdir) {
+                Ok(verified) if !resolve_alias => return Ok(verified),
+                Ok(_) => {}
+                Err(err) => {
+                    return Err(self
+                        .cube_cleanup_noncompliant_sandbox(sandbox_id, err.to_string())
+                        .await)
+                }
+            }
         }
 
-        // `POST /sandboxes` 201 omitted `volumeMounts`; probe `GET /sandboxes/{id}` for actual
-        // remote confirmation before accepting or failing closed.
-        match self.fetch_remote_sandbox(sandbox_id).await {
-            Ok(Some(remote)) => {
+        match self.fetch_remote_with_alias(sandbox_id).await {
+            Ok(Some((remote, alias))) => {
+                if remote.sandbox_id != *sandbox_id
+                    || (resolve_alias && alias.as_deref() != Some(requested_template))
+                {
+                    return Err(self
+                        .cube_cleanup_noncompliant_sandbox(
+                            sandbox_id,
+                            "sandbox identity or template alias mismatch on confirmation GET"
+                                .into(),
+                        )
+                        .await);
+                }
+                if resolve_alias {
+                    created.template_id = Some(remote.template_id);
+                }
                 if !matches!(remote.state, SandboxState::Running | SandboxState::Starting) {
                     let reason = format!(
                         "durable sandbox '{sandbox_id}' reported abnormal state {:?} during creation verification",
@@ -222,16 +264,15 @@ impl CubeSandboxProvider {
             }
             Ok(None) => {
                 let reason = format!(
-                    "durable sandbox '{sandbox_id}' omitted volumeMounts on create and was not found on GET /sandboxes/{sandbox_id}"
+                    "durable sandbox '{sandbox_id}' was not found on confirmation GET /sandboxes/{sandbox_id}"
                 );
                 Err(self
                     .cube_cleanup_noncompliant_sandbox(sandbox_id, reason)
                     .await)
             }
             Err(probe_err) => {
-                let reason = format!(
-                    "durable sandbox '{sandbox_id}' omitted volumeMounts on create and confirmation GET failed: {probe_err}"
-                );
+                let reason =
+                    format!("durable sandbox '{sandbox_id}' confirmation GET failed: {probe_err}");
                 let _ = self.destroy_sandbox(sandbox_id).await;
                 Err(SandboxProviderError::Unavailable(
                     self.provider_id.clone(),
@@ -419,7 +460,7 @@ impl CubeSandboxProvider {
             ));
         }
 
-        let created: crate::cubesandbox_config::CubeCreateResponse =
+        let mut created: CubeCreateResponse =
             agistack_net_guard::read_response_json_strict(resp, MAX_CUBE_JSON_BYTES)
                 .await
                 .map_err(crate::cubesandbox_http::map_net_guard_err)?;
@@ -431,11 +472,11 @@ impl CubeSandboxProvider {
         validate_cube_path_id("sandbox_id", &created.sandbox_id)?;
 
         let response_mounts = if spec.require_durable_volume {
-            self.cube_verify_and_finalize_created_mounts(
-                &created.sandbox_id,
+            self.cube_verify_durable_creation(
+                &mut created,
+                &template_id,
                 &workdir,
                 &validated_mounts,
-                created.volume_mounts,
             )
             .await?
         } else if created.volume_mounts.is_empty() {
@@ -501,8 +542,19 @@ impl CubeSandboxProvider {
             pause_remote_status: None,
             metadata: merged_meta,
         };
+        let current = self.config.read().ok();
         if let Ok(mut guard) = self.instances.write() {
-            guard.insert(created.sandbox_id, instance.clone());
+            let tokenless_origin = (spec.require_durable_volume
+                && instance.access_token.is_none()
+                && current.as_deref() == Some(&cfg))
+            .then(uuid::Uuid::new_v4);
+            guard.insert(
+                created.sandbox_id,
+                super::CachedInstance {
+                    instance: instance.clone(),
+                    tokenless_origin,
+                },
+            );
         }
         Ok(instance)
     }

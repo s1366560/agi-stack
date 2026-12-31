@@ -190,7 +190,8 @@ export function signedPackages({
   };
   for (const dir of [options.workspaceDir, options.dataDir]) mkdirSync(dir);
   cli('keygen', '--out', key);
-  const publicKeys = JSON.stringify([readFileSync(join(stage,'publisher.pub'),'utf8').trim()]);
+  const publicKey = readFileSync(join(stage,'publisher.pub'),'utf8').trim();
+  const publicKeys = JSON.stringify([publicKey]);
   const trusted = join(stage, 'trusted.json');
   writeFileSync(trusted, publicKeys, {flag:'wx'});
   const packs = new Map();
@@ -200,8 +201,15 @@ export function signedPackages({
     const dir = join(dataDir,'profiles',profile);
     mkdirSync(dir,{recursive:true});
     const file = join(dir,'trusted_publishers.json');
-    if (existsSync(file)) assert.equal(readFileSync(file,'utf8'), publicKeys);
-    else writeFileSync(file, publicKeys, {flag:'wx'});
+    if (existsSync(file)) {
+      const content = readFileSync(file, 'utf8');
+      // The Cloud API persists unlabeled publishers as a key ID -> public key map.
+      if (profile === 'cloud' && content.trimStart().startsWith('{')) {
+        assert.deepEqual(Object.values(JSON.parse(content)), [publicKey]);
+      } else {
+        assert.equal(content, publicKeys);
+      }
+    } else writeFileSync(file, publicKeys, {flag:'wx'});
     return file;
   }
 
@@ -288,7 +296,17 @@ export function signedPackages({
   }
 
   async function install(host, ids, auth, {notifications = []} = {}) {
-    trust(host.dataDir,host.profile);
+    if (host.profile === 'cloud') {
+      // A cluster refreshes profile trust from PostgreSQL before verifying each archive.
+      const path = '/api/v1/plugins/publishers';
+      const publishers = await host.json('GET', path, {auth});
+      if (!publishers.some(p => p.public_key_ed25519 === publicKey)) {
+        const added = await host.json('POST', path, {auth, json: {public_key_ed25519: publicKey}});
+        assert.equal(added.public_key_ed25519, publicKey);
+      }
+    } else {
+      trust(host.dataDir,host.profile);
+    }
     if (ids.length > 1) await packAll(ids);
     for (const id of ids) {
       const spec = pack(id);

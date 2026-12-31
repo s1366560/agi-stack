@@ -65,6 +65,7 @@ impl PluginManager {
     ) -> Result<Vec<(String, Result<UiLeaseSnapshot, UiLeaseError>)>, UiLeaseError> {
         let _guard = self.lock_lease_profile().await?;
         let current = self.ui_leases.read_synced()?;
+        let tenant_id = owner::normalize_lease_tenant_id(&principal.tenant_id);
         let mut verified: BTreeMap<String, Option<session::DocumentScope>> = BTreeMap::new();
         let mut pre_errors: BTreeMap<String, UiLeaseError> = BTreeMap::new();
         for key in keys {
@@ -112,6 +113,7 @@ impl PluginManager {
                         row.last_active_at_ms = now;
                         match self.lease_snapshot(key, row) {
                             Some(snapshot) => {
+                                row.tenant_id = Some(tenant_id.clone());
                                 dirty = true;
                                 outcomes.insert(key.clone(), Ok(snapshot));
                             }

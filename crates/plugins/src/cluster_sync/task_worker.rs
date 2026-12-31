@@ -589,6 +589,8 @@ impl PluginManager {
                         }
                     }
                 }
+                self.check_cluster_parallel_slots(old, &payload.manifest, &payload.dir_sha256)
+                    .await?;
             }
 
             let activate = self.reserve_and_upload_artifact(&payload, rt).await?;
