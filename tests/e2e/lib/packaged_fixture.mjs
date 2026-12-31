@@ -4,6 +4,16 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, symlinkSync,
 import { join, resolve } from 'node:path';
 import { REPO_ROOT } from './env.mjs';
 
+// Cargo applies profiles only at a workspace root. A disposable upgrade
+// fixture is its own workspace, so carry over the checkout's size, LTO and
+// panic settings without inheriting overrides for unrelated native crates.
+function releaseProfile() {
+  const workspace = readFileSync(join(REPO_ROOT, 'Cargo.toml'), 'utf8');
+  const profile = workspace.split(/(?=^\[)/m).find(section => section.startsWith('[profile.release]'));
+  if (!profile) throw new Error('Missing workspace [profile.release] for upgrade fixture');
+  return profile.split(/\r?\n/).filter(line => line.trim() && !line.trim().startsWith('#')).join('\n');
+}
+
 export function fixtureSource(stage, id, name = 'release-' + id) {
   const source = join(REPO_ROOT, 'plugins', 'agistack.' + id);
   const dir = join(stage, name);
@@ -17,7 +27,7 @@ export function fixtureSource(stage, id, name = 'release-' + id) {
   const read = file => readFileSync(join(source, file), 'utf8');
   const cargo = read('backend/Cargo.toml').replace(/path\s*=\s*"(\.\.[^"]+)"/g, (_, path) =>
     'path = ' + JSON.stringify(resolve(source, 'backend', path)));
-  writeFileSync(join(backend, 'Cargo.toml'), cargo + '\n[workspace]\n');
+  writeFileSync(join(backend, 'Cargo.toml'), cargo + '\n[workspace]\n\n' + releaseProfile() + '\n');
   copyFileSync(join(REPO_ROOT, 'Cargo.lock'), join(backend, 'Cargo.lock'));
   const manifest = 'agistack-plugin.toml';
   writeFileSync(join(dir, manifest), read(manifest));

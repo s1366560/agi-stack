@@ -205,7 +205,16 @@ test('stream and checkpoint fixtures keep v2 services isolated from v3 signed bu
       const source = name => readFileSync(join(file, name), 'utf8');
       const manifest = source('agistack-plugin.toml');
       const version = text => text.match(/^version = "([^"]+)"$/m)?.[1];
-      assert.equal(version(source('backend/Cargo.toml')), version(manifest));
+      const cargo = source('backend/Cargo.toml');
+      assert.equal(version(cargo), version(manifest));
+      if (cargo.includes('[workspace]')) {
+        const section = text => text.split(/(?=^\[)/m).find(block => block.startsWith('[profile.release]'))
+          ?.split(/\r?\n/).filter(line => line.trim() && !line.trim().startsWith('#'));
+        const expected = section(readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8'));
+        assert.ok(expected?.length > 1);
+        assert.deepEqual(section(cargo), expected);
+        assert.doesNotMatch(cargo, /\[profile\.release\.package\./);
+      }
       built.push({manifest, guest:source('backend/src/guest.rs')});
     }
     cli(command, file, ...args);
