@@ -128,6 +128,135 @@ impl ScopedHostApi {
             .is_some_and(|port| port.uses_remote_fs(session_id))
     }
 
+    /// Confined, session-authorized, non-provisioning, RAM-bounded remote `/workspace`
+    /// file read shared by both in-process Wasm guests and Process v2 workers.
+    pub async fn guest_sandbox_fs_read_file(
+        &self,
+        principal: &PrincipalContext,
+        session_id: Option<&str>,
+        path: &str,
+    ) -> std::result::Result<serde_json::Value, agistack_plugin_abi::PluginError> {
+        const MAX_GUEST_SANDBOX_READ_BYTES: u64 = 768 * 1024;
+        const MAX_GUEST_SANDBOX_BASE64_BYTES: usize = 1024 * 1024;
+        let map_fs_err = |err: RuntimeError| match err {
+            RuntimeError::PermissionDenied { .. } => {
+                agistack_plugin_abi::PluginError::new("permission_denied", "host operation failed")
+            }
+            other => {
+                agistack_plugin_abi::PluginError::new("sandbox_fs_read_file", other.to_string())
+            }
+        };
+        let Some(req_sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(agistack_plugin_abi::PluginError::new(
+                "permission_denied",
+                "sandbox_fs_read_file requires an explicit non-empty session_id",
+            ));
+        };
+        let bound_session = principal.user_id.strip_prefix("session:");
+        if let Some(bound_sid) = bound_session {
+            if bound_sid.is_empty() || req_sid != bound_sid {
+                return Err(agistack_plugin_abi::PluginError::new(
+                    "permission_denied",
+                    "sandbox_fs_read_file session_id does not match caller session",
+                ));
+            }
+        }
+        let active_inv = crate::current_session_invocation();
+        if let Some(ref inv) = active_inv {
+            if !principal.is_platform_superadmin() && req_sid != inv.session_id {
+                return Err(agistack_plugin_abi::PluginError::new(
+                    "permission_denied",
+                    "sandbox_fs_read_file session_id does not match active session invocation",
+                ));
+            }
+        }
+        if bound_session.is_none() && active_inv.is_none() && !principal.is_platform_superadmin() {
+            return Err(agistack_plugin_abi::PluginError::new(
+                "permission_denied",
+                "sandbox_fs_read_file requires an active session binding or platform superadmin",
+            ));
+        }
+
+        let confined_path =
+            sanitize_confined_workspace_path(self.plugin_id(), path, false).map_err(map_fs_err)?;
+        let stat = self
+            .sandbox_fs(
+                principal,
+                crate::host_ports::SandboxFsRequest {
+                    op: crate::host_ports::SandboxFsOp::Stat,
+                    path: confined_path.clone(),
+                    session_id: Some(req_sid.to_string()),
+                    sandbox_id: None,
+                    provider: None,
+                    content_base64: None,
+                    recursive: false,
+                    no_auto_provision: true,
+                    max_bytes: None,
+                },
+            )
+            .await
+            .map_err(map_fs_err)?;
+        if !stat.ok || !stat.exists {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "exists": false,
+                "content_base64": serde_json::Value::Null,
+                "error": stat.error.unwrap_or_else(|| format!("file not found: {confined_path}")),
+            }));
+        }
+        if stat.is_dir {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "exists": true,
+                "content_base64": serde_json::Value::Null,
+                "error": format!("path is a directory: {confined_path}"),
+            }));
+        }
+        if stat.size_bytes > MAX_GUEST_SANDBOX_READ_BYTES {
+            return Err(agistack_plugin_abi::PluginError::new(
+                "too_large",
+                format!(
+                    "remote sandbox file ({} bytes) exceeds guest read limit ({MAX_GUEST_SANDBOX_READ_BYTES} bytes)",
+                    stat.size_bytes
+                ),
+            ));
+        }
+
+        let out = self
+            .sandbox_fs(
+                principal,
+                crate::host_ports::SandboxFsRequest {
+                    op: crate::host_ports::SandboxFsOp::ReadFile,
+                    path: confined_path,
+                    session_id: Some(req_sid.to_string()),
+                    sandbox_id: None,
+                    provider: None,
+                    content_base64: None,
+                    recursive: false,
+                    no_auto_provision: true,
+                    max_bytes: Some(MAX_GUEST_SANDBOX_READ_BYTES),
+                },
+            )
+            .await
+            .map_err(map_fs_err)?;
+        if out
+            .content_base64
+            .as_ref()
+            .is_some_and(|b64| b64.len() > MAX_GUEST_SANDBOX_BASE64_BYTES)
+        {
+            return Err(agistack_plugin_abi::PluginError::new(
+                "too_large",
+                "remote sandbox file exceeds guest response budget",
+            ));
+        }
+        Ok(serde_json::json!({
+            "ok": out.ok,
+            "exists": out.exists,
+            "content_base64": out.content_base64,
+            "error": out.error,
+        }))
+    }
+
     /// Bind the active zero-copy cloud sandbox provider handle inside the Host kernel
     /// (requires `"sandbox:provider:bind"`). Automatically cleared when this plugin unloads.
     pub fn sandbox_provider_bind<T: Send + Sync + 'static>(

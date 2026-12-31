@@ -400,3 +400,28 @@ async fn adoption_preserves_a_disabled_workflow_and_its_private_notification_gra
     assert!(!pm.notifications_granted(workflow));
     assert!(pm.kernel.permissions().plugin_grants(schedules).is_empty());
 }
+
+#[test]
+fn standalone_wasm_automation_components_verify_without_legacy_service_contracts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let key = root.join("pub.key");
+    agipkg::keygen(&key).unwrap();
+    let [a, b] = COMPONENTS.map(|id| {
+        let mut m = component(id, "1.0.0");
+        m.permissions
+            .required
+            .retain(|cap| !cap.starts_with("event:request:host.service."));
+        assert_eq!(
+            agistack_runtime::scoped_api::service::service_name(&m).unwrap(),
+            None
+        );
+        let input = package(root, &m, &key);
+        let out = root.join(format!("{id}-standalone.agipkg"));
+        fs::rename(input.spec, &out).unwrap();
+        out
+    });
+    let pkg = release(root, &key, "1.0.0", [&a, &b]);
+    let verified = agipkg::verify(&fs::read(&pkg.spec).unwrap(), None).unwrap();
+    assert_eq!(verified.manifest.id, automations::ID);
+}

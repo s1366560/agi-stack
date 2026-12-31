@@ -146,7 +146,7 @@ impl PluginManager {
             let unavailable =
                 if matches!(cap.as_str(), "execution:process" | "execution:process:v2") {
                     crate::plugin_host_executable().is_err()
-                } else if cap.starts_with("host_port:") {
+                } else if cap.starts_with("host_port:") || cap.starts_with("wasm_abi:") {
                     !advertised.iter().any(|h| h == cap)
                 } else {
                     false

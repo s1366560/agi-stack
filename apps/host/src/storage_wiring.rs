@@ -257,22 +257,16 @@ pub async fn prepare_cloud_storage(
 fn sqlite_storage_bundle(sqlite: &SqliteStore, graph: Arc<dyn GraphStore>) -> StorageBundle {
     let memories: Arc<dyn MemoryRepository> = Arc::new(sqlite.memories());
     let vectors: Option<Arc<dyn VectorIndexPort>> = Some(Arc::new(sqlite.vectors()));
-    let memory_resolver: Arc<dyn TenantMemoryResolver> = Arc::new(StaticTenantMemoryResolver::new(
-        Arc::clone(&memories),
-        vectors.clone(),
-    ));
+    let memory_resolver: Arc<dyn TenantMemoryResolver> =
+        Arc::new(StaticTenantMemoryResolver::new(memories, vectors));
     let graph_resolver: Arc<dyn TenantGraphResolver> =
-        Arc::new(StaticTenantGraphResolver::new(Arc::clone(&graph)));
+        Arc::new(StaticTenantGraphResolver::new(graph));
     StorageBundle {
         plugin_documents: Arc::new(sqlite.plugin_documents()),
-        session_documents: None,
         sessions: Arc::new(sqlite.sessions()),
         session_leases: None,
-        memories,
         memory_resolver,
-        graph,
         graph_resolver,
-        vectors,
         spills: Arc::new(sqlite.spills()),
         projection_checkpoints: Some(Arc::new(sqlite.projection_checkpoints())),
         durable_inbox: Some(Arc::new(SqliteDurableInboxAdapter(sqlite.state()))),
@@ -360,17 +354,10 @@ pub fn open_storage_with_cloud_ports(
             s3_key_prefix,
             remote_graph,
         } => {
-            let (graph, graph_resolver): (Arc<dyn GraphStore>, Arc<dyn TenantGraphResolver>) =
-                match remote_graph {
-                    Some(remote) => (
-                        Arc::clone(&remote),
-                        Arc::new(StaticTenantGraphResolver::new(remote)),
-                    ),
-                    None => (
-                        Arc::new(pg.graph_store("default")),
-                        Arc::new(PgTenantGraphResolver::new(pg.clone())),
-                    ),
-                };
+            let graph_resolver: Arc<dyn TenantGraphResolver> = match remote_graph {
+                Some(remote) => Arc::new(StaticTenantGraphResolver::new(remote)),
+                None => Arc::new(PgTenantGraphResolver::new(pg.clone())),
+            };
             let reservation_ledger =
                 Arc::new(PgSpillReservationAdapter::new(pg.spill_reservations()));
             let spill_quota = Arc::new(crate::storage_adapters::PgSpillQuotaAdapter::new(&pg));
@@ -384,11 +371,6 @@ pub fn open_storage_with_cloud_ports(
                 .with_ledger(reservation_ledger)
                 .with_quota(spill_quota);
 
-            let session_documents = crate::storage_adapters::SessionDocuments {
-                project: pg_project_id.clone(),
-                workflows: Arc::new(pg.session_documents(&pg_project_id, "workflows")),
-                goals: Arc::new(pg.session_documents(&pg_project_id, "goals")),
-            };
             let plugin_documents = Arc::new(pg.plugin_documents(&pg_project_id));
             let pg_sessions = Arc::new(pg.multi_tenant_sessions(&pg_project_id));
             let pg_checkpoints = Arc::new(pg.multi_tenant_projection_checkpoints(&pg_project_id));
@@ -439,7 +421,6 @@ pub fn open_storage_with_cloud_ports(
                 pg.clone(),
                 Some(s3_probe),
             ));
-            let pg_multi_mem = Arc::new(pg.multi_tenant_memories());
             let memory_resolver: Arc<dyn TenantMemoryResolver> =
                 Arc::new(PgTenantMemoryResolver::new(pg));
 
@@ -453,14 +434,10 @@ pub fn open_storage_with_cloud_ports(
 
             Ok(StorageBundle {
                 plugin_documents,
-                session_documents: Some(session_documents),
                 sessions: Arc::clone(&pg_sessions) as Arc<dyn SessionPersistencePort>,
                 session_leases: Some(pg_sessions as Arc<dyn SessionLeasePort>),
-                memories: Arc::clone(&pg_multi_mem) as Arc<dyn MemoryRepository>,
                 memory_resolver,
-                graph,
                 graph_resolver,
-                vectors: Some(pg_multi_mem as Arc<dyn VectorIndexPort>),
                 spills: Arc::new(s3_spills),
                 projection_checkpoints: Some(pg_checkpoints as Arc<dyn ProjectionCheckpointPort>),
                 durable_inbox: Some(pg_durable_inbox),

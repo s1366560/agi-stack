@@ -3,6 +3,7 @@ import type { UiLeaseBatchRenewRequestDto } from '@/generated/UiLeaseBatchRenewR
 import type { UiLeaseBatchRenewResponseDto } from '@/generated/UiLeaseBatchRenewResponseDto';
 import type { UiLeaseDto } from '@/generated/UiLeaseDto';
 import { API_BASE, HttpError, onHostAuthTokenChange, requestJson } from '@/services/httpBase';
+import { subscribeHostSignals } from './crossTab';
 
 const LEASE_ROOT = API_BASE + '/ui/leases';
 const BASE_INIT = {
@@ -83,6 +84,7 @@ export class LeaseCoordinator {
   private authSeq = 0;
   private listenersAttached = false;
   private authUnsub: (() => void) | null = null;
+  private crossTabUnsub: (() => void) | null = null;
 
   getState(): LeaseCoordinatorState {
     return this.stateSnapshot;
@@ -165,6 +167,11 @@ export class LeaseCoordinator {
       window.addEventListener('online', this.handleOnline);
     }
     this.authUnsub = onHostAuthTokenChange(() => this.handleAuthChange());
+    this.crossTabUnsub = subscribeHostSignals((signal) => {
+      if (signal.type === 'leases:reclaimed' && this.entries.size > 0) {
+        this.triggerWakeRecovery();
+      }
+    });
     this.listenersAttached = true;
   }
 
@@ -179,6 +186,10 @@ export class LeaseCoordinator {
     if (this.authUnsub) {
       this.authUnsub();
       this.authUnsub = null;
+    }
+    if (this.crossTabUnsub) {
+      this.crossTabUnsub();
+      this.crossTabUnsub = null;
     }
     this.listenersAttached = false;
   }

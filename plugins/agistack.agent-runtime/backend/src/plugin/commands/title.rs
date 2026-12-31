@@ -28,7 +28,19 @@ impl AgentRuntimePlugin {
                     {
                         return Err(RuntimeError::Other("unauthorized caller".into()));
                     }
-                    let caller = env.to_principal();
+                    let mut caller = env.to_principal();
+                    if env.caller_auth_method == "session_tool" {
+                        if env.caller_superadmin
+                            || env.caller_role != "member"
+                            || !env
+                                .user_id
+                                .strip_prefix("session:")
+                                .is_some_and(|s| !s.is_empty())
+                        {
+                            return Err(RuntimeError::Other("unauthorized caller".into()));
+                        }
+                        caller.auth_method = "session_tool".into();
+                    }
                     scoped.check_principal_permission(&caller, "agistack.orchestration:write")?;
                     scoped.check_principal_permission(&caller, "agistack.agent-runtime:write")?;
                     scoped.require_capability(&caller.tenant_id, "llm:use")?;

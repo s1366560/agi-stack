@@ -12,10 +12,9 @@ crate-type = ["rlib", "cdylib"]
 default = ["in-host"]
 in-host = [
     "dep:agistack-core",
-    "dep:agistack-schedule",
-    "dep:chrono",
     "dep:tokio",
     "dep:uuid",
+    "chrono/clock",
     "agistack-orchestration-contracts/services",
     "agistack-agent-runtime-contracts/in-host",
     "agistack-plugin-sdk/in-host",
@@ -26,9 +25,9 @@ agistack-agent-runtime-contracts = { version = "0.2.0", path = "../../agistack.a
 agistack-core = { version = "0.2.0", path = "../../../crates/core", optional = true }
 agistack-orchestration-contracts = { version = "0.2.0", path = "../contracts" }
 agistack-plugin-sdk = { version = "0.2.0", path = "../../../crates/plugin-sdk" }
-agistack-schedule = { version = "0.2.0", path = "../../../crates/schedule", optional = true }
+agistack-schedule = { version = "0.2.0", path = "../../../crates/schedule" }
 async-trait = { version = "0.1" }
-chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }

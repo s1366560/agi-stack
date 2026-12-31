@@ -474,7 +474,7 @@ impl ToolHost for EventBusToolHost {
         let permission_id = desktop::bind(tool, &self.tools[tool].plugin_id, &mut payload);
         let topic = tool_invoke_topic(tool);
         let env = EventEnvelope::new(
-            topic,
+            &topic,
             agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID,
             &self.principal,
             payload,
@@ -490,8 +490,11 @@ impl ToolHost for EventBusToolHost {
                     "TOOL_CANCELLED: '{tool}' cancelled while awaiting EventBus response"
                 )));
             }
-            res = workspace::with_binding(&self.session_id, self.workspace_binding.as_ref(),
-                self.requests.request_to_with_journal(&self.tools[tool].plugin_id, env, owner.as_ref())) => desktop::decode(tool, &self.tools[tool].plugin_id, permission_id, res)?
+            res = workspace::with_binding(
+                &self.session_id, self.workspace_binding.as_ref(), self.workspace_root.as_deref(),
+                self.workspace_snapshot.as_deref(), &topic,
+                self.requests.request_to_with_journal(&self.tools[tool].plugin_id, env, owner.as_ref()),
+            ) => desktop::decode(tool, &self.tools[tool].plugin_id, permission_id, res)?
         };
 
         if let Some(arr) = resp.get("session_events").and_then(Value::as_array) {
@@ -685,113 +688,24 @@ impl PreExecutePolicy for EventBusToolPolicy {
     }
 }
 
-/// Query static prompt sections from all active plugins intercepting `prompt.assemble`.
-pub async fn collect_event_bus_prompt_sections(
-    bus: &HostEventBus,
-    session_id: &str,
-    principal: &PrincipalContext,
-    phase: &str,
-    turn: u32,
-    step: u32,
-) -> Vec<String> {
-    collect_scoped_prompt_sections(bus, session_id, principal, phase, turn, step, (None, None))
-        .await
-}
-
-pub async fn collect_scoped_prompt_sections(
-    bus: &HostEventBus,
-    session_id: &str,
-    principal: &PrincipalContext,
-    phase: &str,
-    turn: u32,
-    step: u32,
-    (root, digest): (Option<&str>, Option<&str>),
-) -> Vec<String> {
-    collect_bound_prompt_sections(
-        bus,
-        session_id,
-        principal,
-        phase,
-        turn,
-        step,
-        (root, digest, None),
-    )
-    .await
-}
-
-pub(crate) async fn collect_bound_prompt_sections(
-    bus: &HostEventBus,
-    session_id: &str,
-    principal: &PrincipalContext,
-    phase: &str,
-    turn: u32,
-    step: u32,
-    (root, digest, binding): (
-        Option<&str>,
-        Option<&str>,
-        Option<&Arc<SessionWorkspaceBinding>>,
-    ),
-) -> Vec<String> {
-    let mut payload = json!({
-        "session_id": session_id,
-        "phase": phase,
-        "turn": turn,
-        "step": step,
-        "sections": [],
-    });
-    if let Some(path) = root {
-        payload["workspace_root"] = json!(path);
-    }
-    if let Some(digest) = digest {
-        payload["workspace_snapshot"] = json!(digest);
-    }
-    let scope = agistack_runtime::ScopePath::for_session(&principal.tenant_id, session_id);
-    let sections = bus.run_intercept_resilient_in(
-        &scope,
-        EventEnvelope::new(
-            TOPIC_PROMPT_ASSEMBLE,
-            agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID,
-            principal,
-            payload,
-        ),
-        Arc::new(|env| Box::pin(async move { Ok(env.payload) })),
-    );
-    let res = workspace::with_binding(session_id, binding, sections)
-        .await
-        .unwrap_or_else(|_| json!({ "sections": [] }));
-
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    if let Some(arr) = res.get("sections").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                if seen.insert(s.to_string()) {
-                    out.push(s.to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
 mod desktop;
 mod workspace;
-pub(crate) use workspace::with_binding;
-pub use workspace::{resolve_call_roots, resolve_tool_roots};
+pub(crate) use workspace::{collect_bound_prompt_sections, with_binding};
+pub use workspace::{
+    collect_event_bus_prompt_sections, collect_scoped_prompt_sections, current_turn_workspace,
+    resolve_call_roots, resolve_tool_roots, with_turn_context, TurnWorkspaceContext,
+};
 mod registration;
 #[cfg(test)]
 mod screenshot_history_tests;
 pub use registration::{
     mount_tool_host_on_bus, register_scoped_tool_host, register_tool_host_on_event_bus,
 };
-
 #[cfg(test)]
-#[path = "event_bridge_tests.rs"]
-mod tests;
-
+mod consent_tests;
 #[cfg(test)]
 #[path = "event_bridge_rejection_tests.rs"]
 mod rejection_tests;
-
 #[cfg(test)]
-mod consent_tests;
+#[path = "event_bridge_tests.rs"]
+mod tests;

@@ -316,7 +316,9 @@ test('workflow approvals at ranks 50/51/100/101 survive reactivation and signed 
   }
   const db = new DatabaseSync(join(options.dataDir,'agistack.db'),{readOnly:true});
   try {
-    const rows = db.prepare('SELECT run_id FROM workflow_runs ORDER BY created_at_ms DESC, rowid DESC').all();
+    const rows = db.prepare(
+      "SELECT channel AS run_id FROM plugin_journal_entries WHERE plugin_id = 'agistack.workflows' AND category = 'workflow.run.v1' GROUP BY channel ORDER BY MAX(seq) DESC",
+    ).all();
     assert.equal(rows.length,101);
     for (const [rank,run] of checkpoints) assert.equal(rows[rank-1].run_id,run.run_id);
   } finally {

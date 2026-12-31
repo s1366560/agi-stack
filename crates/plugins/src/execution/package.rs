@@ -102,17 +102,29 @@ impl ZeroPrivilegePlugin for PackageZeroPrivilegePlugin {
             }
         }
 
-        // 2. Mount declarative Skills/Workflows/Rules via decoupled Host Event Bus requests.
+        // 2. Mount declarative Skills/Workflows/Rules via Host PluginAssetMountPort
+        //    and decoupled Host Event Bus requests.
         let system = PrincipalContext::system();
         let assets = &self.manifest.assets;
-        for (rel, mount, unmount) in [
-            (&assets.skills_dir, "skills.mount_dir", "skills.unmount_dir"),
+        for (rel, kind, mount, unmount) in [
+            (
+                &assets.skills_dir,
+                agistack_runtime::PluginAssetKind::Skills,
+                "skills.mount_dir",
+                "skills.unmount_dir",
+            ),
             (
                 &assets.workflows_dir,
+                agistack_runtime::PluginAssetKind::Workflows,
                 "workflows.mount_dir",
                 "workflows.unmount_dir",
             ),
-            (&assets.rules_dir, "rules.mount_dir", "rules.unmount_dir"),
+            (
+                &assets.rules_dir,
+                agistack_runtime::PluginAssetKind::Rules,
+                "rules.mount_dir",
+                "rules.unmount_dir",
+            ),
         ] {
             let Some(rel) = rel else { continue };
             let mount_id = host.execution_activation(&plugin_id);
@@ -123,6 +135,7 @@ impl ZeroPrivilegePlugin for PackageZeroPrivilegePlugin {
                 }
                 continue;
             }
+            host.register_plugin_asset_mount(kind, dir.to_string_lossy().into_owned())?;
             if let Err(err) = host
                 .events_request_with_cleanup(
                     &system,
@@ -179,6 +192,9 @@ impl GuestCallbacks for WasmPluginToolHost {
             GuestEventKind::Subscribe => self.call_event(env).await,
             GuestEventKind::Request => self.call_event_request(env).await,
             GuestEventKind::Intercept => self.call_event_intercept(env).await,
+            GuestEventKind::PurePolicy => {
+                Err("pure policy evaluation requires in-process wasm_module".into())
+            }
         }
         .map_err(RuntimeError::Other)
     }

@@ -252,6 +252,120 @@ impl GuestHostApi {
             )
         })
     }
+
+    pub async fn timer_arm(
+        &self,
+        req: agistack_plugin_abi::AbiTimerArmRequest,
+    ) -> Result<(), PluginError> {
+        self.require_active()?;
+        host_call("timer_arm", serde_json::json!(req))?;
+        Ok(())
+    }
+
+    pub async fn timer_cancel(&self, timer_id: &str) -> Result<bool, PluginError> {
+        self.require_active()?;
+        let reply = host_call("timer_cancel", serde_json::json!({ "timer_id": timer_id }))?;
+        Ok(reply.as_bool().unwrap_or(false))
+    }
+
+    pub async fn timer_cancel_by_session(&self, session_id: &str) -> Result<usize, PluginError> {
+        self.require_active()?;
+        let reply = host_call(
+            "timer_cancel_by_session",
+            serde_json::json!({ "session_id": session_id }),
+        )?;
+        Ok(reply.as_u64().unwrap_or(0) as usize)
+    }
+
+    pub async fn timer_list(&self) -> Result<Vec<agistack_plugin_abi::AbiTimerEntry>, PluginError> {
+        self.require_active()?;
+        let reply = host_call("timer_list", serde_json::json!({}))?;
+        serde_json::from_value(reply)
+            .map_err(|_| PluginError::new("timer_list", "invalid timer list from host"))
+    }
+
+    pub async fn timer_mint_id(&self) -> Result<String, PluginError> {
+        self.require_active()?;
+        let reply = host_call("timer_mint_id", serde_json::json!({}))?;
+        reply
+            .as_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| PluginError::new("timer_mint_id", "invalid timer id from host"))
+    }
+
+    pub async fn shared_catalog_get(&self, key: &str) -> Result<Option<Value>, PluginError> {
+        self.require_active()?;
+        let reply = host_call("shared_catalog_get", serde_json::json!({ "key": key }))?;
+        if reply.get("found").and_then(Value::as_bool) == Some(true) {
+            Ok(Some(reply.get("value").cloned().unwrap_or(Value::Null)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn shared_catalog_list(&self, prefix: &str) -> Result<Vec<String>, PluginError> {
+        self.require_active()?;
+        let reply = host_call(
+            "shared_catalog_list",
+            serde_json::json!({ "prefix": prefix }),
+        )?;
+        serde_json::from_value(reply).map_err(|_| {
+            PluginError::new(
+                "shared_catalog_list",
+                "invalid shared catalog keys from host",
+            )
+        })
+    }
+
+    pub async fn shared_catalog_create_if_absent(
+        &self,
+        key: &str,
+        value: Value,
+    ) -> Result<(), PluginError> {
+        self.require_active()?;
+        host_call(
+            "shared_catalog_create_if_absent",
+            serde_json::json!({ "key": key, "value": value }),
+        )?;
+        Ok(())
+    }
+
+    pub async fn shared_catalog_put(&self, key: &str, value: Value) -> Result<(), PluginError> {
+        self.require_active()?;
+        host_call(
+            "shared_catalog_put",
+            serde_json::json!({ "key": key, "value": value }),
+        )?;
+        Ok(())
+    }
+
+    pub async fn shared_catalog_delete(&self, key: &str) -> Result<bool, PluginError> {
+        self.require_active()?;
+        let reply = host_call("shared_catalog_delete", serde_json::json!({ "key": key }))?;
+        Ok(reply.as_bool().unwrap_or(false))
+    }
+
+    pub async fn host_runtime_info(
+        &self,
+    ) -> Result<agistack_plugin_abi::AbiHostRuntimeInfo, PluginError> {
+        self.require_active()?;
+        let reply = host_call("host_runtime_info", serde_json::json!({}))?;
+        serde_json::from_value(reply)
+            .map_err(|_| PluginError::new("host_runtime_info", "invalid runtime info from host"))
+    }
+
+    pub async fn eval_pinned_policy(
+        &self,
+        artifact: &str,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, PluginError> {
+        self.require_active()?;
+        host_call(
+            "eval_pinned_policy",
+            serde_json::json!({ "artifact": artifact, "op": op, "input": input }),
+        )
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

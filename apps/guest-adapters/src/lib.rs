@@ -3,12 +3,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agistack_core::ports::{EmbeddingPort, GraphStore, MemoryRepository, VectorIndexPort};
 use agistack_core::SandboxMode;
 use agistack_desktop_control::DesktopHardwareArbiter;
-use agistack_harness::{HarnessRuntime, StatePersistencePort};
+use agistack_harness::HarnessRuntime;
 use agistack_llm::{ImageBlobResolver, ModelsDevRegistry};
-use agistack_orchestration_contracts::SchedulePersistencePort;
 use agistack_ptc_wasm::WasmtimePtcRuntime;
 use agistack_runtime::{HostKernel, RuntimeResult};
 use agistack_sandbox_docker::DockerHardeningPolicy;
@@ -16,32 +14,11 @@ use agistack_sandbox_docker::DockerHardeningPolicy;
 pub use agistack_cloud_edge_contracts::{
     DeviceTunnelFrame, DeviceTunnelRelayPort, RelayedTunnelFrame,
 };
-use agistack_core::ports::session_document::SessionDocumentPort;
-use agistack_memory_graph_contracts::storage::{TenantGraphResolver, TenantMemoryResolver};
 
 #[cfg(feature = "dev-workspace")]
 mod dev_workspace;
-#[cfg(any(
-    feature = "dev-workspace",
-    feature = "agent-runtime",
-    feature = "tools-workspace",
-    feature = "skills-rules",
-    feature = "workflows"
-))]
 pub mod dev_workspace_registry;
-#[cfg(any(
-    feature = "dev-workspace",
-    feature = "agent-runtime",
-    feature = "tools-workspace",
-    feature = "skills-rules",
-    feature = "workflows"
-))]
 pub mod workspace_sync;
-
-#[cfg(feature = "legacy-memory-graph")]
-pub mod memory_graph {
-    pub use agistack_memory_graph_plugin::{MemoryGraphFactory, MEMORY_PLUGIN_ID};
-}
 
 #[cfg(feature = "cloud-sandbox")]
 pub mod cloud_sandbox {
@@ -53,14 +30,6 @@ pub const DUPLEX_ENDPOINT_SOURCES: &[(&str, &str)] = &[
     (agistack_bot_acp::PLUGIN_ID, "AGISTACK_BOT_ACP_ENDPOINTS"),
 ];
 
-/// Project-bound ports. Only the corresponding service can access each purpose.
-#[derive(Clone)]
-pub struct SessionDocuments {
-    pub project: String,
-    pub workflows: Arc<dyn SessionDocumentPort>,
-    pub goals: Arc<dyn SessionDocumentPort>,
-}
-
 pub struct Resources {
     pub runtime_profile: String,
     pub workspace_root: PathBuf,
@@ -69,19 +38,7 @@ pub struct Resources {
     pub harness: Arc<HarnessRuntime>,
     pub models_registry: Arc<ModelsDevRegistry>,
     pub ptc_runtime: Arc<WasmtimePtcRuntime>,
-    pub memories: Arc<dyn MemoryRepository>,
-    pub memory_resolver: Option<Arc<dyn TenantMemoryResolver>>,
-    pub graph: Arc<dyn GraphStore>,
-    pub graph_resolver: Option<Arc<dyn TenantGraphResolver>>,
-    pub vectors: Option<Arc<dyn VectorIndexPort>>,
-    pub embedder: Option<Arc<dyn EmbeddingPort>>,
     pub image_resolver: Option<Arc<dyn ImageBlobResolver>>,
-    pub legacy_plans: Option<Arc<dyn SessionDocumentPort>>,
-    pub legacy_todos: Option<Arc<dyn SessionDocumentPort>>,
-    pub session_documents: Option<SessionDocuments>,
-    pub state_persistence: Arc<dyn StatePersistencePort>,
-    pub schedule_ledger: Arc<dyn agistack_runtime::journal::AggregateLedger>,
-    pub schedule_persistence: Arc<dyn SchedulePersistencePort>,
     pub tunnel_relay: Option<Arc<dyn DeviceTunnelRelayPort>>,
     pub sandbox_quota: Option<Arc<dyn agistack_sandbox_provider::SandboxQuotaPort>>,
     pub workspace_coordinator:
@@ -258,112 +215,6 @@ impl Resources {
             ),
             || Arc::new(agistack_bot_agent_bridge::shared_factory()),
         )?;
-        #[cfg(feature = "legacy-plans")]
-        if let (Some(plans), Some(todos)) = (self.legacy_plans, self.legacy_todos) {
-            kernel.register_guest_adapter(
-                agistack_plan_todo::PlanTodoPlugin::build_manifest(),
-                move || {
-                    Arc::new(agistack_plan_todo::PlanTodoFactory::with_documents(
-                        plans, todos,
-                    ))
-                },
-            )?;
-        }
-        #[cfg(feature = "orchestration")]
-        {
-            let goals = self
-                .session_documents
-                .as_ref()
-                .map(|docs| docs.goals.clone());
-            let storage = self.state_persistence.clone();
-            kernel.register_guest_adapter_with_contracts(
-                agistack_orchestration_plugin::manifest(),
-                service_versions(
-                    "orchestration",
-                    agistack_orchestration_plugin::manifest(),
-                    &self.runtime_profile,
-                    &[
-                        "0.2.1", "0.2.2", "0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5",
-                        "0.3.6", "0.3.7", "0.3.8",
-                    ],
-                    agistack_orchestration_plugin::legacy_service_manifest,
-                ),
-                move || {
-                    use agistack_orchestration_plugin::OrchestrationFactory;
-                    let scheduler = Some(self.schedule_persistence);
-                    let factory = match goals {
-                        Some(port) => OrchestrationFactory::with_documents(port, scheduler),
-                        None => OrchestrationFactory::new(
-                            Some(agistack_harness::state_ports::goal_storage(storage)),
-                            scheduler,
-                        ),
-                    };
-                    Arc::new(factory.with_ledger(self.schedule_ledger))
-                },
-            )?;
-        }
-        #[cfg(feature = "workflows")]
-        {
-            let root = self.workspace_root.clone();
-            let documents = self.session_documents.map(|d| (d.project, d.workflows));
-            kernel.register_guest_adapter_with_contracts(
-                agistack_workflows_plugin::manifest(),
-                service_versions(
-                    "workflows",
-                    agistack_workflows_plugin::manifest(),
-                    &self.runtime_profile,
-                    &["0.2.1", "0.2.2", "0.3.0", "0.3.1"],
-                    agistack_workflows_plugin::legacy_service_manifest,
-                ),
-                move || {
-                    let factory = agistack_workflows_plugin::WorkflowsFactory::new(
-                        dev_workspace_registry::canonicalize_or_keep(&root),
-                        Arc::new(workspace_sync::WorkspaceAdapter),
-                        Some(agistack_harness::state_ports::workflow_storage(
-                            self.state_persistence,
-                        )),
-                    );
-                    Arc::new(match documents {
-                        Some((project, port)) => factory.with_session_documents(project, port),
-                        None => factory,
-                    })
-                },
-            )?;
-        }
-        #[cfg(feature = "legacy-memory-graph")]
-        kernel.register_guest_adapter_with_contracts(
-            agistack_memory_graph_plugin::legacy_service_manifest(),
-            legacy_memory_graph_service_contracts(),
-            move || {
-                let mut factory = agistack_memory_graph_plugin::MemoryGraphFactory::new(
-                    self.memories,
-                    self.graph,
-                    self.vectors,
-                    self.embedder,
-                );
-                if let Some(resolver) = self.memory_resolver {
-                    factory = factory.with_memory_resolver(resolver);
-                }
-                if let Some(graph_resolver) = self.graph_resolver {
-                    factory = factory.with_graph_resolver(graph_resolver);
-                }
-                Arc::new(factory)
-            },
-        )?;
-        #[cfg(feature = "legacy-ptc-wasm")]
-        kernel.register_guest_adapter_with_contracts(
-            agistack_ptc_wasm_plugin::legacy_service_manifest(),
-            vec![agistack_runtime::ServiceContractSpec::from_manifest(
-                "ptc-wasm",
-                "1.0.0",
-                agistack_ptc_wasm_plugin::legacy_service_manifest(),
-            )],
-            move || {
-                Arc::new(agistack_ptc_wasm_plugin::PtcWasmFactory::new(
-                    self.ptc_runtime,
-                ))
-            },
-        )?;
         #[cfg(feature = "mcp")]
         {
             let mcp_config_store = self.mcp_config_store;
@@ -385,26 +236,6 @@ impl Resources {
                         factory = factory.with_config_store(store);
                     }
                     Arc::new(factory)
-                },
-            )?;
-        }
-        #[cfg(feature = "skills-rules")]
-        {
-            let root = self.workspace_root.clone();
-            kernel.register_guest_adapter_with_contracts(
-                agistack_skills_rules_plugin::manifest(),
-                service_versions(
-                    "skills-rules",
-                    agistack_skills_rules_plugin::manifest(),
-                    &self.runtime_profile,
-                    &["0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4"],
-                    agistack_skills_rules_plugin::legacy_service_manifest,
-                ),
-                move || {
-                    Arc::new(agistack_skills_rules_plugin::SkillsRulesFactory::new(
-                        dev_workspace_registry::canonicalize_or_keep(&root),
-                        Arc::new(workspace_sync::WorkspaceAdapter),
-                    ))
                 },
             )?;
         }
@@ -501,10 +332,7 @@ impl Resources {
     feature = "cloud-edge",
     feature = "cua",
     feature = "dev-workspace",
-    feature = "mcp",
-    feature = "orchestration",
-    feature = "skills-rules",
-    feature = "workflows"
+    feature = "mcp"
 ))]
 fn service_versions(
     service: &str,
@@ -629,25 +457,6 @@ fn register_cloud_sandbox_adapter(
     )
 }
 
-/// Build the legacy `memory-graph` stream-service contract revisions supported by
-/// this Host binary during the one-release transition to standalone `host_port:memory_graph`:
-/// - `1.0.0`: Signed `0.5.0` packages with `PUT /memories/{id}` inline memory editing.
-/// - `0.3.7`: Legacy compatibility revision covering already-published
-///   `agistack.memory-graph@0.3.6`, `0.3.7`, and `0.4.0` packages for rollback continuity.
-#[cfg(feature = "legacy-memory-graph")]
-fn legacy_memory_graph_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
-    let mut legacy_v04 = agistack_memory_graph_plugin::legacy_service_v04_manifest();
-    legacy_v04.version = "0.3.7".into();
-    vec![
-        agistack_runtime::ServiceContractSpec::from_manifest(
-            "memory-graph",
-            "1.0.0",
-            agistack_memory_graph_plugin::legacy_service_manifest(),
-        ),
-        agistack_runtime::ServiceContractSpec::from_manifest("memory-graph", "0.3.7", legacy_v04)
-            .with_legacy_versions(["0.3.6", "0.3.7", "0.4.0"]),
-    ]
-}
 /// Build the independent `llm-router` service contract revisions supported by
 /// this Host binary from declaration metadata alone:
 /// - `0.3.8`: Optional Realtime multimodal model slot routes (`GET`/`POST /realtime`)

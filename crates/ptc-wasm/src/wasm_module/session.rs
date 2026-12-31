@@ -73,9 +73,13 @@ impl Mount {
             .map_err(|_| RuntimeError::Other("session guest busy".into()))?;
         let invoke = async {
             let mut guest = code.start(code.guest_config(&self.host)).await?;
-            let value = guest
-                .invoke(&self.host, principal, journal_caller, kind, input)
-                .await?;
+            let ctx = instance::LocalImportContext {
+                host: self.host.clone(),
+                principal,
+                journal_caller,
+                policy: self.policy_host(),
+            };
+            let value = guest.invoke(ctx, false, kind, input).await?;
             guest.dispose().await;
             Result::<R>::Ok(value)
         };

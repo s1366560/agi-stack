@@ -12,9 +12,14 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
-
-[compatibility.service_contracts]
-workflows = "^1.0.0"
+required_capabilities = [
+    "host_port:plugin_assets",
+    "host_port:task",
+    "host_port:workspace_fs",
+    "wasm_abi:journal:v1",
+    "wasm_abi:policy_retention:v1",
+    "wasm_abi:shared_catalog:v1",
+]
 
 [runtime]
 kind = "wasm_module"
@@ -25,6 +30,12 @@ allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+max_wall_ms = 30000
+
+[runtime.policy_retention]
+journal_category = "workflow.run.v1"
+active_states = ["running", "awaiting_approval", "resumable"]
+terminal_states = ["completed", "cancelled", "rejected", "failed", "interrupted"]
 
 [[dependencies]]
 target = "capability:agent-runtime"
@@ -42,23 +53,26 @@ optional = true
 required = [
     "ui:client_module",
     "ui:slot:orchestration.workflows",
-    "event:request:host.service.workflows",
     "event:handle:workflows.mount_dir",
     "event:handle:workflows.unmount_dir",
+    "event:handle:workflows.internal.step",
+    "event:handle:workflows.internal.branch",
+    "event:handle:workflows.internal.interrupt",
     "event:subscribe:workspace.switched",
     "event:subscribe:workspace.reload",
     "event:request:agent.command.authorize",
     "event:request:agent.command.send_message",
     "event:request:tools.invoke.run_code",
+    "event:request:host.workspace_fs",
+    "event:request:host.plugin_assets",
+    "event:request:host.task",
     "storage:kv:self",
     "storage:journal:self",
+    "storage:shared_catalog:self",
     "route:register:/workflows",
     "route:register:/workflows/{id}/run",
     "route:register:/runs",
     "route:register:/runs/{id}/cancel",
-    "event:request:workspace.snapshot",
-    "event:subscribe:host.plugin.activated",
-    "event:subscribe:host.plugin.deactivated",
 ]
 optional = ["ui:notify"]
 
@@ -93,14 +107,6 @@ description = "Re-discover workspace workflows"
 topic = "workspace.reload"
 description = "Reload workflows"
 
-[[events.subscribes]]
-topic = "host.plugin.activated"
-description = "Reconcile the workspace provider lifecycle"
-
-[[events.subscribes]]
-topic = "host.plugin.deactivated"
-description = "Reconcile the workspace provider lifecycle"
-
 [[events.handles]]
 topic = "workflows.mount_dir"
 description = "Mount plugin workflow directory"
@@ -108,6 +114,18 @@ description = "Mount plugin workflow directory"
 [[events.handles]]
 topic = "workflows.unmount_dir"
 description = "Unmount plugin workflow directory"
+
+[[events.handles]]
+topic = "workflows.internal.step"
+description = "Advance a background workflow run via host.task"
+
+[[events.handles]]
+topic = "workflows.internal.branch"
+description = "Execute a single parallel workflow branch via host.task"
+
+[[events.handles]]
+topic = "workflows.internal.interrupt"
+description = "Mark an interrupted background workflow run on cancellation"
 
 [[routes]]
 response_mode = "unary"

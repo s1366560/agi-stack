@@ -204,6 +204,8 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
         allowed_host_tools: Vec::new(),
         mcp_servers: v1.mcp_servers,
         limits: PluginRuntimeLimits::default(),
+        intervals: Vec::new(),
+        policy_retention: None,
     };
 
     if let Some(wasm) = v1.wasm_js {
@@ -218,6 +220,7 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
             required_perms.push("event:intercept:tools.catalog".into());
             intercepts.push(EventInterceptSpec {
                 short_circuit: false,
+                phase: Default::default(),
                 topic: "tools.catalog".into(),
                 priority: 50,
                 description: "Advertise plugin WASM tools".into(),

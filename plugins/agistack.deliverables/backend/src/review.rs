@@ -43,6 +43,15 @@ pub(super) fn register(
             ACTIVATED,
             DEACTIVATED,
         ] {
+            if !host
+                .manifest()
+                .events
+                .subscribes
+                .iter()
+                .any(|sub| sub.topic == topic)
+            {
+                continue;
+            }
             let generation = generation.clone();
             host.events_subscribe(
                 topic,

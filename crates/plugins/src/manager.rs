@@ -11,7 +11,6 @@ use std::sync::{Arc, RwLock};
 use agistack_runtime::{
     Context, FiberState, HostKernel, PluginManifestV2, WasmJsExecutorPort, ZeroPrivilegePlugin,
 };
-use chrono::Utc;
 
 use crate::config::transaction::ProfileState;
 use crate::fiber_bridge::InstalledPackageState;
@@ -106,9 +105,19 @@ pub struct PluginManager {
     pub(crate) management_mode: RwLock<crate::cluster_backend::PluginManagementMode>,
     pub(crate) cluster: RwLock<Option<Arc<crate::cluster_sync::ClusterPluginRuntime>>>,
     pub(crate) post_commit: crate::lifecycle::staged::PostCommitQueue,
+    pub(crate) auto_reclaim_idle_ms: std::sync::atomic::AtomicU64,
 }
 
+/// Default minimum idle age (5 minutes) before a non-session UI lease pinning
+/// an evicted rollback slot is automatically reclaimed during parallel install.
+pub const DEFAULT_AUTO_RECLAIM_IDLE_MS: u64 = 5 * 60 * 1000;
+
 impl PluginManager {
+    pub fn set_auto_reclaim_idle_ms(&self, idle_ms: u64) {
+        self.auto_reclaim_idle_ms
+            .store(idle_ms, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn external_plugins_disabled(&self) -> bool {
         self.external_disabled
             .load(std::sync::atomic::Ordering::Acquire)
@@ -307,6 +316,7 @@ impl PluginManager {
             management_mode: RwLock::new(crate::cluster_backend::PluginManagementMode::Dynamic),
             cluster: RwLock::new(None),
             post_commit: Default::default(),
+            auto_reclaim_idle_ms: std::sync::atomic::AtomicU64::new(DEFAULT_AUTO_RECLAIM_IDLE_MS),
         });
         mgr.register_host_event_handlers();
         mgr
@@ -350,6 +360,11 @@ impl PluginManager {
             return Some(sha);
         }
         pkg.package_binding.filter(|s| !s.is_empty())
+    }
+
+    /// Return the installed disk package directory for `plugin_id`, if any.
+    pub fn package_dir(&self, plugin_id: &str) -> Option<PathBuf> {
+        self.disk_package_for(plugin_id).map(|pkg| pkg.dir)
     }
 
     pub fn kernel(&self) -> &HostKernel {
@@ -758,30 +773,6 @@ impl PluginManager {
             });
         }
         Ok((views, revision))
-    }
-
-    pub fn process_native_promotions(&self, plugin_id: &str) -> u64 {
-        self.process_diagnostics.native_promotions(plugin_id)
-    }
-
-    pub fn pending_restarts(&self) -> Vec<PendingRestartItem> {
-        self.pending_restarts
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn record_pending_restart(&self, plugin_id: &str, reason: &str) {
-        if let Ok(mut guard) = self.pending_restarts.write() {
-            guard.retain(|i| i.plugin_id != plugin_id);
-            guard.push(PendingRestartItem {
-                plugin_id: plugin_id.to_string(),
-                reason: reason.to_string(),
-                needs_restart: true,
-                needs_reload: true,
-                recorded_at_ms: Utc::now().timestamp_millis(),
-            });
-        }
     }
 }
 

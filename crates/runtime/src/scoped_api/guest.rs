@@ -5,11 +5,12 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GuestEventKind {
     Subscribe,
     Request,
     Intercept,
+    PurePolicy,
 }
 
 #[async_trait]
@@ -205,12 +206,31 @@ pub fn bind_guest(host: &ScopedHostApi, guest: Arc<dyn GuestCallbacks>) -> Runti
             continue;
         }
         let handler = guest.clone();
+        let phase = spec.phase;
         host.events_intercept(
             &spec.topic,
             spec.priority,
             Arc::new(move |mut env, next| {
                 let handler = handler.clone();
                 Box::pin(async move {
+                    if phase == crate::InterceptPhase::Post {
+                        let downstream = next(env.clone()).await?;
+                        env.payload = downstream;
+                        let res = handler
+                            .event(GuestEventKind::Intercept, env.clone())
+                            .await?;
+                        if res.is_null() {
+                            return Ok(env.payload);
+                        }
+                        if let Some(obj) = res.as_object() {
+                            if let Some(next_payload) =
+                                obj.get("result").or_else(|| obj.get("payload"))
+                            {
+                                return Ok(next_payload.clone());
+                            }
+                        }
+                        return Ok(res);
+                    }
                     let res = handler
                         .event(GuestEventKind::Intercept, env.clone())
                         .await?;
@@ -242,4 +262,149 @@ pub fn bind_guest(host: &ScopedHostApi, guest: Arc<dyn GuestCallbacks>) -> Runti
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        EventInterceptSpec, HostKernel, InterceptPhase, PluginManifestV2, PluginRuntimeKind,
+        ZeroPrivilegePlugin,
+    };
+    use std::sync::Mutex;
+
+    struct PostGuest {
+        seen_reject: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl GuestCallbacks for PostGuest {
+        async fn tool(
+            &self,
+            _name: &str,
+            _args: Value,
+            _principal: PrincipalContext,
+        ) -> RuntimeResult<Value> {
+            Ok(Value::Null)
+        }
+
+        async fn event(&self, _kind: GuestEventKind, env: EventEnvelope) -> RuntimeResult<Value> {
+            let rejected = env
+                .payload
+                .get("reject")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            self.seen_reject.lock().unwrap().push(rejected);
+            let mut out = env.payload;
+            out["post_seen_reject"] = json!(rejected);
+            Ok(out)
+        }
+    }
+
+    struct WrapperPlugin {
+        manifest: PluginManifestV2,
+        guest: Arc<dyn GuestCallbacks>,
+    }
+
+    #[async_trait]
+    impl ZeroPrivilegePlugin for WrapperPlugin {
+        fn manifest(&self) -> PluginManifestV2 {
+            self.manifest.clone()
+        }
+
+        async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+            bind_guest(host, Arc::clone(&self.guest))
+        }
+    }
+
+    struct DownstreamRejector;
+
+    #[async_trait]
+    impl ZeroPrivilegePlugin for DownstreamRejector {
+        fn manifest(&self) -> PluginManifestV2 {
+            let mut m = PluginManifestV2::new(
+                "demo.rejector",
+                "Rejector",
+                "0.1.0",
+                PluginRuntimeKind::NativeModule,
+            );
+            m.permissions.required = vec!["event:intercept:agent.pre_step".into()];
+            m.events.intercepts.push(EventInterceptSpec {
+                short_circuit: false,
+                phase: InterceptPhase::Pre,
+                topic: "agent.pre_step".into(),
+                priority: 50,
+                description: "reject downstream".into(),
+            });
+            m
+        }
+
+        async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+            host.events_intercept(
+                "agent.pre_step",
+                50,
+                Arc::new(|mut env, next| {
+                    Box::pin(async move {
+                        env.payload["reject"] = json!(true);
+                        next(env).await
+                    })
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn post_phase_interceptor_runs_after_downstream_and_sees_reject() {
+        futures::executor::block_on(async {
+            let kernel = HostKernel::new("desktop");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut m = PluginManifestV2::new(
+                "demo.post",
+                "Post",
+                "0.1.0",
+                PluginRuntimeKind::NativeModule,
+            );
+            m.permissions.required = vec!["event:intercept:agent.pre_step".into()];
+            m.events.intercepts.push(EventInterceptSpec {
+                short_circuit: false,
+                phase: InterceptPhase::Post,
+                topic: "agent.pre_step".into(),
+                priority: 10,
+                description: "post hook".into(),
+            });
+            kernel
+                .mount_plugin(
+                    Arc::new(WrapperPlugin {
+                        manifest: m,
+                        guest: Arc::new(PostGuest {
+                            seen_reject: Arc::clone(&seen),
+                        }),
+                    }),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            kernel
+                .mount_plugin(Arc::new(DownstreamRejector), None, None)
+                .await
+                .unwrap();
+            let res = kernel
+                .events()
+                .run_intercept(
+                    EventEnvelope::new(
+                        "agent.pre_step",
+                        "agistack.agent-runtime",
+                        &PrincipalContext::local_desktop(),
+                        json!({ "reject": false }),
+                    ),
+                    Arc::new(|env| Box::pin(async move { Ok(env.payload) })),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res["reject"], true);
+            assert_eq!(res["post_seen_reject"], true);
+            assert_eq!(*seen.lock().unwrap(), vec![true]);
+        });
+    }
 }

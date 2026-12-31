@@ -54,6 +54,11 @@ pub(super) async fn authorize(rt: Arc<HarnessRuntime>, env: EventEnvelope) -> Ru
             }
         }
     }
+    if env.source_plugin == "agistack.workflows" {
+        if let Some(generation) = rt.session_document_generation(&owner, sid).await {
+            answer["session_generation"] = json!(generation);
+        }
+    }
     if env.source_plugin == "agistack.orchestration"
         && !req.create_if_missing
         && answer["session_identity"].is_string()

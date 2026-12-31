@@ -230,3 +230,19 @@ fn replacement_must_still_satisfy_enabled_consumers() {
     next.provides.clear();
     assert!(validate_consumers(&provider, &next, &active).is_err());
 }
+
+#[test]
+fn passive_subscribe_removal_stays_parallel_compatible() {
+    let before: agistack_runtime::PluginEventsSpec = serde_json::from_value(json!({
+        "subscribes": [{ "topic": "host.plugin.activated", "description": "legacy" }],
+        "handles": [{ "topic": "tools.invoke.demo", "description": "tool" }]
+    }))
+    .unwrap();
+    let mut after = before.clone();
+    after.subscribes.clear();
+    assert!(super::parallel_checks::additive_events(&before, &after));
+
+    let mut broken = after.clone();
+    broken.handles.clear();
+    assert!(!super::parallel_checks::additive_events(&before, &broken));
+}

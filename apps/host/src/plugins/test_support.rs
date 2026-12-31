@@ -103,7 +103,7 @@ async fn boot_packaged_profile_inner(
     use crate::adapters::SqliteScopedStorageAdapter;
     use crate::mock_model::LocalEchoModel;
 
-    use crate::wiring::{load_runtime_profile, SqliteScheduleAdapter, SqliteStateAdapter};
+    use crate::wiring::load_runtime_profile;
 
     let ws = dir.join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
@@ -133,20 +133,18 @@ async fn boot_packaged_profile_inner(
     let memory_resolver: Arc<dyn agistack_memory_graph_contracts::storage::TenantMemoryResolver> =
         Arc::new(
             agistack_memory_graph_contracts::storage::StaticTenantMemoryResolver::new(
-                Arc::clone(&memories),
-                None,
+                memories, None,
             ),
         );
     let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc.clone();
     crate::ptc_port::register(pm.kernel(), ptc_port_ref, None).unwrap();
-    crate::memory_graph_port::register(
-        pm.kernel(),
-        Arc::clone(&memory_resolver),
-        Arc::clone(&graph),
-        None,
-        None,
-    )
-    .unwrap();
+    crate::memory_graph_port::register(pm.kernel(), memory_resolver, graph, None, None).unwrap();
+    let test_journal: Arc<dyn agistack_runtime::ScopedJournalPort> = Arc::new(sqlite.journal());
+    crate::timer_service::register(pm.kernel(), Arc::clone(&test_journal), None, false);
+    crate::task_port::register(pm.kernel(), None).unwrap();
+    crate::workspace_fs_port::register(pm.kernel(), ws.clone(), None).unwrap();
+    let _ =
+        crate::plugin_assets_port::register(pm.kernel(), Some(Arc::downgrade(&pm)), None).unwrap();
     agistack_guest_adapters::Resources {
         runtime_profile: profile.as_str().to_string(),
         workspace_root: ws,
@@ -155,28 +153,7 @@ async fn boot_packaged_profile_inner(
         harness: Arc::clone(&harness),
         models_registry: Arc::new(ModelsDevRegistry::new(None, None)),
         ptc_runtime: ptc,
-        memories,
-        memory_resolver: Some(memory_resolver),
-        graph,
-        graph_resolver: None,
-        vectors: None,
-        embedder: None,
         image_resolver: None,
-        legacy_plans: Some(crate::session_document::legacy_document(
-            Arc::new(sqlite.plugin_documents()),
-            "plans",
-        )),
-        legacy_todos: Some(crate::session_document::legacy_document(
-            Arc::new(sqlite.plugin_documents()),
-            "todos",
-        )),
-        session_documents: None,
-        state_persistence: Arc::new(SqliteStateAdapter(sqlite.state())),
-        schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(
-            Arc::new(sqlite.journal()),
-            harness.session_project_id().to_owned(),
-        )),
-        schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: None,
         sandbox_quota: None,
         workspace_coordinator: None,

@@ -580,6 +580,9 @@ impl LoopHookPort for BroadcastLoopHook {
         let res = with_binding(
             &self.session_id,
             self.pre_step_ctx.workspace_binding.as_ref(),
+            self.pre_step_ctx.workspace_root.as_deref(),
+            self.pre_step_ctx.workspace_snapshot.as_deref(),
+            TOPIC_AGENT_PRE_STEP,
             intercept,
         )
         .await

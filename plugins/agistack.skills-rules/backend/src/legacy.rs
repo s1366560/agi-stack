@@ -21,6 +21,29 @@ pub(super) fn contract(version: &str) -> Option<PluginManifestV2> {
     }
     let mut old = crate::manifest();
     old.version = version.into();
+    old.runtime.intervals.clear();
+    for intercept in &mut old.events.intercepts {
+        intercept.phase = agistack_plugin_sdk::InterceptPhase::Pre;
+    }
+    old.events
+        .handles
+        .retain(|h| h.topic != "skills.watcher.tick");
+    old.permissions.required.retain(|grant| {
+        !matches!(
+            grant.as_str(),
+            "event:request:host.workspace_fs"
+                | "event:request:host.plugin_assets"
+                | "event:handle:skills.watcher.tick"
+        )
+    });
+    for grant in [
+        "event:request:host.service.skills-rules",
+        "event:request:workspace.snapshot",
+        "event:subscribe:host.plugin.activated",
+        "event:subscribe:host.plugin.deactivated",
+    ] {
+        old.permissions.required.push(grant.into());
+    }
     // These historical packages predate host notifications and isolation.
     old.ui.notifications = None;
     old.ui.isolation = None;
