@@ -63,7 +63,7 @@ const RUST_METADATA_SCRIPT_PATTERNS = [
   /^scripts\/export-ts(?:\.test)?\.mjs$/,
   /^scripts\/plugin-governance\.test\.mjs$/,
   /^scripts\/plugin-governance\/(?!policy-parity\.test\.mjs$|client-first(?:-regression)?\.test\.mjs$|companion-graph\.test\.mjs$|contract-continuity\.test\.mjs$|publisher-gate(?:-releases)?\.test\.mjs$).+\.mjs$/,
-  /^scripts\/desktop-update-manifest\.mjs$/,
+  /^scripts\/desktop-(?:update-manifest|target-capabilities)\.mjs$/,
   /^tests\/e2e\/lib\/(?:static_audit|source_parsers)\.mjs$/,
 ];
 
@@ -429,6 +429,7 @@ export function planCiImpact({
         || file === 'scripts/plugin-local.mjs'
         || file === 'scripts/lib/profile-defaults.mjs'
         || file === 'scripts/desktop-update-manifest.mjs'
+        || file === 'scripts/desktop-target-capabilities.mjs'
         || file === 'scripts/plugin-governance/policy-parity.test.mjs'
         || (/^scripts\/plugin-governance\/[^/]+\.mjs$/.test(file) && !file.endsWith('.test.mjs'))
       ) {

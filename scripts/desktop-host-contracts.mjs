@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
+import { DESKTOP_REQUIRED_PLATFORMS, splitCapabilities, verifiedTargetCapabilities } from './desktop-target-capabilities.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,14 +17,7 @@ export const HOST_CONTRACTS_SIG_FILENAME = 'host-contracts.json.sig';
 export const SHA256SUMS_FILENAME = 'SHA256SUMS.txt';
 export const EXPECTED_STAGED_RELEASE_FILES = 25;
 
-export const DESKTOP_REQUIRED_PLATFORMS = Object.freeze([
-  'macos-x86_64',
-  'macos-aarch64',
-  'windows-x86_64',
-  'windows-aarch64',
-  'linux-x86_64',
-  'linux-aarch64',
-]);
+export { DESKTOP_REQUIRED_PLATFORMS };
 
 const REQUIRED_PLATFORM_SET = new Set(DESKTOP_REQUIRED_PLATFORMS);
 const PLATFORM_ARCH_TO_OS_ARCH = Object.freeze({
@@ -153,10 +147,10 @@ function normalizeCapabilities(raw, { requireExecutionProcess = true } = {}) {
   return [...seen].sort();
 }
 
-function normalizeServiceContracts(raw) {
+function normalizeServiceContracts(raw, maxSchemaVersion) {
   if (!isPlainObj(raw)) fail('Host contracts service_contracts must be an object');
   const serviceNames = Object.keys(raw).sort();
-  if (serviceNames.length === 0) fail('Unknown or empty host service_contracts: at least one service contract is required');
+  if (!serviceNames.length && Number.parseInt(maxSchemaVersion, 10) < 3) fail('Unknown or empty host service_contracts: at least one service contract is required');
   const normalized = {};
   for (const service of serviceNames) {
     if (!SERVICE_NAME_RE.test(service)) fail(`Invalid service_contracts key '${service}'`);
@@ -217,7 +211,7 @@ export function validatePlatformHostExport(raw, {
     fail(`Platform os_arch mismatch: expected '${expectedOsArch}', got '${raw.os_arch}'`);
   }
   const capabilities = normalizeCapabilities(raw.capabilities, { requireExecutionProcess: requirePluginHost });
-  const service_contracts = normalizeServiceContracts(raw.service_contracts);
+  const service_contracts = normalizeServiceContracts(raw.service_contracts, raw.max_schema_version);
   if (typeof raw.host_binary_sha256 !== 'string' || !SHA256_HEX_RE.test(raw.host_binary_sha256)) {
     fail(`Invalid host_binary_sha256 for ${raw.os_arch}`);
   }
@@ -381,7 +375,8 @@ export function mergePlatformHostContracts({
   }
 
   const baseline = exportsByPlatform.get(DESKTOP_REQUIRED_PLATFORMS[0]);
-  const baselineCapsJson = JSON.stringify(baseline.capabilities);
+  const common = splitCapabilities(baseline.os_arch, baseline.capabilities).common;
+  const baselineCapsJson = JSON.stringify(common);
   const baselineContractsJson = JSON.stringify(baseline.service_contracts);
   for (const plat of DESKTOP_REQUIRED_PLATFORMS.slice(1)) {
     const cur = exportsByPlatform.get(plat);
@@ -394,7 +389,7 @@ export function mergePlatformHostContracts({
     if (cur.max_schema_version !== baseline.max_schema_version) {
       fail(`Cross-platform max_schema_version drift: ${plat}=${cur.max_schema_version} vs ${baseline.os_arch}=${baseline.max_schema_version}`);
     }
-    if (JSON.stringify(cur.capabilities) !== baselineCapsJson) {
+    if (JSON.stringify(splitCapabilities(plat, cur.capabilities).common) !== baselineCapsJson) {
       fail(`Cross-platform capabilities drift on ${plat}`);
     }
     if (JSON.stringify(cur.service_contracts) !== baselineContractsJson) {
@@ -418,7 +413,9 @@ export function mergePlatformHostContracts({
       fail(`Installer SHA-512 mismatch for ${spec.installerFile}: manifest=${mfEntry.sha512}, disk=${installer.sha512}`);
     }
 
+    const { local } = splitCapabilities(plat, exp.capabilities);
     const platformRecord = {
+      ...(local.length ? { capabilities: local } : {}),
       os_arch: plat,
       host_version: exp.host_version,
       cargo_pkg_version: exp.cargo_pkg_version,
@@ -469,10 +466,11 @@ export function mergePlatformHostContracts({
     profile: baseline.profile,
     host_api: baseline.host_api,
     max_schema_version: baseline.max_schema_version,
-    capabilities: baseline.capabilities,
+    capabilities: common,
     service_contracts: baseline.service_contracts,
     platforms,
   };
+  verifiedTargetCapabilities(merged);
   const jsonText = `${JSON.stringify(merged, null, 2)}\n`;
   if (outPath) {
     fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
@@ -596,9 +594,10 @@ export function verifyHostContractsRelease({
   }
 
   const capabilities = normalizeCapabilities(doc.capabilities, { requireExecutionProcess: true });
-  const service_contracts = normalizeServiceContracts(doc.service_contracts);
+  const service_contracts = normalizeServiceContracts(doc.service_contracts, doc.max_schema_version);
 
   if (!isPlainObj(doc.platforms)) fail('host-contracts.json platforms must be an object');
+  verifiedTargetCapabilities(doc);
   const declaredPlatforms = Object.keys(doc.platforms).sort();
   for (const plat of declaredPlatforms) {
     if (!REQUIRED_PLATFORM_SET.has(plat)) fail(`UNSUPPORTED_PLATFORM: unknown platform '${plat}' in host-contracts.json`);

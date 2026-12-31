@@ -25,10 +25,15 @@
       },
       "additionalProperties": false
     },
+    "sandboxPort": {
+      "enum": ["event:request:host.sandbox_duplex", "event:request:host.sandbox"]
+    },
     "processGrant": {
       "type": "string",
       "anyOf": [
         { "enum": ["ui:view", "ui:client_module", "storage:kv:self", "storage:journal:self", "timer:self"] },
+        { "$ref": "#/$defs/sandboxPort" },
+        { "enum": ["sandbox:duplex", "process:acp", "sandbox:provider:bind", "secret:self"] },
         { "pattern": "^ui:slot:[^*]+$" },
         { "pattern": "^route:register:/[^*]*$" },
         { "pattern": "^event:(publish|subscribe|handle|intercept):[A-Za-z0-9_.-]+$", "not": { "pattern": "^event:(publish|subscribe|handle|intercept):host(\\.|$)" } },
@@ -54,6 +59,43 @@
     }
   },
   "allOf": [
+    {
+      "properties": { "permissions": { "properties": {
+        "optional": { "items": { "not": { "$ref": "#/$defs/sandboxPort" } } }
+      } } }
+    },
+    {
+      "if": { "required": ["permissions"], "properties": { "permissions": {
+        "required": ["required"], "properties": { "required": { "contains": { "const": "event:request:host.sandbox_duplex" } } }
+      } } },
+      "then": {
+        "required": ["compatibility"],
+        "properties": {
+          "schema_version": { "const": "3.0" },
+          "runtime": { "properties": { "kind": { "const": "wasm_module" } } },
+          "permissions": { "properties": { "required": { "contains": { "const": "sandbox:duplex" } } } },
+          "compatibility": { "required": ["required_capabilities"], "properties": {
+            "required_capabilities": { "contains": { "const": "host_port:sandbox_duplex:v1" } }
+          } }
+        }
+      }
+    },
+    {
+      "if": { "required": ["permissions"], "properties": { "permissions": {
+        "required": ["required"], "properties": { "required": { "contains": { "const": "event:request:host.sandbox" } } }
+      } } },
+      "then": {
+        "required": ["compatibility"],
+        "properties": {
+          "schema_version": { "const": "3.0" },
+          "runtime": { "properties": { "kind": { "const": "wasm_module" } } },
+          "permissions": { "properties": { "required": { "contains": { "const": "sandbox:provider:bind" } } } },
+          "compatibility": { "required": ["required_capabilities"], "properties": {
+            "required_capabilities": { "contains": { "const": "host_port:sandbox:v1" } }
+          } }
+        }
+      }
+    },
     {
       "if": { "properties": { "schema_version": { "const": "3.0" } } },
       "then": {
@@ -146,6 +188,29 @@
           },
           "permissions": {
             "required": ["required"],
+            "allOf": [
+              {
+                "if": { "properties": { "required": { "not": { "contains": { "const": "event:request:host.sandbox_duplex" } } } } },
+                "then": { "properties": {
+                  "required": { "items": { "not": { "enum": ["sandbox:duplex", "process:acp"] } } },
+                  "optional": { "items": { "not": { "enum": ["sandbox:duplex", "process:acp"] } } }
+                } }
+              },
+              {
+                "if": { "properties": { "required": { "not": { "contains": { "const": "event:request:host.sandbox" } } } } },
+                "then": { "properties": {
+                  "required": { "items": { "not": { "const": "sandbox:provider:bind" } } },
+                  "optional": { "items": { "not": { "const": "sandbox:provider:bind" } } }
+                } }
+              },
+              {
+                "if": { "properties": { "required": { "not": { "contains": { "$ref": "#/$defs/sandboxPort" } } } } },
+                "then": { "properties": {
+                  "required": { "items": { "not": { "const": "secret:self" } } },
+                  "optional": { "items": { "not": { "const": "secret:self" } } }
+                } }
+              }
+            ],
             "properties": {
               "required": {
                 "items": { "$ref": "#/$defs/processGrant" }

@@ -504,6 +504,7 @@ export function evaluatePublisherGate({
 
     if (audit.requiresClientFirst || !legacySupported) {
       const check = findReadyClientRelease({
+        targetManifest: plugin?.manifest,
         clientReleases,
         trustedKeys: trustedClientKeys,
         requiredChannel: isPrerelease(plugin.version) ? 'beta' : 'stable',

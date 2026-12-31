@@ -468,6 +468,7 @@ export function formatStepSummary(plan) {
 const DESKTOP_RELEASE_INPUTS = new Set([
   'scripts/lib/rfc2253-dn.mjs',
   'scripts/plugin-governance/client-readiness.mjs',
+  'scripts/plugin-governance/restricted-mcp.mjs',
   'scripts/plugin-governance/release-dependencies.mjs',
   'scripts/plugin-governance/automation-bundle.mjs',
   'scripts/plugin-governance/semver.mjs',

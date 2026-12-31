@@ -38,3 +38,43 @@ test('release planning checks v3 delegation bindings before assigning versions',
     assert.equal(code(sample), 'BLOCK_INVALID_DELIVERY', String(mutate));
   }
 });
+
+test('v3 process ports require explicit matching signed capability declarations', () => {
+  for (const port of ['sandbox_duplex', 'sandbox']) {
+    const m = manifest();
+    m.permissions.required.push('event:request:host.' + port);
+    assert.equal(auditPluginContractChange({ manifest: m }).code, 'BLOCK_INVALID_DELIVERY');
+    m.permissions.required.push(port === 'sandbox' ? 'sandbox:provider:bind' : 'sandbox:duplex', 'secret:self');
+    assert.equal(auditPluginContractChange({ manifest: m }).code, 'BLOCK_UNDECLARED_RUNTIME_FEATURE');
+    m.compatibility.required_capabilities.push('host_port:' + port + ':v1');
+    const accepted = auditPluginContractChange({ manifest: m });
+    assert.equal(accepted.blocked, false, accepted.message);
+    assert.equal(accepted.requiresClientFirst, true);
+  }
+});
+
+test('process permission pairs are exact and resource ports also support in-process v3 Wasm', () => {
+  const sample = manifest();
+  const port = 'event:request:host.sandbox';
+  const capability = 'host_port:sandbox:v1';
+  sample.compatibility.required_capabilities.push(capability);
+  sample.permissions.required.push(port, 'sandbox:provider:bind', 'secret:self');
+  const code = m => auditPluginContractChange({ manifest: m }).code;
+  for (const mutate of [
+    m => { m.permissions.required.push('process:acp'); },
+    m => { m.permissions.optional = ['sandbox:duplex']; },
+    m => { m.permissions.required = ['secret:self']; delete m.delivery.delegations; },
+    m => { m.permissions.optional = [port]; },
+    m => { m.schema_version = '2.2'; delete m.delivery; },
+    m => { m.runtime.kind = 'declarative'; delete m.delivery.delegations; },
+  ]) {
+    const copy = structuredClone(sample);
+    mutate(copy);
+    assert.equal(code(copy), 'BLOCK_INVALID_DELIVERY');
+  }
+  delete sample.delivery.delegations;
+  delete sample.runtime.execution;
+  delete sample.runtime.activation;
+  assert.equal(code(sample), null);
+  assert.ok(auditPluginContractChange({ manifest: sample }).requiredCapabilities.includes(capability));
+});

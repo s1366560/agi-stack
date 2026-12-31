@@ -1,6 +1,7 @@
 // Canonical authorization contract fingerprinting (byte-identical to Rust
 // `crates/runtime/src/host_capabilities.rs::authorization_contract_fingerprint`),
 // manifest schema/runtime feature extraction, and undeclared compatibility auditing.
+import { resourceCapabilities, resourcePortError } from './resource-ports.mjs';
 import { restrictedMcpError } from './restricted-mcp.mjs';
 import { createHash } from 'node:crypto';
 import { trySatisfiesRange, validateSemverRange } from './semver.mjs';
@@ -262,7 +263,7 @@ export function extractManifestContractSummary(manifest) {
         .map((c) => c.trim()),
     )].sort(cmpCodepoint)
     : [];
-  const implicitCapabilitiesSet = new Set();
+  const implicitCapabilitiesSet = new Set(resourceCapabilities(manifest));
   const runtimeKind = manifest?.runtime?.kind ?? 'declarative';
   const runtimeExecution = manifest?.runtime?.execution ?? null;
   const runtimeActivation = manifest?.runtime?.activation ?? null;
@@ -406,6 +407,8 @@ function makeBlockedAudit(code, message, summary, extras = {}) {
 
 // Mirror crates/plugin-abi/src/manifest/delivery.rs before assigning a version.
 function deliveryError(manifest) {
+  const resourceError = resourcePortError(manifest);
+  if (resourceError) return resourceError;
   const spec = manifest.delivery;
   if (manifest.schema_version !== '3.0') return spec ? 'delivery requires schema 3.0' : null;
   if (!isPlainObject(spec) || spec.abi_major !== 3 || manifest.runtime?.parallel !== true
@@ -616,6 +619,12 @@ export function auditPluginContractChange({
   }
 
   // 3) Hard fail-closed manifest schema/runtime feature gate (e.g. #276 on_tool).
+  for (const capability of resourceCapabilities(manifest)) {
+    if (!summary.declaredCapabilities.includes(capability)) {
+      return makeBlockedAudit('BLOCK_UNDECLARED_RUNTIME_FEATURE',
+        manifest.id + ' must explicitly require ' + capability, summary);
+    }
+  }
   const declaredCapSet = new Set([
     ...summary.declaredCapabilities,
     ...effectiveCapabilities.filter((c) => !summary.implicitCapabilities.includes(c)),

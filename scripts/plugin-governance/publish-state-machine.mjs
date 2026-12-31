@@ -182,6 +182,7 @@ export function runPublishStateMachine({
       const audit = auditByPlugin.get(item.plugin_id) ?? null;
       // Derive authoritative readiness requirements directly from verified workspace inventory + policy.
       const check = findReadyClientRelease({
+        targetManifest: plugin?.manifest,
         clientReleases: releases,
         trustedKeys: trustedClientKeys,
         requiredChannel: item.prerelease ? 'beta' : 'stable',

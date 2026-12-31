@@ -3,6 +3,8 @@
 // manifests + Ed25519 signatures, SHA256SUMS.txt, and signed host-contracts.json).
 // Never treats PR CI green, draft releases, partial platform sets, or beta
 // releases (for stable plugins) as release readiness.
+import { DESKTOP_REQUIRED_PLATFORMS, verifiedTargetCapabilities } from '../desktop-target-capabilities.mjs';
+import { restrictedMcp } from './restricted-mcp.mjs';
 import { compatibleProviders, indexProviders } from './release-dependencies.mjs';
 import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import {
@@ -18,14 +20,7 @@ import {
   validateSemverRange,
 } from './semver.mjs';
 
-export const DESKTOP_REQUIRED_PLATFORMS = Object.freeze([
-  'macos-x86_64',
-  'macos-aarch64',
-  'windows-x86_64',
-  'windows-aarch64',
-  'linux-x86_64',
-  'linux-aarch64',
-]);
+export { DESKTOP_REQUIRED_PLATFORMS };
 
 /**
  * Parse canonical Desktop GitHub Release tags published in the dedicated
@@ -87,6 +82,7 @@ function parseSha256Sums(rawText) {
     if (!trimmed) continue;
     const match = SHA256SUM_LINE_RE.exec(trimmed);
     if (!match) return { ok: false, error: `Malformed SHA256SUMS.txt line: '${trimmed}'` };
+    if (entries.has(match[2])) return { ok: false, error: 'Duplicate SHA256SUMS.txt entry: ' + match[2] };
     entries.set(match[2], match[1].toLowerCase());
   }
   if (entries.size === 0) return { ok: false, error: 'SHA256SUMS.txt contains no checksum entries' };
@@ -125,6 +121,7 @@ export function verifyClientReleaseReadiness({
   requiredHostApi = null,
   requiredSchemaVersion = null,
   requiredCapabilities = [],
+  targetManifest = null,
   minHostVersion = null,
   minClientVersion = null,
 } = {}) {
@@ -232,6 +229,7 @@ export function verifyClientReleaseReadiness({
   // 6) Cryptographic Ed25519 signature verification over every manifest and host-contracts.json,
   //    plus actual installer presence & SHA256SUMS.txt binding for all 6 platforms.
   const verifiedPlatforms = new Set();
+  const installerProofs = new Map();
   const missingInstallers = [];
   let verifiedVersion = tagVersion
     ?? (typeof release.version === 'string' && release.version.trim() ? release.version.trim() : null);
@@ -266,6 +264,9 @@ export function verifyClientReleaseReadiness({
         if (!presentInRelease || !presentInSums) {
           missingInstallers.push(`${file.url}(asset=${presentInRelease},sha256=${presentInSums})`);
           continue;
+        }
+        for (const target of classifyManifestPlatforms(name, [file])) {
+          installerProofs.set(target, { file, manifest: name, sha256: parsedSums.entries.get(file.url) });
         }
         presentFiles.push(file);
       }
@@ -408,6 +409,14 @@ export function verifyClientReleaseReadiness({
   }
 
   const hostCaps = new Set(Array.isArray(hostContracts?.capabilities) ? hostContracts.capabilities : []);
+  try {
+    const scoped = verifiedTargetCapabilities(hostContracts, installerProofs);
+    // Only the restricted MCP build matrix is Linux-only. A normal Wasm
+    // release still has to work on every supported Desktop target.
+    if (restrictedMcp(targetManifest)) for (const cap of scoped) hostCaps.add(cap);
+  } catch (error) {
+    return { ready: false, code: 'BLOCK_CLIENT_CONTRACT_UNSATISFIED', message: error.message };
+  }
   for (const cap of requiredCapabilities ?? []) {
     if (!hostCaps.has(cap)) {
       return {
@@ -489,6 +498,7 @@ export function findReadyClientRelease({
   requiredHostApi = null,
   requiredSchemaVersion = null,
   requiredCapabilities = [],
+  targetManifest = null,
   minHostVersion = null,
   minClientVersion = null,
 } = {}) {
@@ -504,6 +514,7 @@ export function findReadyClientRelease({
       requiredHostApi,
       requiredSchemaVersion,
       requiredCapabilities,
+      targetManifest,
       minHostVersion,
       minClientVersion,
     });
@@ -567,6 +578,7 @@ export function evaluatePluginsClientReadiness({
       requiredServiceFingerprints: plugin?.serviceFingerprints ?? {},
       requiredHostApi: item.host_api_range ?? plugin?.hostApiRange ?? null,
       requiredSchemaVersion: item.schema_version ?? plugin?.schemaVersion ?? null,
+      targetManifest: plugin?.manifest,
       requiredCapabilities: item.required_capabilities ?? plugin?.requiredCapabilities ?? [],
       minHostVersion: item.min_host_version ?? null,
       minClientVersion: item.min_client_version ?? null,
