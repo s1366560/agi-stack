@@ -139,7 +139,8 @@ test('6. signed offline market, DSH previews and full package restart', async t 
   // prompting while retaining the normal approval policy for an allowed call.
   await Promise.all([
     host.json('POST',api+session+'/messages',{json:{message:'Show report'}}),
-    approveFixtureTools(host,session_id,[['list','plugin_manager']]),
+    // The first turn cold-starts multiple on-demand workers in the full catalog.
+    approveFixtureTools(host,session_id,[['list','plugin_manager']],{timeoutMs:DEFAULT_TIMEOUT_MS}),
   ]);
   const events=await get(session+'/events');
   for(const call of ['present','inspect','list']) {
