@@ -414,7 +414,9 @@ impl CubeSandboxProvider {
                         // Preserve locally-known immutable/secret instance fields if this Pod
                         // already tracks the sandbox (`GET /sandboxes/{id}` omits token/workdir).
                         if let Ok(mut guard) = self.instances.write() {
-                            if let Some(existing) = guard.get(sandbox_id) {
+                            if let Some(existing) =
+                                guard.get(sandbox_id).map(|cached| &cached.instance)
+                            {
                                 remote.access_token = existing.access_token.clone();
                                 remote.workdir = existing.workdir.clone();
                                 remote.created_at_ms = existing.created_at_ms;
@@ -422,7 +424,7 @@ impl CubeSandboxProvider {
                                     remote.endpoint = existing.endpoint.clone();
                                 }
                             }
-                            guard.insert(sandbox_id.to_string(), remote.clone());
+                            guard.insert(sandbox_id.to_string(), remote.clone().into());
                         }
                         return Ok(remote);
                     }

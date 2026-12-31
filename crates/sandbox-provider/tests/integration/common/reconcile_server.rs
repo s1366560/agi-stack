@@ -34,6 +34,8 @@ pub struct ReconcileWireState {
     pub fail_list_on_call: Option<usize>,
     pub fail_create_503: bool,
     pub fail_health_503: bool,
+    pub tokenless: bool,
+    pub template_alias: Option<String>,
     pub fail_delete_503: bool,
     pub create_calls: usize,
     pub stuck_sandbox_ids: HashSet<String>,
@@ -228,17 +230,30 @@ async fn h_create_sbx(
             access_token: tok.clone(),
         },
     );
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "sandboxID": id,
-            "templateID": tpl,
-            "envdAccessToken": tok,
-            "domain": "cube.local",
-            "volumeMounts": mounts,
-            "metadata": metadata,
-        })),
-    )
+    let mut response = json!({
+        "sandboxID": id,
+        "templateID": tpl,
+        "domain": "cube.local",
+        "volumeMounts": mounts,
+    });
+    if g.template_alias.is_some() {
+        // CubeAPI v0.9.1 echoes the alias on create, then exposes the resolved ID on GET.
+        response["alias"] = json!(tpl);
+        response.as_object_mut().unwrap().remove("volumeMounts");
+        g.sandboxes.get_mut(&id).unwrap().template_id = "tpl-original".into();
+    }
+    if g.tokenless {
+        // v0.9.1 can omit both fields at create time and add routing metadata on GET.
+        let extra = &mut g.sandboxes.get_mut(&id).unwrap().metadata;
+        extra.insert("cube.master.host".into(), "mock".into());
+        extra.insert("cube.numa_node".into(), "0".into());
+        extra.insert("cube.product".into(), "mock".into());
+        extra.insert("X-Caller".into(), "fixture".into());
+    } else {
+        response["envdAccessToken"] = json!(tok);
+        response["metadata"] = json!(metadata);
+    }
+    (StatusCode::CREATED, Json(response))
 }
 
 async fn h_get_sbx(
@@ -252,6 +267,7 @@ async fn h_get_sbx(
             Json(json!({
                 "sandboxID": s.sandbox_id,
                 "templateID": s.template_id,
+                "alias": g.template_alias,
                 "state": s.state,
                 "volumeMounts": s.mounts,
                 "metadata": s.metadata,
@@ -304,7 +320,7 @@ async fn h_envd_read(
         return (StatusCode::NOT_FOUND, Vec::new());
     };
     if headers.get("x-access-token").and_then(|v| v.to_str().ok())
-        != Some(sbx.access_token.as_str())
+        != (!g.tokenless).then_some(sbx.access_token.as_str())
     {
         return (StatusCode::UNAUTHORIZED, Vec::new());
     }
@@ -334,7 +350,7 @@ async fn h_envd_write(
     let path = q.get("path").cloned().unwrap_or_default();
     let target = g.sandboxes.get(&sbx_id).and_then(|sbx| {
         if headers.get("x-access-token").and_then(|v| v.to_str().ok())
-            != Some(sbx.access_token.as_str())
+            != (!g.tokenless).then_some(sbx.access_token.as_str())
         {
             return None;
         }

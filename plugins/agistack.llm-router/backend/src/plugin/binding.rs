@@ -34,17 +34,21 @@ impl PreviousBinding {
         } else {
             None
         };
-        host.storage_set(LLM_SECRET_TENANT, ACTIVE_BINDING_STORAGE_KEY, binding)
-            .await?;
         let undo = Self {
             binding: previous,
             credential: prior,
         };
+        // Peers treat active_binding as a committed selection. Do not expose
+        // it while the corresponding credential is still being saved.
         if let Some(value) = key {
-            if let Err(err) = target.save(host, value).await {
-                undo.restore_binding(host).await?;
-                return Err(err);
-            }
+            target.save(host, value).await?;
+        }
+        if let Err(err) = host
+            .storage_set(LLM_SECRET_TENANT, ACTIVE_BINDING_STORAGE_KEY, binding)
+            .await
+        {
+            undo.restore_credential(host).await?;
+            return Err(err);
         }
         Ok(undo)
     }
@@ -66,6 +70,11 @@ impl PreviousBinding {
 
     pub(super) async fn rollback(self, host: &ScopedHostApi) -> RuntimeResult<()> {
         let restore = self.restore_binding(host).await;
+        self.restore_credential(host).await?;
+        restore
+    }
+
+    async fn restore_credential(self, host: &ScopedHostApi) -> RuntimeResult<()> {
         if let Some((slot, previous)) = self.credential {
             if let Some(value) = previous {
                 host.secret_set(LLM_SECRET_TENANT, &slot, &value).await?;
@@ -73,6 +82,6 @@ impl PreviousBinding {
                 host.secret_delete(LLM_SECRET_TENANT, &slot).await?;
             }
         }
-        restore
+        Ok(())
     }
 }

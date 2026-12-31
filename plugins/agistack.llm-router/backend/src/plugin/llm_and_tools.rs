@@ -465,6 +465,7 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
 
         let is_cloud = host.runtime_profile().eq_ignore_ascii_case("cloud");
         let deps = LlmRouteDeps {
+            applied_binding: Arc::new(Mutex::new(stored_binding)),
             bound_endpoint,
             active_meta,
             active_base_url,
@@ -478,6 +479,9 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
             image_resolver: self.image_resolver.clone(),
             allow_loopback,
         };
+        if is_cloud {
+            deps.follow_selection(host)?;
+        }
         bot_ports::register_model(host, deps.clone())?;
         register_llm_routes(host, deps, is_cloud)?;
 

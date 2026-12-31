@@ -34,12 +34,28 @@ use crate::provider_workspace::{
 
 const CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(30);
 
+struct CachedInstance {
+    instance: SandboxInstance,
+    // Private to the creating process. Neither field in a wire response nor
+    // register_external_instance can grant a tokenless origin.
+    tokenless_origin: Option<uuid::Uuid>,
+}
+
+impl From<SandboxInstance> for CachedInstance {
+    fn from(instance: SandboxInstance) -> Self {
+        Self {
+            instance,
+            tokenless_origin: None,
+        }
+    }
+}
+
 /// CubeSandbox / E2B-compatible hardware-isolated MicroVM provider.
 pub struct CubeSandboxProvider {
     provider_id: String,
     display_name: String,
     config: RwLock<CubeSandboxConfig>,
-    instances: Arc<RwLock<BTreeMap<String, SandboxInstance>>>,
+    instances: Arc<RwLock<BTreeMap<String, CachedInstance>>>,
     pub(super) http_pool: CubeHttpClientPool,
 }
 
@@ -116,6 +132,14 @@ impl CubeSandboxProvider {
             let ep_changed = old_url != new_url;
             let sc_changed =
                 CubeEndpointScope::from_config(&guard) != CubeEndpointScope::from_config(&next);
+            if *guard != next {
+                let mut instances = self.instances.write().map_err(|_| {
+                    SandboxProviderError::Execution("instances lock poisoned".into())
+                })?;
+                for cached in instances.values_mut() {
+                    cached.tokenless_origin = None;
+                }
+            }
             *guard = next;
             (ep_changed, sc_changed)
         };
@@ -227,7 +251,7 @@ impl CubeSandboxProvider {
         self.instances
             .read()
             .ok()
-            .and_then(|g| g.get(sandbox_id).cloned())
+            .and_then(|g| g.get(sandbox_id).map(|cached| cached.instance.clone()))
     }
 
     /// Hydrate an externally-provisioned sandbox (with decrypted `envdAccessToken` and volume
@@ -240,6 +264,16 @@ impl CubeSandboxProvider {
         &self,
         sandbox_id: &str,
     ) -> SandboxProviderResult<Option<SandboxInstance>> {
+        Ok(self
+            .fetch_remote_with_alias(sandbox_id)
+            .await?
+            .map(|(instance, _)| instance))
+    }
+
+    async fn fetch_remote_with_alias(
+        &self,
+        sandbox_id: &str,
+    ) -> SandboxProviderResult<Option<(SandboxInstance, Option<String>)>> {
         let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
@@ -265,15 +299,24 @@ impl CubeSandboxProvider {
                 Some(&body),
             ));
         }
-        let info: CubeSandboxInfo = read_response_json_strict(resp, MAX_CUBE_JSON_BYTES)
+        let mut info: CubeSandboxInfo = read_response_json_strict(resp, MAX_CUBE_JSON_BYTES)
             .await
             .map_err(map_net_guard_err)?;
         let (envd_base, _) = self.envd_route(&cfg, &info.sandbox_id, None);
-        Ok(Some(cube_info_to_instance(
-            &self.provider_id,
-            &cfg,
-            envd_base,
-            info,
+        // A configured default cannot authenticate an alias without an explicit wire ID.
+        let has_template_id = info
+            .template_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        if !has_template_id && self.local_tokenless_origin(sandbox_id).is_some() {
+            return Err(SandboxProviderError::Conflict(
+                "tokenless sandbox GET omitted template identity".into(),
+            ));
+        }
+        let alias = info.alias.take().filter(|_| has_template_id);
+        Ok(Some((
+            cube_info_to_instance(&self.provider_id, &cfg, envd_base, info),
+            alias,
         )))
     }
 
@@ -416,7 +459,8 @@ impl CloudSandboxProvider for CubeSandboxProvider {
         }
         if let Ok(mut guard) = self.instances.write() {
             if let Some(inst) = guard.get_mut(sandbox_id) {
-                inst.state = SandboxState::Paused;
+                inst.instance.state = SandboxState::Paused;
+                inst.tokenless_origin = None;
             }
         }
         Ok(())
@@ -466,6 +510,7 @@ impl CloudSandboxProvider for CubeSandboxProvider {
             .map_err(|_| SandboxProviderError::Execution("instances lock poisoned".into()))?;
         Ok(guard
             .values()
+            .map(|cached| &cached.instance)
             .filter(|i| tenant_id.is_none_or(|t| i.tenant_id == t))
             .cloned()
             .collect())
@@ -506,6 +551,16 @@ impl CloudSandboxProvider for CubeSandboxProvider {
             .collect())
     }
 
+    fn local_tokenless_origin(&self, sandbox_id: &str) -> Option<uuid::Uuid> {
+        let instances = self.instances.read().ok()?;
+        let cached = instances.get(sandbox_id)?;
+        if cached.instance.access_token.is_some() || cached.instance.state != SandboxState::Running
+        {
+            return None;
+        }
+        cached.tokenless_origin
+    }
+
     fn register_external_instance(
         &self,
         mut instance: SandboxInstance,
@@ -526,7 +581,7 @@ impl CloudSandboxProvider for CubeSandboxProvider {
             .instances
             .write()
             .map_err(|_| SandboxProviderError::Execution("instances lock poisoned".into()))?;
-        guard.insert(instance.sandbox_id.clone(), instance);
+        guard.insert(instance.sandbox_id.clone(), instance.into());
         Ok(())
     }
 

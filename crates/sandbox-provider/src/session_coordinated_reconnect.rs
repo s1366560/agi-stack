@@ -27,6 +27,8 @@ pub(crate) struct WarmReconnectContext<'a> {
     pub key: &'a SessionKey,
     pub ws: &'a WorkspaceRecord,
     pub active_sbx_id: &'a str,
+    pub renewed: bool,
+    pub requested_template: Option<&'a str>,
     pub mounts: &'a [VolumeMountSpec],
     pub grant: &'a WorkspaceLeaseGrant,
 }
@@ -132,6 +134,7 @@ impl SessionSandboxManager {
             active_sbx_id,
             mounts,
             grant,
+            ..
         } = ctx;
 
         let token = coord
@@ -162,6 +165,16 @@ impl SessionSandboxManager {
         }
 
         let live_opt = provider.get_sandbox(active_sbx_id).await?;
+        if token.is_none() && ctx.renewed {
+            if let Some(live) = live_opt
+                .as_ref()
+                .filter(|live| live.state == SandboxState::Running)
+            {
+                if let Some(lease) = self.try_local_tokenless_reconnect(&ctx, live).await? {
+                    return Ok(Some(lease));
+                }
+            }
+        }
         match live_opt {
             Some(live) if live.state == SandboxState::Running && token.is_some() => {
                 if Self::instance_matches_durable_mounts(&live, mounts) {
@@ -169,6 +182,7 @@ impl SessionSandboxManager {
                     if let Ok(mut leases) = self.leases.write() {
                         leases.insert(key.clone(), lease.clone());
                     }
+                    self.store_coordinated_lease(key, ws, grant, None);
                     return Ok(Some(lease));
                 }
                 // Incompatible mounts: terminate & clear stale before creating replacement.
@@ -211,6 +225,7 @@ impl SessionSandboxManager {
                 if let Ok(mut leases) = self.leases.write() {
                     leases.insert(key.clone(), lease.clone());
                 }
+                self.store_coordinated_lease(key, ws, grant, None);
                 Ok(Some(lease))
             }
             Some(live) => {
@@ -568,7 +583,7 @@ impl SessionSandboxManager {
         }
 
         let ws = ws_opt.expect("validated Some(ws)");
-        self.store_coordinated_lease(key, &ws, &grant);
+        self.store_coordinated_lease(key, &ws, &grant, None);
         Ok((ws, reacquired))
     }
 
@@ -662,6 +677,16 @@ impl SessionSandboxManager {
             });
         if let Some(lease) = local {
             let provider = self.resolve_provider(Some(&lease.provider_id))?;
+            if self
+                .active_coordinated_lease(&key)
+                .is_some_and(|a| a.tokenless_creation.is_some())
+                || provider.local_tokenless_origin(&lease.sandbox_id).is_some()
+            {
+                let lease = self
+                    .verify_existing_tokenless(&key, provider.as_ref(), &lease)
+                    .await?;
+                return Ok((provider, lease));
+            }
             return Ok((provider, lease));
         }
 
@@ -737,11 +762,13 @@ impl SessionSandboxManager {
         key: &SessionKey,
         ws: &WorkspaceRecord,
         grant: &WorkspaceLeaseGrant,
+        tokenless_creation: Option<crate::session_tokenless::TokenlessCreation>,
     ) {
         if let Ok(mut map) = self.coordinated_leases.write() {
             map.insert(
                 key.clone(),
                 ActiveCoordinatedLease {
+                    tokenless_creation,
                     project_id: ws.project_id.clone(),
                     workspace_id: ws.workspace_id.clone(),
                     writeback_mode: ws.writeback_mode.clone(),
