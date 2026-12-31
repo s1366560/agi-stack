@@ -38,6 +38,10 @@ pub(crate) struct TimedActivation {
 
 #[async_trait]
 impl ZeroPrivilegePlugin for TimedActivation {
+    fn package_artifact(&self) -> Option<&str> {
+        self.plugin.package_artifact()
+    }
+
     fn manifest(&self) -> PluginManifestV2 {
         self.plugin.manifest()
     }
@@ -122,6 +126,34 @@ impl crate::manager::PluginManager {
             ));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn timed_activation_preserves_the_verified_package_artifact() {
+    struct Package(Option<&'static str>);
+
+    #[async_trait]
+    impl ZeroPrivilegePlugin for Package {
+        fn package_artifact(&self) -> Option<&str> {
+            self.0
+        }
+
+        fn manifest(&self) -> PluginManifestV2 {
+            unreachable!("artifact identity must not be derived from manifest metadata")
+        }
+
+        async fn activate(&self, _: &ScopedHostApi) -> RuntimeResult<()> {
+            Ok(())
+        }
+    }
+
+    for artifact in [None, Some("verified-package-digest")] {
+        let activation = TimedActivation {
+            plugin: Arc::new(Package(artifact)),
+            timeout: Duration::from_secs(1),
+        };
+        assert_eq!(activation.package_artifact(), artifact);
     }
 }
 
