@@ -5,7 +5,7 @@
 use super::*;
 use crate::host_api::ResourceHandler;
 use crate::routes::HostRouteRegistry;
-use crate::{PluginHttpRequest, ResourceOrigin};
+use crate::ResourceOrigin;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, Weak};
 
@@ -16,8 +16,6 @@ type Handlers = BTreeMap<String, (String, EventRequestHandler)>;
 pub(crate) struct Operations {
     routes: HostRouteRegistry,
     events: Mutex<Handlers>,
-    event_claims: Claims<EventEnvelope>,
-    route_claims: Claims<PluginHttpRequest>,
 }
 
 fn denied() -> RuntimeError {
@@ -110,7 +108,7 @@ impl Operations {
                 same_caller(&caller, &env.to_principal())?;
                 select(&request, selector("EVENT", &env.topic))?;
                 let (cap, handler) = self.event(&env.topic)?;
-                self.event_claims.take(&env)?;
+                api.claim_resource_request(&ResourceOrigin::Event(env.clone()))?;
                 api.check_operation(&caller, &cap).await?;
                 let result = handler(Arc::unwrap_or_clone(env)).await;
                 api.require_capability(&caller.tenant_id, &cap)?;
@@ -130,7 +128,7 @@ impl Operations {
                 }
                 let route = matched.info;
                 select(&request, selector(&route.method, &route.relative_path))?;
-                self.route_claims.take(&req)?;
+                api.claim_resource_request(&ResourceOrigin::Route(req.clone()))?;
                 let cap = format!("route:register:{}", route.relative_path);
                 api.check_operation(&caller, &cap).await?;
                 if let Some(permission) = route.permission {

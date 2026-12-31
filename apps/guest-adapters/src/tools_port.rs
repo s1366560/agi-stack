@@ -1,11 +1,11 @@
 //! Instance-scoped resources for the independently deployed workspace guest.
 //! The ABI conveys policy decisions only. Recover command, caller and arguments
 //! from the authenticated event, and permit one execution per invocation.
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 
 use agistack_runtime::{
-    host_api::ResourceHandler, manifest::resource_ports::CAP_TOOL_RUNTIME, EventEnvelope,
-    HostKernel, ResourceOrigin, RuntimeError, RuntimeResult,
+    host_api::ResourceHandler, manifest::resource_ports::CAP_TOOL_RUNTIME, HostKernel,
+    ResourceOrigin, RuntimeError, RuntimeResult,
 };
 use agistack_tool_resources::{
     FsLockStripes, ToolResources, DEFAULT_DOCKER_SANDBOX_IMAGE, TOOLS_PLUGIN_ID,
@@ -14,25 +14,6 @@ use serde_json::Value;
 
 fn denied() -> RuntimeError {
     RuntimeError::Other("workspace resource requires an authenticated, unused tool request".into())
-}
-
-// A weak reference survives for exactly as long as the host keeps the original
-// ABI caller. Drop finished invocations on the next call without caching paths,
-// session ids or a repeatable message identifier supplied by the caller.
-#[derive(Default)]
-struct Calls(Mutex<Vec<Weak<EventEnvelope>>>);
-
-impl Calls {
-    fn take(&self, env: &Arc<EventEnvelope>) -> RuntimeResult<()> {
-        let mut active = self.0.lock().map_err(|_| denied())?;
-        active.retain(|event| event.strong_count() != 0);
-        let proof = Arc::downgrade(env);
-        if active.iter().any(|event| event.ptr_eq(&proof)) {
-            return Err(denied());
-        }
-        active.push(proof);
-        Ok(())
-    }
 }
 
 fn validate(topic: &str, request: &Value) -> RuntimeResult<()> {
@@ -100,13 +81,11 @@ pub(super) fn register(kernel: &HostKernel, defaults: &super::Resources) -> Runt
             .with_file_locks(locks.clone());
             async move {
                 let session = Arc::new(driver.mount(&host).await?);
-                let calls = Calls::default();
                 let handler: ResourceHandler = Arc::new(move |_, request, origin| {
                     let session = session.clone();
                     let admitted = match &origin {
-                        ResourceOrigin::Event(env) => {
-                            validate(&env.topic, &request).and_then(|()| calls.take(env))
-                        }
+                        ResourceOrigin::Event(env) => validate(topic, &request)
+                            .and_then(|()| host.claim_resource_request(&origin)),
                         ResourceOrigin::Route(route)
                             if route.plugin_id == TOOLS_PLUGIN_ID
                                 && route.method == "GET"
@@ -139,33 +118,20 @@ pub(super) fn register(kernel: &HostKernel, defaults: &super::Resources) -> Runt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agistack_runtime::PrincipalContext;
     use serde_json::json;
 
     #[test]
-    fn allows_one_execution_per_host_invocation_and_no_forged_arguments() {
-        let calls = Calls::default();
-        let env = Arc::new(EventEnvelope::new(
-            "tools.invoke.write",
-            "agistack.agent-runtime",
-            &PrincipalContext::local_desktop(),
-            json!({"arguments":{"path":"a","content":"approved"}}),
-        ));
-        assert!(validate(&env.topic, &json!({"plan":{}})).is_ok());
+    fn rejects_forged_arguments_and_unrelated_events() {
+        let topic = "tools.invoke.write";
+        assert!(validate(topic, &json!({"plan":{}})).is_ok());
         for forged in [
             json!({"plan":{}, "arguments":{"path":"other"}}),
             json!({"plan":{}, "principal":{"role":"owner"}}),
             json!({"plan":{}, "fs_guard":null}),
             json!({"catalog":[]}),
         ] {
-            assert!(validate(&env.topic, &forged).is_err());
+            assert!(validate(topic, &forged).is_err());
         }
         assert!(validate("workspace.switched", &json!({"plan":{}})).is_err());
-        calls.take(&env).unwrap();
-        assert!(calls.take(&env.clone()).is_err());
-        let next = Arc::new((*env).clone());
-        drop(env);
-        calls.take(&next).unwrap();
-        assert_eq!(calls.0.lock().unwrap().len(), 1);
     }
 }

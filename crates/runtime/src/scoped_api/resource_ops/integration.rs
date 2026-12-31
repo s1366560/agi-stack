@@ -1,6 +1,6 @@
 use super::*;
 use crate::scoped_api::guest::{bind_guest, GuestCallbacks, GuestEventKind};
-use crate::{HostKernel, ZeroPrivilegePlugin};
+use crate::{HostKernel, PluginHttpRequest, ZeroPrivilegePlugin};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::OnceLock;
