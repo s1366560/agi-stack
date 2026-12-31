@@ -15,12 +15,14 @@ mod governance_reaper;
 mod governance_wiring;
 mod headless;
 mod host_contracts_cli;
+mod host_ports_wiring;
 mod identity_adapter;
 mod logging;
 mod memory_graph_port;
 #[cfg(test)]
 use agistack_llm::echo as mock_model;
 mod otel;
+mod plugin_assets_port;
 mod plugin_cli;
 mod plugins;
 mod profile_lock;
@@ -31,9 +33,13 @@ mod session_document;
 mod storage_adapters;
 mod storage_plan;
 mod storage_wiring;
+mod task_port;
+mod timer_service;
 mod wiring;
 mod wiring_llm;
 mod workspace_coordinator;
+mod workspace_fs_ops;
+mod workspace_fs_port;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -74,7 +80,6 @@ use crate::storage_wiring::open_storage;
 use crate::storage_wiring::{open_storage_with_cloud_ports, prepare_cloud_storage};
 use crate::wiring::{
     build_local_embedder, load_runtime_profile, SqliteAttachmentAdapter, SqliteAuditAdapter,
-    SqliteScheduleAdapter, SqliteStateAdapter,
 };
 
 const BUILTIN_PRESETS_YAML: &str = include_str!("../../../profiles/presets/builtins.yaml");
@@ -83,7 +88,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(res) = desktop_control::maybe_run_windows_uia_helper() {
         return res;
     }
+    let stack = if cfg!(debug_assertions) {
+        8 * 1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
     tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(stack)
         .enable_all()
         .build()?
         .block_on(run_main())
@@ -203,6 +214,17 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     agistack_sandbox_local::register_default_denied_read_path(
         cli.data_dir.join("credential-vault"),
     );
+    let wasm_cache_dir = cli.data_dir.join("cache").join("wasm-host-v1");
+    agistack_sandbox_local::register_default_denied_read_path(&wasm_cache_dir);
+    if let Err(err) =
+        agistack_ptc_wasm::wasm_module::host_cache::init_host_wasm_cache(&wasm_cache_dir)
+    {
+        tracing::warn!(
+            path = %wasm_cache_dir.display(),
+            error = %err,
+            "Host Wasmtime disk cache disabled"
+        );
+    }
     let _profile_lock = profile_lock::acquire(cli.profile, &cli.data_dir)?;
     let desktop_watchdog =
         (cli.profile == HostProfile::Desktop).then(desktop_watchdog::arm_desktop_watchdog);
@@ -292,6 +314,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Construct Pure Zero-Privilege HostKernel and attach scoped Host Ports.
     let kernel = HostKernel::new(cli.profile.as_str());
+    kernel.set_boot_id(uuid::Uuid::new_v4().to_string());
     let emit_permits = Arc::new(tokio::sync::Semaphore::new(256));
     kernel.events().set_emit_spawner(move |future| {
         let permits = Arc::clone(&emit_permits);
@@ -308,6 +331,9 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         .events()
         .set_audit_clock(move || start.elapsed().as_millis() as u64);
     kernel.attach_journal_port(journal.clone());
+    if journal.shared_scheduling() {
+        kernel.set_journal_project_id(project_id.clone());
+    }
     let current_identity = Arc::new(HostIdentity {
         desktop: cli.profile == HostProfile::Desktop,
         identity: Arc::clone(&identity),
@@ -523,31 +549,25 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     desktop_control::wire_desktop_companion_lifecycle(desktop_port.as_ref(), &plugin_manager);
     let embedder = Some(build_local_embedder(llm_allow_loopback));
     let id_port: Arc<dyn agistack_runtime::ScopedIdentityPort> = current_identity;
-    let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc_runtime.clone();
-    session_document::register(
+    host_ports_wiring::register_all(
         &plugin_manager,
-        storage.plugin_documents.clone(),
-        Some(Arc::clone(&id_port)),
-    )?;
-    ptc_port::register(
-        plugin_manager.kernel(),
-        ptc_port_ref,
-        Some(Arc::clone(&id_port)),
-    )?;
-    memory_graph_port::register_with_graph_resolver(
-        plugin_manager.kernel(),
-        Arc::clone(&storage.memory_resolver),
-        Arc::clone(&storage.graph_resolver),
-        embedder.clone(),
-        Some(id_port),
+        host_ports_wiring::HostPortInputs {
+            plugin_documents: storage.plugin_documents,
+            ptc_runtime: ptc_runtime.clone(),
+            memory_resolver: Arc::clone(&storage.memory_resolver),
+            graph_resolver: Arc::clone(&storage.graph_resolver),
+            embedder: embedder.clone(),
+            journal: Arc::clone(&journal),
+            default_workspace_root: cli.workspace.clone(),
+            identity: Some(id_port),
+            start_timer_dispatcher: true,
+        },
     )?;
     if let Some(dir) = &cli.local_market_dir {
         plugin_manager.market().enable_local_dir(dir)?;
     }
     let sweeper_harness = Arc::clone(&harness);
     let reconciler_coord = storage.workspace_coordinator.clone();
-    let (legacy_plans, legacy_todos) =
-        crate::session_document::legacy_plan_pair(storage.plugin_documents);
     agistack_guest_adapters::Resources {
         runtime_profile: cli.profile.as_str().to_string(),
         workspace_root: cli.workspace.clone(),
@@ -556,22 +576,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         harness,
         models_registry,
         ptc_runtime,
-        memories: storage.memories,
-        memory_resolver: Some(storage.memory_resolver),
-        graph: storage.graph,
-        graph_resolver: Some(storage.graph_resolver),
-        vectors: storage.vectors,
-        embedder,
         image_resolver: Some(image_resolver),
-        legacy_plans,
-        legacy_todos,
-        session_documents: storage.session_documents,
-        state_persistence: Arc::new(SqliteStateAdapter(state_store)),
-        schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(
-            journal,
-            project_id.clone(),
-        )),
-        schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: storage.tunnel_relay,
         sandbox_quota: storage.sandbox_quota,
         workspace_coordinator: storage.workspace_coordinator,
@@ -713,25 +718,11 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             });
 
-            if let Some(secret) = desktop_ipc_secret {
-                state = state.with_ipc_secret(secret);
-            }
-            if let Some(policy) = cloud_auth_policy {
-                if !policy.require_auth {
-                    tracing::warn!(
-                        "AGISTACK_ALLOW_INSECURE_NO_AUTH is enabled in cloud profile; authentication is DISABLED (dev/test only)"
-                    );
-                }
-                state = state.with_require_auth(policy.require_auth);
-                if let Some(secret) = policy.jwt_secret {
-                    state = state.with_jwt_secret(secret);
-                }
-            } else if let Ok(jwt_secret) = std::env::var("SECRET_KEY") {
-                let secret = jwt_secret.trim();
-                if auth_bootstrap::is_strong_jwt_secret(secret) {
-                    state = state.with_jwt_secret(secret.as_bytes().to_vec());
-                }
-            }
+            state = auth_bootstrap::apply_http_auth_policy(
+                state,
+                desktop_ipc_secret,
+                cloud_auth_policy,
+            );
 
             let static_web = cli.web_dist.or_else(|| {
                 let candidate = Path::new("apps/web/dist");

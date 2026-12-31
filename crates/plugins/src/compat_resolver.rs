@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::compat::SemVer;
 use crate::market::{MarketPluginSummary, MarketVersionEntry};
 
+#[path = "compat_resolver_caps.rs"]
+mod caps;
+
 /// Canonical `<os>-<arch>` host target identifier matching `program.rs`
 /// (e.g. `macos-aarch64`, `linux-x86_64`, `windows-aarch64`).
 pub fn current_host_os_arch() -> String {
@@ -145,38 +148,7 @@ pub fn extract_version_contracts_from_manifest(
     }
 
     let mut required_capabilities = compat.required_capabilities.clone();
-    let mut push_cap = |cap: &str| {
-        if !required_capabilities.iter().any(|existing| existing == cap) {
-            required_capabilities.push(cap.to_owned());
-        }
-    };
-    if manifest.runtime.is_process() {
-        push_cap("execution:process");
-        if manifest.requires_process_v2() {
-            push_cap("execution:process:v2");
-        }
-    }
-    if manifest.runtime.is_on_tool() {
-        push_cap("activation:on_tool");
-    }
-    let has_req = |perm: &str| manifest.permissions.required.iter().any(|p| p == perm);
-    let is_parallel_standalone_wasm = manifest.runtime.kind == PluginRuntimeKind::WasmModule
-        && manifest.runtime.parallel
-        && agistack_runtime::scoped_api::service::service_name(manifest)
-            .ok()
-            .flatten()
-            .is_none();
-    if is_parallel_standalone_wasm {
-        if has_req(agistack_runtime::journal::JOURNAL_CAPABILITY) {
-            push_cap("wasm_abi:journal:v1");
-        }
-        if has_req("event:request:host.ptc.eval") {
-            push_cap(agistack_runtime::CAP_HOST_PORT_PTC_EVAL);
-        }
-        if has_req("event:request:host.memory") || has_req("event:request:host.graph") {
-            push_cap(agistack_runtime::CAP_HOST_PORT_MEMORY_GRAPH);
-        }
-    }
+    caps::append_implicit_capabilities(manifest, &mut required_capabilities);
 
     let mut program_targets = BTreeSet::new();
     let mut no_common_program_target = false;

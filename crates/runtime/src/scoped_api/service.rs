@@ -291,6 +291,9 @@ impl HostKernel {
     }
 
     pub fn retains_policy(&self, m: &PluginManifestV2) -> RuntimeResult<bool> {
+        if m.runtime.policy_retention.is_some() {
+            return Ok(true);
+        }
         if !stream_service(m) {
             return Ok(false);
         }
@@ -303,6 +306,9 @@ impl HostKernel {
         &self,
         m: &PluginManifestV2,
     ) -> RuntimeResult<Option<crate::journal::PolicyJournal>> {
+        if let Some(spec) = &m.runtime.policy_retention {
+            return self.policy_journal_for(&m.id, spec);
+        }
         if !self.retains_policy(m)? {
             return Ok(None);
         }
@@ -316,6 +322,11 @@ impl HostKernel {
     }
 
     pub async fn policy_in_use(&self, m: &PluginManifestV2, artifact: &str) -> RuntimeResult<bool> {
+        if let Some(spec) = &m.runtime.policy_retention {
+            let retention =
+                crate::journal::JournalRetention::from_manifest(spec, self.journal_project_id());
+            return self.shared_policy_in_use(&m.id, &retention, artifact).await;
+        }
         if !self.retains_policy(m)? {
             return Ok(false);
         }

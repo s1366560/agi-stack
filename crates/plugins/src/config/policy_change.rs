@@ -19,6 +19,8 @@ struct Intent {
     nonce: String,
     plugin: String,
     project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention: Option<agistack_runtime::PolicyRetentionSpec>,
     before: Snapshot,
     after: Snapshot,
 }
@@ -61,6 +63,7 @@ impl PluginManager {
             nonce: uuid::Uuid::new_v4().to_string(),
             plugin: manifest.id.clone(),
             project: journal.project().map(str::to_owned),
+            retention: manifest.runtime.policy_retention.clone(),
             before: self.policy_snapshot()?,
             after: Snapshot {
                 patch: Some(sha256_hex(
@@ -119,31 +122,46 @@ impl PluginManager {
 
         // An absent installation is expected on uninstall or first-install
         // rollback. Never interpret a corrupt ledger as an empty profile.
+        let mut installed_manifest: Option<PluginManifestV2> = None;
         if let Some(bytes) = ProfilePatchFile::read_bytes(&self.ledger_path)? {
             let ledger: InstalledVersionsLedger =
                 serde_json::from_slice(&bytes).map_err(pending)?;
-            if let Some(pair) = ledger.parallel.get(&intent.plugin) {
-                let current = ledger
-                    .packages
-                    .get(&intent.plugin)
-                    .ok_or(RECOVERY_PENDING)?;
-                for record in std::iter::once(current).chain(pair.previous.as_ref()) {
-                    self.open_artifact(&intent.plugin, record)
-                        .map_err(pending)?;
+            if let Some(current) = ledger.packages.get(&intent.plugin) {
+                if let Some(pair) = ledger.parallel.get(&intent.plugin) {
+                    for record in std::iter::once(current).chain(pair.previous.as_ref()) {
+                        let state = self
+                            .open_artifact(&intent.plugin, record)
+                            .map_err(pending)?;
+                        if installed_manifest.is_none() {
+                            installed_manifest = Some(state.manifest);
+                        }
+                    }
+                } else if let Ok(state) = self.open_artifact(&intent.plugin, current) {
+                    installed_manifest = Some(state.manifest);
                 }
             }
         }
-        let manifest = self
-            .kernel
-            .guest_service_contracts()
-            .into_iter()
-            .find(|m| m.id == intent.plugin)
-            .ok_or(RECOVERY_PENDING)?;
-        let journal = self
-            .kernel
-            .policy_journal(&manifest)
-            .map_err(pending)?
-            .ok_or(RECOVERY_PENDING)?;
+        let journal = if let Some(spec) = &intent.retention {
+            self.kernel
+                .policy_journal_for(&intent.plugin, spec)
+                .map_err(pending)?
+                .ok_or(RECOVERY_PENDING)?
+        } else if let Some(manifest) = installed_manifest
+            .filter(|m| m.runtime.policy_retention.is_some())
+            .or_else(|| {
+                self.kernel
+                    .guest_service_contracts()
+                    .into_iter()
+                    .find(|m| m.id == intent.plugin)
+            })
+        {
+            self.kernel
+                .policy_journal(&manifest)
+                .map_err(pending)?
+                .ok_or(RECOVERY_PENDING)?
+        } else {
+            return Err(RECOVERY_PENDING.into());
+        };
         if journal.project() != intent.project.as_deref() {
             return Err(RECOVERY_PENDING.into());
         }
@@ -151,5 +169,122 @@ impl PluginManager {
         #[cfg(test)]
         super::transaction::parallel_crash::interrupt(&self.profile_dir, "policy_settled");
         fs::remove_file(path).map_err(pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agistack_runtime::{
+        journal::{
+            DueKey, JournalBatch, JournalEntry, JournalQuery, JournalRetention, JournalScope,
+        },
+        HostKernel, PolicyRetentionSpec, RuntimeResult, ScopedJournalPort,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct RecordingJournal {
+        prepared: Mutex<Vec<String>>,
+        settled: Mutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ScopedJournalPort for RecordingJournal {
+        fn supports_policy_retention(&self) -> bool {
+            true
+        }
+        async fn prepare_policies(
+            &self,
+            _: &str,
+            _: &JournalRetention,
+            _: &[String],
+            _: Option<&str>,
+            ticket: &str,
+        ) -> RuntimeResult<bool> {
+            self.prepared.lock().unwrap().push(ticket.to_owned());
+            Ok(true)
+        }
+        async fn settle_policies(
+            &self,
+            _: &str,
+            _: &JournalRetention,
+            ticket: &str,
+            committed: bool,
+        ) -> RuntimeResult<()> {
+            self.settled
+                .lock()
+                .unwrap()
+                .push((ticket.to_owned(), committed));
+            Ok(())
+        }
+        async fn load(&self, _: JournalScope) -> RuntimeResult<Option<(i64, String)>> {
+            Ok(None)
+        }
+        async fn page(&self, _: JournalScope, _: JournalQuery) -> RuntimeResult<Vec<JournalEntry>> {
+            Ok(Vec::new())
+        }
+        async fn due(&self, _: &str, _: i64, _: Option<DueKey>) -> RuntimeResult<Vec<DueKey>> {
+            Ok(Vec::new())
+        }
+        async fn compare_and_append(
+            &self,
+            _: JournalScope,
+            _: JournalBatch,
+        ) -> RuntimeResult<bool> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_policy_retention_crash_recovery_settles_without_guest_service_contracts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = HostKernel::new("desktop");
+        let journal = Arc::new(RecordingJournal::default());
+        kernel.attach_journal_port(journal.clone());
+        let ptc = Arc::new(agistack_ptc_wasm::WasmtimePtcRuntime::new());
+        let pm = PluginManager::new("desktop", tmp.path(), kernel.clone(), ptc);
+
+        let mut manifest = PluginManifestV2::new(
+            "demo.standalone.workflows",
+            "Standalone Workflows",
+            "0.1.0",
+            agistack_runtime::PluginRuntimeKind::WasmModule,
+        );
+        manifest.schema_version = agistack_runtime::PLUGIN_SCHEMA_VERSION_V2_1.into();
+        manifest.runtime.entry = Some("backend/plugin.wasm".into());
+        manifest.runtime.parallel = true;
+        manifest.runtime.policy_retention = Some(PolicyRetentionSpec {
+            journal_category: "workflow.run.v1".into(),
+            active_states: vec!["running".into()],
+            terminal_states: vec!["completed".into()],
+        });
+        manifest.permissions.required = vec!["storage:journal:self".into()];
+
+        let tx = PatchTransaction {
+            next: Default::default(),
+        };
+        let next_ledger = InstalledVersionsLedger::default();
+        assert!(kernel.guest_service_contracts().is_empty());
+
+        let prepared = pm
+            .prepare_policy_change(
+                &manifest,
+                &["a".repeat(64)],
+                Some(&"b".repeat(64)),
+                &tx,
+                &next_ledger,
+            )
+            .await
+            .unwrap();
+        assert!(prepared);
+        assert_eq!(journal.prepared.lock().unwrap().len(), 1);
+
+        // Simulate crash before patch/ledger changed (so snapshot == before -> committed=false).
+        pm.recover_policy_change().await.unwrap();
+        let settled = journal.settled.lock().unwrap();
+        assert_eq!(settled.len(), 1);
+        assert!(!settled[0].1);
+        assert!(!pm.policy_marker().exists());
     }
 }

@@ -681,7 +681,7 @@ impl HostEventBus {
                         .filter(|entry| registration.as_ref().is_none_or(|id| &entry.id == id))
                         .map(|entry| {
                             audit.private |= g.protect(&path, &env, Some(&entry.owner_plugin));
-                            Arc::clone(&entry.handler)
+                            (entry.owner_plugin.clone(), Arc::clone(&entry.handler))
                         })
                         .ok_or_else(|| {
                             // A retired provider's privacy policy may have gone away.
@@ -694,7 +694,15 @@ impl HostEventBus {
                 });
                 let count = usize::from(handler.is_ok());
                 let result = match handler {
-                    Ok(handler) => handler(env.clone()).await,
+                    Ok((owner_plugin, handler)) => {
+                        caller::WithCallerFrame::new(
+                            owner_plugin,
+                            env.source_plugin.clone(),
+                            env.topic.clone(),
+                            handler(env.clone()),
+                        )
+                        .await
+                    }
                     Err(err) => Err(err),
                 };
                 self.record_result(audit, &env, TopicKind::RequestReply, count, &result);

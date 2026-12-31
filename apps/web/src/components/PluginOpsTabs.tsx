@@ -7,12 +7,14 @@ import { FileSearch, ListChecks, RefreshCw, ShieldAlert, XCircle } from 'lucide-
 
 import { PluginTaskClusterSyncPill } from './PluginClusterSyncBanner';
 import { PluginInstallReview, type InstallPlugin } from './PluginInstallReview';
+import { PluginRollback, type RollbackAction } from './PluginRollback';
 import { compatibilityLabel, pluginKindLabel } from './pluginLabels';
 import type { PendingRestartItemDto } from '@/generated/PendingRestartItemDto';
 import type { PluginInspectDto } from '@/generated/PluginInspectDto';
 import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import type { UiLeaseBlockingSummaryDto } from '@/generated/UiLeaseBlockingSummaryDto';
+import { broadcastHostSignal } from '@/host/crossTab';
 import { useI18n } from '@/i18n/localeRuntime';
 import { hostApiClient } from '@/services/hostApiClient';
 
@@ -189,6 +191,7 @@ function ParallelSlotsBusyHelp({
       });
       const reclaimed = report.reclaimed_expired + report.reclaimed_idle;
       if (reclaimed > 0) {
+        broadcastHostSignal({ type: 'leases:reclaimed', pluginId, at: Date.now() });
         setReclaimNotice(t('plugin.ops.reclaimedSummary', { count: reclaimed }));
         await onRetryTask?.(task);
       } else {
@@ -263,8 +266,13 @@ export function PluginTasksTab({
   profile,
   pendingRestarts,
   canManage,
+  canInspect,
+  canManageGrants,
+  plugins,
+  patchRevision,
   pageUpdates,
   onReloadPage,
+  onRollback,
   onRetryTask,
   onCancelTask,
   panel,
@@ -273,16 +281,23 @@ export function PluginTasksTab({
   panel?: ReturnType<PanelIssues['for']>;
   profile?: string;
   canManage?: boolean;
+  canInspect?: boolean;
+  canManageGrants?: boolean;
+  plugins?: readonly InstalledPluginDto[];
+  patchRevision?: number;
   pageUpdates?: readonly string[];
   tasks: PluginTaskDto[];
   pendingRestarts: PendingRestartItemDto[];
   writesPaused?: boolean;
   onReloadPage?: () => void;
+  onRollback?: RollbackAction;
   onRetryTask?: (task: PluginTaskDto) => Promise<void> | void;
   onCancelTask: (taskId: string) => Promise<void>;
 }): React.JSX.Element {
   const { t } = useI18n();
   const records = usePanelRecords(panel);
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  const pluginsById = new Map((plugins ?? []).map((item) => [item.id, item]));
   // A restart can outlive its original task in the host's bounded history.
   const extraRestarts = pendingRestarts.filter((item) => item.needs_restart &&
     !tasks.some(task => task.needs_restart && task.plugin_id === item.plugin_id));
@@ -300,7 +315,17 @@ export function PluginTasksTab({
           <ListChecks size={14} /> {t('plugin.ops.empty')}
         </div>
       ) : (
-        tasks.map((task) => (
+        tasks.map((task) => {
+          const matchedPlugin = safeTaskPlugin(task.plugin_id) ? pluginsById.get(task.plugin_id) : undefined;
+          const canQuickRollback =
+            task.kind === 'update'
+            && ((task.status === 'done' && !task.spec.startsWith('rollback:'))
+              || (task.status === 'failed' && task.spec.startsWith('rollback:')))
+            && !!canManage
+            && !!canInspect
+            && !!onRollback
+            && !!matchedPlugin?.release?.previous_artifact;
+          return (
           <div key={task.id} className="card" tabIndex={-1} data-plugin-task={task.id}
             role="group" aria-label={`${taskLabel(task.kind)} · ${safeTaskPlugin(task.plugin_id) ?? t('notice.plugin')}`}
             data-testid={`plugin-task-${task.id}`}>
@@ -350,11 +375,39 @@ export function PluginTasksTab({
                 }}
               />
             </div>
-            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6 }}>
-              {t('plugin.ops.stage', { stage: taskLabel(task.stage) })}
-              {task.needs_restart && <> · {t('plugin.ops.restart')}</>}
-              {task.status === 'done' && task.needs_reload && <> · {t('plugin.ops.refreshRequested')}</>}
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>
+                {t('plugin.ops.stage', { stage: taskLabel(task.stage) })}
+                {task.needs_restart && <> · {t('plugin.ops.restart')}</>}
+                {task.status === 'done' && task.needs_reload && <> · {t('plugin.ops.refreshRequested')}</>}
+              </span>
+              {task.needs_restart && profile === 'desktop' && typeof window !== 'undefined' && window.agistackDesktop?.restartHost && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  data-testid={`desktop-restart-host-task-${task.id}`}
+                  onClick={() => void window.agistackDesktop?.restartHost?.()}
+                >
+                  <RefreshCw size={12} /> {t('plugin.ops.restartHost')}
+                </button>
+              )}
             </div>
+            {canQuickRollback && matchedPlugin?.release && (
+              <div className="plugin-summary" style={{ marginBottom: 6 }}>
+                <PluginRollback
+                  pluginId={matchedPlugin.id}
+                  version={matchedPlugin.version}
+                  release={matchedPlugin.release}
+                  canManageGrants={!!canManageGrants}
+                  patchRevision={patchRevision}
+                  disabled={rollingBackId === matchedPlugin.id}
+                  onRollback={(id, ...args) => {
+                    setRollingBackId(id);
+                    return onRollback(id, ...args).finally(() => setRollingBackId(null));
+                  }}
+                />
+              </div>
+            )}
             {records.has('task:'+task.id) && <button type="button" className="btn sm ghost"
               onClick={()=>panel?.resolve('task:'+task.id)}>{t('notice.checked')}</button>}
             {task.error?.startsWith('plugin_manager/parallel_slots_busy:') ? (
@@ -395,12 +448,23 @@ export function PluginTasksTab({
               </pre>
             )}
           </div>
-        ))
+          );
+        })
       )}
       {extraRestarts.map((item) => (
-        <div key={item.plugin_id} className="host-issue" role="status">
+        <div key={item.plugin_id} className="host-issue" role="status" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <ShieldAlert size={14} aria-hidden />
-          {safeTaskPlugin(item.plugin_id) ?? t('notice.plugin')} · {t('notice.pluginRestart')}
+          <span>{safeTaskPlugin(item.plugin_id) ?? t('notice.plugin')} · {t('notice.pluginRestart')}</span>
+          {profile === 'desktop' && typeof window !== 'undefined' && window.agistackDesktop?.restartHost && (
+            <button
+              type="button"
+              className="btn sm"
+              data-testid={`desktop-restart-host-${item.plugin_id}`}
+              onClick={() => void window.agistackDesktop?.restartHost?.()}
+            >
+              <RefreshCw size={12} /> {t('plugin.ops.restartHost')}
+            </button>
+          )}
         </div>
       ))}
     </div>

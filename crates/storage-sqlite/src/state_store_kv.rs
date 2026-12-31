@@ -149,6 +149,25 @@ impl SqliteStateStore {
             .await
     }
 
+    pub async fn create_setting_if_absent_async(
+        &self,
+        namespace: String,
+        value_json: String,
+        updated_at_ms: i64,
+    ) -> CoreResult<bool> {
+        self.db
+            .write_async(move |conn| {
+                let changed = conn
+                    .execute(
+                        "INSERT OR IGNORE INTO runtime_settings (namespace, value_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                        params![namespace, value_json, updated_at_ms],
+                    )
+                    .map_err(storage_error)?;
+                Ok(changed == 1)
+            })
+            .await
+    }
+
     pub fn delete_setting(&self, namespace: &str) -> CoreResult<bool> {
         self.db
             .write_sync(|conn| delete_setting_on(conn, namespace))

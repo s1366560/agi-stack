@@ -18,6 +18,8 @@ use super::ClientAssetIndex;
 use crate::manager::PluginManager;
 
 #[cfg(test)]
+mod auto_reclaim_tests;
+#[cfg(test)]
 mod backend_concurrency_tests;
 #[cfg(test)]
 mod backend_tests;

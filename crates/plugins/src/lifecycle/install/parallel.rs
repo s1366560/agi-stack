@@ -254,15 +254,19 @@ impl PluginManager {
         let previous = prior.and_then(|p| p.previous.as_ref());
         let evicted = previous.filter(|r| !same && r.sha256 != sha256);
         // A retiring request can write its first durable checkpoint just
-        // before it exits. Observe the drain before reading persistent pins.
-        // Forward upgrades that evict the rollback slot (`evicted.is_some()`)
-        // still require zero retired executions; rollbacks back to `previous`
-        // may leave both V1 and V2 draining (`retired_generations == 2`), while
-        // rejecting at `>= 2` bounds rapid V1 <-> V2 ping-pong memory growth.
-        if !same
-            && ((evicted.is_some() && self.kernel.has_retired_executions(id))
-                || self.kernel.retired_generations(id) >= 2)
-        {
+        // before it exits. Wait briefly (<= 250ms) when retiring executions are
+        // the sole blocker, then observe drain before reading persistent pins.
+        let exec_still_busy = self
+            .wait_retired_executions_if_sole_blocker(
+                id,
+                &manifest,
+                same,
+                prior.is_some(),
+                previous.is_some(),
+                evicted.map(|r| r.sha256.as_str()),
+            )
+            .await?;
+        if exec_still_busy {
             self.collect_unselected(id, Some(&sha256));
             return Err(BUSY.into());
         }
@@ -277,12 +281,6 @@ impl PluginManager {
             } else {
                 false
             };
-        // On the first upgrade a compatible, non-parallel release can drain
-        // from memory. There is no signed rollback slot for this predecessor.
-        let legacy_busy = !same
-            && prior.is_some()
-            && previous.is_none()
-            && self.kernel.has_retired_executions(id);
         let pinned = match evicted {
             Some(old) => self
                 .kernel
@@ -291,8 +289,13 @@ impl PluginManager {
                 .map_err(|e| e.to_string())?,
             None => false,
         };
-        let panel_busy = evicted.is_some_and(|r| self.has_ui_references(id, &r.sha256));
-        if session_busy || pinned || legacy_busy || panel_busy {
+        let mut panel_busy = evicted.is_some_and(|r| self.has_ui_references(id, &r.sha256));
+        if panel_busy && !session_busy && !pinned {
+            if let Some(old) = evicted {
+                panel_busy = self.try_reclaim_evicted_ui_leases_locked(id, &old.sha256);
+            }
+        }
+        if session_busy || pinned || panel_busy {
             self.collect_unselected(id, Some(&sha256));
             if panel_busy
                 && manifest
@@ -650,6 +653,74 @@ impl PluginManager {
             &mut missing,
         )?;
         Ok(missing.into_iter().collect())
+    }
+
+    /// Wait up to 250ms (25ms intervals) for retiring executions to drain when
+    /// retiring executions are the sole blocker preventing a parallel release.
+    pub(crate) async fn wait_retired_executions_if_sole_blocker(
+        &self,
+        id: &str,
+        manifest: &PluginManifestV2,
+        same: bool,
+        prior_present: bool,
+        previous_present: bool,
+        evicted_sha: Option<&str>,
+    ) -> Result<bool, String> {
+        let exec_blocked = || {
+            !same
+                && ((evicted_sha.is_some() && self.kernel.has_retired_executions(id))
+                    || self.kernel.retired_generations(id) >= 2
+                    || (prior_present
+                        && !previous_present
+                        && self.kernel.has_retired_executions(id)))
+        };
+        if !exec_blocked() {
+            return Ok(false);
+        }
+        // Only wait when retiring executions are the sole blocker.
+        let panel_busy = evicted_sha.is_some_and(|sha| self.has_ui_references(id, sha));
+        if panel_busy {
+            return Ok(true);
+        }
+        if let Some(sha) = evicted_sha {
+            if agistack_runtime::session_module(manifest)
+                && self
+                    .kernel
+                    .session_artifacts()
+                    .map_err(|e| e.to_string())?
+                    .in_use(id, sha)
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                return Ok(true);
+            }
+            if self
+                .kernel
+                .policy_in_use(manifest, sha)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(true);
+            }
+        }
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if !exec_blocked() {
+                return Ok(false);
+            }
+        }
+        Ok(exec_blocked())
+    }
+
+    /// Reclaim expired and idle non-session UI leases pinning `evicted_sha`
+    /// while the caller already holds `config_serial` + `ProfileLock`, then
+    /// re-check whether any UI reference still pins `evicted_sha`.
+    pub(crate) fn try_reclaim_evicted_ui_leases_locked(&self, id: &str, evicted_sha: &str) -> bool {
+        let min_idle = self
+            .auto_reclaim_idle_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let _ = self.reclaim_evicted_idle_leases_locked(id, evicted_sha, min_idle);
+        self.has_ui_references(id, evicted_sha)
     }
 }
 

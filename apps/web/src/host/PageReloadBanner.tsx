@@ -3,7 +3,8 @@ import { RefreshCw, X } from 'lucide-react';
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n } from '@/i18n/localeRuntime';
-import { inspectPageReload, type DesktopWork } from './desktopRestart';
+import { restartInspection, type DesktopWork } from './desktopRestart';
+import { usePluginTasks } from './notifications/pluginTasks';
 import { useStorageRisks } from './notifications/storage';
 import type { NotificationStore } from './notifications/store';
 
@@ -14,8 +15,9 @@ export interface SafePageReloadController {
 
 /**
  * Coordinates a global dismissible plugin page-reload banner and safe reload
- * guard (reloads directly when clean, confirms via ConfirmDialog when drafts
- * or approvals are active, and blocks when critical saves are running).
+ * guard (reloads directly when clean, confirms via ConfirmDialog with TOCTOU
+ * token re-check when drafts or approvals are active, and blocks when critical
+ * saves are running).
  */
 export function useSafePageReload({
   pageUpdates,
@@ -32,52 +34,84 @@ export function useSafePageReload({
 }): SafePageReloadController {
   const { t, locale } = useI18n();
   const risks = useStorageRisks();
-  const latest = useRef({ locale, risks, work, onReload });
-  latest.current = { locale, risks, work, onReload };
+  const taskWatch = usePluginTasks();
+  const inspectRef = useRef<ReturnType<typeof restartInspection> | null>(null);
+  const latest = useRef({ locale, risks, work, onReload, taskWatch });
+  latest.current = { locale, risks, work, onReload, taskWatch };
 
   const updatesKey = pageUpdates.join(',');
   const [dismissedKey, setDismissedKey] = useState<string>('');
-  const [confirmItems, setConfirmItems] = useState<string[] | null>(null);
+  const [confirmState, setConfirmState] = useState<{ items: string[]; token: string } | null>(null);
   const [blockedItems, setBlockedItems] = useState<string[] | null>(null);
 
   useEffect(() => {
     if (!updatesKey) {
       setDismissedKey('');
       setBlockedItems(null);
-      setConfirmItems(null);
+      setConfirmState(null);
     }
   }, [updatesKey]);
 
   const performReload = useCallback(() => {
-    setConfirmItems(null);
+    setConfirmState(null);
     setBlockedItems(null);
     if (latest.current.onReload) latest.current.onReload();
     else window.location.reload();
   }, []);
 
+  const runInspection = useCallback(async () => {
+    const inspect = (inspectRef.current ??= restartInspection());
+    try {
+      return await inspect(() => {
+        const { work: currentWork, risks: currentRisks, locale: currentLocale, taskWatch: watch } = latest.current;
+        return {
+          ...currentWork,
+          scope: 'page-reload',
+          locale: currentLocale,
+          notices: notices.read().current,
+          risks: currentRisks.filter(
+            (risk) => risk.owner === currentWork.owner && currentWork.active.includes(risk.plugin),
+          ),
+          activePluginTasks: watch?.progress.active().map((row) => row.plugin_id),
+        };
+      });
+    } catch {
+      return { blocked: true, items: [t('plugin.ops.reloadBlocked')], token: '' };
+    }
+  }, [notices, t]);
+
   const requestReload = useCallback(async () => {
     setBlockedItems(null);
-    const { work: currentWork, risks: currentRisks, locale: currentLocale } = latest.current;
-    const report = await inspectPageReload(() => ({
-      ...currentWork,
-      locale: currentLocale,
-      notices: notices.read().current,
-      risks: currentRisks.filter(
-        (risk) => risk.owner === currentWork.owner && currentWork.active.includes(risk.plugin),
-      ),
-    }));
+    const report = await runInspection();
     if (report.blocked) {
+      setConfirmState(null);
       setBlockedItems(report.items);
       return;
     }
     if (report.items.length > 0) {
-      setConfirmItems(report.items);
+      setConfirmState({ items: report.items, token: report.token });
       return;
     }
     performReload();
-  }, [notices, performReload]);
+  }, [performReload, runInspection]);
+
+  const confirmReload = useCallback(async () => {
+    const accepted = confirmState?.token;
+    const report = await runInspection();
+    if (report.blocked) {
+      setConfirmState(null);
+      setBlockedItems(report.items);
+      return;
+    }
+    if (report.items.length > 0 && report.token !== accepted) {
+      setConfirmState({ items: report.items, token: report.token });
+      return;
+    }
+    performReload();
+  }, [confirmState?.token, performReload, runInspection]);
 
   const showBanner = pageUpdates.length > 0 && dismissedKey !== updatesKey;
+  const confirmItems = confirmState?.items ?? null;
   const banner =
     showBanner || blockedItems || confirmItems ? (
       <>
@@ -135,8 +169,8 @@ export function useSafePageReload({
           }
           confirmLabel={t('plugin.ops.reloadConfirmAction')}
           cancelLabel={t('common.cancel')}
-          onConfirm={performReload}
-          onCancel={() => setConfirmItems(null)}
+          onConfirm={() => void confirmReload()}
+          onCancel={() => setConfirmState(null)}
         />
       </>
     ) : null;

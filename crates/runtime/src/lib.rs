@@ -24,17 +24,26 @@ pub use agistack_plugin_abi::{manifest, DispatchMode};
 pub mod scope;
 pub use scope::{ScopePath, ScopedLayers};
 pub mod plugin;
+pub mod plugin_assets;
 pub mod routes;
 pub mod sandbox_duplex;
 pub mod scoped_api;
 pub mod security;
 mod session_artifact;
+pub mod timer;
 pub mod upgrade;
+pub use plugin_assets::{
+    PluginAssetKind, PluginAssetMountPort, CAP_HOST_PORT_PLUGIN_ASSETS, CAP_HOST_PORT_WORKSPACE_FS,
+    HOST_PLUGIN_ASSETS, HOST_WORKSPACE_FS,
+};
 pub use session_artifact::{
     current_session_artifact, current_session_invocation, resume_operation_id, session_module,
     SessionArtifactPort, SessionInvocation, SessionModule, SessionSender,
     CAP_HOST_PORT_MEMORY_GRAPH, CAP_HOST_PORT_PTC_EVAL, HOST_GRAPH, HOST_MEMORY, HOST_PTC_EVAL,
     SESSION_DOCUMENT,
+};
+pub use timer::{
+    ScopedTimerPort, CAP_HOST_PORT_TASK, CAP_WASM_ABI_INTERVAL_V1, CAP_WASM_ABI_TIMER_V1, HOST_TASK,
 };
 pub mod volatile;
 pub mod waterfall;
@@ -70,14 +79,15 @@ pub use journal::{ScopedIdentityPort, ScopedJournalPort};
 pub use manifest::{
     collect_secret_field_names, is_valid_companion_program_name, is_valid_plugin_id,
     is_valid_program_target, DeclaredPermission, EventHandleSpec, EventInterceptSpec,
-    EventPublishSpec, EventSubscribeSpec, PluginActivation, PluginAssetsSpec,
+    EventPublishSpec, EventSubscribeSpec, InterceptPhase, PluginActivation, PluginAssetsSpec,
     PluginCompatibilitySpec, PluginDependencySpec, PluginEventsSpec, PluginExecution,
-    PluginManifestV2, PluginNativeCompanionSpec, PluginPermissionsSpec, PluginProjectionSpec,
-    PluginRouteSpec, PluginRuntimeKind, PluginRuntimeLimits, PluginRuntimeSpec, PluginSettingsSpec,
-    PluginToolSpec, PluginUiCommandSpec, PluginUiRenderer, PluginUiSlotSpec, PluginUiSpec,
-    PluginUiViewChrome, PluginUiViewSpec, ProgramVariantSpec, RouteAuthMode, RouteResponseMode,
-    SettingsScope, NATIVE_COMPANION_CHUNK_BYTES, NATIVE_COMPANION_MAX_BYTES,
-    PLUGIN_SCHEMA_VERSION_V2, PLUGIN_SCHEMA_VERSION_V2_1, PLUGIN_SCHEMA_VERSION_V2_2,
+    PluginIntervalSpec, PluginManifestV2, PluginNativeCompanionSpec, PluginPermissionsSpec,
+    PluginProjectionSpec, PluginRouteSpec, PluginRuntimeKind, PluginRuntimeLimits,
+    PluginRuntimeSpec, PluginSettingsSpec, PluginToolSpec, PluginUiCommandSpec, PluginUiRenderer,
+    PluginUiSlotSpec, PluginUiSpec, PluginUiViewChrome, PluginUiViewSpec, PolicyRetentionSpec,
+    ProgramVariantSpec, RouteAuthMode, RouteResponseMode, SettingsScope,
+    NATIVE_COMPANION_CHUNK_BYTES, NATIVE_COMPANION_MAX_BYTES, PLUGIN_SCHEMA_VERSION_V2,
+    PLUGIN_SCHEMA_VERSION_V2_1, PLUGIN_SCHEMA_VERSION_V2_2, SHARED_CATALOG_CAPABILITY,
 };
 pub use plugin::{
     dependency_version_satisfies, CapabilityRegistry, FiberInfo, FiberState, PluginMetadata,
@@ -88,7 +98,9 @@ pub use routes::{
     PluginHttpRequest, PluginHttpResponse, PluginRouteHandler, RegisteredRouteInfo,
 };
 pub use scoped_api::{
-    sanitize_confined_workspace_path, DesktopHelper, ScopedHostApi, MAX_CONFINED_WORKSPACE_PATH_LEN,
+    sanitize_confined_workspace_path, DesktopHelper, ScopedHostApi,
+    CAP_WASM_ABI_POLICY_RETENTION_V1, CAP_WASM_ABI_SHARED_CATALOG_V1,
+    MAX_CONFINED_WORKSPACE_PATH_LEN,
 };
 pub use security::{
     permission_matches, CatalogPermissionEntry, PermissionGrantTable, PrincipalContext,

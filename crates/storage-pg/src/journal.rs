@@ -285,7 +285,7 @@ async fn referenced(
              ) FROM latest",
     )
     .bind(plugin)
-    .bind(spec.category)
+    .bind(&spec.category)
     .bind(spec.project.as_deref())
     .fetch(&mut *conn);
     while let Some((channel, row)) = rows.try_next().await.map_err(failure)? {
@@ -300,11 +300,11 @@ async fn referenced(
             .filter(|s| !s.is_empty())
             .ok_or_else(invalid)?;
         let status = row["status"].as_str().ok_or_else(invalid)?;
-        if spec.active.contains(&status) {
+        if spec.active.iter().any(|s| s == status) {
             if digest == artifact {
                 return Ok(true);
             }
-        } else if !spec.terminal.contains(&status) {
+        } else if !spec.terminal.iter().any(|s| s == status) {
             return Err(invalid());
         }
     }

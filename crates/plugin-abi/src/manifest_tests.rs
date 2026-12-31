@@ -658,6 +658,7 @@ fn process_v2_allows_crud_tools_events_kv_journal_and_allowlisted_host_ports() {
                 "event:request:host.memory",
                 "event:request:host.graph",
                 "event:request:host.ptc.eval",
+                "event:request:ptc.callback.*",
                 "storage:kv:self",
                 "storage:journal:self"
             ],
@@ -668,10 +669,20 @@ fn process_v2_allows_crud_tools_events_kv_journal_and_allowlisted_host_ports() {
             }]
         }
     });
-    let manifest: PluginManifestV2 = serde_json::from_value(wire).unwrap();
+    let manifest: PluginManifestV2 = serde_json::from_value(wire.clone()).unwrap();
     manifest.validate().unwrap();
     assert!(manifest.runtime.is_process());
     assert!(manifest.requires_process_v2());
+    // Wildcard ptc.callback.* without host.ptc.eval must fail closed.
+    let mut bad = wire;
+    bad["permissions"]["required"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|v| v != "event:request:host.ptc.eval");
+    assert!(serde_json::from_value::<PluginManifestV2>(bad)
+        .unwrap()
+        .validate()
+        .is_err());
 }
 
 #[test]

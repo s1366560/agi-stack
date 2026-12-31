@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "2.2"
 id = "agistack.subagent-team"
 name = "Subagent & Team Task Board"
 version = "0.5.1"
@@ -21,16 +21,20 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+required_capabilities = ["execution:process:v2"]
 
 [runtime]
 parallel = true
 kind = "wasm_module"
+execution = "process"
+activation = "on_request"
 entry = "backend/plugin.wasm"
 tools = []
 allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+max_wall_ms = 15000
 
 [[dependencies]]
 target = "capability:agent-runtime"

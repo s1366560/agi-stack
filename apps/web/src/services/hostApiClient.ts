@@ -56,6 +56,7 @@ import type { PluginInspectRequest } from '@/generated/PluginInspectRequest';
 import type { PluginInstallRequestDto } from '@/generated/PluginInstallRequestDto';
 import type { PluginLogEntryDto } from '@/generated/PluginLogEntryDto';
 import type { PluginOverviewDto } from '@/generated/PluginOverviewDto';
+import type { PluginReleaseDto } from '@/generated/PluginReleaseDto';
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import type { PluginToggleRequest } from '@/generated/PluginToggleRequest';
 import type { PluginToggleResponse } from '@/generated/PluginToggleResponse';
@@ -287,6 +288,12 @@ export const hostApiClient = {
         method: 'PUT',
         body: JSON.stringify(req),
       },
+    ),
+
+  getPluginRelease: (pluginId: string): Promise<PluginReleaseDto> =>
+    requestJson<PluginReleaseDto>(
+      `${API_BASE}/plugins/${encodeURIComponent(pluginId)}/release`,
+      { method: 'GET', cache: 'no-store' },
     ),
 
   previewPluginRollback: (pluginId: string, revision: string, signal?: AbortSignal) =>

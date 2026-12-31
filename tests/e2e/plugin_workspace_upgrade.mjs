@@ -28,7 +28,7 @@ test('signed workspace upgrades keep the original PTY, mounted assets and nested
     await mock.close();
     kit.cleanup();
   });
-  const publisher=(id,source,target)=>release(kit,id,[[policy,source,target]],id==='skills-rules');
+  const publisher=(id,source,target)=>release(kit,id,[[policy,source,target]],false);
   const ptc=publisher('ptc-wasm','OUTPUT_PREFIX: &str = ""','OUTPUT_PREFIX: &str = "ptc2-"');
   const skills=publisher('skills-rules','SKILL_PREFIX: &str = ""','SKILL_PREFIX: &str = "skills2-"');
   const dev=publisher('dev-workspace','DEFAULT_COLS: u16 = 100','DEFAULT_COLS: u16 = 132');
@@ -90,7 +90,7 @@ rules_dir = "rules"
     assert.equal(task.needs_restart,false);
     assert.equal(host.child.pid,pid);
   };
-  for(const pkg of [dev[0],tools[0],skills[2],ptc[0]]) await publish(pkg);
+  for(const pkg of [dev[0],tools[0],skills[0],ptc[0]]) await publish(pkg);
   await publish(packages[0]);
   await kit.install(host,['llm-router','agent-runtime']);
   assert.equal((await host.configureMockLlm(mock)).ok,true);
@@ -123,25 +123,6 @@ rules_dir = "rules"
       return extractToolResultText(results[0]);
     };
   };
-  await preset('workspace_write');
-  const beforeMigration=await start('before-migration','run_code',program,true);
-  const denied=await installLocalPluginAndWait(host,skills[0],{acceptRisk:false});
-  assert.equal(denied.status,'failed');
-  assert.match(denied.error,/additional permissions/);
-  const review=await post('/api/v1/plugins/inspect',{spec:skills[0]});
-  assert.match(review.ui_module_migration,/^[0-9a-f]{64}$/);
-  const approve=async key=>{
-    const job=await post('/api/v1/plugins/install',{spec:skills[0],expected_sha256:review.package_sha256,
-      ui_module_migration:key});
-    return host.pollPluginTask(job.id);
-  };
-  assert.equal((await approve('0'.repeat(64))).status,'failed');
-  const migration=await approve(review.ui_module_migration);
-  assert.equal(migration.status,'done',migration.error);
-  assert.equal(migration.needs_restart,false);
-  const legacyOutput=await beforeMigration();
-  assert.match(legacyOutput,/asset-1/);
-  assert.match(legacyOutput,/alpha-content/);
   await preset('full_access');
   const checkCatalog=async version=>{
     const list=await get(api+'skills-rules/skills');

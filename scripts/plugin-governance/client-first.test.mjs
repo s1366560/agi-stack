@@ -29,6 +29,7 @@ import {
 import {
   auditPluginContractChange,
   computeAuthorizationContractFingerprint,
+  extractManifestContractSummary,
 } from './contract-audit.mjs';
 import { resolvePluginGraph } from './dependency-graph.mjs';
 import { createSyntheticWorkspace } from './fixtures.mjs';
@@ -718,4 +719,66 @@ test('graduating off host.service.* onto standalone host_port:* passes only with
   });
   assert.equal(parallelJournal.blocked, true);
   assert.equal(parallelJournal.code, 'BLOCK_UNDECLARED_RUNTIME_FEATURE');
+
+  // All 7 Track B capabilities are inferred for parallel standalone Wasm manifests,
+  // while default intercept phase ('pre'), empty intervals, and absent policy_retention
+  // leave canonical fingerprints byte-identical to legacy manifests.
+  const baseFpManifest = {
+    schema_version: '2.1',
+    id: 'agistack.demo-track-b',
+    version: '0.6.0',
+    compatibility: { host_api: '^0.2.0' },
+    runtime: { kind: 'wasm_module', parallel: true },
+    events: { intercepts: [{ topic: 'agent.pre_step', priority: 10, short_circuit: false }] },
+    permissions: { required: [] },
+  };
+  const fpWithoutPhase = computeAuthorizationContractFingerprint(baseFpManifest);
+  const fpWithExplicitPre = computeAuthorizationContractFingerprint({
+    ...baseFpManifest,
+    events: { intercepts: [{ topic: 'agent.pre_step', priority: 10, short_circuit: false, phase: 'pre' }] },
+    runtime: { kind: 'wasm_module', parallel: true, intervals: [], policy_retention: null },
+  });
+  assert.equal(fpWithoutPhase, fpWithExplicitPre);
+  const fpWithPost = computeAuthorizationContractFingerprint({
+    ...baseFpManifest,
+    events: { intercepts: [{ topic: 'agent.pre_step', priority: 10, short_circuit: false, phase: 'post' }] },
+  });
+  assert.notEqual(fpWithoutPhase, fpWithPost);
+
+  const trackBCaps = extractManifestContractSummary({
+    schema_version: '2.2',
+    id: 'agistack.demo-track-b',
+    version: '0.6.0',
+    compatibility: { host_api: '^0.2.0' },
+    runtime: {
+      kind: 'wasm_module',
+      parallel: true,
+      intervals: [{ id: 'tick', topic: 'demo.tick', interval_ms: 1000 }],
+      policy_retention: {
+        journal_category: 'workflow.run.v1',
+        active_states: ['running'],
+        terminal_states: ['completed'],
+      },
+    },
+    permissions: {
+      required: [
+        'storage:journal:self',
+        'timer:self',
+        'storage:shared_catalog:self',
+        'event:request:host.task',
+        'event:request:host.workspace_fs',
+        'event:request:host.plugin_assets',
+      ],
+    },
+  });
+  assert.deepEqual(trackBCaps.implicitCapabilities, [
+    'host_port:plugin_assets',
+    'host_port:task',
+    'host_port:workspace_fs',
+    'wasm_abi:interval:v1',
+    'wasm_abi:journal:v1',
+    'wasm_abi:policy_retention:v1',
+    'wasm_abi:shared_catalog:v1',
+    'wasm_abi:timer:v1',
+  ]);
 });

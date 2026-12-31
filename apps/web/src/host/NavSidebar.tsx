@@ -38,6 +38,7 @@ export interface NavSidebarProps {
   onSelectView: (viewId: string) => void;
   onOpenSettings: () => void;
   onDragLeft: (delta: number) => void;
+  pluginUpdatesCount?: number;
 }
 
 export function NavSidebar({
@@ -59,6 +60,7 @@ export function NavSidebar({
   onSelectView,
   onOpenSettings,
   onDragLeft,
+  pluginUpdatesCount = 0,
 }: NavSidebarProps): React.JSX.Element {
   const { t } = useI18n();
   const developerMode = useDeveloperMode();
@@ -237,6 +239,16 @@ export function NavSidebar({
             >
               <Boxes size={14} />
               <span>{t('shell.plugins')}</span>
+              {pluginUpdatesCount > 0 && (
+                <span
+                  className="pill ok"
+                  data-testid="nav-plugins-updates-badge"
+                  aria-label={t('shell.pluginUpdatesBadge', { count: pluginUpdatesCount })}
+                  style={{ marginLeft: 'auto', padding: '0 5px', fontSize: 10, lineHeight: '16px', minWidth: 16, textAlign: 'center' }}
+                >
+                  {pluginUpdatesCount}
+                </span>
+              )}
             </button>
           )}
           <button

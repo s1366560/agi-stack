@@ -13,8 +13,65 @@ use wasmtime::{
 
 pub(super) const HOST_REQUEST: usize = MIB / 4;
 
+type ModuleCacheKey = ([u8; 32], WasmModuleLimits);
+
+pub(super) struct SharedModuleLru {
+    pub(super) entries: std::collections::VecDeque<(ModuleCacheKey, Module)>,
+}
+
+impl SharedModuleLru {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: std::collections::VecDeque::with_capacity(SHARED_MODULE_LRU_CAP),
+        }
+    }
+
+    pub(super) fn get(&mut self, key: &ModuleCacheKey) -> Option<Module> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let module = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(module)
+    }
+
+    pub(super) fn insert(&mut self, key: ModuleCacheKey, module: Module) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= SHARED_MODULE_LRU_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, module));
+    }
+}
+
+pub(super) fn shared_module_cache() -> &'static std::sync::Mutex<SharedModuleLru> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SharedModuleLru>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(SharedModuleLru::new()))
+}
+
+#[async_trait]
+pub(super) trait PinnedPolicyHost: Send + Sync {
+    fn current_artifact(&self) -> Option<&str>;
+    fn previous_artifact(&self) -> Option<&str>;
+    async fn eval_pinned_policy(
+        &self,
+        principal: PrincipalContext,
+        artifact: &str,
+        op: &str,
+        input: Value,
+    ) -> RuntimeResult<Value>;
+}
+
+pub(super) struct LocalImportContext {
+    pub(super) host: ScopedHostApi,
+    pub(super) principal: PrincipalContext,
+    pub(super) journal_caller: JournalCaller,
+    pub(super) policy: Option<Arc<dyn PinnedPolicyHost>>,
+}
+
 enum ImportTarget {
-    Local(Box<(ScopedHostApi, PrincipalContext, JournalCaller)>),
+    Local(Box<LocalImportContext>),
     Process(Callbacks),
 }
 
@@ -141,13 +198,9 @@ async fn host_call(
     // not charged against the 5s-30s Wasm execution wall budget.
     caller.as_context_mut().set_epoch_deadline(u64::MAX / 2);
     let reply = match &mut target {
-        ImportTarget::Local(binding) => {
-            dispatch_host_op(&op_bytes, &raw_bytes, &binding.0, &binding.1, &binding.2).await?
-        }
+        ImportTarget::Local(ctx) => Box::pin(dispatch_host_op(&op_bytes, &raw_bytes, ctx)).await?,
         ImportTarget::Process(callbacks) => {
-            callbacks
-                .request(process_call(&op_bytes, &raw_bytes)?)
-                .await?
+            Box::pin(callbacks.request(process_call(&op_bytes, &raw_bytes)?)).await?
         }
     };
     caller
@@ -233,7 +286,7 @@ pub(super) struct Guest {
 
 impl Guest {
     pub(super) async fn start(code: &WasmModuleHost, config: Value) -> Result<Self> {
-        Self::start_prelinked(code, config, &Prelinked::new(&code.module)?, None).await
+        Self::start_prelinked(code, config, &code.prelinked, Some(&code.checked_manifest)).await
     }
 
     pub(super) async fn start_prelinked(
@@ -242,7 +295,7 @@ impl Guest {
         linked: &Prelinked,
         checked_manifest: Option<&OnceLock<Box<[u8]>>>,
     ) -> Result<Self> {
-        let _epoch_guard = crate::ptc::ActiveEpochGuard::acquire();
+        let _epoch_guard = super::host_cache::WasmEpochGuard::acquire();
         let mut store = Store::new(
             linked.0.module().engine(),
             State {
@@ -369,7 +422,7 @@ impl Guest {
         code: &WasmModuleHost,
         input: &abi::ProjectionFoldInput,
     ) -> Result<Value> {
-        let _epoch_guard = crate::ptc::ActiveEpochGuard::acquire();
+        let _epoch_guard = super::host_cache::WasmEpochGuard::acquire();
         let mut guest = Self::start(code, json!({})).await?;
         let out = async {
             let (ptr, len) = guest.write(encode(input)?).await?;
@@ -389,21 +442,21 @@ impl Guest {
 
     pub(super) async fn invoke<T: Serialize + Sync, R: DeserializeOwned>(
         &mut self,
-        host: &ScopedHostApi,
-        principal: PrincipalContext,
-        journal_caller: JournalCaller,
+        ctx: LocalImportContext,
+        pure_no_imports: bool,
         kind: u32,
         request: &T,
     ) -> Result<R> {
-        self.previous = Some(principal.clone());
-        if host.has_stream_policy() {
-            self.execution = host.execution_identity();
+        self.previous = Some(ctx.principal.clone());
+        if ctx.host.has_stream_policy() {
+            self.execution = ctx.host.execution_identity();
         }
-        // Policy calls operate only on adapter-supplied data. No service
-        // guest receives a host import, even if it exports a normal event ABI.
-        let caller = (kind != 5
-            && !agistack_runtime::scoped_api::service::stream_service(host.manifest()))
-        .then(|| ImportTarget::Local(Box::new((host.clone(), principal, journal_caller))));
+        // Policy calls operate only on adapter-supplied data. No pure policy
+        // or service guest receives a host import, even if it exports an event ABI.
+        let caller = (!pure_no_imports
+            && kind != 5
+            && !agistack_runtime::scoped_api::service::stream_service(ctx.host.manifest()))
+        .then(|| ImportTarget::Local(Box::new(ctx)));
         self.invoke_with(caller, kind, request).await
     }
 
@@ -423,7 +476,7 @@ impl Guest {
         kind: u32,
         request: &T,
     ) -> Result<R> {
-        let _epoch_guard = crate::ptc::ActiveEpochGuard::acquire();
+        let _epoch_guard = super::host_cache::WasmEpochGuard::acquire();
         reset(&mut self.store, self.limits)?;
         let (ptr, len) = self.write(encode(request)?).await?;
         self.store.data_mut().caller = caller;
@@ -445,7 +498,7 @@ impl Guest {
     }
 
     pub(super) async fn dispose(mut self) {
-        let _epoch_guard = crate::ptc::ActiveEpochGuard::acquire();
+        let _epoch_guard = super::host_cache::WasmEpochGuard::acquire();
         if reset(&mut self.store, self.limits).is_ok() {
             let _ = self.dispose.call_async(&mut self.store, ()).await;
         }

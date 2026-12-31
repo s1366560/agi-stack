@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::DispatchMode;
 
 mod execution;
-pub use execution::{PluginActivation, PluginExecution, PluginRuntimeSpec};
+pub use execution::{PluginActivation, PluginExecution, PluginIntervalSpec, PluginRuntimeSpec};
 mod extensions;
 mod notifications;
 pub use extensions::*;
@@ -289,6 +289,9 @@ pub struct EventInterceptSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub short_circuit: bool,
+    #[serde(default, skip_serializing_if = "InterceptPhase::is_pre")]
+    #[cfg_attr(test, ts(as = "Option<InterceptPhase>", optional))]
+    pub phase: InterceptPhase,
     pub topic: String,
     #[serde(default)]
     pub priority: i32,
@@ -567,6 +570,8 @@ impl PluginManifestV2 {
                 allowed_host_tools: Vec::new(),
                 mcp_servers: Vec::new(),
                 limits: PluginRuntimeLimits::default(),
+                intervals: Vec::new(),
+                policy_retention: None,
             },
             dependencies: Vec::new(),
             provides: Vec::new(),
@@ -689,6 +694,8 @@ impl PluginManifestV2 {
         self.validate_notifications()?;
         self.validate_native_companion()?;
         self.validate_desktop_helper()?;
+        self.validate_intervals()?;
+        self.validate_policy_retention()?;
         for route in &self.routes {
             let method = route.method.to_ascii_uppercase();
             if (method == "WS" && route.response_mode == RouteResponseMode::SseStream)

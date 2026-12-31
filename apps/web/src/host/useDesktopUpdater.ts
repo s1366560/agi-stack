@@ -1,5 +1,6 @@
 import { requestRestart,setMenuUpdate,updateCommand } from './desktopMenu';
 import { restartInspection,type DesktopWork } from './desktopRestart';
+import { usePluginTasks } from './notifications/pluginTasks';
 import { useStorageRisks } from './notifications/storage';
 import { pluginFetch } from '@/services/httpBase';
 import { useEffect, useRef } from 'react';
@@ -68,8 +69,9 @@ function applyNotice(
 export function useDesktopUpdater(notices: NotificationStore, openSettings: OpenSettingsFn, work?:DesktopWork): void {
   const { t,locale } = useI18n();
   const risks=useStorageRisks();
-  const latest=useRef({locale,risks,work});
-  latest.current={locale,risks,work};
+  const taskWatch=usePluginTasks();
+  const latest=useRef({locale,risks,work,taskWatch});
+  latest.current={locale,risks,work,taskWatch};
   const refs = useRef({
     t,
     openSettings,
@@ -88,11 +90,18 @@ export function useDesktopUpdater(notices: NotificationStore, openSettings: Open
     Object.assign(refs.current, { channel, updater });
     let cancelled = false;
     const inspect=restartInspection();
-    const off=updater.onRestartCheck?.(()=>inspect(()=>{
-      const {work,risks,locale}=latest.current;
+    const off=updater.onRestartCheck?.((scope)=>inspect(()=>{
+      const {work,risks,locale,taskWatch:watch}=latest.current;
       if (cancelled || !work) throw Error('Desktop session unavailable');
-      return {...work,locale,read:pluginFetch,notices:notices.read().current,
-        risks:risks.filter(risk=>risk.owner===work.owner && work.active.includes(risk.plugin))};
+      return {
+        ...work,
+        scope: scope === 'page-reload' ? 'page-reload' : 'host-restart',
+        locale,
+        read:pluginFetch,
+        notices:notices.read().current,
+        risks:risks.filter(risk=>risk.owner===work.owner && work.active.includes(risk.plugin)),
+        activePluginTasks: watch?.progress.active().map((row) => row.plugin_id),
+      };
     }));
     let receivedPush = false;
     const sync = (next: DesktopUpdateState): void => {

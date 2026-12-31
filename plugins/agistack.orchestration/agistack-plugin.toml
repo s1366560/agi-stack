@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "2.2"
 id = "agistack.orchestration"
 name = "Goals, Jobs & Schedules"
 version = "0.5.0"
@@ -20,19 +20,24 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
-
-[compatibility.service_contracts]
-orchestration = "^1.0.0"
+required_capabilities = [
+    "execution:process:v2",
+    "wasm_abi:journal:v1",
+    "wasm_abi:timer:v1",
+]
 
 [runtime]
 parallel = true
 kind = "wasm_module"
+execution = "process"
+activation = "on_request"
 entry = "backend/plugin.wasm"
 tools = []
 allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+max_wall_ms = 30000
 
 [[dependencies]]
 target = "capability:agent-runtime"
@@ -40,7 +45,6 @@ optional = false
 
 [permissions]
 required = [
-    "event:request:host.service.orchestration",
     "event:intercept:prompt.assemble",
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.goal_set",
@@ -49,12 +53,14 @@ required = [
     "event:handle:tools.invoke.schedule_create",
     "event:handle:tools.invoke.schedule_list",
     "event:handle:tools.invoke.schedule_cancel",
+    "event:handle:orchestration.timer.fired",
     "event:publish:schedule.fired",
     "event:subscribe:agent.session.deleted",
     "event:request:agent.command.authorize",
     "event:request:agent.command.send_message",
     "storage:kv:self",
     "storage:journal:self",
+    "timer:self",
     "route:register:/legacy",
     "route:register:/schedules",
     "route:register:/schedules/{id}",
@@ -116,6 +122,10 @@ description = "Execute schedule_list"
 [[events.handles]]
 topic = "tools.invoke.schedule_cancel"
 description = "Execute schedule_cancel"
+
+[[events.handles]]
+topic = "orchestration.timer.fired"
+description = "Execute Host-managed durable schedule timers and delivery probes"
 
 [[events.intercepts]]
 topic = "prompt.assemble"

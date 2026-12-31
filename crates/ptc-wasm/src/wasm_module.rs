@@ -2,14 +2,19 @@
 //! caller. Guest bytes can neither select a grant set nor invent a caller.
 #[cfg(test)]
 mod abi_v1_tests;
+pub mod host_cache;
 mod host_ops;
 mod instance;
+mod intervals;
+#[cfg(test)]
+mod policy_abi_tests;
 mod portable;
 mod sandbox_fs;
 mod session;
 #[cfg(test)]
 pub(crate) mod tests;
 mod worker;
+pub use intervals::start_declarative_intervals;
 pub(crate) use portable::Program as PortableProgram;
 pub(crate) use worker::{configure_process_allocator, ProcessModule};
 
@@ -30,7 +35,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use wasmtime::{Error, ExternType, Module, Result};
 
-use crate::ptc::shared_engine;
+use host_cache::wasm_module_engine as shared_engine;
 use instance::Guest;
 
 // Upper bound covering total async Host RPC waits (e.g. LLM distillation or
@@ -100,42 +105,7 @@ pub struct WasmModuleLimits {
 
 const SHARED_MODULE_LRU_CAP: usize = 64;
 
-type ModuleCacheKey = ([u8; 32], WasmModuleLimits);
-
-struct SharedModuleLru {
-    entries: std::collections::VecDeque<(ModuleCacheKey, Module)>,
-}
-
-impl SharedModuleLru {
-    fn new() -> Self {
-        Self {
-            entries: std::collections::VecDeque::with_capacity(SHARED_MODULE_LRU_CAP),
-        }
-    }
-
-    fn get(&mut self, key: &ModuleCacheKey) -> Option<Module> {
-        let pos = self.entries.iter().position(|(k, _)| k == key)?;
-        let entry = self.entries.remove(pos)?;
-        let module = entry.1.clone();
-        self.entries.push_back(entry);
-        Some(module)
-    }
-
-    fn insert(&mut self, key: ModuleCacheKey, module: Module) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
-            self.entries.remove(pos);
-        } else if self.entries.len() >= SHARED_MODULE_LRU_CAP {
-            self.entries.pop_front();
-        }
-        self.entries.push_back((key, module));
-    }
-}
-
-fn shared_module_cache() -> &'static std::sync::Mutex<SharedModuleLru> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<SharedModuleLru>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(SharedModuleLru::new()))
-}
+use instance::shared_module_cache;
 
 impl Default for WasmModuleLimits {
     fn default() -> Self {
@@ -168,6 +138,8 @@ pub struct WasmModuleHost {
     module_digest: String,
     previous: Option<Arc<Self>>,
     module: Module,
+    prelinked: Arc<instance::Prelinked>,
+    checked_manifest: Arc<std::sync::OnceLock<Box<[u8]>>>,
     manifest: PluginManifestV2,
     limits: WasmModuleLimits,
 }
@@ -204,6 +176,8 @@ impl WasmModuleHost {
                         | "event:request:host.ptc.eval"
                         | "event:request:host.memory"
                         | "event:request:host.graph"
+                        | "event:request:host.task"
+                        | "timer:self"
                 ) || cap.starts_with("event:request:llm.")
             });
         WasmModuleLimits {
@@ -332,8 +306,11 @@ impl WasmModuleHost {
             Some(ExternType::Memory(ty)) if !ty.is_shared() && !ty.is_64() => {}
             _ => return Err(Error::msg("guest requires private wasm32 memory")),
         }
+        let prelinked = Arc::new(instance::Prelinked::new(&module)?);
         Ok(Self {
             module,
+            prelinked,
+            checked_manifest: Arc::new(std::sync::OnceLock::new()),
             artifact: None,
             module_digest: format!("{:x}", Sha256::digest(bytes)),
             previous: None,
@@ -366,9 +343,17 @@ struct Mount {
     pool: Mutex<Vec<Guest>>,
     invoke_slots: tokio::sync::Semaphore,
     session_slots: tokio::sync::Semaphore,
+    self_weak: std::sync::OnceLock<std::sync::Weak<Mount>>,
 }
 
 impl Mount {
+    pub(super) fn policy_host(&self) -> Option<Arc<dyn instance::PinnedPolicyHost>> {
+        self.self_weak
+            .get()?
+            .upgrade()
+            .map(|m| m as Arc<dyn instance::PinnedPolicyHost>)
+    }
+
     async fn invoke<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         principal: PrincipalContext,
@@ -376,7 +361,7 @@ impl Mount {
         kind: u32,
         request: &T,
     ) -> Result<R> {
-        self.invoke_with_slot(principal, journal_caller, kind, request, false)
+        self.invoke_with_slot(principal, journal_caller, kind, request, false, false)
             .await
     }
 
@@ -387,6 +372,7 @@ impl Mount {
         kind: u32,
         request: &T,
         allow_isolation: bool,
+        pure_no_imports: bool,
     ) -> Result<R> {
         tokio::time::timeout(self.code.limits.outer_wall(), async {
             let permit = if allow_isolation {
@@ -411,9 +397,13 @@ impl Mount {
                     .try_acquire()
                     .map_err(|_| Error::msg("session guest busy"))?;
                 let mut guest = self.code.start(settings).await?;
-                let result = guest
-                    .invoke(&self.host, principal, journal_caller, kind, request)
-                    .await;
+                let ctx = instance::LocalImportContext {
+                    host: self.host.clone(),
+                    principal,
+                    journal_caller,
+                    policy: self.policy_host(),
+                };
+                let result = guest.invoke(ctx, pure_no_imports, kind, request).await;
                 guest.dispose().await;
                 return result;
             };
@@ -440,9 +430,13 @@ impl Mount {
                 Some(guest) => guest,
                 None => self.code.start(settings).await?,
             };
-            let value = guest
-                .invoke(&self.host, principal, journal_caller, kind, request)
-                .await?;
+            let ctx = instance::LocalImportContext {
+                host: self.host.clone(),
+                principal,
+                journal_caller,
+                policy: self.policy_host(),
+            };
+            let value = guest.invoke(ctx, pure_no_imports, kind, request).await?;
             let overflow = if self.host.effects().state() == EffectState::Active {
                 let mut pool = self.pool.lock().await;
                 if pool.len() < MAX_POOLED_GUESTS {
@@ -501,7 +495,9 @@ impl ZeroPrivilegePlugin for WasmModuleHost {
             pool: Mutex::new(pool),
             invoke_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_GUEST_CALLS),
             session_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_GUEST_CALLS),
+            self_weak: std::sync::OnceLock::new(),
         });
+        let _ = mount.self_weak.set(Arc::downgrade(&mount));
         let retired = mount.clone();
         host.on_dispose_async(move || async move {
             let drained: Vec<Guest> = {
@@ -545,7 +541,7 @@ impl ZeroPrivilegePlugin for WasmModuleHost {
                     let instance = instance.clone();
                     async move {
                         let request = abi::PluginHttpRequest::from(&req);
-                        if instance.code.artifact.is_some() {
+                        if agistack_runtime::session_module(&instance.code.manifest) {
                             return instance.session_route(req.principal, &request).await;
                         }
                         let journal_caller =
@@ -573,7 +569,36 @@ impl ZeroPrivilegePlugin for WasmModuleHost {
                 }),
             )?;
         }
-        bind_guest(host, mount)
+        bind_guest(host, mount)?;
+        start_declarative_intervals(host);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl instance::PinnedPolicyHost for Mount {
+    fn current_artifact(&self) -> Option<&str> {
+        self.code.artifact.as_deref()
+    }
+
+    fn previous_artifact(&self) -> Option<&str> {
+        self.code
+            .previous
+            .as_deref()
+            .and_then(|p| p.artifact.as_deref())
+    }
+
+    async fn eval_pinned_policy(
+        &self,
+        principal: PrincipalContext,
+        artifact: &str,
+        op: &str,
+        input: Value,
+    ) -> RuntimeResult<Value> {
+        <Self as agistack_runtime::scoped_api::service::GuestServiceGate>::pinned_policy(
+            self, principal, artifact, op, input,
+        )
+        .await
     }
 }
 
@@ -595,15 +620,15 @@ impl agistack_runtime::scoped_api::service::GuestServiceGate for Mount {
         op: &str,
         input: Value,
     ) -> RuntimeResult<Value> {
-        if self.artifact() == Some(artifact) {
-            return self.policy(principal, op, input).await;
-        }
-        let code = self
-            .code
-            .previous
-            .as_ref()
-            .filter(|code| code.artifact.as_deref() == Some(artifact))
-            .ok_or_else(|| RuntimeError::Other("bound policy unavailable".into()))?;
+        let code = if self.artifact() == Some(artifact) {
+            &self.code
+        } else {
+            self.code
+                .previous
+                .as_deref()
+                .filter(|code| code.artifact.as_deref() == Some(artifact))
+                .ok_or_else(|| RuntimeError::Other("bound policy unavailable".into()))?
+        };
         let _permit = self
             .session_slots
             .try_acquire()
@@ -612,9 +637,13 @@ impl agistack_runtime::scoped_api::service::GuestServiceGate for Mount {
         let request = abi::EventEnvelope::from(event);
         let invoke = async {
             let mut guest = code.start(code.guest_config(&self.host)).await?;
-            let output: Value = guest
-                .invoke(&self.host, principal, JournalCaller::none(), 3, &request)
-                .await?;
+            let ctx = instance::LocalImportContext {
+                host: self.host.clone(),
+                principal,
+                journal_caller: JournalCaller::none(),
+                policy: None,
+            };
+            let output: Value = guest.invoke(ctx, true, 3, &request).await?;
             guest.dispose().await;
             Result::<Value>::Ok(output)
         };
@@ -630,11 +659,13 @@ impl agistack_runtime::scoped_api::service::GuestServiceGate for Mount {
         input: Value,
     ) -> RuntimeResult<Value> {
         let event = agistack_runtime::EventEnvelope::new(op, "host", &principal, input);
-        self.invoke(
+        self.invoke_with_slot(
             principal,
             JournalCaller::none(),
             3,
             &abi::EventEnvelope::from(event),
+            false,
+            true,
         )
         .await
         .map_err(|_| RuntimeError::Other("stream policy invocation failed".into()))
@@ -674,7 +705,7 @@ impl GuestCallbacks for Mount {
 
     async fn event(
         &self,
-        _: GuestEventKind,
+        kind: GuestEventKind,
         env: agistack_runtime::EventEnvelope,
     ) -> RuntimeResult<Value> {
         let mut principal = agistack_runtime::scoped_api::guest::guest_principal(&self.host, &env);
@@ -682,9 +713,15 @@ impl GuestCallbacks for Mount {
         if session_tool && principal.auth_method != "session_delegate" {
             principal.auth_method = "session_tool".into();
         }
-        let journal_caller = self.host.journal_caller_from_event(&env);
+        let pure_no_imports = kind == GuestEventKind::PurePolicy;
+        let journal_caller = if pure_no_imports {
+            JournalCaller::none()
+        } else {
+            self.host.journal_caller_from_event(&env)
+        };
         let abi_env = abi::EventEnvelope::from(env.clone());
-        if self.code.artifact.is_some() {
+        let is_session_mod = agistack_runtime::session_module(&self.code.manifest);
+        if !pure_no_imports && is_session_mod {
             let sid = env.payload["session_id"].as_str().or_else(|| {
                 if session_tool {
                     env.user_id.strip_prefix("session:")
@@ -701,8 +738,9 @@ impl GuestCallbacks for Mount {
                     .await;
             }
         }
-        let allow_isolation = self.code.manifest.runtime.parallel
-            && self.code.artifact.is_none()
+        let allow_isolation = !pure_no_imports
+            && self.code.manifest.runtime.parallel
+            && !is_session_mod
             && session_tool
             && (env.topic == "tools.catalog" || env.topic.starts_with("tools.invoke."))
             && env.payload["session_id"].as_str().is_some_and(|sid| {
@@ -715,8 +753,15 @@ impl GuestCallbacks for Mount {
                 .intercepts
                 .iter()
                 .any(|i| i.topic == "tools.catalog");
-        self.invoke_with_slot(principal, journal_caller, 3, &abi_env, allow_isolation)
-            .await
-            .map_err(|e| map_guest_event_error(&self.host, &env, &e))
+        self.invoke_with_slot(
+            principal,
+            journal_caller,
+            3,
+            &abi_env,
+            allow_isolation,
+            pure_no_imports,
+        )
+        .await
+        .map_err(|e| map_guest_event_error(&self.host, &env, &e))
     }
 }

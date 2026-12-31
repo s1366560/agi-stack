@@ -80,6 +80,17 @@ pub trait ScopedStoragePort: Send + Sync {
         key: &str,
         value: Value,
     ) -> RuntimeResult<()>;
+    async fn create_if_absent(
+        &self,
+        _tenant_id: &str,
+        _plugin_id: &str,
+        _key: &str,
+        _value: Value,
+    ) -> RuntimeResult<bool> {
+        Err(RuntimeError::Other(
+            "atomic create_if_absent unavailable".into(),
+        ))
+    }
     async fn delete_value(
         &self,
         tenant_id: &str,
@@ -545,6 +556,29 @@ impl ScopedStoragePort for InMemoryScopedStorage {
             value,
         );
         Ok(())
+    }
+
+    async fn create_if_absent(
+        &self,
+        tenant_id: &str,
+        plugin_id: &str,
+        key: &str,
+        value: Value,
+    ) -> RuntimeResult<bool> {
+        let mut guard = self
+            .data
+            .write()
+            .map_err(|_| RuntimeError::Other("kv store lock poisoned".into()))?;
+        let full = (
+            tenant_id.to_string(),
+            plugin_id.to_string(),
+            key.to_string(),
+        );
+        if guard.contains_key(&full) {
+            return Ok(false);
+        }
+        guard.insert(full, value);
+        Ok(true)
     }
 
     async fn delete_value(

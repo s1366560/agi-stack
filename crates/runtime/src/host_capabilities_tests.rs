@@ -147,6 +147,56 @@ fn fingerprint_is_deterministic_and_ignores_non_contract_fields() {
 }
 
 #[test]
+fn fingerprint_conditional_track_b_fields_preserve_legacy_digests() {
+    let mut base = PluginManifestV2::new(
+        "agistack.demo-track-b",
+        "Demo Track B",
+        "0.6.0",
+        PluginRuntimeKind::WasmModule,
+    );
+    base.schema_version = "2.1".into();
+    base.runtime.parallel = true;
+    base.compatibility.host_api = Some("^0.2.0".into());
+    base.events.intercepts.push(crate::EventInterceptSpec {
+        topic: "agent.pre_step".into(),
+        priority: 10,
+        short_circuit: false,
+        phase: crate::InterceptPhase::Pre,
+        description: String::new(),
+    });
+    let base_fp = authorization_contract_fingerprint(&base);
+
+    // Explicit `post` phase mutates fingerprint and non-permission surface.
+    let mut post_phase = base.clone();
+    post_phase.events.intercepts[0].phase = crate::InterceptPhase::Post;
+    assert_ne!(base_fp, authorization_contract_fingerprint(&post_phase));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&base, &post_phase));
+
+    // Non-empty runtime.intervals mutates fingerprint and non-permission surface.
+    let mut with_interval = base.clone();
+    with_interval
+        .runtime
+        .intervals
+        .push(crate::PluginIntervalSpec {
+            id: "tick".into(),
+            topic: "demo.tick".into(),
+            interval_ms: 1000,
+        });
+    assert_ne!(base_fp, authorization_contract_fingerprint(&with_interval));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&base, &with_interval));
+
+    // Present runtime.policy_retention mutates fingerprint and non-permission surface.
+    let mut with_retention = base.clone();
+    with_retention.runtime.policy_retention = Some(crate::PolicyRetentionSpec {
+        journal_category: "workflow.run.v1".into(),
+        active_states: vec!["running".into()],
+        terminal_states: vec!["completed".into()],
+    });
+    assert_ne!(base_fp, authorization_contract_fingerprint(&with_retention));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&base, &with_retention));
+}
+
+#[test]
 fn contract_semver_matching_handles_ranges_and_prereleases() {
     assert!(contract_version_satisfies("2.1.0", "^2.0.0").unwrap());
     assert!(contract_version_satisfies("2.1.0", "^2.1.0").unwrap());

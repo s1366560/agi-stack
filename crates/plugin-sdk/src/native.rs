@@ -271,9 +271,140 @@ impl GuestHostApi {
             .bind_journal_caller(permission, caller)
             .map_err(|e| PluginError::new("permission_denied", e.to_string()))?;
         journal
-            .compare_and_append_guest(&tenant, &user, batch)
+            .compare_and_append_guest(
+                &tenant,
+                &user,
+                batch,
+                Some(agistack_runtime::journal::GuestPolicyCommitContext {
+                    host: &self.scoped,
+                    current_artifact: None,
+                    previous_artifact: None,
+                }),
+            )
             .await
             .map_err(|e| PluginError::new("journal_compare_and_append", e.to_string()))
+    }
+
+    pub async fn timer_arm(
+        &self,
+        req: agistack_plugin_abi::AbiTimerArmRequest,
+    ) -> Result<(), PluginError> {
+        let caller = self.require_journal_caller()?;
+        self.scoped
+            .timer_arm(caller, req)
+            .await
+            .map_err(|e| PluginError::new("timer_arm", e.to_string()))
+    }
+
+    pub async fn timer_cancel(&self, timer_id: &str) -> Result<bool, PluginError> {
+        let caller = self.require_journal_caller()?;
+        self.scoped
+            .timer_cancel(caller, timer_id)
+            .await
+            .map_err(|e| PluginError::new("timer_cancel", e.to_string()))
+    }
+
+    pub async fn timer_cancel_by_session(&self, session_id: &str) -> Result<usize, PluginError> {
+        let caller = self.require_journal_caller()?;
+        self.scoped
+            .timer_cancel_by_session(caller, session_id)
+            .await
+            .map_err(|e| PluginError::new("timer_cancel_by_session", e.to_string()))
+    }
+
+    pub async fn timer_list(&self) -> Result<Vec<agistack_plugin_abi::AbiTimerEntry>, PluginError> {
+        let caller = self.require_journal_caller()?;
+        self.scoped
+            .timer_list(caller)
+            .await
+            .map_err(|e| PluginError::new("timer_list", e.to_string()))
+    }
+
+    pub async fn timer_mint_id(&self) -> Result<String, PluginError> {
+        let principal = self.require_principal()?;
+        self.scoped
+            .timer_mint_id(principal)
+            .await
+            .map_err(|e| PluginError::new("timer_mint_id", e.to_string()))
+    }
+
+    pub async fn shared_catalog_get(&self, key: &str) -> Result<Option<Value>, PluginError> {
+        let principal = self.require_principal()?;
+        self.scoped
+            .shared_catalog_get(principal, key)
+            .await
+            .map_err(|e| PluginError::new("shared_catalog_get", e.to_string()))
+    }
+
+    pub async fn shared_catalog_list(&self, prefix: &str) -> Result<Vec<String>, PluginError> {
+        let principal = self.require_principal()?;
+        self.scoped
+            .shared_catalog_list(principal, prefix)
+            .await
+            .map_err(|e| PluginError::new("shared_catalog_list", e.to_string()))
+    }
+
+    pub async fn shared_catalog_create_if_absent(
+        &self,
+        key: &str,
+        value: Value,
+    ) -> Result<(), PluginError> {
+        let principal = self.require_principal()?;
+        let inserted = self
+            .scoped
+            .shared_catalog_create_if_absent(principal, key, value)
+            .await
+            .map_err(|e| PluginError::new("shared_catalog_create_if_absent", e.to_string()))?;
+        if !inserted {
+            return Err(PluginError::new(
+                "conflict",
+                "shared catalog key already exists",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn shared_catalog_put(&self, key: &str, value: Value) -> Result<(), PluginError> {
+        let principal = self.require_principal()?;
+        self.scoped
+            .shared_catalog_put(principal, key, value)
+            .await
+            .map_err(|e| PluginError::new("shared_catalog_put", e.to_string()))
+    }
+
+    pub async fn shared_catalog_delete(&self, key: &str) -> Result<bool, PluginError> {
+        let principal = self.require_principal()?;
+        self.scoped
+            .shared_catalog_delete(principal, key)
+            .await
+            .map_err(|e| PluginError::new("shared_catalog_delete", e.to_string()))
+    }
+
+    pub async fn host_runtime_info(
+        &self,
+    ) -> Result<agistack_plugin_abi::AbiHostRuntimeInfo, PluginError> {
+        let _ = self.require_principal()?;
+        Ok(agistack_plugin_abi::AbiHostRuntimeInfo {
+            profile: self.scoped.runtime_profile().to_owned(),
+            shared_scheduling: self.scoped.journal_shared_scheduling(),
+            project_id: self.scoped.journal_project_id(),
+            artifact: self.scoped.policy_artifact().map(str::to_owned),
+            boot_id: Some(self.scoped.boot_id()),
+            entropy_hex: self.scoped.mint_entropy_hex(),
+        })
+    }
+
+    pub async fn eval_pinned_policy(
+        &self,
+        artifact: &str,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, PluginError> {
+        let principal = self.require_principal()?;
+        self.scoped
+            .pinned_policy(principal, artifact, op, input)
+            .await
+            .map_err(|e| PluginError::new("eval_pinned_policy", e.to_string()))
     }
 }
 

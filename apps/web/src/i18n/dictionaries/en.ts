@@ -57,6 +57,7 @@ export const EN_DICTIONARY = {
   'shell.searchPlaceholder': 'Search sessions...',
   'shell.newSession': 'New session',
   'shell.plugins': 'Plugins',
+  'shell.pluginUpdatesBadge': '{count} plugin updates available',
   'shell.settings': 'Settings',
   'shell.security': 'Security & RBAC',
   'shell.inspector': 'Inspector',

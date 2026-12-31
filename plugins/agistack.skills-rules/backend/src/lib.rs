@@ -27,8 +27,6 @@ mod skills;
 #[cfg(feature = "in-host")]
 mod skills_fs;
 #[cfg(feature = "in-host")]
-pub mod upstream;
-#[cfg(feature = "in-host")]
 mod watcher;
 
 #[cfg(feature = "in-host")]

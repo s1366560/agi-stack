@@ -89,7 +89,7 @@ export function recoveryStore(owner: string, plugin: string, session: string, sc
         // Never manufacture or queue a submission receipt in volatile storage.
         // Retry the real store on every interaction, including after an IPC failure.
         const data = await transact(key, change);
-        if (window.agistackDesktop && plugin==='agistack.agent-runtime') updateRecoveryRisk(owner,session,data);
+        if (plugin === 'agistack.agent-runtime') updateRecoveryRisk(owner, session, data);
         if ('conflict' in data) {
           if (change && 'draft' in change && change.edit?.revision !== change.expectedRevision) report(false, true);
           return {saved:false,data};
@@ -105,7 +105,7 @@ export function recoveryStore(owner: string, plugin: string, session: string, sc
         return failed();
       }
     });
-    const stop=change && window.agistackDesktop ? registerRestartGuard('saving',()=> 'busy') : undefined;
+    const stop = change ? registerRestartGuard('saving', () => 'busy') : undefined;
     pending.set(key, task);
     try { return await task; }
     finally { stop?.(); if (pending.get(key) === task) pending.delete(key); }
