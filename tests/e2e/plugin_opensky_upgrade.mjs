@@ -19,7 +19,7 @@ import {
   packageOpenskyWithMockCompanion,
   startMockCompanionControl,
 } from './lib/opensky_mock_companion.mjs';
-import { packageVersion, signedPackages } from './lib/signed_packages.mjs';
+import { packageVersion, releaseTimeout, signedPackages } from './lib/signed_packages.mjs';
 import {
   computeWsAcceptKey,
   createWsFrameDecoder,
@@ -263,7 +263,8 @@ function countSurfaceCommand(session, command) {
 
 test(
   'signed opensky package passes strict check, rejects Cloud, and drains V1->V2 live on Desktop',
-  { timeout: 420000 },
+  // Strict source validation also invokes Cargo, before the three packs.
+  { timeout: releaseTimeout(420_000, 4) },
   async (t) => {
     const hostBin = assertBinaryExists('host');
 
@@ -271,7 +272,7 @@ test(
     const strictCheck = execFileSync(
       hostBin,
       ['plugin', 'check', join(REPO_ROOT, 'plugins', PLUGIN_ID), '--strict'],
-      { encoding: 'utf8', timeout: 60000 },
+      { encoding: 'utf8', timeout: releaseTimeout(60_000, 1) },
     );
     const sourceVersion = JSON.parse(
       readFileSync(join(REPO_ROOT, 'plugins', PLUGIN_ID, 'ui/package.json'), 'utf8'),
