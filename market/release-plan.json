@@ -1,0 +1,655 @@
+{
+  "schema_version": 1,
+  "mode": "plan",
+  "status": "READY",
+  "plan_id": "plan-52c68d3b06b1",
+  "plan_sha256": "52c68d3b06b1589171e349c9fdcd468d10413a561b21d774e153018d95b3e652",
+  "base_source_sha": "3a1c26dc9a42d4922ceb325a44a3857e8cd7790b",
+  "consumed_changesets": [
+    {
+      "file": ".changesets/20261225-cloud-edge-session-status.json",
+      "id": "20261225-cloud-edge-session-status",
+      "sha256": "02674bfd32cf211003e0130b0a08af45d4ff40cfa61d2ec3b16655e6117e1308",
+      "summary": "Share the verified execution target with the workspace status bar"
+    },
+    {
+      "file": ".changesets/20261229-evals-plugin.json",
+      "id": "20261229-evals-plugin",
+      "sha256": "c8eea2107a4ff013f4a8dca679ed83e55674ca7753b811dc7dbbf0938b2bead1",
+      "summary": "Introduce tenant-scoped evaluation runs, suite management and results for Cloud"
+    },
+    {
+      "file": ".changesets/20261230-agent-delivery.json",
+      "id": "20261230-agent-delivery",
+      "sha256": "a495b0186c73185adc454ed502eb58b3c97ec561a55de07fffeef90a428af313",
+      "summary": "Separate agent goal delivery from runtime termination and offer safe continuation after output limits."
+    },
+    {
+      "file": ".changesets/20261230-bot-agent-receipts.json",
+      "id": "20261230-bot-agent-receipts",
+      "sha256": "e38ce4fa4418685d1497ae1844ce2a3c38a707c62710067e792777681c2d0482",
+      "summary": "Preserve Agent failure evidence across delegated reviews and bound Bot progress observations."
+    },
+    {
+      "file": ".changesets/20261231-bot-results.json",
+      "id": "20261231-bot-results",
+      "sha256": "3f5c2ee4711965b09b3f8492ad0642665c4eb3c53e6ae076f5c1d983f82a3b99",
+      "summary": "Open verified Bot results in context and preserve drafts when creating routines"
+    },
+    {
+      "file": ".changesets/20261231-computer-use-inline.json",
+      "id": "20261231-computer-use-inline",
+      "sha256": "ee21c4942f99ba0a0e9317dc72dda02507eaff58c49e15e8634f1a5f5a1e8e85",
+      "summary": "Review desktop application access in the interrupted conversation and preserve verified progress across interruptions."
+    },
+    {
+      "file": ".changesets/20261231-curated-ptc-deadlines.json",
+      "id": "20261231-curated-ptc-deadlines",
+      "sha256": "dbeba3039effc17ca6d8dfa2000bed0842615db0d985eebaeb54fb0ce6622aee",
+      "summary": "Apply the shared QuickJS deadline checks to curated package inputs while preserving frozen releases."
+    },
+    {
+      "file": ".changesets/20261231-desktop-mcp-first-run.json",
+      "id": "20261231-desktop-mcp-first-run",
+      "sha256": "3755825fb4866967bb5c3d6f52012bbd455e1359021f9b237d50a4a362bf19c4",
+      "summary": "Connect Browser and LSP on first install and offer a scoped retry when a local prerequisite is unavailable."
+    },
+    {
+      "file": ".changesets/20261231-desktop-preflight.json",
+      "id": "20261231-desktop-preflight",
+      "sha256": "75ecc4bc19c74bcd6b35bda76c04e5b6a8139cd22e8f777521983bc95f01b300",
+      "summary": "Distinguish desktop helper failures, app consent and system permissions, and revalidate the original target on resume."
+    },
+    {
+      "file": ".changesets/20261231-model-recovery.json",
+      "id": "20261231-model-recovery",
+      "sha256": "33f080c04d32897b307cd24c88d0cac2486341f5cd68acd7765a913b9e1525a9",
+      "summary": "Record scoped model failure facts and preserve the retry budget across transport errors."
+    },
+    {
+      "file": ".changesets/20261231-result-preview.json",
+      "id": "20261231-result-preview",
+      "sha256": "65231dedd227f1568253bd238773c5b9ae24bd370d35076ec1b5604f0d124995",
+      "summary": "Open saved Agent results in context and protect actions that interrupt work."
+    },
+    {
+      "file": ".changesets/20261231-retrieval-recovery.json",
+      "id": "20261231-retrieval-recovery",
+      "sha256": "a4fe4936bfd01e46e648ad35b8f8fc0b40d2a7ba0a816fc92f67a2c1fc7f5d86",
+      "summary": "Expose web response boundaries and resumable script read batches."
+    }
+  ],
+  "summary": {
+    "total": 31,
+    "publish": 31,
+    "reuse": 0,
+    "pending_matrix_verify": 0,
+    "blocked": 0,
+    "warnings": 0
+  },
+  "items": [
+    {
+      "plugin_id": "agistack-plugin-json-tools",
+      "origin": "curated",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "2.0.1",
+      "to_version": "2.1.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "de8a555200d47aa47fa7a62a30a9aed54b11627b9197834067143f87d6546959",
+      "content_digest": "a0c23ced16f8f4947179bf105147f3a650a754489a9421d9f7abbf77622ad30a",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261231-curated-ptc-deadlines(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack-plugin-nextgen-preview",
+      "origin": "curated",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "9.0.0-alpha.1",
+      "to_version": "9.0.0-alpha.2",
+      "bump_source": "changeset",
+      "prerelease": true,
+      "input_digest": "de8a555200d47aa47fa7a62a30a9aed54b11627b9197834067143f87d6546959",
+      "content_digest": "a0c23ced16f8f4947179bf105147f3a650a754489a9421d9f7abbf77622ad30a",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261231-curated-ptc-deadlines(prerelease)"
+      ]
+    },
+    {
+      "plugin_id": "agistack-plugin-release-pack",
+      "origin": "curated",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "2.0.1",
+      "to_version": "2.1.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "de8a555200d47aa47fa7a62a30a9aed54b11627b9197834067143f87d6546959",
+      "content_digest": "a0c23ced16f8f4947179bf105147f3a650a754489a9421d9f7abbf77622ad30a",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261231-curated-ptc-deadlines(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack-plugin-text-metrics",
+      "origin": "curated",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "2.0.1",
+      "to_version": "2.1.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "de8a555200d47aa47fa7a62a30a9aed54b11627b9197834067143f87d6546959",
+      "content_digest": "a0c23ced16f8f4947179bf105147f3a650a754489a9421d9f7abbf77622ad30a",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261231-curated-ptc-deadlines(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.6.0",
+      "to_version": "0.7.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "b68691820306aa16f36f68d1582a5c7c70099da7d68dc68897056ffd06ddc709",
+      "content_digest": "d864125b1b1b3207a37bcb833162bec74a8c9b736f3732d58cf7ccff2701bc31",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261230-agent-delivery(patch)",
+        "changeset:20261231-computer-use-inline(minor)",
+        "changeset:20261231-result-preview(minor)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.automations",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.1.1",
+      "to_version": "0.1.2",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "6a317cc5d60a34764b68d6baf2120f6b70fadd7cfa4784098fe546effe1e66f0",
+      "content_digest": "e2354a0b3d6404abf58726ae9cb25d431ca56939ea936fd657cf2c2c10049d5d",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.bot",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.6.0",
+      "to_version": "0.7.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "59034766388881d174d1e111a6c950849514d02fba90262ce4eeab511b64a40c",
+      "content_digest": "6aab22638ca6fdb3933b3b1d8db170dd42707c01ecc86fe1f305738c3bf070dc",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261230-bot-agent-receipts(patch)",
+        "changeset:20261231-bot-results(minor)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.bot-acp",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.3.9",
+      "to_version": "0.3.10",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "7f47c7b6490e4f79006d12b995838b667608b74f604bfb4ca066b92aa13ef19b",
+      "content_digest": "544ce6ffbb482e4ca0407f1f8755f228b012b3c3dce3c09a8525b7e0a88cbdb9",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.bot-agent-bridge",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.10",
+      "to_version": "0.3.11",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "333e40ac854c002c7ae6af3442a6f38974ad63bd148b982ab83c1c2c43e33e2f",
+      "content_digest": "75243c0ae79f12f1df79ebdabdc82d82e3954d7323c1189fac25a7c0a14842a5",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261230-bot-agent-receipts(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.browser",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.4.3",
+      "to_version": "0.4.4",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "a14f37b435fa7f48157c72d5f4ae444c0a7e89f48cd7fcb3eed4aeddd82bbcb0",
+      "content_digest": "98846e4c9a0618fd7edcd8e0a539b15da7a2279e4e9131e17439749bcb5750d0",
+      "expected_checksums_sha256": null,
+      "missing_variants": [
+        "linux-x86_64",
+        "linux-aarch64",
+        "macos-x86_64",
+        "macos-aarch64",
+        "windows-x86_64",
+        "windows-aarch64"
+      ],
+      "trigger_reasons": [
+        "changeset:20261231-desktop-mcp-first-run(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.0",
+      "to_version": "0.3.1",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "674ee67e7e7ddcbf9b84a0c6feade2a77da21e7ec19495214e2c5c101a03081b",
+      "content_digest": "b65bd080cfaf71c2e8d37e280dd2f109600894148c021d3129558e135ecf3582",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261225-cloud-edge-session-status(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.4.0",
+      "to_version": "0.4.1",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "bae2c3b10c0f20c54af6f45e74d2b4899d2fe028f63701c5048b694aa0d8c2e8",
+      "content_digest": "01869298be73e0360aa16556f3d2583d6797bead071096d4c5f81544b10e4c8c",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.cua",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.5.1",
+      "to_version": "0.6.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "e92896caf8b9eff6c8a90cbd4fdaa19689155efd977d45bad15867b12593f605",
+      "content_digest": "7df84332a3c7fe811483dc23b9eb7645ec0f8e8889d12c126cc98cecc99f20b5",
+      "expected_checksums_sha256": null,
+      "missing_variants": [
+        "linux-x86_64",
+        "linux-aarch64",
+        "macos-x86_64",
+        "macos-aarch64",
+        "windows-x86_64",
+        "windows-aarch64"
+      ],
+      "trigger_reasons": [
+        "changeset:20261231-computer-use-inline(minor)",
+        "changeset:20261231-desktop-preflight(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.deliverables",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.4.0",
+      "to_version": "0.5.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "f5d91805d68122a0b07178cc5f1eb6755a5178246f902d3a83b6730646e54df8",
+      "content_digest": "14c8c1352898e10bb72a3434c326fe11692bb8f549deb2d70a1f5f92d16bb079",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261231-result-preview(minor)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.dev-workspace",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.4.0",
+      "to_version": "0.4.1",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "b665cc6d7b87dd5471195c16d4ee04858b0a237ad412f6c444edd0bbfca630bf",
+      "content_digest": "ea9962038f9c2c163a25fe3c9eb6b745eb59fc8859335e64ee3f8cebfeda532d",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.evals",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_INITIAL",
+      "from_version": null,
+      "to_version": "0.1.0",
+      "bump_source": "initial",
+      "prerelease": false,
+      "input_digest": "9b1f66a2e9cf49ea83d55926133132c2b3f8d198feba0698589f36e0717fa3b6",
+      "content_digest": "6e2a71fb1e28dc8fe9322d955a6ad88b8a9ac4185c3e876a3bd7e17a7e0ae16f",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "new_unreleased_plugin"
+      ]
+    },
+    {
+      "plugin_id": "agistack.llm-router",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.4.3",
+      "to_version": "0.4.4",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "4f536dcbfc32484e9df489ac4e2023a81871bdf3c17135d7ddb52bee4c050e9d",
+      "content_digest": "e95bf19cfc4e7f715e05e7402bfd688cfa025004647223134892ef805c38bf41",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261231-computer-use-inline(patch)",
+        "changeset:20261231-model-recovery(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.lsp",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.4.3",
+      "to_version": "0.4.4",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "6630253e0ea0d502e4cae01d74e37d8eda3b0c1a8e5afcc57cae69f86630fb16",
+      "content_digest": "b708985180c41a881a7a218559fe8709605ea02d50feb6393c91fdfcbe6e6cda",
+      "expected_checksums_sha256": null,
+      "missing_variants": [
+        "linux-x86_64",
+        "linux-aarch64",
+        "macos-x86_64",
+        "macos-aarch64",
+        "windows-x86_64",
+        "windows-aarch64"
+      ],
+      "trigger_reasons": [
+        "changeset:20261231-desktop-mcp-first-run(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.mcp",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.4.3",
+      "to_version": "0.4.4",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "7ccf31b0ead2243db581f8348b083963112f016824e4fd7872bf0c4c6cc0fb40",
+      "content_digest": "59e72c5dbf308d34a0d6da797ac26631cce19a0c8a27b7f258dc0cd1809568c9",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261231-desktop-mcp-first-run(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.memory-graph",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.6.0",
+      "to_version": "0.6.1",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "0a71852820f9609c81145ddb243b9af7a4a29871fb6cb4d63da98911502db2b9",
+      "content_digest": "e0bec085b775f9157a824e50a170e84ab01a9fcf1c0f77b9cd3ba6e6ffb37e0e",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.observability",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.3.10",
+      "to_version": "0.3.11",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "c881caa7a401f9eeb92a6b201c600dd3faf471ed5dcbdfd26ee799c73a3060b4",
+      "content_digest": "b6f734a943cb60b1165a2a52a1c58060092aa716a233ab9822fecbcabc838c41",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.opensky",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.2.1",
+      "to_version": "0.2.2",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "96b4b9e9457da06cb07715176b1027fa9adc97d990d76671a048dda506414783",
+      "content_digest": "adec2020d219111326fe93e068c347bef4349a11a71446938d397d472444d542",
+      "expected_checksums_sha256": null,
+      "missing_variants": [
+        "linux-x86_64",
+        "linux-aarch64",
+        "macos-x86_64",
+        "macos-aarch64",
+        "windows-x86_64",
+        "windows-aarch64"
+      ],
+      "trigger_reasons": [
+        "changeset:20261231-desktop-preflight(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.orchestration",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.6.0",
+      "to_version": "0.6.1",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "d457787d6480357340f34694188157da131370b9e4666afc98c8970e1ddc9077",
+      "content_digest": "413b5611bf3b01d63e5e9803302cb86132dd4b82d539ff83b3c04fada22eafe1",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.plan-todo",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.3.11",
+      "to_version": "0.3.12",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "eee7a4ee718c6f194823ae78a23ef6bf97ed16f8cb1e9292b983258213cbd439",
+      "content_digest": "58f90665ebdb0a51db6ad6b32e07db54746d1f53d2b66c9b2fbfdd4fb439fcdd",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.plugin-tools",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.3.3",
+      "to_version": "0.3.4",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "15812d972d9809c73a451ed6845d16c87502cc681040481fa8bcaf103ef616d4",
+      "content_digest": "2f2ba2da8441661fdbe48ca83caf67b0a53490b187a2e546c0bb0c9af64f59bf",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.ptc-wasm",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.4.0",
+      "to_version": "0.4.1",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "18f49e88e1402f9d39315152dc6fd24abbd5cf1a10b6418544cfe4df82d1dbf8",
+      "content_digest": "eaba1f8ca0720020aa57d96427f54cc11a1e6dcc802322aa9c1f1f3a7bae616e",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261231-retrieval-recovery(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.rightbar",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.3.9",
+      "to_version": "0.3.10",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "1ea68d72d65a32ff58ef7647b377c1bacf6ccde0675feb24600ebe16423213c7",
+      "content_digest": "d269bfa8ac4db069a493de52f8b9432cd54912bf546063246a9056f9edea9f6b",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.skills-rules",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.6.0",
+      "to_version": "0.6.1",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "528054e59b4582786fd652b448b7eb50744c856c06deb78197dff7b4e25882bb",
+      "content_digest": "82a5041edb3e478c10f8026cdaf66d0a60fd396f8710a9dd091dccf0b4578ad1",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.subagent-team",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_TRANSITIVE_PATCH",
+      "from_version": "0.6.0",
+      "to_version": "0.6.1",
+      "bump_source": "transitive",
+      "prerelease": false,
+      "input_digest": "aeb1995993c56d253c8aec861eb3179cc11192ab63b7c64b9ffe00d57a9edb71",
+      "content_digest": "d642c63bfd81c612c2c07373f4603be2a852ca60712af2c121342a78d8754152",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "input_digest_changed"
+      ]
+    },
+    {
+      "plugin_id": "agistack.tools-workspace",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.3.9",
+      "to_version": "0.4.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "1865360a57b5aaf381979034e2170c53d176762c8ff1a638698d35b453263641",
+      "content_digest": "b7e131d54d0a139c28417c89b07195c041d86abb22a0cd1ad492a4546fb60e91",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261231-result-preview(minor)",
+        "changeset:20261231-retrieval-recovery(patch)"
+      ]
+    },
+    {
+      "plugin_id": "agistack.workflows",
+      "origin": "official",
+      "action": "publish",
+      "verdict": "PLAN_BUMP",
+      "from_version": "0.7.0",
+      "to_version": "0.8.0",
+      "bump_source": "changeset",
+      "prerelease": false,
+      "input_digest": "1246e0615788b3447ece4409346bcf5aca26e643664ea271e85e09816f90a200",
+      "content_digest": "bbd10bf23896156787d5ad4f751578c6da9cdb1d487ecfbc839eb38744074ce7",
+      "expected_checksums_sha256": null,
+      "missing_variants": [],
+      "trigger_reasons": [
+        "changeset:20261231-result-preview(minor)"
+      ]
+    }
+  ],
+  "blockers": [],
+  "warnings": []
+}

@@ -550,6 +550,60 @@ test('Stage 4B L3: official stable + newer prerelease binds archive receipts to 
   assert.ok(dAgent.reuse_targets.some((r) => r.tag === 'agistack.bot@0.4.0-rc.1'));
 });
 
+test('curated ledger refresh pins signed history after the catalog stops exporting old versions', async (t) => {
+  const fx = createSyntheticWorkspace(t);
+  const kp = makeSigner();
+  fx.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));
+  const id = 'agistack-plugin-json-tools';
+  function refresh(index, prevState = null) {
+    const v2Bytes = Buffer.from(JSON.stringify(index));
+    return buildReleaseStateFromLiveIndex({
+      repoRoot: fx.root, v2Bytes, v2SigBytes: kp.signBytes(v2Bytes), prevState,
+    });
+  }
+  const previous = refresh(makeLiveV2(fx, kp.keyId));
+  const catalog = 'crates/plugins/src/builtin_catalog.rs';
+  fx.write(catalog, readFileSync(path.join(fx.root, catalog), 'utf8').replace('2.0.0', '2.1.0'));
+  const digests = { '2.1.0': 'c'.repeat(64), ...previous.packages[id].version_digests };
+  const index = makeLiveV2(fx, kp.keyId, {
+    [id]: { versions: ['2.1.0', '2.0.0', '2.0.1'], sha256ByVer: digests },
+  });
+  await t.test('adds the new release and preserves both historical receipts on rerun', () => {
+    const next = refresh(index, previous);
+    assert.deepEqual(next.packages[id].exported_versions, ['2.1.0', '2.0.1', '2.0.0']);
+    assert.deepEqual(next.packages[id].version_digests, digests);
+    assert.equal(next.packages[id].archive_sha256, digests['2.1.0']);
+    assert.deepEqual(refresh(index, next), next);
+  });
+  await t.test('rejects an omitted former active release', () => {
+    const missing = structuredClone(index);
+    missing.packages.find((pkg) => pkg.id === id).versions.pop();
+    assert.throws(() => refresh(missing, previous), /json-tools@2\.0\.1.*not published/);
+  });
+  await t.test('rejects a changed historical digest even with a trusted signature', () => {
+    const changed = structuredClone(index);
+    changed.packages.find((pkg) => pkg.id === id).versions[1].sha256 = 'd'.repeat(64);
+    assert.throws(() => refresh(changed, previous), /json-tools@2\.0\.0.*digest/);
+  });
+  await t.test('rejects missing digest evidence in the signed index or previous ledger', () => {
+    const missing = structuredClone(index);
+    delete missing.packages.find((pkg) => pkg.id === id).versions[1].sha256;
+    assert.throws(() => refresh(missing, previous), /json-tools@2\.0\.0.*digest/);
+    const incomplete = structuredClone(previous);
+    delete incomplete.packages[id].version_digests['2.0.0'];
+    assert.throws(() => refresh(index, incomplete), /json-tools@2\.0\.0.*digest/);
+  });
+  await t.test('rejects missing historical exports and ambiguous signed receipts', () => {
+    const incomplete = structuredClone(previous);
+    incomplete.packages[id].exported_versions.pop();
+    assert.throws(() => refresh(index, incomplete), /json-tools.*historical exports/);
+    const duplicate = structuredClone(index);
+    const versions = duplicate.packages.find((pkg) => pkg.id === id).versions;
+    versions.unshift({ ...versions[1], sha256: 'd'.repeat(64) });
+    assert.throws(() => refresh(duplicate, previous), /json-tools.*duplicate/);
+  });
+});
+
 test('Stage 4B L4: post-publication ledger refresh skips brand-new unpublished plugins while failing closed on missing published plugins', (t) => {
   const fx = createSyntheticWorkspace(t, { agentVersion: '0.3.14', botVersion: '0.4.0', lspVersion: '0.3.6' });
   const kp = makeSigner();
