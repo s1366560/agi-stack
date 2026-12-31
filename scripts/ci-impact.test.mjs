@@ -294,8 +294,17 @@ test('planCiImpact scopes low-blast Rust crates, K8s operator, and single plugin
   assert.equal(cuaContract.run_frontend, true);
   assert.equal(cuaContract.run_signed_catalog, true);
   assert.equal(cuaContract.run_tools_e2e, true);
-  assert.equal(cuaContract.run_signed_sessions, false);
-  assert.equal(cuaContract.run_signed_automation, false);
+  // The desktop input port consumes the shared contract in the standalone
+  // Host. A package-only implementation change must remain narrowly scoped.
+  assert.ok(cuaContract.rust_packages.includes('agistack-desktop-input'));
+  assert.equal(cuaContract.run_signed_sessions, true);
+  assert.equal(cuaContract.run_signed_automation, true);
+  const cuaGuest = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['plugins/agistack.cua/backend/src/guest.rs'] });
+  assert.equal(cuaGuest.run_signed_catalog, true);
+  assert.equal(cuaGuest.run_tools_e2e, true);
+  assert.equal(cuaGuest.run_signed_sessions, false);
+  assert.equal(cuaGuest.run_signed_automation, false);
+  assert.deepEqual(cuaGuest.wasm_plan.guest_crates, ['agistack-cua-plugin']);
   assert.equal(cuaContract.run_market_programs, true);
   for (const file of ['apps/cua-helper/macos/Server.swift', 'apps/cua-helper/windows/Program.cs', 'apps/cua-helper/linux/src/main.rs']) {
     const change = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
