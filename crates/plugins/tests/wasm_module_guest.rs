@@ -39,22 +39,9 @@ async fn observability_guest_routes_use_the_host_caller_and_live_grants() {
     assert_eq!(unsigned.status, PluginTaskStatus::Failed, "{unsigned:?}");
     let done = observer.install(&manager, manifest, true).await;
     assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
-    // A prerelease of the installed stable version is already a downgrade.
-    // Plain installation must reject it before mounting the guest.
+    // Use a newer signed manifest to isolate the embedded declaration check
+    // from the installer's independent downgrade check.
     let mut tampered = manifest.clone();
-    tampered.version = format!("{}-tampered", manifest.version);
-    let downgrade = observer.install(&manager, &tampered, true).await;
-    assert_eq!(downgrade.status, PluginTaskStatus::Failed, "{downgrade:?}");
-    assert!(
-        downgrade
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("version downgrade rejected"),
-        "{downgrade:?}"
-    );
-    // A newer signed manifest still cannot replace the authorized instance
-    // when the declarations embedded in the Wasm module do not match it.
     let mut next = semver::Version::parse(&manifest.version).unwrap();
     next.patch += 1;
     tampered.version = next.to_string();

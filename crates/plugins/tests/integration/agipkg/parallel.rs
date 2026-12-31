@@ -16,6 +16,27 @@ fn ledger(root: &Path) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn direct_signed_prerelease_install_cannot_downgrade_the_selected_stable_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (pm, mut candidate) = transition(root).await;
+    let before = ledger(root);
+    candidate.version.push_str("-rc.1");
+    let rejected = install(&pm, &publish(root, &candidate), false).await;
+    assert_eq!(rejected.status, PluginTaskStatus::Failed, "{rejected:?}");
+    assert!(
+        rejected
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("version downgrade rejected"),
+        "{rejected:?}"
+    );
+    assert_eq!(ledger(root), before);
+    assert_eq!(pm.kernel().active_manifest(ID).unwrap().version, "1.1.0");
+}
+
+#[tokio::test]
 async fn parallel_releases_have_distinct_bytes_and_restore_only_the_default() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
