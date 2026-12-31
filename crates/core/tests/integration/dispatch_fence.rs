@@ -388,7 +388,7 @@ fn uncertain_write_allows_reads_but_cannot_be_reissued_in_the_batch_or_on_resume
         header
             .tool_names
             .iter()
-            .map(|n| ToolDefinition::name_only(n))
+            .map(ToolDefinition::name_only)
             .collect(),
         &["read", "list"],
     );
