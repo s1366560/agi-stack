@@ -562,10 +562,17 @@ mod tests {
                 assert!(summary.fingerprint.starts_with("sha256:"));
                 assert_eq!(summary.fingerprint.len(), 7 + 64);
             }
+            // The original Evals adapter used its package version.
+            assert_eq!(
+                exported.service_contracts["evals"]
+                    .iter()
+                    .map(|spec| spec.contract_version.as_str())
+                    .collect::<Vec<_>>(),
+                ["0.1.0"]
+            );
             for service in [
                 "cloud-edge",
                 "opensky",
-                "evals",
                 "bot-acp",
                 #[cfg(feature = "legacy-bot-agent-bridge")]
                 "bot-agent-bridge",

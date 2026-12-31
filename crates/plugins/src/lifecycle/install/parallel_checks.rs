@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use agistack_runtime::scoped_api::service::{service_name, stream_service};
 use agistack_runtime::{
     permission_matches, PluginEventsSpec, PluginManifestV2, PluginRouteSpec, PluginRuntimeKind,
+    PluginUiRenderer,
 };
 
 use crate::lifecycle::ui_contract::{compatible_ui_upgrade, same_ui_contract};
@@ -114,6 +115,49 @@ pub(crate) fn adapter_cutover(before: &PluginManifestV2, next: &PluginManifestV2
     stream_service(before) != stream_service(next) || serial_service_cutover(before, next)
 }
 
+// During a drained adapter cutover a sandboxed slot may start naming
+// its export in the same client module. Existing names, grants, module
+// paths and slot identities stay pinned, including on reverse cutover.
+fn compatible_cutover_ui(
+    adapter: &PluginManifestV2,
+    standalone: &PluginManifestV2,
+    approved: &[&str],
+) -> bool {
+    if compatible_ui_upgrade(&adapter.ui, &standalone.ui, approved) {
+        return true;
+    }
+    if standalone.delivery.is_none() || !adapter.ui.sandboxed() || !standalone.ui.sandboxed() {
+        return false;
+    }
+    let shared = |grant: &str| {
+        [adapter, standalone]
+            .iter()
+            .all(|m| m.permissions.required.iter().any(|p| p == grant))
+    };
+    if !shared("ui:client_module") {
+        return false;
+    }
+    let mut old = adapter.ui.clone();
+    for slot in &mut old.slots {
+        if slot.renderer == PluginUiRenderer::ClientModule
+            && slot.entry.is_some()
+            && slot.export_name.is_none()
+            && shared(&format!("ui:slot:{}", slot.slot))
+        {
+            let Some(next) = standalone
+                .ui
+                .slots
+                .iter()
+                .find(|candidate| slot.id == candidate.id && slot.slot == candidate.slot)
+            else {
+                return false;
+            };
+            slot.export_name.clone_from(&next.export_name);
+        }
+    }
+    compatible_ui_upgrade(&old, &standalone.ui, approved)
+}
+
 /// Allow upgrading a `stream_service` Wasm plugin into a standalone `WasmModule`
 /// backed by generic Host ports when routes/UI/events are preserved (or additively
 /// extended) and all newly required permissions were explicitly approved.
@@ -129,7 +173,7 @@ pub(super) fn stream_to_standalone_transition(
         && !stream_service(next)
         && !agistack_runtime::session_module(before)
         && !agistack_runtime::session_module(next)
-        && compatible_ui_upgrade(&before.ui, &next.ui, approved)
+        && compatible_cutover_ui(before, next, approved)
         && additive_routes(&before.routes, &next.routes)
         && additive_events(&before.events, &next.events)
         && requests_generic_host_port(next)
@@ -154,7 +198,7 @@ pub(super) fn standalone_to_stream_rollback(
         && service_name(next).is_ok()
         && !agistack_runtime::session_module(before)
         && !agistack_runtime::session_module(next)
-        && compatible_ui_upgrade(&next.ui, &before.ui, &["ui:view"])
+        && compatible_cutover_ui(next, before, &["ui:view"])
         && additive_routes(&next.routes, &before.routes)
         && additive_events(&next.events, &before.events)
         && all_new_required_approved(before, next, approved)

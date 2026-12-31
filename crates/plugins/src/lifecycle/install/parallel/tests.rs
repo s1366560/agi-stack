@@ -89,6 +89,7 @@ fn every_migrated_package_preserves_the_frozen_service_surface_and_can_restore_i
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for relative in [
         "crates/harness-resources/src/legacy_agent.json",
+        "crates/eval-transport/src/legacy.json",
         "crates/desktop-input/src/legacy.json",
         "crates/model-provider/src/legacy.json",
         "crates/mcp-connections/src/legacy.json",
@@ -145,4 +146,37 @@ fn every_migrated_package_preserves_the_frozen_service_surface_and_can_restore_i
             );
         }
     }
+}
+
+#[test]
+fn a_drained_adapter_can_name_an_existing_slot_but_not_retarget_it() {
+    let mut old: PluginManifestV2 = serde_json::from_str(include_str!(
+        "../../../../../device-transport/src/legacy/manifest-v03.json"
+    ))
+    .unwrap();
+    let mut next: PluginManifestV2 = toml::from_str(include_str!(
+        "../../../../../../plugins/agistack.cloud-edge/agistack-plugin.toml"
+    ))
+    .unwrap();
+    let allowed = ["event:request:host.device_transport", "device:transport"];
+    assert!(parallel_checks::stream_to_standalone_transition(
+        &old, &next, &allowed
+    ));
+    let slot = next.ui.slots[0].clone();
+    next.ui.slots[0].entry = Some("ui/other.mjs".into());
+    assert!(!parallel_checks::stream_to_standalone_transition(
+        &old, &next, &allowed
+    ));
+    next.ui.slots[0] = slot;
+    old.ui.slots[0].export_name = Some("AnotherExport".into());
+    assert!(!parallel_checks::stream_to_standalone_transition(
+        &old, &next, &allowed
+    ));
+    old.ui.slots[0].export_name = None;
+    old.permissions
+        .required
+        .retain(|p| p != "ui:slot:composer.toolbar");
+    assert!(!parallel_checks::stream_to_standalone_transition(
+        &old, &next, &allowed
+    ));
 }
