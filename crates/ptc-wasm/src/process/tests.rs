@@ -101,6 +101,18 @@ async fn validation_never_starts_guest_and_init_checks_version_manifest_and_acti
     ));
     worker.await.unwrap().unwrap();
 
+    // Reusing compiled code must not reuse validation of a different policy.
+    let mut invalid = expected.clone();
+    invalid.runtime.limits.max_memory_bytes = Some(1);
+    let (mut pipe, worker) = launch(HostFrame::Validate {
+        version: VERSION,
+        manifest: Box::new(invalid),
+        wasm: encode_wasm(&trap).unwrap(),
+    })
+    .await;
+    assert!(matches!(receive(&mut pipe).await, WorkerFrame::Rejected));
+    worker.await.unwrap().unwrap();
+
     let bad_version = HostFrame::Validate {
         version: VERSION + 1,
         manifest: Box::new(expected),

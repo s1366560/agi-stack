@@ -148,7 +148,15 @@ pub async fn validate_process_module(
     bytes: &[u8],
 ) -> Result<(), String> {
     let validate = async {
-        let (mut child, mut input, mut output) = spawn(None, Purpose::Preflight)?;
+        // Inspection, component adoption and activation can preflight the same
+        // archive. Share only Wasmtime's compiled code in the protected account
+        // cache. Each Validate still checks the supplied bytes and manifest in
+        // a new worker without instantiating the guest.
+        #[cfg(unix)]
+        let cache = code_cache::directory();
+        #[cfg(not(unix))]
+        let cache = None;
+        let (mut child, mut input, mut output) = spawn(cache, Purpose::Preflight)?;
         let hello = HostFrame::Validate {
             version: VERSION,
             manifest: Box::new(manifest.clone()),
