@@ -7,9 +7,9 @@ import test from 'node:test';
 import { startHost } from '../lib/host_process.mjs';
 import { installLocalPluginAndWait } from '../lib/scenario_helpers.mjs';
 import { release } from '../lib/stream_upgrade.mjs';
-import { signedPackages } from '../lib/signed_packages.mjs';
+import { releaseTimeout, signedPackages } from '../lib/signed_packages.mjs';
 
-test('signed CUA supplies a native helper on install, update, rollback and cold restore', {timeout:600000}, async t => {
+test('signed CUA supplies a native helper on install, update, rollback and cold restore', {timeout:releaseTimeout(600000,3)}, async t => {
   const kit = signedPackages();
   let host;
   t.after(async () => {

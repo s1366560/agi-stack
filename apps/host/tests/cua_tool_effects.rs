@@ -43,7 +43,7 @@ impl GuestServiceGate for Guest {
 #[async_trait::async_trait]
 impl ZeroPrivilegePlugin for Guest {
     fn manifest(&self) -> PluginManifestV2 {
-        agistack_cua_plugin::manifest()
+        agistack_cua_plugin::legacy_manifest()
     }
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         host.activate_guest_service(Arc::new(Self)).await
@@ -57,7 +57,9 @@ async fn desktop(dir: &tempfile::TempDir) -> (HostKernel, EventBusToolHost) {
         Arc::new(WasmtimePtcRuntime::new()),
     );
     kernel
-        .register_guest_adapter(agistack_cua_plugin::manifest(), move || Arc::new(factory))
+        .register_guest_adapter(agistack_cua_plugin::legacy_manifest(), move || {
+            Arc::new(factory)
+        })
         .unwrap();
     kernel
         .mount_plugin(

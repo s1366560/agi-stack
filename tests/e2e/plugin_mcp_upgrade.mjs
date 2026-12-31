@@ -7,7 +7,7 @@ import test from 'node:test';
 import {randomSecret, waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
+import {releaseTimeout,signedPackages} from './lib/signed_packages.mjs';
 import {packageProgram} from './lib/program_package.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 import {extractToolResultText, findToolResults, installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
@@ -71,7 +71,7 @@ const gone=pid=>{
 };
 
 test('MCP upgrade keeps the downstream package fixed and drains only retired transports',
-  {timeout:600000, skip:process.platform==='win32'},async t=>{
+  {timeout:releaseTimeout(600000,4), skip:process.platform==='win32'},async t=>{
     const kit=signedPackages();
     const mock=await startMockLlm();
     let host;

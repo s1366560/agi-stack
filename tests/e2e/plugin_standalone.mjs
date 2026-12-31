@@ -7,10 +7,10 @@ import {REPO_ROOT} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {buildAutomationRelease} from './lib/automation_release.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
+import {releaseTimeout,signedPackages} from './lib/signed_packages.mjs';
 
 test('standalone Host runs the complete signed first-party catalog', {
-  timeout: 1800000,
+  timeout: releaseTimeout(1800000,25),
 }, async t => {
   const kit = signedPackages();
   let host;
