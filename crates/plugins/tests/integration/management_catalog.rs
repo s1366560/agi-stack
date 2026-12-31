@@ -92,3 +92,59 @@ async fn management_catalog_and_preflight_follow_the_actual_session_authority() 
         kernel.dispose().await;
     }
 }
+
+#[tokio::test]
+async fn dropping_manager_only_removes_management_tools_from_a_live_kernel() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = HostKernel::new("cloud");
+    let manager = PluginManager::new(
+        "cloud",
+        dir.path(),
+        kernel.clone(),
+        Arc::new(WasmtimePtcRuntime::new()),
+    );
+    let weak = Arc::downgrade(&manager);
+    drop(manager);
+    assert!(weak.upgrade().is_none());
+    let session = PrincipalContext {
+        user_id: "session:s1".into(),
+        role: "member".into(),
+        auth_method: "session_tool".into(),
+        ..PrincipalContext::anonymous("tenant-a")
+    };
+    let dispatch = async |topic: &str, payload: Value| {
+        kernel
+            .events()
+            .run_intercept(
+                EventEnvelope::new(topic, "agistack.agent-runtime", &session, payload),
+                Arc::new(|env| Box::pin(async move { Ok(env.payload) })),
+            )
+            .await
+    };
+    let ordinary = json!({"name":"spawn_subagent","plugin_id":"agistack.subagent-team"});
+    let catalog = dispatch(
+        "tools.catalog",
+        json!({"session_id":"s1","tools":[
+            ordinary, {"name":"plugin_manager","plugin_id":"agistack.plugin-tools"}
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(catalog["tools"], json!([ordinary]));
+    let spawn = json!({"session_id":"s1","tool":"spawn_subagent","arguments":{}});
+    assert_eq!(
+        dispatch("tools.pipeline", spawn.clone()).await.unwrap(),
+        spawn
+    );
+    for name in [
+        "plugin_manager",
+        "plugin_market",
+        "runtime_inspect",
+        "session_plugin",
+        "plugin_recommend",
+    ] {
+        let payload = json!({"session_id":"s1","tool":name,"arguments":{}});
+        assert!(dispatch("tools.pipeline", payload).await.is_err());
+    }
+    kernel.dispose().await;
+}

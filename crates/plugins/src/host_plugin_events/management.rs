@@ -43,6 +43,11 @@ pub(super) fn allowed(topic: &str, args: &Value) -> bool {
     )
 }
 
+pub(super) fn is_management_tool(name: &Value) -> bool {
+    matches!(name.as_str(), Some("session_plugin" | "plugin_recommend"))
+        || OPTIONS.iter().any(|rule| name == rule.name)
+}
+
 fn local(manager: &PluginManager, env: &EventEnvelope) -> bool {
     !manager.profile_name.eq_ignore_ascii_case("cloud")
         && env.tenant_id == "default"
@@ -114,15 +119,20 @@ impl PluginManager {
             Arc::new(move |env, next| {
                 let weak = weak.clone();
                 Box::pin(async move {
-                    if env.caller_superadmin {
+                    // A live kernel may outlast its management handlers. Keep
+                    // independent tools available and hide all management entries.
+                    let manager = weak.upgrade();
+                    if env.caller_superadmin && manager.is_some() {
                         return next(env).await;
                     }
-                    let manager = upgrade_manager(&weak)?;
-                    let session = local(&manager, &env);
+                    let session = manager.as_ref().is_some_and(|mgr| local(mgr, &env));
                     let tenant = env.tenant_id.clone();
                     let mut result = next(env).await?;
                     if let Some(items) = result.get_mut("tools").and_then(Value::as_array_mut) {
-                        items.retain_mut(|item| project(&manager, &tenant, session, item));
+                        items.retain_mut(|item| match &manager {
+                            Some(mgr) => project(mgr, &tenant, session, item),
+                            None => !is_management_tool(&item["name"]),
+                        });
                     }
                     Ok(result)
                 })

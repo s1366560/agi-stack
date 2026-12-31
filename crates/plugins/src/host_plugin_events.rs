@@ -143,7 +143,9 @@ impl PluginManager {
             Arc::new(move |mut env, next| {
                 let weak = weak.clone();
                 Box::pin(async move {
-                    if upgrade_manager(&weak)?.deny_management_option(&mut env) {
+                    if management::is_management_tool(&env.payload["tool"])
+                        && upgrade_manager(&weak)?.deny_management_option(&mut env)
+                    {
                         return Ok(env.payload);
                     }
                     let args = &env.payload["arguments"];
