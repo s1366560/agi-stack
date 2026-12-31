@@ -44,7 +44,19 @@ impl<H: BridgeHost> Ledger<'_, H> {
             return Ok(update("running", "Stopping delegation"));
         }
         let query = row.tracker.query(&self.sid, 0);
-        let snapshot = self.control(&row, EVENTS, query).await?;
+        // A large transcript may exceed the event transport budget. A
+        // pending-only read still allows the caller to approve or deny.
+        let snapshot = match self.control(&row, EVENTS, query).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                self.control(
+                    &row,
+                    EVENTS,
+                    json!({"session_id":self.sid,"private":true,"after_seq":u64::MAX}),
+                )
+                .await?
+            }
+        };
         if snapshot["session_id"] != self.sid {
             return Err(error("private Agent session mismatch"));
         }
@@ -125,11 +137,18 @@ impl<H: BridgeHost> Ledger<'_, H> {
     ) -> Reply {
         let tool = &pending["tool_name"];
         let kind = &pending["kind"];
-        let question = question(kind, tool).ok_or_else(|| error("unknown approval kind"))?;
+        let classified =
+            crate::policy::process("bridge.approval", json!({"tool":tool,"kind":kind})).ok();
+        let class = question(kind, tool).filter(|asked| classified == Some(json!(asked)));
         let call_id = pending["call_id"]
             .as_str()
-            .filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| error("missing private approval"))?;
+            .filter(|id| !id.trim().is_empty());
+        let (Some(question), Some(call_id)) = (class, call_id) else {
+            if !detached {
+                let _ = self.control(&row, CANCEL, self.private()).await;
+            }
+            return self.finish(row, missing_approval()).await;
+        };
         let details = format!(
             "{}\n{}\n{}",
             tool.as_str().unwrap_or_default(),
@@ -137,13 +156,24 @@ impl<H: BridgeHost> Ledger<'_, H> {
             pending["raw_arguments"].as_str().unwrap_or_default()
         );
         if details.len() > MAX_BYTES {
-            return Err(error("approval details exceed limit"));
+            if !detached {
+                let _ = self.control(&row, CANCEL, self.private()).await;
+            }
+            return self
+                .finish(row, update("failed", "Approval details exceed limit"))
+                .await;
         }
         // Never expose or persist the Agent call ID. Re-read the private
         // pending call and compare the notice commitment before every answer.
         let id = identifier(json!([self.sid, row.run_id, call_id, kind, details]));
         if row.decisions.contains_key(&id) {
             return Ok(update("running", ""));
+        }
+        if row.reviewed_calls.contains(&hash(call_id)) {
+            let _ = self.control(&row, CANCEL, self.private()).await;
+            return self
+                .finish(row, update("unknown", "Agent repeated a resolved approval"))
+                .await;
         }
         let Some(req) = decision else {
             let value = approval(&id, &details, question);
@@ -167,9 +197,18 @@ impl<H: BridgeHost> Ledger<'_, H> {
             return Err(error("approval answer mismatch"));
         }
         let action = approval_action(approved, question, text);
+        let policy = crate::policy::process(
+            "bridge.decision",
+            json!({"approved":approved,"question":question,"answered":!text.trim().is_empty()}),
+        )
+        .map_err(error)?;
+        if policy != action {
+            return Err(error("approval decision mismatch"));
+        }
         let digest = Record::decision(req)?;
         row.decision_digest = Some(digest.clone());
         row.decisions.insert(id, digest);
+        row.reviewed_calls.insert(hash(call_id));
         row.approval_id = None;
         let payload = json!({"private":true,"session_id":self.sid,"call_id":call_id,"decision":action,"text":text});
         if detached {
@@ -191,7 +230,7 @@ impl<H: BridgeHost> Ledger<'_, H> {
         Ok(update("running", ""))
     }
 
-    pub(super) async fn steer(&self, row: &Record, req: &Request, steer: &AgentSteer) -> Reply {
+    pub(super) async fn steer(&mut self, row: Record, req: &Request, steer: &AgentSteer) -> Reply {
         if !matches!(req.action.as_str(), "steer_submit" | "poll")
             || req.run_id.as_ref() != Some(&steer.run_id)
             || req.task_id != steer.task_id
@@ -200,28 +239,32 @@ impl<H: BridgeHost> Ledger<'_, H> {
         {
             return Err(error("invalid steering descriptor"));
         }
-        let live = row.receipt.is_none() && !row.ticket.is_empty() && !row.stopping;
-        let submit = live
-            && req.action == "steer_submit"
-            && row.approval_id.is_none()
-            && self
-                .host
-                .request(TASK, json!({"op":"request_poll","task_id":row.ticket}))
-                .await?["status"]
-                == "running";
+        let ticket = row.ticket.clone();
+        let stopped = row.stopping || self.now >= row.deadline_ms;
+        let mut reply = if let Some(receipt) = row.receipt {
+            receipt
+        } else if ticket.is_empty() {
+            self.recover(row.run_id.as_deref()).await
+        } else {
+            self.poll(row, None).await?
+        };
+        let live = !stopped
+            && !ticket.is_empty()
+            && reply["accepted"] != false
+            && matches!(
+                reply["status"].as_str(),
+                Some("running" | "waiting_approval")
+            );
+        let submit = live && req.action == "steer_submit" && reply["status"] == "running";
         let mut payload = json!({"private":true,"session_id":self.sid,"mode":if submit{"submit"}else{"query"},
             "run_id":steer.run_id,"steer_id":steer.steer_id,"digest":steer.digest,"revision":steer.revision});
         if submit {
             payload["message"] = json!(req.message);
         }
-        let mut reply = row
-            .receipt
-            .clone()
-            .unwrap_or_else(|| update(if live { "running" } else { "unknown" }, ""));
         reply["steer"] = json!(steer);
         reply["steer_status"] = json!("unknown");
         let receipt = if live {
-            self.control(row, STEER, payload).await
+            self.bound_call(&ticket, STEER, payload).await
         } else {
             self.host.request(STEER, payload).await
         };

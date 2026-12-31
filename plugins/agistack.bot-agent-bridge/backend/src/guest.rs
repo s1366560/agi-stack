@@ -118,6 +118,17 @@ async fn handle(host: &impl BridgeHost, env: EventEnvelope) -> Reply {
             json!({"target":req.target,"message":req.message}),
         )
         .map_err(error)?;
+        let preset = req
+            .target
+            .strip_prefix("agent:")
+            .filter(|p| *p != "default");
+        if command["preset_id"] != json!(preset)
+            || command["message"]
+                .as_str()
+                .is_none_or(|v| v.trim().is_empty() || v.len() > MAX_BYTES)
+        {
+            return Err(error("invalid private Agent command"));
+        }
         payload
             .as_object_mut()
             .ok_or_else(|| error("missing request"))?
@@ -155,7 +166,7 @@ async fn handle(host: &impl BridgeHost, env: EventEnvelope) -> Reply {
         None => return Ok(update("unknown", "Delegation unavailable")),
     };
     if let Some(steer) = &req.steer {
-        return db.steer(&record, &req, steer).await;
+        return db.steer(record, &req, steer).await;
     }
     if req.action == "steer_submit" {
         return Err(error("missing steering descriptor"));
@@ -314,10 +325,14 @@ impl<H: BridgeHost> Ledger<'_, H> {
     }
 
     async fn control(&self, row: &Record, topic: &str, payload: Value) -> Reply {
+        self.bound_call(&row.ticket, topic, payload).await
+    }
+
+    async fn bound_call(&self, ticket: &str, topic: &str, payload: Value) -> Reply {
         self.host
             .request(
                 TASK,
-                json!({"op":"request_call","task_id":row.ticket,"topic":topic,"payload":payload}),
+                json!({"op":"request_call","task_id":ticket,"topic":topic,"payload":payload}),
             )
             .await
     }

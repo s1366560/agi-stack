@@ -97,7 +97,7 @@ export function release(kit,id,edits,legacy,{desktopHelper,firstManifest}={}) {
       .replace('"event:request:host.task",','"event:request:host.service.bot-agent-bridge",')
       .replace('    "event:request:agent.command.targets",','    "event:subscribe:host.plugin.deactivated",\n    "event:request:agent.command.targets",')
       .replace(/^subscribes = \[\]\n/m,'')
-      .replace('[[events.handles]]','[[events.subscribes]]\ntopic = "host.plugin.deactivated"\n\n[[events.handles]]');
+      .replace('[[events.handles]]','[[events.subscribes]]\ntopic = "host.plugin.deactivated"\ndescription = "Stop live delegations when the requester or provider unloads"\n\n[[events.handles]]');
   }
   if (id==='agent-runtime') {
     previous = previous.replace('agent-runtime = "^1.1.0"', 'agent-runtime = "^1.0.0"')

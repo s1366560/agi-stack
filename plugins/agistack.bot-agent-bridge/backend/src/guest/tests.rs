@@ -4,6 +4,7 @@ use std::cell::RefCell;
 const RUN: &str = "0194ff28-ea98-47e5-8274-77c31d98f4a0";
 #[derive(Default)]
 struct Mock {
+    denied: std::cell::Cell<bool>,
     time: std::cell::Cell<i64>,
     ledger: RefCell<Vec<AbiJournalEntry>>,
     calls: RefCell<Vec<(String, Value)>>,
@@ -54,7 +55,7 @@ impl BridgeHost for Mock {
         Ok(100 + self.time.get())
     }
     async fn authorized(&self) -> Result<bool, PluginError> {
-        Ok(true)
+        Ok(!self.denied.get())
     }
     async fn load(&self, key: &str) -> Result<(i64, Option<AbiJournalEntry>), PluginError> {
         let rows = self.ledger.borrow();
@@ -100,7 +101,9 @@ impl BridgeHost for Mock {
             }
             "request_poll" => self.outcome.borrow().clone(),
             "request_ack" => json!({"status":"acked"}),
-            STEER => json!({"session_id":value["session_id"],"run_id":value["run_id"],"steer_id":value["steer_id"],"revision":value["revision"],"digest":value["digest"],"status":"accepted","event_seq":7}),
+            STEER => {
+                json!({"session_id":value["session_id"],"run_id":value["run_id"],"steer_id":value["steer_id"],"revision":value["revision"],"digest":value["digest"],"status":"accepted","event_seq":7})
+            }
             CANCEL => json!({"cancelled":true}),
             APPROVE => {
                 self.pending.replace(json!([]));
@@ -310,30 +313,101 @@ async fn legacy_receipts_remain_readable_without_dispatch_after_rollback() {
 }
 
 #[tokio::test]
-async fn steering_observes_the_original_terminal_turn_and_never_submits_on_poll(){
-    let host=Mock::default();host.start().await;
-    let steer=json!({"steer_id":"edit","run_id":RUN,"task_id":"task","target":"agent:default","revision":1,"digest":hash("extra")});
-    let sent=host.send("steer_submit",json!({"steer":steer,"message":"extra"})).await.unwrap();
-    assert_eq!(sent["steer_status"],"accepted");
-    let sid=host.ledger.borrow()[0].item.clone();
+async fn steering_observes_the_original_terminal_turn_and_never_submits_on_poll() {
+    let host = Mock::default();
+    host.start().await;
+    let steer = json!({"steer_id":"edit","run_id":RUN,"task_id":"task","target":"agent:default","revision":1,"digest":hash("extra")});
+    let sent = host
+        .send("steer_submit", json!({"steer":steer,"message":"extra"}))
+        .await
+        .unwrap();
+    assert_eq!(sent["steer_status"], "accepted");
+    let sid = host.ledger.borrow()[0].item.clone();
     host.outcome.replace(json!({"status":"completed","reply":{"session_id":sid,"reason":"completed","final_text":"settled"}}));
-    let reply=host.send("poll",json!({"steer":steer})).await.unwrap();
-    assert_eq!(reply["status"],"completed");
-    assert_eq!(reply["text"],"settled");
-    let calls=host.calls.borrow();
-    assert_eq!(calls.iter().filter(|(_,v)|v["payload"]["mode"]=="submit").count(),1);
-    assert!(calls.iter().any(|(topic,v)|topic==STEER&&v["mode"]=="query"&&v.get("message").is_none()));
+    let reply = host.send("poll", json!({"steer":steer})).await.unwrap();
+    assert_eq!(reply["status"], "completed");
+    assert_eq!(reply["text"], "settled");
+    let calls = host.calls.borrow();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(_, v)| v["payload"]["mode"] == "submit")
+            .count(),
+        1
+    );
+    assert!(calls
+        .iter()
+        .any(|(topic, v)| topic == STEER && v["mode"] == "query" && v.get("message").is_none()));
 }
 
 #[tokio::test]
 async fn an_approval_cannot_be_reopened_by_changing_its_visible_details() {
-    let host=Mock::default(); host.start().await;host.question();
-    host.events.replace(json!([{"seq":0,"payload":{"type":"tool_call","data":{"call_id":"private-call","name":"ask_user"}}}]));
-    let challenge=host.send("poll",json!({})).await.unwrap();
-    host.send("approve",json!({"approval_id":challenge["approval_id"],"approved":false})).await.unwrap();
+    let host = Mock::default();
+    host.start().await;
     host.question();
-    host.pending.borrow_mut()[0]["reason"]=json!("Another choice?");
-    let result=host.send("poll",json!({})).await.unwrap();
-    assert_ne!(result["status"],"waiting_approval");
-    assert!(host.ledger.borrow().iter().all(|row|!row.body.contains("private-call")));
+    host.events.replace(json!([{"seq":0,"payload":{"type":"tool_call","data":{"call_id":"private-call","name":"ask_user"}}}]));
+    let challenge = host.send("poll", json!({})).await.unwrap();
+    host.send(
+        "approve",
+        json!({"approval_id":challenge["approval_id"],"approved":false}),
+    )
+    .await
+    .unwrap();
+    host.question();
+    host.pending.borrow_mut()[0]["reason"] = json!("Another choice?");
+    let result = host.send("poll", json!({})).await.unwrap();
+    assert_ne!(result["status"], "waiting_approval");
+    assert!(host
+        .ledger
+        .borrow()
+        .iter()
+        .all(|row| !row.body.contains("private-call")));
+}
+
+#[tokio::test]
+async fn a_corrupt_session_binding_is_never_used_for_control_calls() {
+    let host = Mock::default();
+    host.start().await;
+    {
+        let mut ledger = host.ledger.borrow_mut();
+        let row = ledger.last_mut().unwrap();
+        let mut body: Value = serde_json::from_str(&row.body).unwrap();
+        body["session_digest"] = json!(hash("another"));
+        row.body = body.to_string();
+    }
+    let calls = host.calls.borrow().len();
+    assert!(host.send("cancel", json!({})).await.is_err());
+    assert_eq!(host.calls.borrow().len(), calls);
+}
+
+#[tokio::test]
+async fn an_untyped_pending_call_does_not_leave_the_agent_waiting() {
+    let host = Mock::default();
+    host.start().await;
+    host.pending
+        .replace(json!([{"kind":"tool_approval","tool_name":"ask_user","call_id":"bad"}]));
+    let result = host.send("poll", json!({})).await.unwrap();
+    assert_eq!(result["code"], "bot_missing_approval");
+    assert!(host
+        .calls
+        .borrow()
+        .iter()
+        .any(|(_, v)| v["topic"] == CANCEL));
+    assert!(!host
+        .calls
+        .borrow()
+        .iter()
+        .any(|(_, v)| v["topic"] == APPROVE));
+}
+
+#[tokio::test]
+async fn revoked_authority_cannot_reopen_a_journaled_private_session() {
+    let host = Mock::default();
+    host.start().await;
+    host.denied.set(true);
+    let calls = host.calls.borrow().len();
+    for action in ["poll", "approve", "list", "start", "reconcile"] {
+        assert!(host.send(action, json!({})).await.is_err());
+    }
+    assert_eq!(host.calls.borrow().len(), calls);
 }

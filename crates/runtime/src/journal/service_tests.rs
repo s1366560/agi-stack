@@ -274,3 +274,107 @@ fn verify_live_member_supports_device_token_and_superadmin_restricted_keys_fail_
             .is_err());
     });
 }
+
+#[test]
+fn delegated_journal_is_bound_to_the_verified_handler_and_original_actor() {
+    const PROVIDER: &str = "example.provider";
+    const SEND: &str = "provider.send";
+    const ACCESS: &str = "example.provider:write";
+    struct Identity;
+    impl ScopedIdentityPort for Identity {
+        fn principal_for(&self, tenant: &str, user: &str) -> Option<PrincipalContext> {
+            let p = PrincipalContext::local_desktop();
+            (p.tenant_id == tenant && p.user_id == user).then_some(p)
+        }
+    }
+
+    struct Endpoint(&'static str, OnceLock<ScopedHostApi>);
+    #[async_trait]
+    impl ZeroPrivilegePlugin for Endpoint {
+        fn manifest(&self) -> PluginManifestV2 {
+            let mut m =
+                PluginManifestV2::new(self.0, self.0, "1.0.0", PluginRuntimeKind::NativeModule);
+            let topic = if self.0 == PROVIDER {
+                m.permissions.declares.push(DeclaredPermission {
+                    id: ACCESS.into(),
+                    description: "send".into(),
+                    default_roles: vec!["owner".into()],
+                });
+                m.provides.push("capability:provider".into());
+                SEND
+            } else {
+                m.permissions
+                    .required
+                    .extend([format!("event:request:{SEND}"), JOURNAL_CAPABILITY.into()]);
+                m.dependencies.push(
+                    serde_json::from_value(json!({"target":PROVIDER,"version_range":"^1.0.0"}))
+                        .unwrap(),
+                );
+                COMMAND
+            };
+            m.permissions.required.push(format!("event:handle:{topic}"));
+            m.events
+                .handles
+                .push(serde_json::from_value(json!({"topic":topic})).unwrap());
+            m
+        }
+
+        async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+            assert!(self.1.set(host.clone()).is_ok());
+            let topic = if self.0 == PROVIDER { SEND } else { COMMAND };
+            host.events_handle(topic, Arc::new(|_| Box::pin(async { Ok(json!(true)) })))
+        }
+    }
+
+    futures::executor::block_on(async {
+        let kernel = HostKernel::new("desktop");
+        kernel.attach_journal_port(Arc::new(NoIo));
+        kernel.attach_identity_port(Arc::new(Identity));
+        let bridge = Arc::new(Endpoint("demo.bridge", OnceLock::new()));
+        kernel
+            .mount_plugin(Arc::new(Runner(OnceLock::new())), None, None)
+            .await
+            .unwrap();
+        kernel
+            .mount_plugin(Arc::new(Endpoint(PROVIDER, OnceLock::new())), None, None)
+            .await
+            .unwrap();
+        kernel
+            .mount_plugin(bridge.clone(), None, None)
+            .await
+            .unwrap();
+        let mut api = bridge.1.get().unwrap().clone();
+        api.manifest.delivery=Some(serde_json::from_value(json!({
+            "abi_major":3,"data_read_min":1,"data_read_max":1,"data_write":1,
+            "delegations":{(COMMAND):{"source":RUNNER,"provider":PROVIDER,"permission":ACCESS,"topic":SEND}}
+        })).unwrap());
+        let p = PrincipalContext::local_desktop();
+        let env = EventEnvelope::new(COMMAND, RUNNER, &p, json!({}));
+        assert!(api.journal(ACCESS).is_err());
+        assert!(api
+            .bind_journal_caller(ACCESS, &api.journal_caller_from_route(&p))
+            .is_err());
+        assert!(api
+            .bind_journal_caller(ACCESS, &api.journal_caller_from_event(&env))
+            .is_err());
+        api.bind_execution(&p)
+            .unwrap()
+            .run(async {
+                let caller = api.journal_caller_from_event(&env);
+                let (journal, tenant, user) = api.bind_journal_caller(ACCESS, &caller).unwrap();
+                assert_eq!(user, p.user_id);
+                assert!(api.bind_journal_caller(WRITE, &caller).is_err());
+                journal.check(&tenant, &user).unwrap();
+                let mut spoof = env.clone();
+                spoof.source_plugin = PROVIDER.into();
+                assert!(api.authorize_delegated_event(&spoof).is_err());
+                let mut forged = env.clone();
+                forged.user_id = "someone".into();
+                assert!(api.authorize_delegated_event(&forged).is_err());
+                kernel.permissions().revoke_plugin_grants(RUNNER);
+                assert!(journal.check(&tenant, &user).is_err());
+                assert!(api.bind_journal_caller(ACCESS, &caller).is_err());
+            })
+            .await;
+    });
+}

@@ -18,6 +18,7 @@ pub(super) struct Record {
     pub receipt: Option<Value>,
     pub decision_digest: Option<String>,
     pub decisions: BTreeMap<String, String>,
+    pub reviewed_calls: std::collections::BTreeSet<String>,
     pub ticket: String,
     pub stopping: bool,
     pub created_ms: i64,
@@ -100,10 +101,17 @@ impl<'a, H: BridgeHost> Ledger<'a, H> {
     pub async fn load(host: &'a H, sid: String) -> Result<Self, PluginError> {
         let (revision, entry) = host.load(&sid).await?;
         let seq = entry.as_ref().map_or(0, |e| e.seq);
-        let old = entry
+        let old: Option<Record> = entry
             .map(|e| serde_json::from_str(&e.body))
             .transpose()
             .map_err(|_| error("invalid delegation receipt"))?;
+        if old
+            .as_ref()
+            .and_then(|row| row.session_digest.as_ref())
+            .is_some_and(|digest| digest != &hash(&sid))
+        {
+            return Err(error("private session binding mismatch"));
+        }
         Ok(Self {
             host,
             sid,

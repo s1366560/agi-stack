@@ -5,6 +5,7 @@
 //! results are never forwarded. The milestone code is a wake signal for the
 //! coordinator; its model decides what the progress means.
 use super::*;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Longest assistant excerpt forwarded as progress.
@@ -49,14 +50,15 @@ impl Tracker {
                         if self.names.len() >= MAX_OPEN_CALLS {
                             self.names.pop_first();
                         }
-                        self.names.insert(id.to_string(), name.clone());
+                        self.names
+                            .insert(format!("{:x}", Sha256::digest(id)), name.clone());
                     }
                     ordinary = Some(progress_update(&format!("Running {name}"), None));
                 }
                 Some("tool_result") => {
                     let name = data["call_id"]
                         .as_str()
-                        .and_then(|id| self.names.remove(id))
+                        .and_then(|id| self.names.remove(&format!("{:x}", Sha256::digest(id))))
                         .unwrap_or_else(|| "tool".into());
                     if data["is_error"] == true {
                         failed = Some(progress_update(
