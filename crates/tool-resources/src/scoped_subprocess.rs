@@ -5,8 +5,8 @@
 
 use agistack_core::ports::{CoreError, CoreResult};
 use agistack_core::{SubprocessOutput, SubprocessPort, SubprocessRequest};
+use agistack_plugin_sdk::async_trait;
 use agistack_plugin_sdk::native::{PrincipalContext, SandboxExecRequest, ScopedHostApi};
-use async_trait::async_trait;
 
 pub struct ScopedHostSubprocessAdapter {
     host: ScopedHostApi,

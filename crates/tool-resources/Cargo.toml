@@ -1,0 +1,33 @@
+[package]
+name = "agistack-tool-resources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+agistack-plugin-sdk = { path = "../plugin-sdk", version = "0.2.0", features = ["in-host"] }
+agistack-bot-contracts = { version = "0.2.0", path = "../../plugins/agistack.bot/contracts", features = ["in-host"] }
+agistack-bot-protocol = { version = "0.2.0", path = "../bot-protocol" }
+agistack-core = { version = "0.2.0", path = "../core" }
+agistack-harness = { version = "0.2.0", path = "../harness" }
+agistack-tools-builtin = { version = "0.2.0", path = "../tools-builtin" }
+agistack-sandbox-docker = { version = "0.2.0", path = "../sandbox-docker" }
+agistack-workspace-policy = { version = "0.2.0", path = "../workspace-policy", features = ["in-host"] }
+base64 = { version = "0.22" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10" }
+tokio = { version = "1", features = ["macros", "rt", "time", "sync", "io-util"] }
+tracing = { version = "0.1" }
+uuid = { version = "1", features = ["v4", "v5"] }
+agistack-dev-workspace-contracts = { version = "0.2.0", path = "../../plugins/agistack.dev-workspace/contracts", features = ["in-host"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"

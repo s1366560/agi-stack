@@ -3,6 +3,11 @@ pub fn manifest() -> agistack_plugin_sdk::PluginManifestV2 {
     agistack_plugin_sdk::plugin_manifest!()
 }
 
+#[cfg(any(test, feature = "in-host"))]
+pub fn legacy_tools_manifest() -> agistack_plugin_sdk::PluginManifestV2 {
+    agistack_plugin_sdk::decode_manifest(include_str!("legacy_tools.json"))
+}
+
 #[cfg(feature = "in-host")]
 mod plugin;
 #[cfg(feature = "in-host")]
@@ -59,4 +64,33 @@ fn the_workspace_form_localizes_every_field_and_hides_the_image_by_default() {
     assert_eq!(gate["field"], "backend");
     assert_eq!(gate["equals"], "docker");
     assert_ne!(gate["equals"], settings.defaults["backend"]);
+}
+
+#[test]
+fn workspace_tools_declare_an_independent_guest_and_a_frozen_legacy_contract() {
+    let package = manifest();
+    package.validate().unwrap();
+    assert_eq!(package.schema_version, "3.0");
+    assert_eq!(
+        package.delivery.unwrap().provides["capability:workspace-tools"],
+        1
+    );
+    assert!(package
+        .permissions
+        .required
+        .iter()
+        .any(|cap| cap == "event:request:host.tool_runtime"));
+    assert!(package
+        .permissions
+        .required
+        .iter()
+        .all(|grant| !grant.starts_with("event:request:host.service.")));
+    let legacy = legacy_tools_manifest();
+    legacy.validate().unwrap();
+    assert_eq!(legacy.schema_version, "2.1");
+    assert!(legacy
+        .permissions
+        .required
+        .iter()
+        .any(|cap| cap == "event:request:host.service.tools-workspace"));
 }

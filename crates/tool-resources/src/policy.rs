@@ -7,31 +7,11 @@ fn invalid() -> RuntimeError {
     RuntimeError::Other("invalid workspace tool policy".into())
 }
 
-async fn ask(
-    host: &ScopedHostApi,
-    caller: &PrincipalContext,
-    op: &str,
-    input: Value,
-) -> RuntimeResult<Value> {
-    if host.has_stream_policy() {
-        host.stream_policy(caller, op, input).await
-    } else {
-        crate::policy::dispatch(op, input).ok_or_else(invalid)
-    }
-}
-
-pub(super) async fn catalog(
-    host: &ScopedHostApi,
+pub(super) fn catalog(
     tools: &BuiltinToolsHost,
+    value: Value,
 ) -> RuntimeResult<Vec<ToolDefinition>> {
     let names = tools.list_tools();
-    let value = ask(
-        host,
-        &PrincipalContext::system(),
-        "tools.catalog",
-        json!(names),
-    )
-    .await?;
     let defs: Vec<ToolDefinition> = serde_json::from_value(value).map_err(|_| invalid())?;
     let mut expected: std::collections::HashSet<_> = names.into_iter().collect();
     for d in &defs {
@@ -52,24 +32,7 @@ pub(super) async fn catalog(
     Ok(defs)
 }
 
-pub(super) async fn plan(
-    host: &ScopedHostApi,
-    caller: &PrincipalContext,
-    name: &str,
-    args: &mut Value,
-) -> RuntimeResult<Plan> {
-    let keys: Vec<_> = args.as_object().ok_or_else(invalid)?.keys().collect();
-    let response = ask(
-        host,
-        caller,
-        "tools.plan",
-        json!({"name":name,"provided":keys}),
-    )
-    .await?;
-    validate_plan(name, args, response)
-}
-
-fn validate_plan(name: &str, args: &mut Value, response: Value) -> RuntimeResult<Plan> {
+pub(super) fn validate_plan(name: &str, args: &mut Value, response: Value) -> RuntimeResult<Plan> {
     let prefix = response["content_prefix"].as_str().ok_or_else(invalid)?;
     if prefix.len() > 1024 || (name != "read" && !prefix.is_empty()) {
         return Err(invalid());
@@ -115,9 +78,13 @@ pub(super) fn guarded(
     cas: bool,
 ) -> BuiltinToolsHost {
     let authorized = host.capability_check(tenant, &format!("event:handle:{topic}"));
-    let service = host
-        .has_stream_policy()
-        .then(|| host.capability_check(tenant, "event:request:host.service.tools-workspace"));
+    let service = if host.manifest().schema_version == "3.0" {
+        Some(host.capability_check(tenant, "event:request:host.tool_runtime"))
+    } else if host.has_stream_policy() {
+        Some(host.capability_check(tenant, "event:request:host.service.tools-workspace"))
+    } else {
+        None
+    };
     let owner = host.clone();
     tools.clone().with_write_check(Arc::new(move || {
         authorized() && service.as_ref().is_none_or(|f| f()) && (cas || owner.is_current())

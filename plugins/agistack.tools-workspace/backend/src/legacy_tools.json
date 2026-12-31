@@ -1,0 +1,333 @@
+{
+  "schema_version": "2.1",
+  "id": "agistack.tools-workspace",
+  "name": "Workspace & Sandbox Tools",
+  "version": "0.3.9",
+  "description": "Search, read and edit files, run commands and manage Git worktrees within the authorized workspace.",
+  "category": "developer-tools",
+  "keywords": [
+    "workspace",
+    "sandbox",
+    "tools",
+    "bash",
+    "files"
+  ],
+  "listed_by_default": false,
+  "provides": [
+    "capability:workspace-tools"
+  ],
+  "projections": [],
+  "compatibility": {
+    "host_api": "^0.2.0",
+    "platforms": [
+      "*"
+    ],
+    "service_contracts": {
+      "tools-workspace": "^1.0.0"
+    }
+  },
+  "runtime": {
+    "kind": "wasm_module",
+    "parallel": true,
+    "entry": "backend/plugin.wasm",
+    "tools": [],
+    "allowed_host_tools": [],
+    "mcp_servers": [],
+    "limits": {}
+  },
+  "dependencies": [
+    {
+      "target": "capability:dev-workspace",
+      "optional": true
+    }
+  ],
+  "permissions": {
+    "required": [
+      "event:intercept:tools.catalog",
+      "event:handle:tools.invoke.read",
+      "event:handle:tools.invoke.write",
+      "event:handle:tools.invoke.edit",
+      "event:handle:tools.invoke.list",
+      "event:handle:tools.invoke.glob",
+      "event:handle:tools.invoke.grep",
+      "event:handle:tools.invoke.patch",
+      "event:handle:tools.invoke.bash",
+      "event:handle:tools.invoke.worktree",
+      "event:handle:tools.invoke.web_fetch",
+      "event:request:host.service.tools-workspace",
+      "event:subscribe:workspace.switched",
+      "event:subscribe:workspace.reload",
+      "event:publish:sandbox.config.updated",
+      "route:register:/status",
+      "sandbox:exec",
+      "event:handle:tools.bot.root",
+      "event:handle:tools.invoke.bot_workspace",
+      "event:handle:tools.invoke.bot_reference",
+      "network:public_https",
+      "event:request:workspace.snapshot",
+      "event:subscribe:host.plugin.activated",
+      "event:subscribe:host.plugin.deactivated"
+    ],
+    "optional": [],
+    "declares": [
+      {
+        "id": "agistack.tools-workspace:execute",
+        "description": "Use Bot tools within the workspace assigned to this user",
+        "default_roles": [
+          "owner",
+          "admin",
+          "member"
+        ]
+      },
+      {
+        "id": "agistack.tools-workspace:reference",
+        "description": "Import a public text document by HTTPS into a private Bot library",
+        "default_roles": [
+          "owner",
+          "admin",
+          "member"
+        ]
+      }
+    ]
+  },
+  "events": {
+    "metadata_only_topics": [
+      "tools.*"
+    ],
+    "publishes": [
+      {
+        "client_visible": false,
+        "topic": "sandbox.config.updated",
+        "description": "Emitted when sandbox backend or mode settings change"
+      }
+    ],
+    "subscribes": [
+      {
+        "topic": "workspace.switched",
+        "description": "Re-root workspace tools on directory switch"
+      },
+      {
+        "topic": "workspace.reload",
+        "description": "Revalidate mounted folders against the current workspace snapshot"
+      },
+      {
+        "topic": "host.plugin.activated",
+        "description": "Reconcile the workspace provider lifecycle"
+      },
+      {
+        "topic": "host.plugin.deactivated",
+        "description": "Reconcile the workspace provider lifecycle"
+      }
+    ],
+    "handles": [
+      {
+        "topic": "tools.invoke.read",
+        "description": "Execute read"
+      },
+      {
+        "topic": "tools.invoke.write",
+        "description": "Execute write"
+      },
+      {
+        "topic": "tools.invoke.edit",
+        "description": "Execute edit"
+      },
+      {
+        "topic": "tools.invoke.list",
+        "description": "Execute list"
+      },
+      {
+        "topic": "tools.invoke.glob",
+        "description": "Execute glob"
+      },
+      {
+        "topic": "tools.invoke.grep",
+        "description": "Execute grep"
+      },
+      {
+        "topic": "tools.invoke.patch",
+        "description": "Execute patch"
+      },
+      {
+        "topic": "tools.invoke.bash",
+        "description": "Execute bash"
+      },
+      {
+        "topic": "tools.invoke.worktree",
+        "description": "Manage a workspace worktree"
+      },
+      {
+        "topic": "tools.invoke.web_fetch",
+        "description": "Execute web_fetch"
+      },
+      {
+        "topic": "tools.bot.root",
+        "description": "Handle authorized Bot requests"
+      },
+      {
+        "topic": "tools.invoke.bot_workspace",
+        "description": "Handle authorized Bot requests"
+      },
+      {
+        "topic": "tools.invoke.bot_reference",
+        "description": "Handle authorized Bot requests"
+      }
+    ],
+    "intercepts": [
+      {
+        "topic": "tools.catalog",
+        "priority": 10,
+        "description": "Advertise workspace & sandbox tools"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/status",
+      "auth": "required",
+      "description": "Inspect sandbox backend and available workspace tools"
+    }
+  ],
+  "settings": {
+    "placement": "settings",
+    "scope": "tenant",
+    "category": "workspace",
+    "secret_fields": [],
+    "schema": {
+      "type": "object",
+      "properties": {
+        "allow_network": {
+          "title": "Allow Network Egress",
+          "type": "boolean"
+        },
+        "backend": {
+          "enum": [
+            "local",
+            "docker"
+          ],
+          "title": "Sandbox Backend",
+          "type": "string"
+        },
+        "docker_image": {
+          "minLength": 1,
+          "title": "Docker Image",
+          "type": "string"
+        },
+        "sandbox_mode": {
+          "enum": [
+            "read_only",
+            "workspace_write",
+            "danger_full_access"
+          ],
+          "title": "Sandbox Mode",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 300000,
+          "minimum": 1000,
+          "title": "Tool Timeout (ms)",
+          "type": "integer"
+        }
+      }
+    },
+    "defaults": {
+      "allow_network": false,
+      "backend": "local",
+      "docker_image": "agistack/execd:latest",
+      "sandbox_mode": "workspace_write",
+      "timeout_ms": 30000
+    },
+    "ui_schema": {
+      "search_keywords": "沙箱 容器 镜像 网络 超时 工作区",
+      "translations": {
+        "zh-CN": {
+          "description": "在已授权的工作区内查找、读写文件，运行命令和管理 Git 工作树。"
+        }
+      },
+      "backend": {
+        "label": "Sandbox backend",
+        "help": "Choose where commands run. Docker requires a running container engine.",
+        "option_labels": {
+          "local": "Local machine",
+          "docker": "Docker container"
+        },
+        "translations": {
+          "zh-CN": {
+            "label": "沙箱运行环境",
+            "help": "选择命令在哪里执行。使用 Docker 时需要启动容器引擎。",
+            "option_labels": {
+              "local": "本机",
+              "docker": "Docker 容器"
+            }
+          }
+        }
+      },
+      "docker_image": {
+        "label": "Docker image",
+        "help": "Use an image containing agistack-execd.",
+        "visible_when": {
+          "field": "backend",
+          "equals": "docker"
+        },
+        "translations": {
+          "zh-CN": {
+            "label": "Docker 镜像",
+            "help": "填写包含 agistack-execd 的镜像名称。"
+          }
+        }
+      },
+      "allow_network": {
+        "label": "Allow outbound connections",
+        "help": "Allow sandboxed commands to connect to the network.",
+        "translations": {
+          "zh-CN": {
+            "label": "允许访问网络",
+            "help": "允许沙箱内的命令向外发起网络连接。"
+          }
+        }
+      },
+      "timeout_ms": {
+        "label": "Command timeout (ms)",
+        "help": "Stop a command after 1,000 to 300,000 milliseconds.",
+        "translations": {
+          "zh-CN": {
+            "label": "命令超时（毫秒）",
+            "help": "超过设定时长后停止命令。可填 1,000 到 300,000 毫秒。"
+          }
+        }
+      },
+      "sandbox_mode": {
+        "label": "Process file access",
+        "help": "Controls file access for sandboxed commands. Tool approval is configured separately.",
+        "option_labels": {
+          "read_only": "Read only",
+          "workspace_write": "Write within the workspace",
+          "danger_full_access": "Full file access"
+        },
+        "confirm_value": "danger_full_access",
+        "confirm_help": "This changes the default for future commands on this host. Local commands lose file system isolation and may modify or delete files outside the workspace with your account’s permissions. Tool approval settings stay unchanged.",
+        "translations": {
+          "zh-CN": {
+            "label": "命令的文件访问范围",
+            "help": "控制沙箱内命令可以读写哪些文件。工具何时需要批准由另一项设置控制。",
+            "option_labels": {
+              "read_only": "只读",
+              "workspace_write": "仅在工作区内写入",
+              "danger_full_access": "完全访问文件"
+            },
+            "confirm_help": "此设置将影响本机之后运行的命令。本地命令将失去文件系统隔离，可在当前系统账户的权限范围内修改或删除工作区外的文件。工具审批设置保持不变。"
+          }
+        }
+      }
+    }
+  },
+  "ui": {
+    "views": [],
+    "slots": [],
+    "commands": [],
+    "external_imports": []
+  },
+  "assets": {}
+}

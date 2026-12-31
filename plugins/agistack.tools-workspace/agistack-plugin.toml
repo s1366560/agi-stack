@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.tools-workspace"
 name = "Workspace & Sandbox Tools"
 version = "0.3.9"
@@ -9,12 +9,18 @@ listed_by_default = false
 provides = ["capability:workspace-tools"]
 projections = []
 
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:workspace-tools" = 1 }
+requires = { "capability:dev-workspace" = 1 }
+
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
-
-[compatibility.service_contracts]
-tools-workspace = "^1.0.0"
+required_capabilities = ["host_port:tool_runtime:v1"]
 
 [runtime]
 kind = "wasm_module"
@@ -43,7 +49,7 @@ required = [
     "event:handle:tools.invoke.bash",
     "event:handle:tools.invoke.worktree",
     "event:handle:tools.invoke.web_fetch",
-    "event:request:host.service.tools-workspace",
+    "event:request:host.tool_runtime",
     "event:subscribe:workspace.switched",
     "event:subscribe:workspace.reload",
     "event:publish:sandbox.config.updated",
@@ -155,7 +161,7 @@ description = "Handle authorized Bot requests"
 
 [[events.intercepts]]
 topic = "tools.catalog"
-priority = 10
+priority = 20
 description = "Advertise workspace & sandbox tools"
 
 [[routes]]

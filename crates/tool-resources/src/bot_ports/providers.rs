@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::folders::Roots;
-use crate::plugin::policy;
-use crate::plugin::scoped_subprocess::ScopedHostSubprocessAdapter;
+use crate::policy;
+use crate::scoped_subprocess::ScopedHostSubprocessAdapter;
 use agistack_core::fs_port::{FileSystemPort, FsObservation, FsVersion, FsWriteIntent};
 use agistack_core::ports::ToolHost;
 use agistack_core::tool_definition::ToolDefinition;
@@ -101,29 +101,17 @@ fn fingerprint(root: &Path, def: &ToolDefinition, terminal: &Terminal) -> Runtim
 
 // This separate, user-initiated import capability is not in the Bot model's
 // tool catalog and does not grant network access to any tool or sandbox.
-pub(crate) fn register_reference(host: &ScopedHostApi) -> RuntimeResult<()> {
-    use super::{PUBLIC_HTTPS, REFERENCE, REFERENCE_GRANT};
-    if !super::enabled(host, &[REFERENCE]) {
-        return Ok(());
-    }
-    let h = host.clone();
-    host.events_handle(
-        REFERENCE,
-        Arc::new(move |env| {
-            let host = h.clone();
-            Box::pin(async move {
-                authorize(&host, &env, REFERENCE_GRANT)?;
-                host.require_capability(&env.tenant_id, PUBLIC_HTTPS)?;
-                let url = text(&env.payload, "url")?;
-                let body = agistack_tools_builtin::reference::fetch_public_reference(url)
-                    .await
-                    .map_err(|_| error("Public HTTPS text import failed"))?;
-                authorize(&host, &env, REFERENCE_GRANT)?;
-                host.require_capability(&env.tenant_id, PUBLIC_HTTPS)?;
-                Ok(json!({"body":body}))
-            })
-        }),
-    )
+pub(crate) async fn reference(host: ScopedHostApi, env: EventEnvelope) -> RuntimeResult<Value> {
+    use super::{PUBLIC_HTTPS, REFERENCE_GRANT};
+    authorize(&host, &env, REFERENCE_GRANT)?;
+    host.require_capability(&env.tenant_id, PUBLIC_HTTPS)?;
+    let url = text(&env.payload, "url")?;
+    let body = agistack_tools_builtin::reference::fetch_public_reference(url)
+        .await
+        .map_err(|_| error("Public HTTPS text import failed"))?;
+    authorize(&host, &env, REFERENCE_GRANT)?;
+    host.require_capability(&env.tenant_id, PUBLIC_HTTPS)?;
+    Ok(json!({"body":body}))
 }
 
 // to_principal() maps a local IPC owner to "system". The desktop
@@ -137,166 +125,141 @@ fn folder_actor(env: &EventEnvelope) -> RuntimeResult<PrincipalContext> {
     Ok(actor)
 }
 
-pub(crate) fn register_workspace(
-    host: &ScopedHostApi,
+pub(crate) async fn workspace(
+    h: ScopedHostApi,
+    env: EventEnvelope,
     startup: PathBuf,
     config: Arc<BuiltinToolsHost>,
     definitions: Arc<[ToolDefinition]>,
-) -> RuntimeResult<()> {
-    if !super::enabled(host, &[ROOT, WORKSPACE]) {
-        return Ok(());
-    }
-    let roots = Arc::new(Roots::new(startup, host.runtime_profile()));
-    let h = host.clone();
-    let allowed = roots.clone();
-    let tools = config.clone();
-    let published = definitions.clone();
-    host.events_handle(
-        ROOT,
-        Arc::new(move |env| {
-            let h = h.clone();
-            let allowed = allowed.clone();
-            let tools = tools.clone();
-            let published = published.clone();
-            Box::pin(async move {
-                authorize(&h, &env, FILE_GRANT)?;
-                let actor = folder_actor(&env)?;
-                if env.payload["bot_workspaces"] == true {
-                    // Resolve the registry through the existing workspace grant.
-                    // A managed root must never expose the desktop owner's other projects.
-                    if !allowed.system_folders(&actor) || !actor.is_platform_superadmin() {
-                        return Err(error("Desktop workspace unavailable"));
-                    }
-                    h.check_principal_permission(&actor, "agistack.dev-workspace:read")?;
-                    let mut request = json!({"bot_workspaces":true});
-                    if let Some(binding) = env.payload.get("binding") {
-                        request["binding"] = binding.clone();
-                    }
-                    let result = h
-                        .events_request_to(
-                            &actor,
-                            "agistack.dev-workspace",
-                            "workspace.snapshot",
-                            request,
-                        )
-                        .await?;
-                    authorize(&h, &env, FILE_GRANT)?;
-                    return Ok(result);
-                }
-                let directory = if env.payload.get("directory").is_some() {
-                    Some(text(&env.payload, "directory")?.to_string())
-                } else {
-                    None
-                };
-                let snapshot = env.payload["snapshot"] == true;
-                let inventory = env.payload["source_inventory"] == true;
-                if inventory && (snapshot || directory.is_some()) {
-                    return Err(error("Conflicting workspace requests"));
-                }
-                if inventory {
-                    text(&env.payload, "workspace")?;
-                }
-                let folder = env.payload["workspace"].as_str().unwrap_or(".").to_string();
-                let system = env.payload["system"] == true;
-                let resolve_only = env.payload["resolve"] == true;
-                let terminal = Terminal::resolve(&tools, &allowed, &actor, &env.payload);
-                let probe = (env.payload["check_terminal"] == true)
-                    .then(|| (actor.clone(), terminal.clone()));
-                let mut result = tokio::task::spawn_blocking(move || {
-                    if let Some(dir) = directory {
-                        return Ok(json!(allowed.browse(&actor, &dir, system, resolve_only)?));
-                    }
-                    let system_folders = allowed.system_folders(&actor);
-                    let root = match allowed.workspace(&actor, &folder) {
-                        Ok(root) => root,
-                        // A missing/blocked startup root cannot disable the local picker.
-                        Err(_) if system_folders && folder == "." && !snapshot && !inventory => {
-                            return Ok(json!({"system_folders":true}));
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    let mut bindings = json!({});
-                    for &name in NAMES {
-                        if let Some(def) = published.iter().find(|d| d.name == name) {
-                            bindings[name] = json!(fingerprint(&root, def, &terminal)?);
-                        }
-                    }
-                    if inventory {
-                        return super::inventory::collect(&root, &bindings);
-                    }
-                    Ok(json!({"root":root,"bindings":bindings,"system_folders":system_folders}))
-                })
-                .await
-                .map_err(|_| error("Workspace directory worker unavailable"))??;
-                if let Some((actor, terminal)) =
-                    probe.filter(|_| result["bindings"]["bash"].is_string())
-                {
-                    result["allow_network"] = json!(tools.allow_network());
-                    result["terminal_available"] = json!(terminal.available(&h, &actor).await);
-                }
-                if snapshot && env.payload.get("directory").is_none() {
-                    let root = PathBuf::from(text(&result, "root")?);
-                    result["files"] = if let Some(paths) = env.payload.get("selected") {
-                        result["selected_files_v1"] = json!(true);
-                        super::selection::collect(
-                            &root,
-                            paths,
-                            env.payload["changes"] == true,
-                            env.payload["metadata_only"] == true,
-                        )
-                        .await?
-                    } else {
-                        super::changes::snapshot(&root).await?
-                    };
-                }
-                authorize(&h, &env, FILE_GRANT)?;
-                Ok(result)
-            })
-        }),
-    )?;
-    let h = host.clone();
-    host.events_handle(
-        WORKSPACE,
-        Arc::new(move |env| {
-            let roots = roots.clone();
-            let config = config.clone();
-            let definitions = definitions.clone();
-            let h = h.clone();
-            Box::pin(async move {
-                authorize(&h, &env, FILE_GRANT)?;
-                let actor = folder_actor(&env)?;
-                let terminal = Terminal::resolve(&config, &roots, &actor, &env.payload);
-                let granted = actor.clone();
-                let folder = text(&env.payload, "workspace")?.to_owned();
-                let root = tokio::task::spawn_blocking(move || roots.workspace(&granted, &folder))
-                    .await
-                    .map_err(|_| error("Workspace authorization worker unavailable"))??;
-                authorize(&h, &env, FILE_GRANT)?;
-                let mut payload = env.payload.clone();
-                let name = text(&payload, "tool")?.to_string();
-                let plan = policy::plan(&h, &actor, &name, &mut payload["arguments"]).await?;
-                authorize(&h, &env, FILE_GRANT)?;
-                // Bot writes always carry an observation or use create-if-absent.
-                let config = policy::guarded(&h, &config, &env.tenant_id, WORKSPACE, true);
-                let scoped = ScopedHostSubprocessAdapter::new(
-                    h,
-                    actor,
-                    terminal.backend.as_str(),
-                    terminal.image.clone(),
-                );
-                dispatch(
-                    &root,
-                    &config,
-                    payload,
-                    &terminal,
-                    Some(&scoped),
-                    &definitions,
-                    Some(plan),
+    decision: Value,
+) -> RuntimeResult<Value> {
+    let roots = Arc::new(Roots::new(startup, h.runtime_profile()));
+    if env.topic == ROOT {
+        let allowed = roots;
+        let tools = config;
+        let published = definitions;
+        authorize(&h, &env, FILE_GRANT)?;
+        let actor = folder_actor(&env)?;
+        if env.payload["bot_workspaces"] == true {
+            // Resolve the registry through the existing workspace grant.
+            // A managed root must never expose the desktop owner's other projects.
+            if !allowed.system_folders(&actor) || !actor.is_platform_superadmin() {
+                return Err(error("Desktop workspace unavailable"));
+            }
+            h.check_principal_permission(&actor, "agistack.dev-workspace:read")?;
+            let mut request = json!({"bot_workspaces":true});
+            if let Some(binding) = env.payload.get("binding") {
+                request["binding"] = binding.clone();
+            }
+            let result = h
+                .events_request_to(
+                    &actor,
+                    "agistack.dev-workspace",
+                    "workspace.snapshot",
+                    request,
                 )
-                .await
-            })
-        }),
+                .await?;
+            authorize(&h, &env, FILE_GRANT)?;
+            return Ok(result);
+        }
+        let directory = if env.payload.get("directory").is_some() {
+            Some(text(&env.payload, "directory")?.to_string())
+        } else {
+            None
+        };
+        let snapshot = env.payload["snapshot"] == true;
+        let inventory = env.payload["source_inventory"] == true;
+        if inventory && (snapshot || directory.is_some()) {
+            return Err(error("Conflicting workspace requests"));
+        }
+        if inventory {
+            text(&env.payload, "workspace")?;
+        }
+        let folder = env.payload["workspace"].as_str().unwrap_or(".").to_string();
+        let system = env.payload["system"] == true;
+        let resolve_only = env.payload["resolve"] == true;
+        let terminal = Terminal::resolve(&tools, &allowed, &actor, &env.payload);
+        let probe =
+            (env.payload["check_terminal"] == true).then(|| (actor.clone(), terminal.clone()));
+        let mut result = tokio::task::spawn_blocking(move || {
+            if let Some(dir) = directory {
+                return Ok(json!(allowed.browse(&actor, &dir, system, resolve_only)?));
+            }
+            let system_folders = allowed.system_folders(&actor);
+            let root = match allowed.workspace(&actor, &folder) {
+                Ok(root) => root,
+                // A missing/blocked startup root cannot disable the local picker.
+                Err(_) if system_folders && folder == "." && !snapshot && !inventory => {
+                    return Ok(json!({"system_folders":true}));
+                }
+                Err(e) => return Err(e),
+            };
+            let mut bindings = json!({});
+            for &name in NAMES {
+                if let Some(def) = published.iter().find(|d| d.name == name) {
+                    bindings[name] = json!(fingerprint(&root, def, &terminal)?);
+                }
+            }
+            if inventory {
+                return super::inventory::collect(&root, &bindings);
+            }
+            Ok(json!({"root":root,"bindings":bindings,"system_folders":system_folders}))
+        })
+        .await
+        .map_err(|_| error("Workspace directory worker unavailable"))??;
+        if let Some((actor, terminal)) = probe.filter(|_| result["bindings"]["bash"].is_string()) {
+            result["allow_network"] = json!(tools.allow_network());
+            result["terminal_available"] = json!(terminal.available(&h, &actor).await);
+        }
+        if snapshot && env.payload.get("directory").is_none() {
+            let root = PathBuf::from(text(&result, "root")?);
+            result["files"] = if let Some(paths) = env.payload.get("selected") {
+                result["selected_files_v1"] = json!(true);
+                super::selection::collect(
+                    &root,
+                    paths,
+                    env.payload["changes"] == true,
+                    env.payload["metadata_only"] == true,
+                )
+                .await?
+            } else {
+                super::changes::snapshot(&root).await?
+            };
+        }
+        authorize(&h, &env, FILE_GRANT)?;
+        return Ok(result);
+    }
+    authorize(&h, &env, FILE_GRANT)?;
+    let actor = folder_actor(&env)?;
+    let terminal = Terminal::resolve(&config, &roots, &actor, &env.payload);
+    let granted = actor.clone();
+    let folder = text(&env.payload, "workspace")?.to_owned();
+    let root = tokio::task::spawn_blocking(move || roots.workspace(&granted, &folder))
+        .await
+        .map_err(|_| error("Workspace authorization worker unavailable"))??;
+    authorize(&h, &env, FILE_GRANT)?;
+    let mut payload = env.payload.clone();
+    let name = text(&payload, "tool")?.to_string();
+    let plan = policy::validate_plan(&name, &mut payload["arguments"], decision)?;
+    authorize(&h, &env, FILE_GRANT)?;
+    // Bot writes always carry an observation or use create-if-absent.
+    let config = policy::guarded(&h, &config, &env.tenant_id, WORKSPACE, true);
+    let scoped = ScopedHostSubprocessAdapter::new(
+        h,
+        actor,
+        terminal.backend.as_str(),
+        terminal.image.clone(),
+    );
+    dispatch(
+        &root,
+        &config,
+        payload,
+        &terminal,
+        Some(&scoped),
+        &definitions,
+        Some(plan),
     )
+    .await
 }
 
 async fn dispatch(
