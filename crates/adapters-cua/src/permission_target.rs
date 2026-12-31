@@ -83,19 +83,34 @@ impl CuaSessionState {
     }
 }
 
+// Old helpers could omit the process start time or the window fingerprint.
+// Those checkpoints cannot be confirmed, even after permission is granted.
+fn checkpoint_identity(target: &Value) -> Option<(&str, u64, &str)> {
+    let app = target["app"].as_str()?;
+    let pid = target["pid"].as_u64()?;
+    let start = target["start"].as_str()?;
+    if app.is_empty() || pid == 0 || start.is_empty() {
+        return None;
+    }
+    if target["window"].as_bool()? && target["digest"].as_str()?.is_empty() {
+        return None;
+    }
+    Some((app, pid, start))
+}
+
 impl DshCuaEngine {
+    /// Check whether a permission pause can be offered for review without
+    /// selecting an application or enumerating any windows.
+    pub fn has_permission_target(target: &Value) -> bool {
+        checkpoint_identity(target).is_some()
+    }
+
     /// A new handle is obtained through normal app consent. Window IDs change
     /// on restart, so require a single match in the original process.
     pub async fn recheck_target(&self, session: &str, target: &Value) -> bool {
-        let (Some(app), Some(pid)) = (target["app"].as_str(), target["pid"].as_u64()) else {
+        let Some((app, pid, start)) = checkpoint_identity(target) else {
             return false;
         };
-        if pid == 0
-            || target["start"].as_str().is_none_or(|s| s.is_empty())
-            || !target["window"].is_boolean()
-        {
-            return false;
-        }
         let effects = self.effects();
         let select = DshCuaRequest {
             method: "getApp".into(),
@@ -113,7 +128,7 @@ impl DshCuaEngine {
         let Some(handle) = self.sessions.lookup_handle(session, key) else {
             return false;
         };
-        if handle.process_start.as_deref() != target["start"].as_str() {
+        if handle.process_start.as_deref() != Some(start) {
             return false;
         }
         if target["window"] == false {

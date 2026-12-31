@@ -343,10 +343,13 @@ test('signed desktop permission pause survives a helper upgrade and Host restart
       session_id:sid,request_id:'resume-permission',expected_revision:ready.revision,
     },timeoutMs:60000});
     const replaced = join(kit.stage,'changed');
-    writeFileSync(replaced, 'yes');
-    assert.equal((await confirm()).status,409);
-    assert.deepEqual(desktop.actions(),['A']);
-    writeFileSync(replaced, 'no');
+    // A recycled PID or missing start time cannot identify the original app.
+    for (const change of ['pid','start','missing']) {
+      writeFileSync(replaced,change);
+      assert.equal((await confirm()).status,409,change);
+      assert.deepEqual(desktop.actions(),['A']);
+    }
+    writeFileSync(replaced,'');
     call('after',windows);
     await Promise.all([
       confirm().then(response=>assert.equal(response.status,200)),

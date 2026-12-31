@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import test from 'node:test';
+import {reportDelivered} from './lib/agent_delivery.mjs';
 import {waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
@@ -82,6 +83,11 @@ test('agent bridge keeps private turns and typed approvals separate during publi
       if (log.length===1) {
         return {toolCalls:[{id:'ask-'+tag,name:'ask_user',arguments:{question:'Confirm '+tag+'?'}}]};
       }
+      if (log.length===2) {
+        const answer=body.messages.find(m=>m.role==='tool' && m.tool_call_id==='ask-'+tag);
+        assert.ok(JSON.stringify(answer?.content ?? '').includes('answer-'+tag));
+        return reportDelivered(body,'delivery-'+tag);
+      }
       return {text:'private-result-'+tag};
     });
     const task = async root => (await get(bot+'/snapshot')).tasks
@@ -95,6 +101,7 @@ test('agent bridge keeps private turns and typed approvals separate during publi
         },{timeoutMs:20000,label:'private Agent task '+status});
       } catch {
         throw new Error('Expected '+status+', got '+(seen?.state ?? 'no task')+
+          ', cause '+(seen?.source_failure?.code ?? seen?.failure?.code ?? 'unknown')+
           ', private call counts '+JSON.stringify([...traces.values()].map(items=>items.length)));
       }
     };
@@ -124,14 +131,16 @@ test('agent bridge keeps private turns and typed approvals separate during publi
       assert.deepEqual(repeat,first);
       const done = await waitFor(run.root,'completed');
       assert.ok(done.result.includes('private-result-'+run.tag));
-      assert.equal(traces.get(run.tag).length,2);
-      const turn=traces.get(run.tag)[1];
-      assert.ok(turn.includes('answer-'+run.tag));
-      for (const tag of traces.keys()) {
-        if (tag!==run.tag) assert.ok(!turn.includes('objective-'+tag),'cross-session prompt');
+      assert.equal(traces.get(run.tag).length,3);
+      assert.ok(traces.get(run.tag)[2].includes('delivery-'+run.tag));
+      for (const turn of traces.get(run.tag).slice(1)) {
+        assert.ok(turn.includes('answer-'+run.tag));
+        for (const tag of traces.keys()) {
+          if (tag!==run.tag) assert.ok(!turn.includes('objective-'+tag),'cross-session prompt');
+        }
       }
       assert.deepEqual(await send(),first);
-      assert.equal(traces.get(run.tag).length,2);
+      assert.equal(traces.get(run.tag).length,3);
     };
 
     const prior=await delegate('initial');

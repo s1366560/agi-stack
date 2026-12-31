@@ -56,7 +56,11 @@ pub(super) fn register(host: &ScopedHostApi, engine: Arc<DshCuaEngine>) -> Runti
                             sys.accessibility == Granted
                                 && (payload["permission"] != "screen_recording"
                                     || sys.screen_recording == Granted)
-                                && (!confirm || eng.recheck_target(sid, target).await)
+                                && if confirm {
+                                    eng.recheck_target(sid, target).await
+                                } else {
+                                    DshCuaEngine::has_permission_target(target)
+                                }
                         }
                         _ => false,
                     };

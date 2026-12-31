@@ -741,3 +741,24 @@ async fn captured_errors_are_counted_even_if_the_script_returns_success() {
     assert!(!result.to_string().contains("com.private.Target"));
     kernel.dispose().await;
 }
+
+#[tokio::test]
+async fn permission_preview_requires_a_complete_checkpoint() {
+    let (kernel, provider) = with_mock("desktop").await;
+    let preview = |target: Value| {
+        kernel.events().request(EventEnvelope::new(
+            "cua.permission.check",
+            "agistack.agent-runtime",
+            &PrincipalContext::local_desktop(),
+            json!({"session_id":"paused","permission":"accessibility","target":target,"confirm":false}),
+        ))
+    };
+    let mut target = json!({"app":NOTES,"pid":64,"window":false});
+    assert_eq!(preview(target.clone()).await.unwrap()["ready"], false);
+    target["start"] = json!("100");
+    assert_eq!(preview(target.clone()).await.unwrap()["ready"], true);
+    target["window"] = json!(true);
+    assert_eq!(preview(target).await.unwrap()["ready"], false);
+    assert!(provider.dispatched_methods().is_empty());
+    kernel.dispose().await;
+}

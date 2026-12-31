@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import test from 'node:test';
+import {reportDelivered} from './lib/agent_delivery.mjs';
 import {waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
@@ -47,7 +48,7 @@ test('private Agent milestones wake the coordinator while the child keeps runnin
         if (ctx.observe) return decide({action:'wait',text:''});
         if (kind==='review') return answer('verified dual loop');
         if (ctx.request==='dual loop work') return decide({action:'delegate',text:'Starting',
-          assignments:[{target,objective:'dual loop work',excerpts:['dual loop work']}]});
+          assignments:[{target,objective:'Verify that an unbound Agent cannot list the workspace',excerpts:['dual loop work']}]});
         return answer('independent result');
       }
       const results = body.messages.filter(m=>m.role==='tool');
@@ -56,6 +57,12 @@ test('private Agent milestones wake the coordinator while the child keeps runnin
       // so the coordinator must react to the milestone, not to completion.
       toolResultAt ||= Date.now();
       await Promise.race([released,sleep(30000)]);
+      if (results.length===1) {
+        assert.equal(results[0].tool_call_id,'dual-list');
+        assert.match(JSON.stringify(results[0].content),/unknown or undeclared tool|UNKNOWN_TOOL/i);
+        return reportDelivered(body,'dual-delivery');
+      }
+      assert.equal(results.at(-1).tool_call_id,'dual-delivery');
       agentDoneAt = Date.now();
       return {text:'agent finished dual loop'};
     });
@@ -91,8 +98,9 @@ test('private Agent milestones wake the coordinator while the child keeps runnin
     release();
     const done = await waitUntil(async () => {
       const row = (await snapshot()).tasks.find(r=>r.task_id===root);
-      return row?.state==='completed' && row;
-    },{timeoutMs:30000,intervalMs:50,label:'root completed'});
+      return ['completed','failed','cancelled'].includes(row?.state) && row;
+    },{timeoutMs:30000,intervalMs:50,label:'root terminal state'});
+    assert.equal(done.state,'completed',done.source_failure?.code ?? done.failure?.code);
     assert.ok(done.result.includes('verified dual loop'));
     const review = marks.find(m=>m.kind==='review' && m.at>=agentDoneAt);
     assert.ok(review, 'Review after child completion');
