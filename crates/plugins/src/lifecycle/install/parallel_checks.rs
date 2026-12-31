@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use agistack_runtime::scoped_api::service::{service_name, stream_service};
 use agistack_runtime::{
     permission_matches, PluginEventsSpec, PluginManifestV2, PluginRouteSpec, PluginRuntimeKind,
-    PluginUiRenderer,
 };
 
 use crate::lifecycle::ui_contract::{compatible_ui_upgrade, same_ui_contract};
@@ -115,47 +114,18 @@ pub(crate) fn adapter_cutover(before: &PluginManifestV2, next: &PluginManifestV2
     stream_service(before) != stream_service(next) || serial_service_cutover(before, next)
 }
 
-// During a drained adapter cutover a sandboxed slot may start naming
-// its export in the same client module. Existing names, grants, module
-// paths and slot identities stay pinned, including on reverse cutover.
+// Keep the signed UI contract pinned on forward and reverse cutover.
+// Only accept an alias already present in the published service lineage.
 fn compatible_cutover_ui(
     adapter: &PluginManifestV2,
     standalone: &PluginManifestV2,
     approved: &[&str],
 ) -> bool {
-    if compatible_ui_upgrade(&adapter.ui, &standalone.ui, approved) {
-        return true;
-    }
-    if standalone.delivery.is_none() || !adapter.ui.sandboxed() || !standalone.ui.sandboxed() {
-        return false;
-    }
-    let shared = |grant: &str| {
-        [adapter, standalone]
-            .iter()
-            .all(|m| m.permissions.required.iter().any(|p| p == grant))
-    };
-    if !shared("ui:client_module") {
-        return false;
-    }
-    let mut old = adapter.ui.clone();
-    for slot in &mut old.slots {
-        if slot.renderer == PluginUiRenderer::ClientModule
-            && slot.entry.is_some()
-            && slot.export_name.is_none()
-            && shared(&format!("ui:slot:{}", slot.slot))
-        {
-            let Some(next) = standalone
-                .ui
-                .slots
-                .iter()
-                .find(|candidate| slot.id == candidate.id && slot.slot == candidate.slot)
-            else {
-                return false;
-            };
-            slot.export_name.clone_from(&next.export_name);
-        }
-    }
-    compatible_ui_upgrade(&old, &standalone.ui, approved)
+    compatible_ui_upgrade(&adapter.ui, &standalone.ui, approved)
+        || (standalone.delivery.is_some()
+            && standalone.ui.sandboxed()
+            && super::parallel_ui::named_selector(adapter)
+                .is_some_and(|named| compatible_ui_upgrade(&named.ui, &standalone.ui, approved)))
 }
 
 /// Allow upgrading a `stream_service` Wasm plugin into a standalone `WasmModule`

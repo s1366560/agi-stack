@@ -167,6 +167,11 @@ fn a_drained_adapter_can_name_an_existing_slot_but_not_retarget_it() {
     assert!(!parallel_checks::stream_to_standalone_transition(
         &old, &next, &allowed
     ));
+    next.ui.slots[0] = slot.clone();
+    next.ui.slots[0].export_name = Some("OtherSelector".into());
+    assert!(!parallel_checks::stream_to_standalone_transition(
+        &old, &next, &allowed
+    ));
     next.ui.slots[0] = slot;
     old.ui.slots[0].export_name = Some("AnotherExport".into());
     assert!(!parallel_checks::stream_to_standalone_transition(
