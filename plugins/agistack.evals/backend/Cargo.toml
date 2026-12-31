@@ -1,0 +1,33 @@
+[package]
+name = "agistack-evals"
+description = "Tenant-scoped evaluation service adapter for AGI Stack Cloud"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["in-host"]
+in-host = [
+    "agistack-plugin-sdk/in-host",
+    "dep:agistack-evals-contracts",
+    "dep:reqwest",
+    "dep:serde",
+    "dep:uuid",
+]
+
+[dependencies]
+agistack-plugin-sdk = { path = "../../../crates/plugin-sdk", version = "0.2.0" }
+agistack-evals-contracts = { path = "../contracts", version = "0.1.0", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"], optional = true }
+
+[dev-dependencies]
+agistack-runtime = { path = "../../../crates/runtime" }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }

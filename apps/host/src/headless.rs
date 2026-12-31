@@ -9,6 +9,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
 
 use crate::cli::{CliDiagnostic, HostCli};
 
+pub(crate) mod evaluation;
+
 fn write_reply(reply: &Value, single: bool, mut output: impl Write) -> std::io::Result<()> {
     let reason = reply["reason"].as_str().unwrap_or_default();
     let session = reply["session_id"].as_str().unwrap_or("unknown");
@@ -17,7 +19,7 @@ fn write_reply(reply: &Value, single: bool, mut output: impl Write) -> std::io::
         // A pending response can contain unreviewed tool arguments or user input.
         let next = "Review the pending request in this session. In ACP use session/load, then session/resolve_approval with the matching callId and your decision.";
         return Err(std::io::Error::other(format!(
-            "Session {session:?}, turn {turn} is paused. {next} Do not resubmit the prompt."
+            "Session {session:?}, turn {turn} is paused ({reason}). {next} Do not resubmit the prompt."
         )));
     }
     if single {
@@ -68,6 +70,16 @@ pub(crate) async fn run_headless(
 ) -> Result<(), Box<dyn std::error::Error>> {
     ensure_agent_runtime_active(kernel).map_err(std::io::Error::other)?;
     let principal = PrincipalContext::local_desktop();
+    let request = |message: &str| -> std::io::Result<Value> {
+        let mut payload = json!({
+            "session_id": cli.session_id,
+            "message": message,
+            "preset_id": cli.preset,
+            "attachment_ids": [],
+        });
+        evaluation::narrow(&mut payload)?;
+        Ok(payload)
+    };
 
     if let Some(prompt) = &cli.prompt {
         let resp = kernel
@@ -76,12 +88,7 @@ pub(crate) async fn run_headless(
                 TOPIC_AGENT_CMD_SEND,
                 "host.headless",
                 &principal,
-                json!({
-                    "session_id": cli.session_id,
-                    "message": prompt,
-                    "preset_id": cli.preset,
-                    "attachment_ids": [],
-                }),
+                request(prompt)?,
             ))
             .await
             .map_err(|_| unconfirmed(&cli.session_id))?;
@@ -103,12 +110,7 @@ pub(crate) async fn run_headless(
                 TOPIC_AGENT_CMD_SEND,
                 "host.headless",
                 &principal,
-                json!({
-                    "session_id": cli.session_id,
-                    "message": line,
-                    "preset_id": cli.preset,
-                    "attachment_ids": [],
-                }),
+                request(&line)?,
             ))
             .await
             .map_err(|_| unconfirmed(&cli.session_id))?;
@@ -154,6 +156,7 @@ mod tests {
                     .unwrap_err()
                     .to_string();
                 assert!(message.contains("job-a") && message.contains("turn 19"));
+                assert!(message.contains(&format!("is paused ({reason})")));
                 assert!(message.contains("session/resolve_approval"));
                 assert!(!message.contains("sensitive"));
                 assert!(output.is_empty());

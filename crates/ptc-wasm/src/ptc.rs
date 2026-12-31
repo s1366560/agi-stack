@@ -93,9 +93,23 @@ pub(crate) fn base_config() -> Config {
     config
 }
 
+static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+
+/// Opt in before the first headless turn. The directory is operator-owned,
+/// outside guest workspaces, and subject to the worker cache's trust checks.
+/// Never cache the store, model configuration, or guest state.
+pub fn init_headless_cache(directory: &std::path::Path) {
+    if let Some(cache) = worker_engine::mount_cache(directory) {
+        ENGINE.get_or_init(|| {
+            let mut config = base_config();
+            config.cache(Some(cache));
+            engine_with_ticker(config)
+        });
+    }
+}
+
 /// A compiled guest can reuse the interrupt clock without loading QuickJS.
 pub(crate) fn shared_engine() -> Result<&'static Engine, String> {
-    static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
     let entry = ENGINE.get_or_init(|| engine_with_ticker(base_config()));
     entry.as_ref().map_err(Clone::clone)
 }

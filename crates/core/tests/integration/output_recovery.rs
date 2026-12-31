@@ -331,6 +331,33 @@ fn s14_recovery_changes_request_and_never_replays_committed_writes() {
     assert!(!events.contains("private-"));
 }
 #[test]
+fn receipts_and_last_round_are_request_only_and_do_not_hide_duplicate_submissions() {
+    let f = Fixture::new([
+        Reply::Call("part1"),
+        Reply::Call("part1"),
+        Reply::Complete,
+        Reply::Complete,
+    ]);
+    let mut s = SessionLog::new("receipt");
+    f.run_config(&mut s, 1, "model-a", CostBudget::rounds(3));
+    f.run(&mut s, 2);
+    let req = f.requests.lock().unwrap();
+    assert_eq!(req.len(), 4);
+    assert!(!req[0].0.contains("model rounds left"));
+    assert!(req[1].0.contains("2/3 model rounds left"));
+    assert!(req[1].0.contains("submission receipt"));
+    assert!(req[2].0.contains("1/3 model rounds left"));
+    assert!(req[2].0.contains("same tool and arguments"));
+    assert!(!req[2].0.contains("report_delivery"));
+    assert!(!req[3].0.contains("same tool and arguments"));
+    assert!(!req[3].0.contains("model rounds left"));
+    assert_eq!(f.writes.lock().unwrap().len(), 2);
+    let stored = serde_json::to_string(s.events()).unwrap();
+    assert!(!stored.contains("model rounds left"));
+    assert!(!stored.contains("same tool and arguments"));
+}
+
+#[test]
 fn s14_to_s18_error_survives_fork_and_does_not_pollute_subsequent_turns() {
     let f = Fixture::new([
         Reply::Truncated,

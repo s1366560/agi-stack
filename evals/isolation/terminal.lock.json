@@ -1,0 +1,986 @@
+{
+  "debs": {
+    "chess": [
+      "stockfish"
+    ],
+    "cobol": [
+      "binutils",
+      "binutils-common",
+      "binutils-x86-64-linux-gnu",
+      "cpp",
+      "cpp-14",
+      "cpp-14-x86-64-linux-gnu",
+      "cpp-x86-64-linux-gnu",
+      "gcc",
+      "gcc-14",
+      "gcc-14-x86-64-linux-gnu",
+      "gcc-x86-64-linux-gnu",
+      "gnucobol3",
+      "libasan8",
+      "libatomic1",
+      "libbinutils",
+      "libcc1-0",
+      "libcob4-dev",
+      "libcob4t64",
+      "libctf-nobfd0",
+      "libctf0",
+      "libgcc-14-dev",
+      "libgmp-dev",
+      "libgmpxx4ldbl",
+      "libgomp1",
+      "libgprofng0",
+      "libhwasan0",
+      "libisl23",
+      "libitm1",
+      "libjansson4",
+      "libjson-c5",
+      "liblsan0",
+      "libmpc3",
+      "libmpfr6",
+      "libquadmath0",
+      "libsframe1",
+      "libtsan2",
+      "libubsan1",
+      "libxml2"
+    ],
+    "cython-display": [
+      "libgl1",
+      "libglx0",
+      "libglvnd0",
+      "libx11-6",
+      "libxcb1",
+      "libxau6",
+      "libxdmcp6",
+      "libfontconfig1",
+      "libfreetype6",
+      "libbrotli1",
+      "libexpat1",
+      "libpng16-16t64",
+      "fontconfig-config",
+      "fonts-dejavu-core"
+    ],
+    "gcc": [
+      "binutils",
+      "binutils-common",
+      "binutils-x86-64-linux-gnu",
+      "cpp",
+      "cpp-14",
+      "cpp-14-x86-64-linux-gnu",
+      "cpp-x86-64-linux-gnu",
+      "gcc",
+      "gcc-14",
+      "gcc-14-x86-64-linux-gnu",
+      "gcc-x86-64-linux-gnu",
+      "libasan8",
+      "libatomic1",
+      "libbinutils",
+      "libc-dev-bin",
+      "libc6-dev",
+      "libcc1-0",
+      "libcrypt-dev",
+      "libctf-nobfd0",
+      "libctf0",
+      "libgcc-14-dev",
+      "libgomp1",
+      "libgprofng0",
+      "libhwasan0",
+      "libisl23",
+      "libitm1",
+      "libjansson4",
+      "liblsan0",
+      "libmpc3",
+      "libmpfr6",
+      "libquadmath0",
+      "libsframe1",
+      "libtsan2",
+      "libubsan1",
+      "linux-libc-dev",
+      "rpcsvc-proto"
+    ],
+    "git": [
+      "git",
+      "git-man",
+      "libbrotli1",
+      "libcom-err2",
+      "libcurl3t64-gnutls",
+      "liberror-perl",
+      "libexpat1",
+      "libgdbm-compat4t64",
+      "libgnutls30t64",
+      "libgssapi-krb5-2",
+      "libidn2-0",
+      "libk5crypto3",
+      "libkeyutils1",
+      "libkrb5-3",
+      "libkrb5support0",
+      "libldap2",
+      "libnghttp2-14",
+      "libnghttp3-9",
+      "libngtcp2-16",
+      "libngtcp2-crypto-gnutls8",
+      "libp11-kit0",
+      "libperl5.40",
+      "libpsl5t64",
+      "librtmp1",
+      "libsasl2-2",
+      "libsasl2-modules-db",
+      "libssh2-1t64",
+      "libtasn1-6",
+      "libunistring5",
+      "perl",
+      "perl-modules-5.40"
+    ],
+    "ocr": [
+      "fontconfig",
+      "fontconfig-config",
+      "fonts-dejavu-core",
+      "fonts-dejavu-mono",
+      "libarchive13t64",
+      "libatomic1",
+      "libbrotli1",
+      "libcairo2",
+      "libcom-err2",
+      "libcurl4t64",
+      "libdatrie1",
+      "libdeflate0",
+      "libexpat1",
+      "libfontconfig1",
+      "libfreetype6",
+      "libfribidi0",
+      "libgif7",
+      "libglib2.0-0t64",
+      "libgnutls30t64",
+      "libgomp1",
+      "libgraphite2-3",
+      "libgssapi-krb5-2",
+      "libharfbuzz0b",
+      "libicu76",
+      "libidn2-0",
+      "libjbig0",
+      "libjpeg62-turbo",
+      "libk5crypto3",
+      "libkeyutils1",
+      "libkrb5-3",
+      "libkrb5support0",
+      "libldap2",
+      "libleptonica6",
+      "liblerc4",
+      "libnghttp2-14",
+      "libnghttp3-9",
+      "libopenjp2-7",
+      "libp11-kit0",
+      "libpango-1.0-0",
+      "libpangocairo-1.0-0",
+      "libpangoft2-1.0-0",
+      "libpixman-1-0",
+      "libpng16-16t64",
+      "libpsl5t64",
+      "librtmp1",
+      "libsasl2-2",
+      "libsasl2-modules-db",
+      "libsharpyuv0",
+      "libssh2-1t64",
+      "libtasn1-6",
+      "libtesseract5",
+      "libthai-data",
+      "libthai0",
+      "libtiff6",
+      "libunistring5",
+      "libwebp7",
+      "libwebpmux3",
+      "libx11-6",
+      "libx11-data",
+      "libxau6",
+      "libxcb-render0",
+      "libxcb-shm0",
+      "libxcb1",
+      "libxdmcp6",
+      "libxext6",
+      "libxml2",
+      "libxrender1",
+      "tesseract-ocr",
+      "tesseract-ocr-eng",
+      "tesseract-ocr-osd"
+    ],
+    "sources": {
+      "binutils": [
+        "pool/main/b/binutils/binutils_2.44-3_amd64.deb",
+        "6bc08c02539ba53b5e748142397144c499f9b20b5fa9bb56431545db124addeb"
+      ],
+      "binutils-common": [
+        "pool/main/b/binutils/binutils-common_2.44-3_amd64.deb",
+        "002da5d23f8757dee97a2c0a40e0e1d4d85a43da094488ee2ee7068d4d3691f9"
+      ],
+      "binutils-x86-64-linux-gnu": [
+        "pool/main/b/binutils/binutils-x86-64-linux-gnu_2.44-3_amd64.deb",
+        "e6741ce95ff0f7a131c8d9faa3528ccbbc453078bbc62a97da81340ed7462c53"
+      ],
+      "cpp": [
+        "pool/main/g/gcc-defaults/cpp_14.2.0-1_amd64.deb",
+        "a6ba40550aadec80437813e0fce5516574945ff40e72306a5b378c03af3a6544"
+      ],
+      "cpp-14": [
+        "pool/main/g/gcc-14/cpp-14_14.2.0-19_amd64.deb",
+        "3bae5fe03c56c6d021900ab4fb79e35c6f75eee72a73fccc6f28a39db559d6a0"
+      ],
+      "cpp-14-x86-64-linux-gnu": [
+        "pool/main/g/gcc-14/cpp-14-x86-64-linux-gnu_14.2.0-19_amd64.deb",
+        "ef274b5379f5f97fc71619d39ecc84d039d3e184570d207b909c90afaa5d79e0"
+      ],
+      "cpp-x86-64-linux-gnu": [
+        "pool/main/g/gcc-defaults/cpp-x86-64-linux-gnu_14.2.0-1_amd64.deb",
+        "d902f484e38bce59e82efc0df2fe20139a0932ca759ecafdfe6e5b6c72238eb8"
+      ],
+      "fontconfig": [
+        "pool/main/f/fontconfig/fontconfig_2.15.0-2.3_amd64.deb",
+        "09794b188e042c90b4a89fcb5afeb276bc231b74ddf8a3efbbc7dfb6f0eac4cb"
+      ],
+      "fontconfig-config": [
+        "pool/main/f/fontconfig/fontconfig-config_2.15.0-2.3_amd64.deb",
+        "0475c00d02660c07a15085051818625331bb502e053242106aaaa1f2ddb41225"
+      ],
+      "fonts-dejavu-core": [
+        "pool/main/f/fonts-dejavu/fonts-dejavu-core_2.37-8_all.deb",
+        "86635b3d25b3655fc11cb3ecc3af59f0bf19643b02b94f2de48bd10253cdba12"
+      ],
+      "fonts-dejavu-mono": [
+        "pool/main/f/fonts-dejavu/fonts-dejavu-mono_2.37-8_all.deb",
+        "3003e98a5debfdeadc7040a7f715fe9fe6fb67f68deacf6049b54e30f07fc014"
+      ],
+      "gcc": [
+        "pool/main/g/gcc-defaults/gcc_14.2.0-1_amd64.deb",
+        "eee65c41a441c57c05f754ced1b9d093956966a1c7da9938c3ec00d3dc2f905d"
+      ],
+      "gcc-14": [
+        "pool/main/g/gcc-14/gcc-14_14.2.0-19_amd64.deb",
+        "21500408b5019d8d29f70ce58488e2eea469a1adb4b5fd7db45e819b5efcac4e"
+      ],
+      "gcc-14-x86-64-linux-gnu": [
+        "pool/main/g/gcc-14/gcc-14-x86-64-linux-gnu_14.2.0-19_amd64.deb",
+        "a17ef039f1ba482051c3efb5c2c24070002e60dd0bd09fd456ec31481a11b725"
+      ],
+      "gcc-x86-64-linux-gnu": [
+        "pool/main/g/gcc-defaults/gcc-x86-64-linux-gnu_14.2.0-1_amd64.deb",
+        "04c28c2760b0094b3d7758154ac095303dd00599b63ebad4086a325b607308b7"
+      ],
+      "git": [
+        "pool/main/g/git/git_2.47.3-0+deb13u1_amd64.deb",
+        "3e35662fd5c46add561703e54031a1d8ad9df45811927689f0a51122b13be722"
+      ],
+      "git-man": [
+        "pool/main/g/git/git-man_2.47.3-0+deb13u1_all.deb",
+        "b58306b60e1dff920e1e18bc7e1e499f2ef75184190ab3d98657b165969bf7c9"
+      ],
+      "gnucobol3": [
+        "pool/main/g/gnucobol3/gnucobol3_3.2-3_amd64.deb",
+        "52b405ccf74f00a178c5b77bb0409f947fb3536e9f58b0ea463b02d2035378ae"
+      ],
+      "libarchive13t64": [
+        "pool/main/liba/libarchive/libarchive13t64_3.7.4-4+deb13u1_amd64.deb",
+        "12e06195a899e8db371803ed70111fc7302573d3ed84e967d3d48ef2d543ace8"
+      ],
+      "libasan8": [
+        "pool/main/g/gcc-14/libasan8_14.2.0-19_amd64.deb",
+        "771899ade7310fe31aa538a509354c33d62bbe4e408b4e5fc1e513988dc42645"
+      ],
+      "libatomic1": [
+        "pool/main/g/gcc-14/libatomic1_14.2.0-19_amd64.deb",
+        "212b399aae2f7299203d261a57e49372e09565a9a5ea971905f94a3960366c05"
+      ],
+      "libbinutils": [
+        "pool/main/b/binutils/libbinutils_2.44-3_amd64.deb",
+        "4f4664c8a8f0ad0c8631c39fab02e3d8d86ccc6f4436a1d59f059dbcb0492679"
+      ],
+      "libbrotli1": [
+        "pool/main/b/brotli/libbrotli1_1.1.0-2+deb13u1_amd64.deb",
+        "db46824c60fee46aff3cc0be3e5f736bc606cae669b1fb17516a41e8073251a9"
+      ],
+      "libc-dev-bin": [
+        "pool/main/g/glibc/libc-dev-bin_2.41-12+deb13u5_amd64.deb",
+        "9546268f031bd598f32262ea3ca8f2558cd41dcaada13dd1af9ad329c3dbf30c"
+      ],
+      "libc6-dev": [
+        "pool/main/g/glibc/libc6-dev_2.41-12+deb13u5_amd64.deb",
+        "858f4d477cc39324f3c6582cdebcf38928fb385bb17b40518c77a7dccd296428"
+      ],
+      "libcairo2": [
+        "pool/main/c/cairo/libcairo2_1.18.4-1+b1_amd64.deb",
+        "01390b049661e4cc8bd39cef78b41c2587d4035619d3b00d6c7846f43d80bbba"
+      ],
+      "libcc1-0": [
+        "pool/main/g/gcc-14/libcc1-0_14.2.0-19_amd64.deb",
+        "2d587e3bfba4aec701946b7ba0c1640b97b6d8dd0a34ba1c70ae85261ecedefa"
+      ],
+      "libcob4-dev": [
+        "pool/main/g/gnucobol3/libcob4-dev_3.2-3_amd64.deb",
+        "a703ac5e1d124acfa263cd7b370e1b5affc4519d362dee0bcf01d3a16c4f5c96"
+      ],
+      "libcob4t64": [
+        "pool/main/g/gnucobol3/libcob4t64_3.2-3_amd64.deb",
+        "3af949e0d29f9ada59ce8d3cd0bada2c6b6a65009ea3e60ac268506b80792f65"
+      ],
+      "libcom-err2": [
+        "pool/main/e/e2fsprogs/libcom-err2_1.47.2-3+b12_amd64.deb",
+        "bd43e020b8fed399db3eebf098111f10fba4c436fff99ccad72cc7e27c9764ec"
+      ],
+      "libcrypt-dev": [
+        "pool/main/libx/libxcrypt/libcrypt-dev_4.4.38-1_amd64.deb",
+        "98e2333aea8d64ca68f9b75c16256d3a05492fd8f9e6dba96adbc6f19e4f5a09"
+      ],
+      "libctf-nobfd0": [
+        "pool/main/b/binutils/libctf-nobfd0_2.44-3_amd64.deb",
+        "e280b2be3db6e584500e865c251605b95c346767d87ccb2524e44992048fc657"
+      ],
+      "libctf0": [
+        "pool/main/b/binutils/libctf0_2.44-3_amd64.deb",
+        "120cafcd93132a276fa92a8fb4cf39b23d14e5a3e348f4f5580638d71ca95ac5"
+      ],
+      "libcurl3t64-gnutls": [
+        "pool/main/c/curl/libcurl3t64-gnutls_8.14.1-2+deb13u7_amd64.deb",
+        "9475c591b338b81859ee6d06bf2a9fbb01b52f184c235afa7f6e7f1652136e55"
+      ],
+      "libcurl4t64": [
+        "pool/main/c/curl/libcurl4t64_8.14.1-2+deb13u7_amd64.deb",
+        "4f89bd3e7a33bbd8f7422817a8a8e2233c9e194fda9c331e33bf98705f525bfc"
+      ],
+      "libdatrie1": [
+        "pool/main/libd/libdatrie/libdatrie1_0.2.13-3+b1_amd64.deb",
+        "339eb88f23d72b8f0b7b1aebcefbab6de600d97b88bc6222dd8aad11d2ca9051"
+      ],
+      "libdeflate0": [
+        "pool/main/libd/libdeflate/libdeflate0_1.23-2_amd64.deb",
+        "5fe37fb79d53f5c91da6ba3ac4c1a8453e1f2b1ff0e0ea45189c5338bbfdbf82"
+      ],
+      "liberror-perl": [
+        "pool/main/libe/liberror-perl/liberror-perl_0.17030-1_all.deb",
+        "06110a972bdc52f6c6d6615dddbe97f836c61d0e36c685ef4107c2eaa81f871f"
+      ],
+      "libexpat1": [
+        "pool/main/e/expat/libexpat1_2.9.0-1~deb13u1_amd64.deb",
+        "feff874772cae904ae4d24e917b35664952bec4b4ae9100a4edda5a7fa746832"
+      ],
+      "libfontconfig1": [
+        "pool/main/f/fontconfig/libfontconfig1_2.15.0-2.3_amd64.deb",
+        "7ae91ec59857cc8e375eb2bdd371a4a69daea38f7787d06d474a847867d852b1"
+      ],
+      "libfreetype6": [
+        "pool/main/f/freetype/libfreetype6_2.13.3+dfsg-1+deb13u2_amd64.deb",
+        "b57a449c874f2cc126a48149daa27b8d1a8935fbf1609ccfe28ca1610d00ee29"
+      ],
+      "libfribidi0": [
+        "pool/main/f/fribidi/libfribidi0_1.0.16-1_amd64.deb",
+        "f8c35ec8606d0843bd3cf020c6cfa39ddfe717ec58ed826b5855ba9927eb0d55"
+      ],
+      "libgcc-14-dev": [
+        "pool/main/g/gcc-14/libgcc-14-dev_14.2.0-19_amd64.deb",
+        "ca6f2d36d96b19b3eb71405b0b80134d8c89380b02204a2512e5c58ceb090628"
+      ],
+      "libgdbm-compat4t64": [
+        "pool/main/g/gdbm/libgdbm-compat4t64_1.24-2_amd64.deb",
+        "2cbd43cf2dfbf57ff48188b5d79d29cf7ea8f0dedaa61ab0bcc02eceff50ea01"
+      ],
+      "libgif7": [
+        "pool/main/g/giflib/libgif7_5.2.2-1+deb13u1_amd64.deb",
+        "619328ccf9ad6c621298f9daf5e695ff50e993a6d45dd0d7f6217e1bd2d1c4ce"
+      ],
+      "libgl1": [
+        "pool/main/libg/libglvnd/libgl1_1.7.0-1+b2_amd64.deb",
+        "87fa2f6e5abaed4ed385fac879c8dd735af719ee2300222d901793c66e041678"
+      ],
+      "libglib2.0-0t64": [
+        "pool/main/g/glib2.0/libglib2.0-0t64_2.84.4-3~deb13u5_amd64.deb",
+        "e2baf92c57d1db1753e5781a61450d9a01e7833c7bd2dfe87776a6811c11ecc2"
+      ],
+      "libglvnd0": [
+        "pool/main/libg/libglvnd/libglvnd0_1.7.0-1+b2_amd64.deb",
+        "887f74008166549ce9e100c906aa937e95d6e5ce1c8d86efe8c95fd953359b9c"
+      ],
+      "libglx0": [
+        "pool/main/libg/libglvnd/libglx0_1.7.0-1+b2_amd64.deb",
+        "2721fdca0fe3bd963cb39482eabc253af52b88f4a7f6dbb69e475549daf5af3b"
+      ],
+      "libgmp-dev": [
+        "pool/main/g/gmp/libgmp-dev_6.3.0+dfsg-3_amd64.deb",
+        "68f392cc03f896ecc3764eb4844d2a898ff016f47dda160465f152f811152b81"
+      ],
+      "libgmpxx4ldbl": [
+        "pool/main/g/gmp/libgmpxx4ldbl_6.3.0+dfsg-3_amd64.deb",
+        "344c4cc65d955ac1b0f0a390d8bf5ad288fb1fda9e9f31f86d43ea6098eae603"
+      ],
+      "libgnutls30t64": [
+        "pool/main/g/gnutls28/libgnutls30t64_3.8.9-3+deb13u4_amd64.deb",
+        "18a8bdfd91c7e3bcb01719d55a2b56849c7160b34f1f52b1c4fdfdd41bf1352b"
+      ],
+      "libgomp1": [
+        "pool/main/g/gcc-14/libgomp1_14.2.0-19_amd64.deb",
+        "72b7a1a33c48f3195efeb044111b34ae684b1e640bb6495c832443b798601cd5"
+      ],
+      "libgprofng0": [
+        "pool/main/b/binutils/libgprofng0_2.44-3_amd64.deb",
+        "0d36d0bde85c467ac6735dded08e19dd30ae1369e3908b9eb48ccc0d6ff66648"
+      ],
+      "libgraphite2-3": [
+        "pool/main/g/graphite2/libgraphite2-3_1.3.14-2+deb13u1_amd64.deb",
+        "1769ba3ed3c1fc75b7fbe02678e32aa24391205813eceef4e1e3500015d12ee3"
+      ],
+      "libgssapi-krb5-2": [
+        "pool/main/k/krb5/libgssapi-krb5-2_1.21.3-5+deb13u1_amd64.deb",
+        "30847c1fde4240567d7ed3aeab4f655dd591203758b857e85e824045aae70299"
+      ],
+      "libharfbuzz0b": [
+        "pool/main/h/harfbuzz/libharfbuzz0b_10.2.0-1+deb13u1_amd64.deb",
+        "932165b933e5eb633293afe984a983ebe89cb27c923ce7208626f1da6c0c7941"
+      ],
+      "libhwasan0": [
+        "pool/main/g/gcc-14/libhwasan0_14.2.0-19_amd64.deb",
+        "2cdaf797cad8ac30a964ab081370682dd065ae1b0305a0be9d8e0e14cd0657d7"
+      ],
+      "libicu76": [
+        "pool/main/i/icu/libicu76_76.1-4_amd64.deb",
+        "c1bf762996de9ecba9b9d871e4928a8090f023a3e9e7fa3240b3d90f892a01dc"
+      ],
+      "libidn2-0": [
+        "pool/main/libi/libidn2/libidn2-0_2.3.8-2_amd64.deb",
+        "90b039bcdc4578f8e1c4935adf8dbb525e36a164deefdbbb8c45bac347d48278"
+      ],
+      "libisl23": [
+        "pool/main/i/isl/libisl23_0.27-1_amd64.deb",
+        "ac8518042e81c00de1effb72bba7e88ac4ecd488f7ea8b9e3ebc63159cb53b35"
+      ],
+      "libitm1": [
+        "pool/main/g/gcc-14/libitm1_14.2.0-19_amd64.deb",
+        "febdb3c528cde1a3abe952e17a1d3cfa7ccaca5b6f506d983d34385dad199490"
+      ],
+      "libjansson4": [
+        "pool/main/j/jansson/libjansson4_2.14-2+b3_amd64.deb",
+        "60707a62fe6c1228c3389b12a13ca4efd76defc5532473e547a29e99cf7d2a6e"
+      ],
+      "libjbig0": [
+        "pool/main/j/jbigkit/libjbig0_2.1-6.1+b2_amd64.deb",
+        "95cbc44561651e1b3385454df08e8f2efe84498f6963a85259be2cc2fe798709"
+      ],
+      "libjpeg62-turbo": [
+        "pool/main/libj/libjpeg-turbo/libjpeg62-turbo_2.1.5-4_amd64.deb",
+        "5504299ad0e3c0a9ca9f962a68a650a040db52f9f416a109e74df48d55601d3f"
+      ],
+      "libjson-c5": [
+        "pool/main/j/json-c/libjson-c5_0.18+ds-1_amd64.deb",
+        "4fbd5fb4d54c626f05d68abf38a31533fbf1bf4a87068696abe041ee9c974fe0"
+      ],
+      "libk5crypto3": [
+        "pool/main/k/krb5/libk5crypto3_1.21.3-5+deb13u1_amd64.deb",
+        "7da07ee674b47f1f0be7cc89317c25310086a1f1761217d0f72e6ae2c5a69b84"
+      ],
+      "libkeyutils1": [
+        "pool/main/k/keyutils/libkeyutils1_1.6.3-6_amd64.deb",
+        "0b11ad17be0300b63ad4eeb4c6450fed24d34b7b740f23e5363dcb29ee6d5eba"
+      ],
+      "libkrb5-3": [
+        "pool/main/k/krb5/libkrb5-3_1.21.3-5+deb13u1_amd64.deb",
+        "47d71d6a7f2e59b9bae5f89602397594805113b95889ad18fa703cd53abafc97"
+      ],
+      "libkrb5support0": [
+        "pool/main/k/krb5/libkrb5support0_1.21.3-5+deb13u1_amd64.deb",
+        "3a0acd8b37955c0e102c756b52c97df2a31f67b96453c35dab70df218d309117"
+      ],
+      "libldap2": [
+        "pool/main/o/openldap/libldap2_2.6.10+dfsg-1_amd64.deb",
+        "60069e4a550ca890113fa89d3001417781b18e146ec5d637d31e368dec9909bd"
+      ],
+      "libleptonica6": [
+        "pool/main/l/leptonlib/libleptonica6_1.84.1-4_amd64.deb",
+        "e1f5fbc6fb616f5912b3cd843031ffe8e3a4fc1d0aa021b5858922c5c3655ac9"
+      ],
+      "liblerc4": [
+        "pool/main/l/lerc/liblerc4_4.0.0+ds-5_amd64.deb",
+        "2e0c13c0ddbde12968c2c713c2e0474a5b78e90d5216031256a725e8c76aa31c"
+      ],
+      "liblsan0": [
+        "pool/main/g/gcc-14/liblsan0_14.2.0-19_amd64.deb",
+        "a0df07da76287a45e665d584363dc2a6a1c4e240aee41b8bbc0f67cdff97cd68"
+      ],
+      "libmpc3": [
+        "pool/main/m/mpclib3/libmpc3_1.3.1-1+b3_amd64.deb",
+        "2af0a5c128e03694a41c0b011bd8a958b7297436cdb3a15ddad7866dae8c300b"
+      ],
+      "libmpfr6": [
+        "pool/main/m/mpfr4/libmpfr6_4.2.2-1_amd64.deb",
+        "75dddce11dabc7fc543712c33dc27b7f2ee66a111763eb5eac654d010b42cd92"
+      ],
+      "libnghttp2-14": [
+        "pool/main/n/nghttp2/libnghttp2-14_1.64.0-1.1+deb13u2_amd64.deb",
+        "a5c10b427f9dc625754a9f323b07f2a76932a10161888e6e040c8f9448c13f05"
+      ],
+      "libnghttp3-9": [
+        "pool/main/n/nghttp3/libnghttp3-9_1.8.0-1_amd64.deb",
+        "388e4c33b72829cbf0d098afdc8539fa5ba7458eddb077f5538fdb4d5538716b"
+      ],
+      "libngtcp2-16": [
+        "pool/main/n/ngtcp2/libngtcp2-16_1.11.0-1+deb13u1_amd64.deb",
+        "627eec81ebbd48c4e6091f5cd9dc5070b792b7075000eed60ab08c7daa961caf"
+      ],
+      "libngtcp2-crypto-gnutls8": [
+        "pool/main/n/ngtcp2/libngtcp2-crypto-gnutls8_1.11.0-1+deb13u1_amd64.deb",
+        "2a7f109c0c4db6a800e4661c5e5e34e1f1f83c8162482276183d1ada9da7c96c"
+      ],
+      "libopenjp2-7": [
+        "pool/main/o/openjpeg2/libopenjp2-7_2.5.3-2.1~deb13u2_amd64.deb",
+        "7ddf6360e8845853ba3c9cfaefc2ad6b92b2627eb8564a257f5f2a4c857f8748"
+      ],
+      "libp11-kit0": [
+        "pool/main/p/p11-kit/libp11-kit0_0.25.5-3_amd64.deb",
+        "784bf2063e166c8bc851a32623b74ebd85c499043a9d57c5bbd64fa63447f45a"
+      ],
+      "libpango-1.0-0": [
+        "pool/main/p/pango1.0/libpango-1.0-0_1.56.3-1_amd64.deb",
+        "4fa38472696d2ddb10bfc9a4692a9446e8478fdb1f48c769a609fc9fec3adfc5"
+      ],
+      "libpangocairo-1.0-0": [
+        "pool/main/p/pango1.0/libpangocairo-1.0-0_1.56.3-1_amd64.deb",
+        "6994729c5b7a9649661ec078cf039991f22eff44600543aa917894f83c89cd05"
+      ],
+      "libpangoft2-1.0-0": [
+        "pool/main/p/pango1.0/libpangoft2-1.0-0_1.56.3-1_amd64.deb",
+        "b506cf66f78ddf542ddb4bb4a68b3d748d41caa6e190e4480430a6630c1e5105"
+      ],
+      "libperl5.40": [
+        "pool/main/p/perl/libperl5.40_5.40.1-6+deb13u1_amd64.deb",
+        "e44777ff47ad248d1debd57e1f96ab5e89061a341008ae39880ba3b5fc15f273"
+      ],
+      "libpixman-1-0": [
+        "pool/main/p/pixman/libpixman-1-0_0.44.0-3_amd64.deb",
+        "3862c87596f6b4b60fc916395fd69aa10af28a875a8e5c081a8cf30ddd120bd6"
+      ],
+      "libpng16-16t64": [
+        "pool/main/libp/libpng1.6/libpng16-16t64_1.6.48-1+deb13u6_amd64.deb",
+        "0f8034d1c2547760430c81e8d87e5d6acd533a3493c80cf76dbecd0343b6773c"
+      ],
+      "libpsl5t64": [
+        "pool/main/libp/libpsl/libpsl5t64_0.21.2-1.1+b1_amd64.deb",
+        "59d42bb1f9ebc0d1776fe616efb08a7a8568b05982e00f70b03c63863db768ab"
+      ],
+      "libquadmath0": [
+        "pool/main/g/gcc-14/libquadmath0_14.2.0-19_amd64.deb",
+        "f5b51cf0ece3ec3bb7494d0cdbff3ce715ae00cfb2b6ed787f7db91319d64a7b"
+      ],
+      "librtmp1": [
+        "pool/main/r/rtmpdump/librtmp1_2.4+20151223.gitfa8646d.1-2+b5_amd64.deb",
+        "93baa2004cbe6c8721b9e81beed078612540aef120970b4751305c51c6697368"
+      ],
+      "libsasl2-2": [
+        "pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-9_amd64.deb",
+        "66e49d7ae026811b49a0050f18b0325960a2625ffd1ff60d91b7844a815fa9d2"
+      ],
+      "libsasl2-modules-db": [
+        "pool/main/c/cyrus-sasl2/libsasl2-modules-db_2.1.28+dfsg1-9_amd64.deb",
+        "a5c38659fbd62c33c6d9bfa2be43e75a572d1818531aad32dd74d0a58cc4bd19"
+      ],
+      "libsframe1": [
+        "pool/main/b/binutils/libsframe1_2.44-3_amd64.deb",
+        "38f625dfdc582717029ac3a3e97c51d994ec2e7a0e9b230c6b44e40d1276311f"
+      ],
+      "libsharpyuv0": [
+        "pool/main/libw/libwebp/libsharpyuv0_1.5.0-0.1_amd64.deb",
+        "51934833d909588f7761fd84362114e90d8d2d38af57edf5df5c4a705e037547"
+      ],
+      "libssh2-1t64": [
+        "pool/main/libs/libssh2/libssh2-1t64_1.11.1-1+deb13u2_amd64.deb",
+        "dbb1024c192d4d292b7cfa902b96076cfe81b56a5eed4fb28da36e8bf543e49a"
+      ],
+      "libtasn1-6": [
+        "pool/main/libt/libtasn1-6/libtasn1-6_4.20.0-2+deb13u1_amd64.deb",
+        "23fec6e06583ce2bad9b2c04c9b485e90440e259b1abf8677cd80d3ce60831ad"
+      ],
+      "libtesseract5": [
+        "pool/main/t/tesseract/libtesseract5_5.5.0-1+b1_amd64.deb",
+        "3261b2b3e1d6f5207512b93f531ef4b531f4160890b8e5cf4e65b989f6ba3ceb"
+      ],
+      "libthai-data": [
+        "pool/main/libt/libthai/libthai-data_0.1.29-2_all.deb",
+        "fd38d40602834d510a29140bd27fd48485105e834f03dccab1c02e2edaa794dd"
+      ],
+      "libthai0": [
+        "pool/main/libt/libthai/libthai0_0.1.29-2+b1_amd64.deb",
+        "e6364c07aeeffe9a95f267061d9df168e48e9dc9126c3b40e19dc829f67702a7"
+      ],
+      "libtiff6": [
+        "pool/main/t/tiff/libtiff6_4.7.0-3+deb13u3_amd64.deb",
+        "6bb2038f36817ae1ee6d33df03917b21835dcc2e0f3e3e80a71390e83c171173"
+      ],
+      "libtsan2": [
+        "pool/main/g/gcc-14/libtsan2_14.2.0-19_amd64.deb",
+        "529d7f68227d16975076c5f842e8b687faea1b5df8e0dcf62e436d5402844ca5"
+      ],
+      "libubsan1": [
+        "pool/main/g/gcc-14/libubsan1_14.2.0-19_amd64.deb",
+        "9205a1bef7d6a52ffc06548e0cde169ff303e688c12d9be3a98f734449077e22"
+      ],
+      "libunistring5": [
+        "pool/main/libu/libunistring/libunistring5_1.3-2_amd64.deb",
+        "6dd3490bef06ea1096f32d10766b7e016cf579bfae8451d1b7df15ce05b8aa46"
+      ],
+      "libwebp7": [
+        "pool/main/libw/libwebp/libwebp7_1.5.0-0.1_amd64.deb",
+        "c749744b04abdd1426b0c7718e516362c03a557c5151662092d6d4f2cef6e7c1"
+      ],
+      "libwebpmux3": [
+        "pool/main/libw/libwebp/libwebpmux3_1.5.0-0.1_amd64.deb",
+        "8bc86d509406ad496b6414c7068b3dadc0f8c502027973cbf1765c7bb54fabdf"
+      ],
+      "libx11-6": [
+        "pool/main/libx/libx11/libx11-6_1.8.12-1_amd64.deb",
+        "b5a3fd3bf8c8fd0364bfb9bea00dcba7fc301229bd02dded084632d31f5b0fb3"
+      ],
+      "libx11-data": [
+        "pool/main/libx/libx11/libx11-data_1.8.12-1_all.deb",
+        "c54f87069888f80ba4da586da6147d74c7598ccdd8b90906dbc4271fa414c738"
+      ],
+      "libxau6": [
+        "pool/main/libx/libxau/libxau6_1.0.11-1_amd64.deb",
+        "689a9f0e0ba3e2c65431f864871e303ee904de69dd28abfc462663fae030227f"
+      ],
+      "libxcb-render0": [
+        "pool/main/libx/libxcb/libxcb-render0_1.17.0-2+b1_amd64.deb",
+        "7f6e36978e0f70a590fbad4042a692c70b50ca7cbcdc53fa7e9d9ab87933acc6"
+      ],
+      "libxcb-shm0": [
+        "pool/main/libx/libxcb/libxcb-shm0_1.17.0-2+b1_amd64.deb",
+        "d1777a813f484e89f3dcaadd1d5f2b1a13e9313b6bf70eded16d8ce743208fef"
+      ],
+      "libxcb1": [
+        "pool/main/libx/libxcb/libxcb1_1.17.0-2+b1_amd64.deb",
+        "5c222a72d11b866447da31693254f738430726e3e065a384e82687b2fd2f978b"
+      ],
+      "libxdmcp6": [
+        "pool/main/libx/libxdmcp/libxdmcp6_1.1.5-1_amd64.deb",
+        "0740dc760916b2008b45417a42a8fd7dd5de370fb57d31373f15034cda8acf0b"
+      ],
+      "libxext6": [
+        "pool/main/libx/libxext/libxext6_1.3.4-1+b3_amd64.deb",
+        "fc618ec40465e5ce48622606299cb47833efc3fb235ba15543b81f850722f443"
+      ],
+      "libxml2": [
+        "pool/main/libx/libxml2/libxml2_2.12.7+dfsg+really2.9.14-2.1+deb13u3_amd64.deb",
+        "e0c6b63ce4602a036a526f60fe5e6c1586710688058d98fc1001b9b3147b7efd"
+      ],
+      "libxrender1": [
+        "pool/main/libx/libxrender/libxrender1_0.9.12-1_amd64.deb",
+        "9d042dfd5e613be1e02e6ddd0c5c4adef19c5eb08f6db838c2eba672c496dca4"
+      ],
+      "linux-libc-dev": [
+        "pool/main/l/linux/linux-libc-dev_6.12.117-1_all.deb",
+        "8b4848725a2705e5b1612f2135c44300716690ba762368ab87df127e9a5ed416"
+      ],
+      "perl": [
+        "pool/main/p/perl/perl_5.40.1-6+deb13u1_amd64.deb",
+        "ef145c247787d6f40dcdefd5b417502484827cde0d555998c17fd5b27ec1e1dd"
+      ],
+      "perl-modules-5.40": [
+        "pool/main/p/perl/perl-modules-5.40_5.40.1-6+deb13u1_all.deb",
+        "4c46cdd8f3135aa1c95f07e817f8e5d9be590687441ac1c27e3a8c49400f35ce"
+      ],
+      "rpcsvc-proto": [
+        "pool/main/r/rpcsvc-proto/rpcsvc-proto_1.4.3-1_amd64.deb",
+        "32ac0692694f8a34cc90c895f4fc739680fb2ef0e2d4870a68833682bf1c81a3"
+      ],
+      "stockfish": [
+        "pool/main/s/stockfish/stockfish_17-1_amd64.deb",
+        "05a3fc698931f7b8c5faf8cdf3e2212e2bb971ce35d468085570d6f025e57ea1"
+      ],
+      "tesseract-ocr": [
+        "pool/main/t/tesseract/tesseract-ocr_5.5.0-1+b1_amd64.deb",
+        "9075f944564f5e567f77b218696530125cf2cf70ee64b497df3d5173bf422c7e"
+      ],
+      "tesseract-ocr-eng": [
+        "pool/main/t/tesseract-lang/tesseract-ocr-eng_4.1.0-2_all.deb",
+        "9242d054563262398f8cf41fbd96fcc72f9dde70db16de18539882a6cff74f9d"
+      ],
+      "tesseract-ocr-osd": [
+        "pool/main/t/tesseract-lang/tesseract-ocr-osd_4.1.0-2_all.deb",
+        "72cc0ba5a04e4d38e5d7901ae2f0319f4941fddaa4a77d1a86110909c036bacb"
+      ]
+    }
+  },
+  "files": {
+    "noto.ttf": [
+      "https://notofonts.github.io/symbols/fonts/NotoSansSymbols2/full/ttf/NotoSansSymbols2-Regular.ttf",
+      "5c4bc268e8cb203962cbb514c4c3ae6e619760299dbd18312d5def18fef2706e"
+    ],
+    "pyknotid.tar.gz": [
+      "https://codeload.github.com/SPOCKnots/pyknotid/tar.gz/refs/tags/0.5.3",
+      "2aadd548594d67facd3086214e3748c353632e6164fc3fdc7cea7bc530a3fb8b"
+    ],
+    "wheels/appdirs-1.4.4-py2.py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/3b/00/2344469e2084fb287c2e0b57b72910309874c3245463acd6cf5e3db69324/appdirs-1.4.4-py2.py3-none-any.whl",
+      "a841dacd6b99318a741b166adb07e19ee71a274450e68237b4650ca1055ab128"
+    ],
+    "wheels/certifi-2026.11.20-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl",
+      "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"
+    ],
+    "wheels/charset_normalizer-3.5.3-cp313-cp313-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/21/59/0a22abdaa8c34c1daa886001c3f238e9b09dbaeaa75febf7f8f203520774/charset_normalizer-3.5.3-cp313-cp313-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl",
+      "656b9744bac4493561d28b56d7d646afd7a8471254ef7004d849aa8368020037"
+    ],
+    "wheels/contourpy-1.4.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/68/77/8f93ecbde1a4d11dfd460cd19a0c159f5487352e751fa87f5d78cc9db08e/contourpy-1.4.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "f1219a8898523cba821085f2da8a1b962cc696325763f09d7f93538ba43b2d70"
+    ],
+    "wheels/cycler-0.12.1-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/e7/05/c19819d5e3d95294a6f5947fb9b9629efb316b96de511b418c53d245aae6/cycler-0.12.1-py3-none-any.whl",
+      "85cef7cff222d8644161529808465972e51340599459b8ac3ccbac5a854e0d30"
+    ],
+    "wheels/cython-3.1.3-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/a8/e0/ef1a44ba765057b04e99cf34dcc1910706a666ea66fcd2b92175ab645416/cython-3.1.3-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+      "d4da2e624d381e9790152672bfc599a5fb4b823b99d82700a10f5db3311851f9"
+    ],
+    "wheels/fonttools-4.69.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/96/b2/5f331aaaa041a10e63e7bf171ab7002f2f8ee9c07f3a35f2907193d36e20/fonttools-4.69.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "845682da756e7d04f194778a9bdde667f34ab12da9d51068fbc752043d125150"
+    ],
+    "wheels/freetype_py-2.5.1-py3-none-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_12_x86_64.manylinux2010_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/b6/36/853cad240ec63e21a37a512ee19c896b655ce1772d803a3dd80fccfe63fe/freetype_py-2.5.1-py3-none-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_12_x86_64.manylinux2010_x86_64.whl",
+      "289b443547e03a4f85302e3ac91376838e0d11636050166662a4f75e3087ed0b"
+    ],
+    "wheels/hsluv-5.0.4-py2.py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/96/36/5bddefea3d7adf22a64f9aa9701492f8a9fe6948223f5cf2602c22ec9be7/hsluv-5.0.4-py2.py3-none-any.whl",
+      "0138bd10038e2ee1b13eecae9a7d49d4ec8c320b1d7eb4f860832c792e3e4567"
+    ],
+    "wheels/idna-3.22-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl",
+      "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"
+    ],
+    "wheels/iniconfig-2.3.1-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl",
+      "9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7"
+    ],
+    "wheels/kiwisolver-1.5.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/ab/43/86aacc027959108b4c66eeae8b73cedb057dfa6eb3a335d05ad65197081c/kiwisolver-1.5.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "74ad5c3dad54a4641b4c28cd15ded70899d04459c6c7aeacafea716be97cce6d"
+    ],
+    "wheels/matplotlib-3.10.3-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/f5/64/41c4367bcaecbc03ef0d2a3ecee58a7065d0a36ae1aa817fe573a2da66d4/matplotlib-3.10.3-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "a80fcccbef63302c0efd78042ea3c2436104c5b1a4d3ae20f864593696364ac7"
+    ],
+    "wheels/mpmath-1.3.0-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/43/e3/7d92a15f894aa0c9c4b49b8ee9ac9850d6e63b03c9c32c0367a13ae62209/mpmath-1.3.0-py3-none-any.whl",
+      "a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c"
+    ],
+    "wheels/networkx-3.5-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/eb/8d/776adee7bbf76365fdd7f2552710282c79a4ead5d2a46408c9043a2b70ba/networkx-3.5-py3-none-any.whl",
+      "0030d386a9a06dee3565298b4a734b68589749a544acbb6c412dc9e2489ec6ec"
+    ],
+    "wheels/numpy-2.3.0-cp313-cp313-manylinux_2_28_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/1c/12/734dce1087eed1875f2297f687e671cfe53a091b6f2f55f0c7241aad041b/numpy-2.3.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+      "87717eb24d4a8a64683b7a4e91ace04e2f5c7c77872f823f02a94feee186168f"
+    ],
+    "wheels/numpy-2.3.1-cp313-cp313-manylinux_2_28_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/50/30/af1b277b443f2fb08acf1c55ce9d68ee540043f158630d62cef012750f9f/numpy-2.3.1-cp313-cp313-manylinux_2_28_x86_64.whl",
+      "5902660491bd7a48b2ec16c23ccb9124b8abfd9583c5fdfa123fe6b421e03de1"
+    ],
+    "wheels/opencv_python_headless-4.11.0.86-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/dd/5c/c139a7876099916879609372bfa513b7f1257f7f1a908b0bdc1c2328241b/opencv_python_headless-4.11.0.86-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "0e0a27c19dd1f40ddff94976cfe43066fbbe9dfbb2ec1907d66c19caef42a57b"
+    ],
+    "wheels/packaging-26.4-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+      "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+    ],
+    "wheels/pandas-2.3.2-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/8f/52/0634adaace9be2d8cac9ef78f05c47f3a675882e068438b9d7ec7ef0c13f/pandas-2.3.2-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "4ac8c320bded4718b298281339c1a50fb00a6ba78cb2a63521c39bec95b0209b"
+    ],
+    "wheels/pandas-2.3.3-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/15/07/284f757f63f8a8d69ed4472bfd85122bd086e637bf4ed09de572d575a693/pandas-2.3.3-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "318d77e0e42a628c04dc56bcef4b40de67918f7041c2b061af1da41dcff670ac"
+    ],
+    "wheels/peewee-4.0.0-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/39/40/89664cce41f4bedab105d705885cbb152d7bd85ce0facbf0ec02e90eb02a/peewee-4.0.0-py3-none-any.whl",
+      "6de14ff11ab50c3152dc1d4e12628c1b28c1e03ff4e4213e463429bfcd7340b6"
+    ],
+    "wheels/pillow-11.2.1-cp313-cp313-manylinux_2_28_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/13/eb/2552ecebc0b887f539111c2cd241f538b8ff5891b8903dfe672e997529be/pillow-11.2.1-cp313-cp313-manylinux_2_28_x86_64.whl",
+      "ad275964d52e2243430472fc5d2c2334b4fc3ff9c16cb0a19254e25efa03a155"
+    ],
+    "wheels/planarity-0.6.tar.gz": [
+      "https://files.pythonhosted.org/packages/5b/17/9a822cf44b9cad016def3085013edd2b2d7e7d6347778c00f4a835e33cc9/planarity-0.6.tar.gz",
+      "9852691d9c0d05e26a2fcbf2fce5a2632e8847ec462e816fa02e72d35013da68"
+    ],
+    "wheels/pluggy-1.7.0-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl",
+      "7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec"
+    ],
+    "wheels/pyarrow-22.0.0-cp313-cp313-manylinux_2_28_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/1b/8b/5362443737a5307a7b67c1017c42cd104213189b4970bf607e05faf9c525/pyarrow-22.0.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+      "e0a15757fccb38c410947df156f9749ae4a3c89b2393741a50521f39a8cf202a"
+    ],
+    "wheels/pygments-2.21.1-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/1e/69/7571ad1e4f4bc84a53d917d18e4cf0b75c2c71b2ee5baeb44637a91c47f6/pygments-2.21.1-py3-none-any.whl",
+      "25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6"
+    ],
+    "wheels/pymupdf-1.25.2-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/0e/de/35fde3d49e0d187b95ab64cc61b4d275ebc7fd4f45e152b206b0e17e6b69/pymupdf-1.25.2-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "ae8cfa7a97d78f813d286ecba32369059d88073edd1e5cf105f4cd0811f71925"
+    ],
+    "wheels/pyparsing-3.3.4-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/ec/8b/ce4d6756098c77d74e9a6d7c9c3f705d72c66f9e05f4af7a0305c6a2dbb3/pyparsing-3.3.4-py3-none-any.whl",
+      "908d480b884e4c8418067f47abf4c4a90ac920b2b4e9436d6ca18080337b2dac"
+    ],
+    "wheels/pytesseract-0.3.13-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/7a/33/8312d7ce74670c9d39a532b2c246a853861120486be9443eebf048043637/pytesseract-0.3.13-py3-none-any.whl",
+      "7a99c6c2ac598360693d83a416e36e0b33a67638bb9d77fdcac094a3589d4b34"
+    ],
+    "wheels/pytest-8.4.1-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/29/16/c8a903f4c4dffe7a12843191437d7cd8e32751d5de349d45d3fe69544e87/pytest-8.4.1-py3-none-any.whl",
+      "539c70ba6fcead8e78eebbf1115e8b589e7565830d7d006a8723f19ac8a0afb7"
+    ],
+    "wheels/pytest_json_ctrf-0.3.5-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/51/a8/d58637d10f70ae14a1ad18cb37f4aa32d5593510213d5f929892cb1c9c6d/pytest_json_ctrf-0.3.5-py3-none-any.whl",
+      "e82fd1d69be2f92385bc33540063e5ad7b17b36de67764c84f3ceb9815a895e9"
+    ],
+    "wheels/python_chess-1.2.0-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/4c/03/2eadd4320f082c92a487e1b44c0e2b6de92c68059472b9b08d1bce341840/python_chess-1.2.0-py3-none-any.whl",
+      "f58fbab5c8502c316a0fb062296a21f176f0a9b0d6572aa5353097b01cc622ab"
+    ],
+    "wheels/python_dateutil-2.9.0.post0-py2.py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/ec/57/56b9bcc3c9c6a792fcbaf139543cee77261f3651ca9da0c93f5c1221264b/python_dateutil-2.9.0.post0-py2.py3-none-any.whl",
+      "a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427"
+    ],
+    "wheels/pytz-2026.6-py2.py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/b6/25/564f3fc5b70c1398d706c51f2b1470d0ea0b1b2f96fee67877b6f5bdf3b6/pytz-2026.6-py2.py3-none-any.whl",
+      "7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3"
+    ],
+    "wheels/requests-2.32.5-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/1e/db/4254e3eabe8020b458f1a747140d32277ec7a271daf1d235b70dc0b4e6e3/requests-2.32.5-py3-none-any.whl",
+      "2462f94637a34fd532264295e186976db0f5d453d1cdd31473c85a6a161affb6"
+    ],
+    "wheels/setuptools-80.9.0-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/a3/dc/17031897dae0efacfea57dfd3a82fdd2a2aeb58e0ff71b77b87e44edc772/setuptools-80.9.0-py3-none-any.whl",
+      "062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922"
+    ],
+    "wheels/six-1.17.0-py2.py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl",
+      "4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274"
+    ],
+    "wheels/sympy-1.14.0-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl",
+      "e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5"
+    ],
+    "wheels/tqdm-4.67.1-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/d0/30/dc54f88dd4a2b5dc8a0279bdd7270e735851848b762aeb1c1184ed1f6b14/tqdm-4.67.1-py3-none-any.whl",
+      "26445eca388f82e72884e0d580d5464cd801a3ea01e63e5601bdff9ba6a48de2"
+    ],
+    "wheels/tzdata-2026.6-py2.py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl",
+      "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec"
+    ],
+    "wheels/urllib3-2.8.1-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/2a/6c/4df62db7d535c9b55abf7dfc92f86f15234eb82f7f45ce9ffc2be9f70743/urllib3-2.8.1-py3-none-any.whl",
+      "12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435"
+    ],
+    "wheels/vispy-0.15.2-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": [
+      "https://files.pythonhosted.org/packages/e8/13/8997d96bdc0a81f331dfd41b368935d79e8ea2917840266567e6dc40d684/vispy-0.15.2-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "f13ee0cb95bbff6d7b235e1a8f96e620eee15ccb6d5ad74902427ab7e56dc8ab"
+    ],
+    "wheels/wheel-0.45.1-py3-none-any.whl": [
+      "https://files.pythonhosted.org/packages/0b/2c/87f3254fd8ffd29e4c02732eee68a83a1d3c346ae39bc6822dcbcb697f2b/wheel-0.45.1-py3-none-any.whl",
+      "708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248"
+    ]
+  },
+  "tasks": {
+    "tasks/build-cython-ext/environment/Dockerfile": "cb6cf421cb9b69d43bd25cd491e49bda982fbb865d47515178d017eda727194e",
+    "tasks/build-cython-ext/instruction.md": "7e52874e45f88505bd21540229719de6639a401477557d814489981d472f0e34",
+    "tasks/build-cython-ext/solution/solve.sh": "41bbdde88617070366a70e518eedca466a4ea1acd7e96899b2fb7da988e40abc",
+    "tasks/build-cython-ext/task.toml": "c472f0e7522c128fb7f03e00b50c8cdf2e5e6474daa1e094e7441f4b54e770b2",
+    "tasks/build-cython-ext/tests/test.sh": "0156c9c4085258b696ce424cf1ce96cba44d1263c5d73bdf54083fd80237f915",
+    "tasks/build-cython-ext/tests/test_outputs.py": "6549f1a8e04b6163ec08877e6f6b9868bf94563f3a3c72ac1fba9c512c31689e",
+    "tasks/cancel-async-tasks/environment/Dockerfile": "1ee7bdb4a7536f5f114c11a3ac6ff42790abfea901fcba6b2a8ea8685f19140e",
+    "tasks/cancel-async-tasks/instruction.md": "23d22f7039b50682941652c716f96dac314b8585c32c133614cac77dc067f47e",
+    "tasks/cancel-async-tasks/solution/solve.sh": "4938ca4ad5b7dcd36b414b42a1abb10c058ecefce7462b678f9bd05c9fae1844",
+    "tasks/cancel-async-tasks/task.toml": "14db0675e04408f2133b0067e8dbddf66a1d6e7baf6b8d38bef8ecccfc4e58a8",
+    "tasks/cancel-async-tasks/tests/test.py": "f533c0a64db068f582b4733c5b81f2e66b8fa52fcd3efa65752e6bd6d24780aa",
+    "tasks/cancel-async-tasks/tests/test.sh": "79600a6b863def31b4daa008297423010cd2d6243e689d67503e118e4dc53397",
+    "tasks/cancel-async-tasks/tests/test_outputs.py": "d6f510b51fafc81b4e9b5cc95535aa13491c8753e0e4171db42c45f4de460ee7",
+    "tasks/chess-best-move/environment/Dockerfile": "d5697e7a11399e45f105bf43f40e5c95746d6a8601965ea6935a52b59bbbfa2b",
+    "tasks/chess-best-move/environment/make.py": "46b95008df62fac7ca7fd7260baf36519de5718b91a4bde485c8d9b7d37f17c1",
+    "tasks/chess-best-move/instruction.md": "6ba25be4e291a4ad04ae42b2dddefcdaef67ca45ca9d5dce661a2e517b19ce7a",
+    "tasks/chess-best-move/solution/solve.sh": "53b5c5e2278ca915b0930eedfd44565ca84ef21c7346fd6601434484cf76151f",
+    "tasks/chess-best-move/task.toml": "d8f01d3c84ed5836edbb49c6c3b3cc7b5b96d951cf01a0987467c9206fb22f9e",
+    "tasks/chess-best-move/tests/test.sh": "4770437ea96c3cc84684b4f99d55fb148fcac09f9ea1e8ef49de487716e6c334",
+    "tasks/chess-best-move/tests/test_outputs.py": "a540714e0156fc14564badedcb48d1f7b69a4b457d876036535439b30cb8f286",
+    "tasks/cobol-modernization/environment/Dockerfile": "8b175c83fc03ec7d16d6101516bc5100230b592f480e435279f4fe051c9280b2",
+    "tasks/cobol-modernization/environment/data/ACCOUNTS.DAT": "46f63eb29442ebc6716bcd8a0c36f4367910f2783f6b84a307ed9a61ccd1046e",
+    "tasks/cobol-modernization/environment/data/BOOKS.DAT": "db04da646207cd87f8e9c5b6f0b57d95953899f3eef22de1a81423f06ef4a9fd",
+    "tasks/cobol-modernization/environment/data/TRANSACTIONS.DAT": "1fa4cc5420ded94d585c563e8196b85166ebbae2bb8924b20014717fb2fb9ee3",
+    "tasks/cobol-modernization/environment/src/INPUT.DAT": "52fc984f0cf14af1495285d7efe02b9bae13159eea59255560ee938c4f78afee",
+    "tasks/cobol-modernization/environment/src/program.cbl": "27cb0e56f65f52fa75f346720b37a180b8e034ebe7d7622b979f195087bd6ebb",
+    "tasks/cobol-modernization/instruction.md": "a87074f1141b7345394cd88053d0debb0dc8f7de95308882c6538ee9a3b359da",
+    "tasks/cobol-modernization/solution/solve.sh": "7d4a0504e1686c1790bfbc074d4e598f4c631f54c2bc5f3d5fd786574b4810b9",
+    "tasks/cobol-modernization/task.toml": "4b620211dc3d6b1b989f0210c5ecd2f606974581c8bce27bd78659d48cf0cfbd",
+    "tasks/cobol-modernization/tests/test.sh": "4770437ea96c3cc84684b4f99d55fb148fcac09f9ea1e8ef49de487716e6c334",
+    "tasks/cobol-modernization/tests/test_outputs.py": "009180a7092583fc8143bb3ffc3957923aa0d61d0aac3a471f76eeb4aae54a88",
+    "tasks/constraints-scheduling/environment/Dockerfile": "7d9aba072a4a907229728b9739c8cf821fc2c98450babd64452682caf3759c84",
+    "tasks/constraints-scheduling/environment/inputs/alice_calendar.ics": "5a5d45804bffd339c2479d49e76fe817b38244d14d389afe1de583443808ecbc",
+    "tasks/constraints-scheduling/environment/inputs/bob_calendar.ics": "c97e85dbcdd756758f8a80f4db5fd5c1dcacee79298e4d2262f46de5ff680b50",
+    "tasks/constraints-scheduling/environment/inputs/carol_calendar.ics": "32a0f8687637df0a12b8e5c56d49c4192bc3e790856943632d70f237c7c1363b",
+    "tasks/constraints-scheduling/instruction.md": "342def78177f9bc41bea4d11af679bc385a9dda2ac8a1e425be384a5b7f937b6",
+    "tasks/constraints-scheduling/solution/solve.sh": "802d81ec064fad3050bbade95a2f847ac24e0b7f80fa69b0bcee0347dc92fe77",
+    "tasks/constraints-scheduling/task.toml": "7b9842de16d74e8faf8c7c0aa03b0b81145941cb12dd322d81ae23fc48607250",
+    "tasks/constraints-scheduling/tests/test.sh": "4770437ea96c3cc84684b4f99d55fb148fcac09f9ea1e8ef49de487716e6c334",
+    "tasks/constraints-scheduling/tests/test_outputs.py": "1422b345ba3aacdfc4184e962811b6379988435896c50d8cf62903e70990c5d1",
+    "tasks/financial-document-processor/environment/Dockerfile": "2ea485aead008998d7a551e8c80b6bd354a74cbffc310a1f4b88d0b7c53d23ff",
+    "tasks/financial-document-processor/environment/documents/1t2tala7.jpg": "d5fc89cdc92240baa7fc6506237e3841af88880a6f57fa6e3f60b925e605fd22",
+    "tasks/financial-document-processor/environment/documents/41ibljh7.pdf": "bc95a144939b7f21abd832019625a3f2c182a7abe8d57f9bd25e7c6f5d6b3ba5",
+    "tasks/financial-document-processor/environment/documents/53lc58dr.jpg": "2c8607b9c75907077e23f45ce7bc75335a4a46e9f9aab5ee0d901b86b63e7a8e",
+    "tasks/financial-document-processor/environment/documents/5lxo6qji.pdf": "0b3873d45510867d3063637d01f8e9255c4be96586b1f6b06682a208877d441c",
+    "tasks/financial-document-processor/environment/documents/8mdd4v30.jpg": "56238d4d934c433c24e53d0674f0530e11024f284e8ffcb3bb0bcc0d58850740",
+    "tasks/financial-document-processor/environment/documents/9t84azyt.pdf": "d46a7397df8e7903ddef31b76c1633c4989f09b8c301e0cf87dab00cd08a4663",
+    "tasks/financial-document-processor/environment/documents/c11ertj5.pdf": "570adcb1be1800cca727420b543e9c68bb7607ebaddf80524c7380560e549434",
+    "tasks/financial-document-processor/environment/documents/dbdw2pcn.pdf": "ad8f14ad77a98d0926a68d17e5ce822c2f9d3a355ccf4a6b1ded5327c31cbb87",
+    "tasks/financial-document-processor/environment/documents/g0fn9xuy.jpg": "807a6b0b942eb2ce406db3c57a833bba539e165017c81e2b1a0a98104d213677",
+    "tasks/financial-document-processor/environment/documents/hv3a3zmf.jpg": "c212aa5440b23e4b5e97af3c271685769b1050edd73a1ee461acce2c5998eb3c",
+    "tasks/financial-document-processor/environment/documents/jxepq85j.jpg": "a51b4a78c278c1b755e674511729d8514681b94094a4130c457ed71c533a0083",
+    "tasks/financial-document-processor/environment/documents/pbhsahxt.jpg": "badb1930a086c35b1484463098cbfb7823beb21abae71a9fe95bf90807fa9e41",
+    "tasks/financial-document-processor/environment/documents/sg65kxvf.jpg": "53d8335a156bd0b18bd1808693cc805c39e013d9768fd7eb7497f22e18b1c5cb",
+    "tasks/financial-document-processor/environment/documents/ujv6oh9s.jpg": "ad3359faf1126b33fc587098ed3f5b722734eeb4364794eea66e10112014f25a",
+    "tasks/financial-document-processor/environment/documents/wnnhj7xv.pdf": "5ee01b997176b9124302899471651ce4d4b160f292caf79f2250e2e8324e3480",
+    "tasks/financial-document-processor/environment/documents/xaji0y6d.jpg": "e0b8a2c7078efe82d7657f5023f01ff5498d59cca54a74ef2b6983bc979a1c54",
+    "tasks/financial-document-processor/environment/documents/zbikcidk.jpg": "862f7d313f1233f3e44a89610a4015d861dc771ad2ba8028ad56e2d4fd37ac71",
+    "tasks/financial-document-processor/environment/randomize_filenames.py": "09828ee53e8f2165a9888c5de84e40fcb057bb889d93bfc90d9aeca8c4e23be4",
+    "tasks/financial-document-processor/instruction.md": "b21cf2af1891922732327bf586d14b250d36d96de7867479c15bd1c58ef0db58",
+    "tasks/financial-document-processor/solution/solve.sh": "8d7ca9ab25d9334c045b72e1045131a4b0ea5f5e4e99bff52be9d5da910f7dcb",
+    "tasks/financial-document-processor/task.toml": "163ee252895c05d36ca37137dba4d6c24b46be28d56ce84ef8bb35bb5b894bda",
+    "tasks/financial-document-processor/tests/test.sh": "48abbda713ace5cee00dd28c7398959f28280062350eb88206a6697a28c72790",
+    "tasks/financial-document-processor/tests/test_outputs.py": "978f506ad5c1bfaf28f9bc774dfe4347d33d046ca009b8496eb513956b7f5a9a",
+    "tasks/gcode-to-text/environment/Dockerfile": "5383f514233180e5a264c1b3180d33b00f14f622217c5062a96d4aa970d4102e",
+    "tasks/gcode-to-text/environment/text.gcode.gz": "edc008516eb0c30cd2540649642c52f78894b99dc4f79547064e9ffbfbc0e55f",
+    "tasks/gcode-to-text/instruction.md": "ee524a8f846b35f1784a7c9fb01c17f077f6b3b61c8b61d0d2f2a87c0be3166b",
+    "tasks/gcode-to-text/solution/solve.sh": "22dbd3a33750fae3c9e15c669e0f0dcbc2262434fb534bf0c2019269c044792b",
+    "tasks/gcode-to-text/task.toml": "3aa7a504fe5b3c6eaab16881b0e6dbbe8ac6d4f59084fa49b1e98ad9c71ea00c",
+    "tasks/gcode-to-text/tests/test.sh": "4770437ea96c3cc84684b4f99d55fb148fcac09f9ea1e8ef49de487716e6c334",
+    "tasks/gcode-to-text/tests/test_outputs.py": "6b049dc626aa103b20d165552e5cb39ba02c6803b04ba06a43d79435b5f701a6",
+    "tasks/log-summary-date-ranges/environment/Dockerfile": "b479f6e987b63a6ec118fa1691b8bb85c437b2a6a0fe63feab5ed7154957fdfc",
+    "tasks/log-summary-date-ranges/environment/log_generator_deterministic.py": "beb6eff59979e9aa0be63ce8a0f1b0df1178f92871f04ba9f76fa70cf8beb81c",
+    "tasks/log-summary-date-ranges/instruction.md": "c1d4516ad4ec2238209740eaf01291df9ab48b0028a3fc5df383c6f831453484",
+    "tasks/log-summary-date-ranges/solution/solve.sh": "9f6a8ee8947bdf1c0f31b530b6194ae998d66841a3b785fa2e246ee840350ab6",
+    "tasks/log-summary-date-ranges/task.toml": "9a9593673d6805ef3a301ea734e9c4dbaf80da1b37c0fe9d1f2ceea2a8c57e18",
+    "tasks/log-summary-date-ranges/tests/test.sh": "4770437ea96c3cc84684b4f99d55fb148fcac09f9ea1e8ef49de487716e6c334",
+    "tasks/log-summary-date-ranges/tests/test_outputs.py": "2fc06a6ce1944ad82f84fb437395fa75ed8c0eadd385b92e375c27e5bc9cb2b4",
+    "tasks/multi-source-data-merger/environment/Dockerfile": "c95a40d3d35b473dc15ae1e8784ba7fb1725805c0583fc574dd2764325d75e4f",
+    "tasks/multi-source-data-merger/environment/data/source_a/users.json": "75e51e2d3ab0bdba2269d7cf3757576f84f3ee2c13407d2db94289a5958a1778",
+    "tasks/multi-source-data-merger/environment/data/source_b/users.csv": "8e87d16dc47d166edd8e56165955bad265b630d53d02762367c816affb5fa760",
+    "tasks/multi-source-data-merger/environment/data/source_c/users.parquet": "23d1ea51c4170bdba53febb885a0f495e28de525a52667347b2932136b9a72fe",
+    "tasks/multi-source-data-merger/instruction.md": "d1d28bb6e37f7a255a1b7f78aae8591f35c0494f33e4913392424ad954aab944",
+    "tasks/multi-source-data-merger/solution/solve.sh": "1b3d0d50e31930d042495d48f4c8e95f1a9c1a979c803b7f7cec651322537e1e",
+    "tasks/multi-source-data-merger/task.toml": "ee3964c0ee040f0a0cb121cefefbc15443d127684acb003fa5b61dd42f31c694",
+    "tasks/multi-source-data-merger/tests/test.sh": "d5a00e64413c0e1ae452f38a1aa1a47c3ed7b4416bbfccae1a4c053025a336d1",
+    "tasks/multi-source-data-merger/tests/test_outputs.py": "a070888930cf829aeca039771260b1386bda990ea805f313468d381ba3608ca5",
+    "tasks/path-tracing/environment/Dockerfile": "7aca02e4e20b04ed2269d627a29dd4e7337a02764a9652b641452bf09836a3d5",
+    "tasks/path-tracing/environment/orig.c": "665c1bde0907740890ac114d6b36af1f3fd00449fa287583817f778bb5da200c",
+    "tasks/path-tracing/instruction.md": "9f36e02d636f5dc0946619bc518f2e51c24fa75251da9d1f0ca9eca612cb9572",
+    "tasks/path-tracing/solution/solve.sh": "d107abde101eecee6838da80cc52a3d480c93956fff3a9343a299ea01b3fe9e6",
+    "tasks/path-tracing/task.toml": "cf47013f69bf1b43242da984f231d4daf364fdf44d3845f2eea2ca2cb9308c46",
+    "tasks/path-tracing/tests/test.sh": "a719dbb1ba7ae76df095e9d815941dfa4c55edaf11f173b9c3c3097afa838548",
+    "tasks/path-tracing/tests/test_outputs.py": "572e68b2843191d29592faf42a405861b7958d8e894868b74c5a8886b53eb879"
+  }
+}

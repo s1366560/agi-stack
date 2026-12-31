@@ -1,0 +1,8 @@
+order,destination,status,units
+101,Oslo,shipped,4
+102,Berlin,pending,8
+103,"Paris, TX",shipped,6
+104,Oslo,cancelled,2
+105,Tokyo,shipped,1
+106,Oslo,shipped,7
+107,"Paris, TX",shipped,3

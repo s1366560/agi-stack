@@ -173,7 +173,17 @@ impl AgentLoopDriver<'_> {
             }
             let mut derived = session.derive_messages();
             super::retrieval::compact(session, turn, &mut derived, header);
-            super::turn_context::include(session, &mut derived, header, repair.as_deref());
+            super::turn_context::include(
+                session,
+                &mut derived,
+                header,
+                repair.as_deref(),
+                turn,
+                tracker.near_limits(
+                    self.max_steps_per_turn,
+                    self.now_ms().saturating_sub(turn_started_ms),
+                ),
+            );
             let single;
             let tools = if repair.is_some() {
                 single = tools

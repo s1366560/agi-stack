@@ -200,22 +200,103 @@ fn previous_failure(session: &SessionLog) -> Option<String> {
     )
 }
 
+// Compare only two consecutive single-call steps with matching receipts. A
+// new user message, a batch, a failed call or a gap invalidates the comparison.
+// Fingerprints contain arguments and must never be added to the request.
+fn returned_call<'a>(
+    session: &SessionLog,
+    turn: u32,
+    proposal: &'a DerivedModelMessage,
+    result: &DerivedModelMessage,
+) -> Option<(u32, &'a crate::agent::session::ToolCallSpec)> {
+    let [call] = proposal.tool_calls.as_slice() else {
+        return None;
+    };
+    let Event::ToolResult {
+        turn: t,
+        step,
+        call_id,
+        is_error: false,
+        error: None,
+        ..
+    } = &session.event(result.seq)?.payload
+    else {
+        return None;
+    };
+    (*t == turn
+        && proposal.role == DerivedRole::Assistant
+        && result.role == DerivedRole::Tool
+        && !result.is_error
+        && call.call_id == *call_id
+        && result.call_id.as_ref() == Some(call_id))
+    .then_some((*step, call))
+}
+
+fn receipt_note(session: &SessionLog, messages: &[DerivedModelMessage], turn: u32) -> &'static str {
+    let [.., proposal, result] = messages else {
+        return "";
+    };
+    if result.role != DerivedRole::Tool {
+        return "";
+    }
+    if let Some(Event::ToolResult {
+        turn: t,
+        error: Some(err),
+        ..
+    }) = session.event(result.seq).map(|e| &e.payload)
+    {
+        if *t == turn && err.outcome_unknown() {
+            return "Last tool outcome is uncertain. Check existing effects before retrying. If you cannot verify them, report the uncertainty.\n";
+        }
+    }
+    let Some((step, last)) = returned_call(session, turn, proposal, result) else {
+        return "";
+    };
+    if let [.., prev, receipt, _, _] = messages {
+        if let Some((prior, call)) = returned_call(session, turn, prev, receipt) {
+            if prior.checked_add(1) == Some(step)
+                && call.name == last.name
+                && super::canonical_call_fingerprint(&call.name, &call.raw_arguments)
+                    == super::canonical_call_fingerprint(&last.name, &last.raw_arguments)
+            {
+                return "Two consecutive steps returned receipts for the same tool and arguments. Use those results. Check for duplicate effects before any further change. Repeat only if new evidence warrants it.\n";
+            }
+        }
+    }
+    "Check the actual result, including exit status. If this is only a submission receipt, stop and wait for the outcome. Do not submit it again or claim completion.\n"
+}
+
 pub(super) fn include(
     session: &SessionLog,
     messages: &mut Vec<DerivedModelMessage>,
     header: &EpochHeader,
     recovery: Option<&str>,
+    turn: u32,
+    limits: impl Iterator<Item = (&'static str, u64, u64)>,
 ) {
     let previous = previous_failure(session);
     let mut note = String::new();
+    let delivery_visible = header
+        .tool_names
+        .iter()
+        .any(|name| name == crate::agent::delivery::TOOL);
+    let recorded =
+        delivery_visible && crate::agent::delivery::latest_report(session, turn).is_some();
+    if recorded {
+        note.push_str("Delivery assessment recorded. Use its evidence in the final answer.\n");
+    } else if !header.tool_names.is_empty() {
+        note.push_str("Use native calls for actions. When limited to one action, send only one call, even for independent queries. Keep large edits in small complete parts. When a request or time budget is given, reserve a final response. At 25% left, prioritize the deliverable and a focused check. At 10% left, stop exploring and finish with verified results and any remaining gaps.\n");
+        note.push_str(receipt_note(session, messages, turn));
+    }
+    for (unit, left, total) in limits {
+        note.push_str(&format!(
+            "Turn budget: {left}/{total} {unit} left before this response.\n"
+        ));
+    }
     if let Some(facts) = previous {
         note.push_str(&format!("Previous turn execution evidence: {facts}. Distinguish the terminal failure from earlier probes. A tool return is not proof of delivery. Verify existing effects before resuming. For OUTPUT_LIMIT split remaining work into small independently verified parts; never replay completed writes.\n"));
     }
-    if header
-        .tool_names
-        .iter()
-        .any(|name| name == crate::agent::delivery::TOOL)
-    {
+    if delivery_visible && !recorded {
         note.push_str("Before your final answer, use report_delivery alone to assess the original goal against actual results, including timeouts, nested failures, expected denials and missing deliverables.\n");
     }
     if let Some(code) = recovery {

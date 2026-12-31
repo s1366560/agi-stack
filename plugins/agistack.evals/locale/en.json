@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Evaluations",
+    "description": "Evaluate agent capabilities and inspect run results"
+  },
+  "ui": { "title": "Evaluations" }
+}

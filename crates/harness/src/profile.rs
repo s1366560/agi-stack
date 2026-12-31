@@ -469,6 +469,7 @@ mod tests {
                 "agistack.tools-workspace",
                 "agistack.cloud-sandbox",
                 "agistack.cloud-edge",
+                "agistack.evals",
                 "agistack.rightbar",
                 "agistack.skills-rules",
                 "agistack.deliverables",
