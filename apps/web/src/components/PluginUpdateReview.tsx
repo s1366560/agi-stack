@@ -9,6 +9,10 @@ import { useI18n } from '@/i18n/localeRuntime';
 import { displayText } from '@/host/notifications/displayText';
 import { marketIssueText } from './marketIssues';
 
+export type BatchUpdate =
+  | { phase: 'previewing' | 'applying' }
+  | { phase: 'review'; rows: PluginUpdateReviewDto[]; errors: PluginUpdatePreviewErrorDto[] };
+
 export function needsApproval(review: PluginUpdateReviewDto): boolean {
   return review.missing_permissions.length > 0 || review.previous_signer_key_id !== review.signer_key_id;
 }

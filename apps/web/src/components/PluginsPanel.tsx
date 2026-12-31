@@ -6,7 +6,7 @@ import { FirstBootSetup, SetupDetails } from '@/components/FirstBootSetupOverlay
 import { isClusterWritesPaused, PluginClusterSyncBanner } from '@/components/PluginClusterSyncBanner';
 import { PluginInstallReview } from '@/components/PluginInstallReview';
 import { PluginInstalledTab, type PluginEditorOptions, type InstalledLocation } from '@/components/PluginInstalledTab';
-import { matchesBatchSelection, needsApproval, PluginBatchUpdateReview, validReview } from './PluginUpdateReview';
+import { type BatchUpdate, matchesBatchSelection, needsApproval, PluginBatchUpdateReview, validReview } from './PluginUpdateReview';
 import { PluginPanelHeader, type PluginSubTab } from './PluginPanelHeader';
 import { TaskReceipt, taskRenderer, usePluginListNavigation } from './PluginListNavigation';
 import { PluginMarketTab } from '@/components/PluginMarketTab';
@@ -36,7 +36,6 @@ import type { PluginInstallRequestDto } from '@/generated/PluginInstallRequestDt
 import type { PluginLogEntryDto } from '@/generated/PluginLogEntryDto';
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import type { PluginUpdateCandidateDto } from '@/generated/PluginUpdateCandidateDto';
-import type { PluginUpdatePreviewErrorDto } from '@/generated/PluginUpdatePreviewErrorDto';
 import type { PluginUpdateRequestDto } from '@/generated/PluginUpdateRequestDto';
 import type { PluginUpdateReviewDto } from '@/generated/PluginUpdateReviewDto';
 import type { TrustedPublisherDto } from '@/generated/TrustedPublisherDto';
@@ -47,10 +46,6 @@ function reviewError(error: unknown): PanelMessage {
   return marketIssue(error) ?? { key: error instanceof HttpError && [400,409].includes(error.status)
     ? 'plugin.update.stale' : 'notice.reviewAction' };
 }
-
-type BatchUpdate =
-  | { phase: 'previewing' | 'applying' }
-  | { phase: 'review'; rows: PluginUpdateReviewDto[]; errors: PluginUpdatePreviewErrorDto[] };
 
 export type PluginNavigation = { tab: PluginSubTab; select: (tab: PluginSubTab) => void };
 

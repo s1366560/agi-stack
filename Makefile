@@ -185,6 +185,9 @@ plugin-test-web:
 
 test-plugin-cli: plugin-test-host
 	cargo build --locked -p agistack-plugin-cli
+	PATH="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug:$$PATH" AGISTACK_SDK_ROOT="$(CURDIR)" \
+	    AGISTACK_PLUGIN_WASM_TARGET_DIR="$(abspath $(or $(AGISTACK_PLUGIN_WASM_TARGET_DIR),target/plugin-wasm))" \
+	    cargo test --locked -p agistack-plugin-cli --lib -- --include-ignored --test-threads=1
 	cargo test --locked -p agistack-host --test plugin_cli
 	node --test tests/e2e/plugin_cli.mjs scripts/lib/plugin-local.test.mjs scripts/lib/plugin-programs.test.mjs
 
