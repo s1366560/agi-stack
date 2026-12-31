@@ -161,7 +161,7 @@ description = "Handle authorized Bot requests"
 
 [[events.intercepts]]
 topic = "tools.catalog"
-priority = 20
+priority = 10
 description = "Advertise workspace & sandbox tools"
 
 [[routes]]
