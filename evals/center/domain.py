@@ -8,7 +8,7 @@ import uuid
 from contextlib import nullcontext
 from pathlib import Path
 
-from agistack.host import run_host
+from agistack.host import TurnStopped, run_host
 from agistack.meter import serve
 from agistack.suite import _unique_keys
 from agistack.trajectory import VERDICT, submitted_calls
@@ -232,11 +232,18 @@ def simulate(job, complete, cancelled):
             host.pi = pi
             return _simulate(job, host)
     except RuntimeError as exc:
-        reason = host.rejection if host.invalid_submission else str(exc)
-        if reason not in {
+        # Only the Host's typed stop carries a public turn outcome. An
+        # unrelated runner error must still reach the infrastructure handler.
+        if host.invalid_submission:
+            reason = host.rejection
+        elif isinstance(exc, TurnStopped):
+            reason = exc.reason
+        elif str(exc) in {
             "pi_stopped", "invalid_tool_arguments", "disallowed_tool",
             "empty_response", "call_limit", "timeout",
         }:
+            reason = str(exc)
+        else:
             raise
         host.step("agent", "agent", [host.invalid_submission] if host.invalid_submission else [])
         evidence = {"tool": host.invalid_submission} if host.invalid_submission else {}

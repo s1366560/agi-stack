@@ -5,6 +5,8 @@ import os
 import unittest
 from unittest.mock import patch
 
+from agistack.host import TurnStopped
+
 from .benchmarks import bfcl, tau_cases
 from .catalog import INDUSTRY_PROTOCOL, agent_versions, encode
 from .domain import simulate
@@ -52,6 +54,28 @@ def job(kind, agent, case="example"):
 
 
 class DomainProtocolTests(unittest.TestCase):
+    def test_domain_host_stops_are_scored_but_runner_errors_propagate(self):
+        for kind in ("bfcl", "tau"):
+            request = job(kind, "agistack")
+            for reason in ("turn_max_steps", "turn_refusal", "awaiting_human"):
+                with (
+                    self.subTest(kind=kind, reason=reason),
+                    patch("center.domain._simulate", side_effect=TurnStopped(reason)),
+                ):
+                    result = simulate(request, None, lambda: False)
+                    self.assertEqual(
+                        (result["status"], result["reason"]), ("fail", reason)
+                    )
+                    self.assertTrue(result["trajectory"]["extra"]["redacted"])
+                    self.assertNotIn("reward", result["evidence"])
+            with (
+                patch(
+                    "center.domain._simulate", side_effect=RuntimeError("turn_refusal")
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                simulate(request, None, lambda: False)
+
     def test_unknown_agent_never_falls_back(self):
         with self.assertRaisesRegex(ValueError, "unknown_harness"):
             simulate(job("bfcl", "other"), None, lambda: False)
