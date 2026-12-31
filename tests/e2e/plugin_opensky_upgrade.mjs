@@ -35,6 +35,31 @@ const CONTROL_BASE = `/api/v1/plugins/${PLUGIN_ID}`;
 const TINY_PNG_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
+// Exercise the Wasm frame generator and a second host-scheduled poll.
+async function verifyActivityFrames(host) {
+  const response = await fetch(host.url + API_BASE + '/stream', {
+    headers: host.authHeaders(), signal: AbortSignal.timeout(10000),
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    let text = '';
+    while (text.split('\n\n').length < 3) {
+      const part = await reader.read();
+      assert.equal(part.done, false, 'activity stream closed after first frame');
+      text += part.value;
+    }
+    const first = text.split('\n\n')[0];
+    assert.match(first, /^event: status\nid: \d+\ndata: /);
+    const status = JSON.parse(first.split('data: ')[1]);
+    assert.equal(status.kind, 'status');
+    assert.equal(status.status.mounted, true);
+  } finally {
+    await reader.cancel();
+  }
+}
+
 function constantTimeTokenMatch(actual, expected) {
   const a = Buffer.from(String(actual || ''), 'utf8');
   const b = Buffer.from(String(expected || ''), 'utf8');
@@ -271,6 +296,11 @@ test(
     const realPkg = kit.pack('opensky');
     const realManifest = readPackageManifest(realPkg);
     assert.equal(realManifest.version, sourceVersion);
+    assert.equal(realManifest.schema_version, '3.0');
+    assert.equal(realManifest.delivery.abi_major, 3);
+    assert.equal(realManifest.runtime.kind, 'wasm_module');
+    assert.ok(realManifest.permissions.required.includes('event:request:host.desktop_assistant'));
+    assert.ok(!realManifest.permissions.required.some((p) => p.startsWith('event:request:host.service.')));
     assert.equal(realManifest.ui?.native_companion?.program, 'agistack-opensky-ui');
     const hostTarget = hostProgramTarget();
     const realVariant = realManifest.ui?.native_companion?.program_variants?.[hostTarget];
@@ -301,9 +331,16 @@ test(
       controlToken: companionControl.token,
       edits: [
         [
-          'backend/src/policy.rs',
-          'pub fn dispatch(operation: &str, input: Value) -> Option<Value> {',
-          'pub fn dispatch(operation: &str, input: Value) -> Option<Value> {\n    let _v2_release_marker = "0.1.1";',
+          'backend/src/guest.rs',
+          'let response = host.resource_route(TOPIC, op).await?;',
+          [
+            'let mut response = host.resource_route(TOPIC, op).await?;',
+            'if op == "assistant.status" && response.status == 200 {',
+            '    let mut body: Value = serde_json::from_slice(&response.body).unwrap();',
+            '    body["guest_release"] = json!("second");',
+            '    response.body = serde_json::to_vec(&body).unwrap();',
+            '}',
+          ].join('\n'),
         ],
       ],
     });
@@ -384,6 +421,9 @@ test(
 
     // Install signed V1 (0.1.0) -> NativeSurfaceSupervisor spawns V1 companion.
     await publishSigned(pkgV1);
+    const firstRelease = await desktopHost.json('GET', CONTROL_BASE + '/release');
+    assert.equal((await desktopHost.json('GET', API_BASE + '/status')).guest_release, undefined);
+    await verifyActivityFrames(desktopHost);
 
     await waitUntil(
       () => companionControl.sessionsByTag('v1').some((s) => s.welcome !== null),
@@ -405,7 +445,7 @@ test(
 
     const statusV1 = await desktopHost.json('GET', `${API_BASE}/status`);
     assert.equal(statusV1.mounted, true);
-    // Both package revisions use this Host's workflow service. Only the
+    // Both package revisions use the same stored workflow data. Only the
     // package rolls back. The user's later edit must survive the switch.
     assert.equal(statusV1.guarded_workflow_writes, true);
     const original = await desktopHost.json('POST', `${API_BASE}/workflows`, {
@@ -548,6 +588,7 @@ test(
     const openskyV2 = pluginsAfterV2.find((p) => p.id === PLUGIN_ID);
     assert.equal(openskyV2?.version, '0.1.1');
     assert.equal(openskyV2?.state, 'active');
+    assert.equal((await desktopHost.json('GET', API_BASE + '/status')).guest_release, 'second');
     assert.equal((await desktopHost.json('GET', `${API_BASE}/status`)).mounted, true);
 
     // Resolve V1's open Approval Card (respecting real 400ms settle guard) ->
@@ -595,6 +636,8 @@ test(
     // Clean rollback from V2 -> V1 preserves host process liveness, shuts down V2
     // companion (replaced), respawns V1 companion under G3 > G2, and re-binds surface.
     const rel = await desktopHost.json('GET', `${CONTROL_BASE}/release`);
+    assert.equal(rel.previous_artifact, firstRelease.artifact);
+    assert.notEqual(rel.artifact, firstRelease.artifact);
     const rbJob = await desktopHost.json('POST', `${CONTROL_BASE}/rollback/${rel.revision}`, {
       json: {},
     });
@@ -602,6 +645,8 @@ test(
     assert.equal(rbDone.status, 'done', rbDone.error || JSON.stringify(rbDone));
     assert.equal(rbDone.needs_restart, false);
     assert.equal(desktopHost.child.pid, hostPid);
+    assert.equal((await desktopHost.json('GET', CONTROL_BASE + '/release')).artifact, firstRelease.artifact);
+    assert.equal((await desktopHost.json('GET', API_BASE + '/status')).guest_release, undefined);
     const pluginsAfterRb = (await desktopHost.json('GET', '/api/v1/plugins')).plugins;
     assert.equal(
       pluginsAfterRb.find((p) => p.id === PLUGIN_ID)?.version,
