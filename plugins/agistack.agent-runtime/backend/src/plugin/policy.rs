@@ -145,7 +145,7 @@ pub(super) async fn recover(
         Completed => evidence["end"] == "completed" && evidence["cancel"] != true,
         Failed => matches!(
             evidence["end"].as_str(),
-            Some("error" | "refusal" | "max_steps")
+            Some("error" | "refusal" | "max_steps" | "max_tokens")
         ),
         Cancelled => evidence["end"] == "aborted",
         Rejected => {

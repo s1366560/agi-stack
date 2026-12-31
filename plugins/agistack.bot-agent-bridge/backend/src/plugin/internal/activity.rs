@@ -31,6 +31,7 @@ impl Tracker {
     /// Advance the cursor and return one progress update for the batch,
     /// preferring the latest milestone over ordinary progress.
     pub fn absorb(&mut self, events: &[Value]) -> Option<Value> {
+        let mut failed = None;
         let mut milestone = None;
         let mut ordinary = None;
         for event in events {
@@ -57,15 +58,17 @@ impl Tracker {
                         .as_str()
                         .and_then(|id| self.names.remove(id))
                         .unwrap_or_else(|| "tool".into());
-                    let verb = if data["is_error"] == true {
-                        "Failed"
+                    if data["is_error"] == true {
+                        failed = Some(progress_update(
+                            &format!("Failed {name}"),
+                            Some(PROGRESS_PEER_TOOL_FAILED),
+                        ));
                     } else {
-                        "Finished"
-                    };
-                    milestone = Some(progress_update(
-                        &format!("{verb} {name}"),
-                        Some(PROGRESS_PEER_TOOL_FINISHED),
-                    ));
+                        milestone = Some(progress_update(
+                            &format!("Finished {name}"),
+                            Some(PROGRESS_PEER_TOOL_FINISHED),
+                        ));
+                    }
                 }
                 Some("assistant_message") if data["interrupted"] != true => {
                     let text = message_text(data);
@@ -76,7 +79,7 @@ impl Tracker {
                 _ => {}
             }
         }
-        milestone.or(ordinary)
+        failed.or(milestone).or(ordinary)
     }
 }
 

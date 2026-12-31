@@ -492,9 +492,17 @@ impl SurfaceModelPort for AutoBroker {
         let mut routed_header = request.header.clone();
         routed_header.provider = target.meta.provider.clone();
         routed_header.model = target.meta.model.clone();
+        let resolved = ResolvedModelRoute {
+            provider: target.meta.provider.clone(),
+            model: target.meta.model.clone(),
+            context_window: (target.meta.max_context_tokens > 0)
+                .then_some(target.meta.max_context_tokens),
+        };
+        let mut messages = request.messages.to_vec();
+        resolved.annotate_request(&mut messages);
         let routed_req = ModelStepRequest {
             header: &routed_header,
-            messages: request.messages,
+            messages: &messages,
             tools: request.tools,
             cache_hints: request.cache_hints.clone(),
             turn: request.turn,
@@ -505,12 +513,7 @@ impl SurfaceModelPort for AutoBroker {
             .port
             .stream_step(&routed_req, on_frame, cancel)
             .await?;
-        out.resolved_route = Some(ResolvedModelRoute {
-            provider: target.meta.provider.clone(),
-            model: target.meta.model.clone(),
-            context_window: (target.meta.max_context_tokens > 0)
-                .then_some(target.meta.max_context_tokens),
-        });
+        out.resolved_route = Some(resolved);
         Ok(out)
     }
 }

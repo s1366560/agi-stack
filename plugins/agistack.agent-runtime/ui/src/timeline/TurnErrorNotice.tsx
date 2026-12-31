@@ -41,14 +41,17 @@ export function TurnErrorNotice({
   const model = failed?.failure;
   const network = failed?.networkError;
   const diagnostic = network?.diagnostic_id ?? model?.diagnostic_id;
-  const partial = failed?.partial;
+  const partial = item.kind === 'turn_max_tokens' && item.reason === 'max_tokens'
+    ? lastReply : failed?.partial;
   const showSettings = network || (model?.domain === 'model' &&
     (model.actions.includes('open_settings') || model.code === 'AUTH_ERROR'));
   const [continuation, setContinuation] = useState<string>();
   const [pendingRetryConfirm, setPendingRetryConfirm] = useState<'tools' | 'charges' | null>(null);
-  const canContinue = latest && !hasToolCalls && partial && model &&
-    ['STREAM_INTERRUPTED', 'STREAM_IDLE_TIMEOUT', 'OUTPUT_LIMIT'].includes(model.code);
-  const canRetry = failed && onRetry && (prompt || images.length > 0);
+  const truncated = item.reason === 'max_tokens' ||
+    model?.code === 'OUTPUT_LIMIT' || model?.code === 'INCOMPLETE_TOOL_CALL';
+  const canContinue = latest && onRetry && (truncated || (!hasToolCalls && partial && model &&
+    ['STREAM_INTERRUPTED', 'STREAM_IDLE_TIMEOUT'].includes(model.code)));
+  const canRetry = failed && !truncated && onRetry && (prompt || images.length > 0);
   const tone = failed ? 'error' : 'warning';
   const Icon = failed ? AlertCircle : AlertTriangle;
 
@@ -65,6 +68,10 @@ export function TurnErrorNotice({
   }
 
   function prepareContinuation() {
+    if (hasToolCalls || !partial || (failed && truncated)) {
+      setContinuation(tr('timeline.continueWorkPrompt'));
+      return;
+    }
     const excerpt = JSON.stringify(Array.from(partial ?? '').slice(-600).join(''));
     setContinuation(tr('timeline.continuePromptPrefix') + excerpt);
   }
@@ -103,16 +110,16 @@ export function TurnErrorNotice({
           {network ? tr('timeline.network.check') : tr('timeline.network.models')}
         </button>
       )}
-      {canRetry && <>
-        {canContinue && continuation === undefined && (
-          <button type="button" className="btn sm" onClick={prepareContinuation}>
-            {tr('timeline.continueAnswer')}</button>
-        )}
+      {canContinue && continuation === undefined && (
+        <button type="button" className="btn sm" onClick={prepareContinuation}>
+          {tr('timeline.continueAnswer')}</button>
+      )}
+      {canRetry && (
         <button type="button" className="btn ghost sm" onClick={retry}>
           <RotateCcw size={12} />
           {network ? tr('timeline.network.retry') : tr('timeline.retryTurn')}
         </button>
-      </>}
+      )}
       {network && <div className="turn-result-detail" data-testid={'turn-network-error-' + failed?.seq}>
         {tr(networkReason(network.code))}
       </div>}
@@ -122,7 +129,7 @@ export function TurnErrorNotice({
           {tr('timeline.network.diagnostic')} <code>{diagnostic}</code> <ToolCopyButton text={diagnostic} />
         </details>
       )}
-      {canRetry && canContinue && continuation !== undefined && (
+      {canContinue && continuation !== undefined && (
         <div className="turn-result-detail">
           <label>{tr('timeline.continueReviewNote')}
             <textarea className="text-input" rows={4} value={continuation}

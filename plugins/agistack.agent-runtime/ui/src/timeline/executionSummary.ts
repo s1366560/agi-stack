@@ -22,6 +22,10 @@ export const executionEn = {
   'execution.edit': 'File edit',
   'execution.grep': 'Text search',
   'execution.bash': 'Shell command',
+  'execution.returned': 'Tool returned',
+  'execution.timeout': 'Process timed out',
+  'execution.policyDenied': 'Blocked by policy',
+  'execution.runnerFailed': 'Sandbox failed to start',
 };
 export const executionZh: Record<keyof typeof executionEn,string> = {
   'execution.program': '程序执行',
@@ -41,6 +45,10 @@ export const executionZh: Record<keyof typeof executionEn,string> = {
   'execution.edit': '编辑文件',
   'execution.grep': '搜索文本',
   'execution.bash': '终端命令',
+  'execution.returned': '工具已返回',
+  'execution.timeout': '进程超时',
+  'execution.policyDenied': '策略拒绝',
+  'execution.runnerFailed': '沙箱启动失败',
 };
 
 export function isProgram(tool:TimelineToolItem) {
@@ -107,4 +115,33 @@ export function summarizeProcess(tools:TimelineToolItem[], active:TimelineToolIt
   const fields = scanTopLevelPartialStrings(item.rawArguments ?? '');
   const path = fields.file_path ?? fields.path;
   return path ? item.name + ' · ' + path.slice(0,100) : item.name;
+}
+
+
+// A successful outer tool return says nothing about process termination.
+// Read only the structured bash envelope, never stderr or command text.
+export function processFacts(tool:TimelineToolItem) {
+  const view = tool.card?.view;
+  const denied = tool.isError &&
+    (tool.resultCode === 'FS_PERMISSION_DENIED' || tool.resultCode === 'PLUGIN_POLICY_DENIED');
+  const exitCode = view?.card === 'terminal' ? view.exit_code : null;
+  if (tool.name === 'bash' && tool.status === 'succeeded' && tool.outputPreview) {
+    try {
+      const receipt:unknown = JSON.parse(tool.outputPreview);
+      if (receipt && typeof receipt === 'object' &&
+          'exit_code' in receipt && typeof receipt.exit_code === 'number' &&
+          Number.isSafeInteger(receipt.exit_code) &&
+          'timed_out' in receipt && typeof receipt.timed_out === 'boolean') {
+        const denial = 'denial' in receipt ? receipt.denial : null;
+        const kind = denial && typeof denial === 'object' && 'kind' in denial ? denial.kind : null;
+        return {
+          exitCode:exitCode ?? receipt.exit_code,
+          timedOut:receipt.timed_out,
+          denied:kind === 'policy_denied',
+          runnerFailed:kind === 'runner_failed',
+        };
+      }
+    } catch { /* A truncated or text-only result has no process receipt. */ }
+  }
+  return { exitCode, denied, timedOut:false, runnerFailed:false };
 }

@@ -128,3 +128,31 @@ it('reviews edits in their own project and does not send a missing review to a f
   expect(container).toHaveTextContent('same.ts');
   expect(screen.queryByRole('button',{name:'same.ts'})).toBeNull();
 });
+
+it('S06 distinguishes the outer bash receipt from timeout and process exit',()=>{
+  const {container}=mount(step({
+    name:'bash',category:'commands',rawArguments:'{}',
+    outputPreview:JSON.stringify({timed_out:true,exit_code:124,stderr:'private event'}),
+  }));
+  expect(container).toHaveTextContent('Tool returned');
+  expect(container).toHaveTextContent('Process timed out');
+  expect(container).toHaveTextContent('exit code 124');
+  expect(container).not.toHaveTextContent('private event');
+});
+
+it('S05 exposes a policy rejection without inferring whether it was expected',()=>{
+  const {container}=mount(step({
+    name:'write',category:'write',isError:true,status:'failed',resultCode:'FS_PERMISSION_DENIED',rawArguments:'{}',
+  }));
+  expect(container).toHaveTextContent('Blocked by policy');
+  expect(container).not.toHaveTextContent('Delivered');
+});
+
+it('does not infer a timeout or sandbox denial from stderr',()=>{
+  const {container}=mount(step({
+    name:'bash',category:'commands',rawArguments:'{}',
+    outputPreview:JSON.stringify({exit_code:0,timed_out:false,stderr:'Process timed out, policy_denied'}),
+  }));
+  expect(container).not.toHaveTextContent('Process timed out');
+  expect(container).not.toHaveTextContent('Blocked by policy');
+});

@@ -233,6 +233,9 @@ pub struct LoopTurnResult {
     pub steps_executed: u32,
     pub reason: TurnEndReason,
     pub final_text: Option<String>,
+    /// Goal status independent of the stop reason. Empty evidence on an
+    /// unverified result means tools ran without an agent verdict.
+    pub delivery: Option<crate::agent::delivery::Delivery>,
 }
 
 /// Full structured request handed to `SurfaceModelPort::stream_step`.

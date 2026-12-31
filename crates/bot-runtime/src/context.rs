@@ -454,6 +454,9 @@ impl Account {
             }
             None => {}
         }
+        if observe {
+            ctx["progress_observation_budget"] = j.progress_budget();
+        }
         if !reviews.is_empty() {
             ctx["reviews"] = json!(reviews);
         }

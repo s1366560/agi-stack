@@ -7,15 +7,24 @@ export function failedAttempt(
 ) {
   const end = events[endIndex]?.payload;
   if (end?.type !== 'turn_end' || end.data.reason !== 'error') return;
+  let interruptedStep: number | undefined;
   for (let index = endIndex - 1; index >= 0; index--) {
     const payload = events[index].payload;
     switch (payload?.type) {
       case 'turn_start':
       case 'turn_end':
-      case 'assistant_message':
+      case 'tool_call':
+      case 'tool_result':
         return;
+      case 'assistant_message':
+        // The driver retains visible partial text after a failed attempt.
+        if (!payload.data.interrupted || payload.data.turn !== end.data.turn ||
+            interruptedStep !== undefined) return;
+        interruptedStep = payload.data.step;
+        break;
       case 'assistant_attempt':
-        if (payload.data.turn !== end.data.turn) return;
+        if (payload.data.turn !== end.data.turn ||
+            (interruptedStep !== undefined && payload.data.step !== interruptedStep)) return;
         return payload.data;
     }
   }

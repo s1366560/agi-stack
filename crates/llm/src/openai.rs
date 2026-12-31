@@ -341,7 +341,7 @@ impl OpenAiStreamAccumulator {
                 raw_arguments: acc.arguments,
             })
             .collect();
-        crate::stream::validate_calls(reason, &tool_calls)?;
+        crate::stream::validate_calls(reason, &tool_calls, self.usage.as_ref())?;
         if content.is_empty() && tool_calls.is_empty() && reason == StopReason::EndTurn {
             return Err(empty_response_error(provider, model));
         }
@@ -432,7 +432,7 @@ impl SurfaceModelPort for OpenAiCompatibleClient {
         if out.stop_reason == Some(StopReason::MaxTokens)
             && (!out.tool_calls.is_empty() || !has_visible_text)
         {
-            return Err(stream_error(LlmErrorCode::OutputLimit));
+            return Err(crate::stream::output_limit(out.usage.as_ref()));
         }
         if request.header.model.trim().is_empty() && !self.config.default_model.trim().is_empty() {
             out.resolved_route = Some(ResolvedModelRoute {

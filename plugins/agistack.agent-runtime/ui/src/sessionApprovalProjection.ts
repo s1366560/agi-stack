@@ -74,7 +74,7 @@ export function isTrustedTerminalSnapshotForTurn(
 
 function terminalTurnStatusFromReason(reason: string): 'completed' | 'stopped' | 'failed' {
   const normalized = reason.toLowerCase();
-  if (normalized === 'aborted' || normalized === 'cancelled' || normalized === 'max_steps') {
+  if (normalized === 'aborted' || normalized === 'cancelled' || normalized === 'max_steps' || normalized === 'max_tokens') {
     return 'stopped';
   }
   if (normalized === 'error' || normalized === 'refusal') {

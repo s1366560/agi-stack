@@ -80,7 +80,7 @@ fn recover(input: &Value) -> Option<&'static str> {
             "completed" => Some("completed"),
             "aborted" => Some("cancelled"),
             "awaiting_human" => Some("awaiting_user"),
-            "max_steps" | "refusal" | "error" => Some("failed"),
+            "max_steps" | "max_tokens" | "refusal" | "error" => Some("failed"),
             _ => None,
         };
     }
@@ -157,6 +157,7 @@ mod tests {
             json!("awaiting_user")
         );
         assert_eq!(recover(json!({"end":"error"})), json!("failed"));
+        assert_eq!(recover(json!({"end":"max_tokens"})), json!("failed"));
     }
 
     #[test]

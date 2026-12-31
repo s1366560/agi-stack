@@ -670,3 +670,6 @@ mod ask_user;
 
 #[path = "agent_ask_user_preset_tests.rs"]
 mod ask_user_preset;
+
+#[path = "agent_truncated_resume.rs"]
+mod truncated_resume;

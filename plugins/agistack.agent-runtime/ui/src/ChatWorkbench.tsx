@@ -651,11 +651,12 @@ export function ChatWorkbench({
                     {timelineTurns.map((turn, idx) => {
                       const displayTurn = displayProjection.viewTurns[idx] ?? turn;
                       const boundId = operationFor(turn);
+                      const boundRecovery = boundId && (turn.status === 'failed' || turn.endReason === 'max_tokens');
                       return <TimelineTurnView
                         key={`turn-${turn.turn}`}
                         turn={displayTurn}
                         progress={activeSessionId && !awaitingHuman && turn === lastTurn
-                          ? <TurnProgress events={events} turn={turn.turn} status={turn.status}
+                          ? <TurnProgress events={events} turn={turn.turn} status={turn.status} endReason={turn.endReason}
                               sessionId={activeSessionId} operationId={boundId} routes={routes} navigate={view => sdk.ui.navigate(view)} />
                           : undefined}
                         isLatestTurn={idx === timelineTurns.length - 1}
@@ -663,7 +664,7 @@ export function ChatWorkbench({
                         onOpenFile={onOpenFile}
                         onOpenChanges={onOpenChanges}
                         onFork={() => onFork(turnForkBoundarySeq(turn))}
-                        onRetry={turn.status === 'failed' && boundId ? undefined : retries.retry}
+                        onRetry={boundRecovery ? undefined : retries.retry}
                         onRewrite={retries.rewrite}
                         onOpenModelsSettings={onOpenModelsSettings}
                         onEditPrompt={original || uploading || sending ? undefined : handleEditPrompt}

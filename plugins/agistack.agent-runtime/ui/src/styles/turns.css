@@ -432,3 +432,18 @@
     display: none;
   }
 }
+
+.turn-delivery {
+  margin-block: 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.turn-delivery-evidence {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}

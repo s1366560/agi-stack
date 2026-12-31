@@ -69,7 +69,7 @@ pub(super) fn discard_steering(log: &mut SessionLog, now: u64) -> CoreResult<()>
             .find_map(|e| match &e.payload {
                 Event::TurnEnd { reason, .. } => Some(matches!(
                     reason,
-                    TurnEndReason::Aborted | TurnEndReason::MaxSteps
+                    TurnEndReason::Aborted | TurnEndReason::MaxSteps | TurnEndReason::MaxTokens
                 )),
                 Event::TurnStart { .. } => Some(false),
                 _ => None,
@@ -134,7 +134,11 @@ mod tests {
 
     #[test]
     fn late_steering_cannot_restart_stopped_turns() {
-        for reason in [TurnEndReason::Aborted, TurnEndReason::MaxSteps] {
+        for reason in [
+            TurnEndReason::Aborted,
+            TurnEndReason::MaxSteps,
+            TurnEndReason::MaxTokens,
+        ] {
             let mut log = SessionLog::new("stopped");
             log.append(
                 Event::TurnEnd { turn: 1, reason },

@@ -3,6 +3,35 @@
 use super::*;
 mod observe;
 
+// Limit inference triggered by progress alone. Human requests, errors,
+// approvals and terminal receipts always bypass both limits.
+const MAX_PROGRESS_OBSERVATIONS: u8 = 6;
+const PROGRESS_WINDOW_MS: i64 = 30_000;
+
+impl Job {
+    pub(super) fn progress_budget(&self) -> Value {
+        json!({"window_ms":PROGRESS_WINDOW_MS, "limit":MAX_PROGRESS_OBSERVATIONS,
+            "remaining":MAX_PROGRESS_OBSERVATIONS.saturating_sub(self.observation_starts),
+            "urgent_events_exempt":true})
+    }
+
+    pub(super) fn schedule_progress(&mut self) {
+        if self.observation_starts >= MAX_PROGRESS_OBSERVATIONS
+            || self.task.state != BotState::WaitingChildren
+        {
+            return;
+        }
+        match self.phase {
+            Phase::Idle => {
+                self.phase = Phase::Observe;
+                self.due = now().max(self.last_observed_at.saturating_add(PROGRESS_WINDOW_MS));
+            }
+            Phase::Observe if !self.fence.is_empty() => self.progress_requested = true,
+            _ => {}
+        }
+    }
+}
+
 impl Account {
     pub(super) fn progress(&mut self, j: &mut Job, text: &str, announce: bool) {
         if text.trim().is_empty() || text == j.task.progress {
@@ -47,20 +76,20 @@ impl Account {
         else {
             return;
         };
-        if owner.task.state == BotState::WaitingChildren && owner.phase == Phase::Idle {
-            owner.phase = Phase::Observe;
-            owner.due = now().max(owner.last_observed_at + 30_000);
-        }
+        owner.schedule_progress();
     }
 
-    /// A peer reached a milestone (a tool finished, a message, an input
-    /// request). Wake the coordinator now instead of after the coalescing
-    /// window. A running Observe keeps its lease and gets one follow-up.
-    pub(super) fn request_observe(&mut self, owner_id: &str) {
+    /// The first milestone can start an observation immediately. Subsequent
+    /// tool completions and messages share the normal progress window.
+    pub(super) fn request_observe(&mut self, owner_id: &str, urgent: bool) {
         let Some(owner) = self.jobs.get_mut(owner_id) else {
             return;
         };
         if owner.task.state != BotState::WaitingChildren {
+            return;
+        }
+        if !urgent && owner.observation_starts > 0 {
+            owner.schedule_progress();
             return;
         }
         let t = now();
@@ -152,7 +181,13 @@ impl Account {
                         tokens: child.task.tokens,
                     },
                     BotState::Failed => BotEventPayload::TaskFailed {
-                        code: String::new(),
+                        source_failure: child.task.source_failure.clone(),
+                        code: child
+                            .task
+                            .failure
+                            .as_ref()
+                            .map(|f| f.code.clone())
+                            .unwrap_or_default(),
                         message: clip(text, 12000),
                         retryable: child.can_auto_retry(),
                         side_effects_possible: child.task.side_effects_possible.unwrap_or(false),
@@ -604,6 +639,11 @@ impl Account {
     }
 
     pub(super) fn publish_outcome(&mut self, j: &mut Job, state: BotState, text: &str) {
+        if state != BotState::Failed {
+            j.task.source_failure = None;
+        } else if !j.external() {
+            j.task.source_failure = self.review_failure(j);
+        }
         j.close_steers();
         j.baseline = None;
         for change in j

@@ -235,7 +235,7 @@ export function Inspector({ center, embedded, sdk, conversation, client, exchang
             unknown: bt('bot.inspector.steerUnknown'),
           }[item.status]}
         </small>)}
-        {task.state === 'failed' ? <FailureNotice failure={task.failure} />
+        {task.state === 'failed' ? <FailureNotice failure={task.failure} source={task.source_failure} />
           : task.result && task.state !== 'waiting_input' && <MarkdownBody text={task.result} variant="compact" allowImages={false} />}
         <div className="bot-row bot-wrap">
           {task.state !== 'cancelling' && !task.budget_block && !task.blocked_tool && !task.workspace_choices?.length &&

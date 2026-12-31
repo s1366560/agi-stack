@@ -253,7 +253,7 @@ impl CompositeToolHost {
         let available: Vec<String> = self
             .list_tools()
             .into_iter()
-            .filter(|name| name != RUN_CODE_TOOL)
+            .filter(|name| name != RUN_CODE_TOOL && name != agistack_core::agent::delivery::TOOL)
             .collect();
         let available_set: BTreeSet<&str> = available.iter().map(String::as_str).collect();
 
@@ -368,7 +368,7 @@ impl CompositeToolHost {
         let available: Vec<String> = self
             .list_tools()
             .into_iter()
-            .filter(|name| name != RUN_CODE_TOOL)
+            .filter(|name| name != RUN_CODE_TOOL && name != agistack_core::agent::delivery::TOOL)
             .collect();
         let available_set: BTreeSet<&str> = available.iter().map(String::as_str).collect();
         let effective_allowed: Vec<String> = match args.allowed_tools {

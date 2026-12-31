@@ -26,7 +26,6 @@ use serde_json::Value;
 
 use crate::config::{ImageBlobResolver, LlmProviderConfig};
 use crate::error::{aborted_error, classify_http_error};
-use crate::error::{stream_error, LlmErrorCode};
 use crate::http_guard::{
     bridge_cancellation, read_error_snippet, send_model_request, validate_endpoint,
     LLM_MODELS_MAX_BYTES,
@@ -169,7 +168,7 @@ impl SurfaceModelPort for AnthropicClient {
         if out.stop_reason == Some(StopReason::MaxTokens)
             && (!out.tool_calls.is_empty() || !has_visible_text)
         {
-            return Err(stream_error(LlmErrorCode::OutputLimit));
+            return Err(crate::stream::output_limit(out.usage.as_ref()));
         }
         if request.header.model.trim().is_empty() && !self.config.default_model.trim().is_empty() {
             out.resolved_route = Some(ResolvedModelRoute {

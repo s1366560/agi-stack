@@ -116,6 +116,7 @@ impl HarnessRuntime {
             steps_executed: 0,
             reason: TurnEndReason::Completed,
             final_text: None,
+            delivery: None,
         };
 
         // Fast path: live inline waiter already registered (enforces tenant fence lock-free).

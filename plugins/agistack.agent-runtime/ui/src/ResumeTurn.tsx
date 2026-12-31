@@ -88,6 +88,14 @@ export function ResumeTurn({sessionId, operationId, routes, navigate}: Props) {
   }
   if (!receipt || receipt.operation_id !== operationId || receipt.status !== 'failed' ||
       !receipt.failure?.actions.includes('resume')) return null;
+  if (code === 'OUTPUT_LIMIT' || code === 'INCOMPLETE_TOOL_CALL') {
+    return <div role="status" className="turn-resume">
+      {tr('resume.truncationNote')}
+      <button type="button" className="btn sm" disabled={busy} onClick={() => void resume()}>
+        {tr('resume.smallerSteps')}
+      </button>
+    </div>;
+  }
   const partial = receipt.failure.code === 'PARTIAL_RESPONSE';
   return <div role="status" className="turn-resume">
     {partial ? tr('resume.partialInterrupted') : tr('resume.checkpointSaved')}
@@ -97,8 +105,8 @@ export function ResumeTurn({sessionId, operationId, routes, navigate}: Props) {
   </div>;
 }
 
-export function TurnProgress({events, turn, status, sessionId, operationId, routes, navigate}: Omit<Props,'operationId'> & {
-  events: readonly SessionEventDto[]; turn:number; status:string; operationId?:string;
+export function TurnProgress({events, turn, status, endReason, sessionId, operationId, routes, navigate}: Omit<Props,'operationId'> & {
+  events: readonly SessionEventDto[]; turn:number; status:string; endReason?:string | null; operationId?:string;
 }) {
   const { t, locale } = useI18n();
   const tr = (key: Parameters<typeof translateLocal>[0]) => translateLocal(key, locale, t);
@@ -118,6 +126,7 @@ export function TurnProgress({events, turn, status, sessionId, operationId, rout
       return <p role="status">{tr('resume.modelRetry')} · {data.attempt}/6</p>;
     }
   }
-  return status === 'failed' && operationId
+  const interrupted = status === 'failed' || (status === 'stopped' && endReason === 'max_tokens');
+  return interrupted && operationId
     ? <ResumeTurn key={sessionId + '/' + operationId} {...{sessionId,operationId,routes,navigate}} /> : null;
 }

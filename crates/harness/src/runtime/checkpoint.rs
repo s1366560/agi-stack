@@ -74,7 +74,9 @@ impl ResumeCheckpoint<'_> {
         for ev in session.iter_events() {
             match &ev.payload {
                 Event::TurnEnd { turn: t, reason }
-                    if *t == turn && (*reason != TurnEndReason::Error || ev.seq + 1 != tail) =>
+                    if *t == turn
+                        && (!matches!(reason, TurnEndReason::Error | TurnEndReason::MaxTokens)
+                            || ev.seq + 1 != tail) =>
                 {
                     return false;
                 }

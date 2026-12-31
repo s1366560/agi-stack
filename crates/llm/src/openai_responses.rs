@@ -26,7 +26,6 @@ use serde_json::Value;
 
 use crate::config::{ImageBlobResolver, LlmProviderConfig};
 use crate::error::aborted_error;
-use crate::error::{stream_error, LlmErrorCode};
 use crate::http_guard::{bridge_cancellation, validate_endpoint};
 use crate::openai::{list_openai_models, models_url_for_openai_base};
 use agistack_core::agent::session::StopReason;
@@ -134,7 +133,7 @@ pub(crate) async fn stream_responses_step(
     if out.stop_reason == Some(StopReason::MaxTokens)
         && (!out.tool_calls.is_empty() || !has_visible_text)
     {
-        return Err(stream_error(LlmErrorCode::OutputLimit));
+        return Err(crate::stream::output_limit(out.usage.as_ref()));
     }
     if request.header.model.trim().is_empty() && !config.default_model.trim().is_empty() {
         out.resolved_route = Some(ResolvedModelRoute {

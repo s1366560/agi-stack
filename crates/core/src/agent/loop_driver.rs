@@ -11,10 +11,14 @@ pub use effects::{EffectAuthority, EffectCapture, EffectReporter, EffectWork};
 mod helpers;
 mod model;
 mod recovery;
+mod retrieval;
+mod truncation;
+mod turn_context;
 mod types;
 
 pub use cancel::{CancelRegistration, LoopCancellation};
 pub use helpers::{drain_agent_inbox_to_session, recover_orphaned_tool_calls};
+pub use retrieval::WebFetchBudget;
 pub use types::{
     LoopHookPort, LoopTurnResult, ModelStepOutput, ModelStepRequest, NoopLoopHook,
     PreStepAdmission, ResolvedModelRoute, StaticToolStepProvider, StepErrorRecovery, StepRoute,
@@ -95,6 +99,24 @@ impl<'a> AgentLoopDriver<'a> {
         options: TurnRunOptions<'_>,
         continuation: bool,
     ) -> CoreResult<LoopTurnResult> {
+        self.run_with_retrieval(session, options, continuation, Default::default())
+            .await
+    }
+
+    /// The harness shares this reservation pool with any nested PTC pipelines.
+    pub async fn run_with_retrieval(
+        &self,
+        session: &mut SessionLog,
+        options: TurnRunOptions<'_>,
+        continuation: bool,
+        retrieval: std::sync::Arc<WebFetchBudget>,
+    ) -> CoreResult<LoopTurnResult> {
+        let guarded = retrieval.guard_pipeline(self.pipeline);
+        let dispatch = AgentLoopDriver {
+            pipeline: &guarded,
+            ..*self
+        };
+        let mut delivered = false;
         let turn = options.turn;
         let cancel = options.cancel;
         let parallel_cap = options.max_parallel_tool_calls.max(1);
@@ -122,7 +144,10 @@ impl<'a> AgentLoopDriver<'a> {
         )
         .await?;
 
-        let replay = recovery::ReplayIndex::build(session, turn);
+        let mut replay = recovery::ReplayIndex::build(session, turn);
+        let mut repair = continuation
+            .then(|| turn_context::resumed_limit(session))
+            .flatten();
         session.append(
             SessionEventPayload::TurnStart { turn },
             self.now_ms(),
@@ -190,7 +215,7 @@ impl<'a> AgentLoopDriver<'a> {
             };
             let mut step_header = options.header.clone();
             step_header.tool_names = step_tools.tool_names();
-            let declared_tools = step_tools.definitions();
+            let mut declared_tools = step_tools.definitions();
 
             if is_turn_start && batch.is_empty() && !continuation {
                 return self.finish_turn(
@@ -272,6 +297,15 @@ impl<'a> AgentLoopDriver<'a> {
                 );
                 return Err(err);
             }
+            let closing =
+                retrieval.prepare(session, turn, step, self.now_ms(), generation_digest)?;
+            if closing {
+                declared_tools
+                    .retain(|tool| !delivered && tool.name == crate::agent::delivery::TOOL);
+                step_header
+                    .tool_names
+                    .retain(|name| !delivered && name == crate::agent::delivery::TOOL);
+            }
             maybe_emit_request_header(
                 session,
                 &step_header,
@@ -292,6 +326,9 @@ impl<'a> AgentLoopDriver<'a> {
                         digest: generation_digest,
                         header_generation: &mut last_header_replace_gen,
                         final_text: &mut final_text,
+                        repair: &mut repair,
+                        tracker: &mut tracker,
+                        turn_started_ms,
                     },
                 )
                 .await
@@ -330,6 +367,9 @@ impl<'a> AgentLoopDriver<'a> {
                 }
             };
 
+            if repair.is_some() && !model_out.tool_calls.is_empty() {
+                replay = recovery::ReplayIndex::for_repair(session, turn);
+            }
             maybe_emit_request_context(
                 session,
                 &step_header,
@@ -351,7 +391,7 @@ impl<'a> AgentLoopDriver<'a> {
                     tool_calls: model_out.tool_calls.clone(),
                     stream: model_out.stream.clone(),
                     usage: model_out.usage.clone(),
-                    interrupted: false,
+                    interrupted: model_out.stop_reason == Some(StopReason::MaxTokens),
                 },
                 self.now_ms(),
                 Some(SurfaceOp::Append),
@@ -391,7 +431,11 @@ impl<'a> AgentLoopDriver<'a> {
                     tracker.record_tool_call();
                 }
                 tracker.observe_wall_elapsed_ms(self.now_ms().saturating_sub(turn_started_ms));
-                if tracker.batch_denied() {
+                retrieval.update(self.now_ms(), tracker.tokens());
+                let invalid_close = closing
+                    && (declared_tools.is_empty()
+                        || !matches!(model_out.tool_calls.as_slice(), [one] if one.name == crate::agent::delivery::TOOL));
+                if tracker.batch_denied() || invalid_close {
                     self.skip_tools(
                         session,
                         turn,
@@ -404,7 +448,8 @@ impl<'a> AgentLoopDriver<'a> {
                 } else {
                     self.hooks.on_session_progress(session, turn, step).await?;
 
-                    let (aborted_mid_tools, outcome) = self
+                    delivered |= closing;
+                    let (aborted_mid_tools, outcome) = dispatch
                         .dispatch_batch(
                             session,
                             recovery::ToolBatch {
@@ -490,6 +535,16 @@ impl<'a> AgentLoopDriver<'a> {
             tracker.observe_wall_elapsed_ms(self.now_ms().saturating_sub(turn_started_ms));
 
             if model_out.tool_calls.is_empty() {
+                if model_out.stop_reason == Some(StopReason::MaxTokens) {
+                    return self.finish_turn(
+                        session,
+                        turn,
+                        step,
+                        TurnEndReason::MaxTokens,
+                        final_text,
+                        generation_digest,
+                    );
+                }
                 if model_out.stop_reason == Some(StopReason::Refusal) {
                     return self.finish_turn(
                         session,
@@ -574,6 +629,13 @@ impl<'a> AgentLoopDriver<'a> {
         final_text: Option<String>,
         generation_digest: &str,
     ) -> CoreResult<LoopTurnResult> {
+        let delivery = crate::agent::delivery::finalize(
+            session,
+            turn,
+            reason,
+            self.now_ms(),
+            generation_digest,
+        )?;
         session.append(
             SessionEventPayload::TurnEnd { turn, reason },
             self.now_ms(),
@@ -585,6 +647,7 @@ impl<'a> AgentLoopDriver<'a> {
         Ok(LoopTurnResult {
             turn,
             steps_executed,
+            delivery,
             reason,
             final_text,
         })

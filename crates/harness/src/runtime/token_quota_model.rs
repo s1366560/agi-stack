@@ -60,10 +60,18 @@ impl QuotaMeteredModel {
             .map_err(TurnQuotaRejection::into_core_error)
     }
 
-    async fn record_step_usage(&self, header: &EpochHeader, step: u32, out: &ModelStepOutput) {
-        let Some(ref usage) = out.usage else {
-            return;
+    async fn record_step_usage(
+        &self,
+        header: &EpochHeader,
+        step: u32,
+        out: &CoreResult<ModelStepOutput>,
+    ) {
+        let (usage, route) = match out {
+            Ok(output) => (output.usage.as_ref(), output.resolved_route.as_ref()),
+            Err(agistack_core::ports::CoreError::OutputLimit(usage)) => (Some(usage), None),
+            Err(_) => return,
         };
+        let Some(usage) = usage else { return };
         let seq = self.step_seq.fetch_add(1, Ordering::Relaxed);
         let cache_read_tokens = usage.cached_tokens;
         let cache_creation_tokens = usage.cache_write_tokens;
@@ -81,7 +89,7 @@ impl QuotaMeteredModel {
         {
             return;
         }
-        let (provider_id, model_id) = match &out.resolved_route {
+        let (provider_id, model_id) = match route {
             Some(route) => (route.provider.clone(), route.model.clone()),
             None => (header.provider.clone(), header.model.clone()),
         };
@@ -122,9 +130,9 @@ impl SurfaceModelPort for QuotaMeteredModel {
         messages: &[DerivedModelMessage],
     ) -> CoreResult<ModelStepOutput> {
         self.check_budget().await?;
-        let out = self.inner.generate_step(header, messages).await?;
+        let out = self.inner.generate_step(header, messages).await;
         self.record_step_usage(header, 0, &out).await;
-        Ok(out)
+        out
     }
 
     async fn stream_step(
@@ -134,10 +142,10 @@ impl SurfaceModelPort for QuotaMeteredModel {
         cancel: Option<&LoopCancellation>,
     ) -> CoreResult<ModelStepOutput> {
         self.check_budget().await?;
-        let out = self.inner.stream_step(request, on_frame, cancel).await?;
+        let out = self.inner.stream_step(request, on_frame, cancel).await;
         self.record_step_usage(request.header, request.step, &out)
             .await;
-        Ok(out)
+        out
     }
 
     async fn stream_attempt(
@@ -151,9 +159,9 @@ impl SurfaceModelPort for QuotaMeteredModel {
         let out = self
             .inner
             .stream_attempt(request, on_frame, cancel, route)
-            .await?;
+            .await;
         self.record_step_usage(request.header, request.step, &out)
             .await;
-        Ok(out)
+        out
     }
 }

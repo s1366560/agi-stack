@@ -23,6 +23,9 @@ use serde_json::json;
 use super::*;
 use crate::event_contracts::TOPIC_TOOLS_PIPELINE;
 
+#[path = "tests/retrieval.rs"]
+mod retrieval;
+
 struct EchoToolHost;
 #[async_trait]
 impl ToolHost for EchoToolHost {
@@ -532,4 +535,103 @@ async fn context_tokens_use_the_active_surface_and_live_meter_after_compaction()
         .await
         .unwrap();
     assert_eq!(runtime.context_tokens("s", "t").await.unwrap(), 6);
+}
+
+#[tokio::test]
+async fn delivery_report_survives_the_real_tool_pipeline_and_session_replay() {
+    use agistack_core::agent::{
+        delivery::{Outcome, TOOL},
+        ModelStepRequest,
+    };
+
+    struct DeliveryModel;
+    #[async_trait]
+    impl SurfaceModelPort for DeliveryModel {
+        async fn generate_step(
+            &self,
+            _: &EpochHeader,
+            _: &[DerivedModelMessage],
+        ) -> CoreResult<ModelStepOutput> {
+            unreachable!("test requires a tool catalog")
+        }
+
+        async fn stream_step(
+            &self,
+            req: &ModelStepRequest<'_>,
+            _: &(dyn Fn(CompactStreamFrame) + Send + Sync),
+            _: Option<&agistack_core::agent::LoopCancellation>,
+        ) -> CoreResult<ModelStepOutput> {
+            let delivery = req.tools.iter().find(|tool| tool.name == TOOL);
+            let (name, args) = match req.step {
+                1 => {
+                    assert!(delivery.is_none());
+                    ("echo", json!({"msg":"missing screenshot helper"}))
+                }
+                2 => {
+                    let schema = delivery.unwrap().input_schema.as_ref().unwrap();
+                    (
+                        TOOL,
+                        json!({
+                            "outcome":"blocked",
+                            "evidence":schema["properties"]["evidence"]["items"]["enum"],
+                            "remaining":"Configure the screenshot helper",
+                        }),
+                    )
+                }
+                3 => {
+                    assert!(delivery.is_none());
+                    return Ok(ModelStepOutput {
+                        content: vec![ContentBlock::Text {
+                            text: "Screenshot unavailable".into(),
+                        }],
+                        stop_reason: Some(StopReason::EndTurn),
+                        ..Default::default()
+                    });
+                }
+                _ => unreachable!(),
+            };
+            Ok(ModelStepOutput {
+                tool_calls: vec![ToolCallSpec {
+                    call_id: format!("c{}", req.step),
+                    name: name.into(),
+                    raw_arguments: args.to_string(),
+                }],
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            })
+        }
+    }
+    let harness = HarnessRuntime::new(
+        HarnessConfig {
+            use_llm_compaction_summarizer: false,
+            default_permission_preset: PermissionPreset::FullAccess,
+            ..HarnessConfig::default()
+        },
+        Arc::new(InMemorySessionPersistence::new()),
+        Arc::new(DeliveryModel),
+    )
+    .with_tool_provider(Arc::new(EchoToolHost));
+    let result = harness
+        .send_message("delivery", "Take a screenshot", None)
+        .await
+        .unwrap();
+    assert_eq!(result.reason, TurnEndReason::Completed);
+    let report = result.delivery.unwrap();
+    assert_eq!(report.outcome, Outcome::Blocked);
+    let events = harness
+        .load_events_range("delivery", 0, None)
+        .await
+        .unwrap();
+    let evidence = events
+        .iter()
+        .find(|event| {
+            matches!(&event.payload,
+        SessionEventPayload::ToolResult {call_id, ..} if call_id=="c1")
+        })
+        .unwrap();
+    assert_eq!(report.evidence, vec![evidence.seq]);
+    assert!(events.windows(2).any(|pair| matches!(
+        (&pair[0].payload, &pair[1].payload),
+        (SessionEventPayload::PluginCustom {event_type,payload,..}, SessionEventPayload::TurnEnd {..})
+        if event_type=="delivery.v1" && payload["delivery"]==json!(report))));
 }

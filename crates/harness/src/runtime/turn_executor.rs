@@ -12,6 +12,7 @@ use agistack_core::agent::compaction_seam::{
 };
 use agistack_core::agent::loop_driver::{
     AgentLoopDriver, LoopCancellation, LoopTurnResult, ToolStepProvider, TurnRunOptions,
+    WebFetchBudget,
 };
 use agistack_core::agent::projections::enqueue_session_input;
 use agistack_core::agent::session::{
@@ -419,8 +420,10 @@ impl HarnessRuntime {
         let allowed_patterns =
             (!answer_only && (allowed_tools_override.is_none() || !narrowed_patterns.is_empty()))
                 .then_some(narrowed_patterns);
+        let retrieval = Arc::new(WebFetchBudget::new(Arc::new(SystemClock)));
+        let nested_pipeline = Arc::new(retrieval.guard_pipeline(&self.pipeline));
         let initial_composite = Arc::new(
-            CompositeToolHost::new(session_id, session.clone(), Arc::clone(&self.pipeline))
+            CompositeToolHost::new(session_id, session.clone(), Arc::clone(&nested_pipeline))
                 .with_turn_tools(allowed_patterns.clone()),
         );
         let journal = SyncedSessionJournal::new(Arc::clone(&turn_persistence), persisted_len);
@@ -451,7 +454,7 @@ impl HarnessRuntime {
             concurrency_safe_tools: self.config.concurrency_safe_tools.clone(),
             event_bus: self.event_bus.clone(),
             persistence: Arc::clone(&self.persistence),
-            pipeline: Arc::clone(&self.pipeline),
+            pipeline: nested_pipeline,
             spill: turn_spill.clone(),
             ptc: self.ptc.clone(),
             fs_observations: self.fs_observations.clone(),
@@ -618,7 +621,7 @@ impl HarnessRuntime {
             self.approvals.clear_pending(session_id);
         }
         let turn_res = driver
-            .run_admitted_turn(
+            .run_with_retrieval(
                 &mut session,
                 TurnRunOptions {
                     turn,
@@ -629,7 +632,7 @@ impl HarnessRuntime {
                     max_parallel_tool_calls: self.config.max_parallel_tool_calls,
                     generation_digest: "harness-v2",
                     context_window: selected.limit,
-                }, resume.is_some(),
+                }, resume.is_some(), retrieval,
             )
             .await;
 
@@ -667,7 +670,7 @@ impl HarnessRuntime {
                 break;
             }
 
-            if turn_res.as_ref().is_ok_and(|r| matches!(r.reason, TurnEndReason::Aborted | TurnEndReason::MaxSteps)) {
+            if turn_res.as_ref().is_ok_and(|r| matches!(r.reason, TurnEndReason::Aborted | TurnEndReason::MaxSteps | TurnEndReason::MaxTokens)) {
                 let end_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
                 super::stopped_turn::discard_steering(&mut session, end_ms)?;
             }

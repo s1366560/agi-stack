@@ -4,6 +4,7 @@ import { createContext, useContext, useState } from 'react';
 import { CircleAlert } from 'lucide-react';
 
 import { lookupBotMessage, useBotI18n, type BotMessageKey } from './i18n';
+import type { BotSourceFailure } from '@agistack/bot-contracts/generated/BotSourceFailure';
 import type { FailureInfo } from '@agistack/plugin-contracts/generated/FailureInfo';
 import type { ClientPluginViewProps } from '@agistack/plugin-ui-sdk';
 
@@ -50,7 +51,29 @@ export function failureHint(failure?: FailureInfo): readonly [string, string] {
   return [lookupBotMessage('zh-CN', key), lookupBotMessage('en', key)];
 }
 
-export function FailureNotice({ failure, compact }: { failure?: FailureInfo; compact?: boolean }) {
+const sourceCodes = new Set([
+  'PROVIDER_FAILURE', 'PARTIAL_RESPONSE', 'QUOTA_EXCEEDED', 'ABORTED', 'EMPTY_RESPONSE', 'IMAGE_OFFLOAD_REQUIRED',
+  'TLS_FAILED', 'CONNECT_FAILED', 'TRANSPORT_FAILED', 'UNCLASSIFIED', 'EXECUTION_FAILED',
+  'TOOL_OUTCOME_UNKNOWN', 'TOOL_TIMEOUT', 'PTC_TIMEOUT', 'PTC_FUEL_EXHAUSTED', 'PERMISSION_DENIED',
+  'CUA_ACCESSIBILITY_REQUIRED', 'CUA_SCREEN_RECORDING_REQUIRED', 'OPENSKY_ACCESSIBILITY_REQUIRED',
+  'OPENSKY_SCREEN_RECORDING_REQUIRED', 'DELIVERY_BLOCKED', 'DELIVERY_PARTIAL', 'DELIVERY_UNVERIFIED',
+]);
+
+const sourceTools = new Set(['web_fetch', 'run_code', 'bash', 'read', 'edit', 'write', 'apply_patch',
+  'read_large_result', 'grep', 'glob', 'list', 'screenshot']);
+
+function sourceLabel(source?: BotSourceFailure): BotMessageKey | undefined {
+  if (!source || !(sourceCodes.has(source.code) || Object.hasOwn(failureKeys, source.code))) return;
+  switch (source.stage) {
+    case 'model': return 'bot.failure.sourceModel';
+    case 'tool': return 'bot.failure.sourceTool';
+    case 'delivery': return 'bot.failure.sourceDelivery';
+  }
+}
+
+export function FailureNotice({ failure, source, compact }: {
+  failure?: FailureInfo; source?: BotSourceFailure; compact?: boolean;
+}) {
   const { bt } = useBotI18n();
   const settings = useContext(BotSettings);
   const copy = useContext(PageActions)?.copyDiagnostic ?? navigator.clipboard?.writeText.bind(navigator.clipboard);
@@ -58,11 +81,21 @@ export function FailureNotice({ failure, compact }: { failure?: FailureInfo; com
   const network = failure?.code === 'SSRF_DENIED';
   const known = failure && Object.hasOwn(failureKeys, failure.code);
   const open = known && settings && (network || failure.domain === 'model') && failure.actions.includes('open_settings');
-  const diagnostic = known && /^(NET-[A-F0-9]{16}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(failure.diagnostic_id)
+  const wrapper = known && /^(NET-[A-F0-9]{16}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(failure.diagnostic_id)
     ? failure.code + ' ' + failure.diagnostic_id : undefined;
+  const label = sourceLabel(source);
+  const origin = label && source?.diagnostic_id && /^(LLM-[A-F0-9]{24}|NET-[A-F0-9]{16})$/i.test(source.diagnostic_id)
+    ? source.code + ' ' + source.diagnostic_id : undefined;
+  const diagnostic = [origin, wrapper].filter(Boolean).join(' · ');
   return <section className="bot-failure bot-row bot-wrap" role="status">
     <CircleAlert size={15} aria-hidden="true" />
     <span className="bot-text">{bt(failureHintKey(failure))}</span>
+    {label && source && <span className="bot-text">{[
+      bt(label), source.tool && sourceTools.has(source.tool) && source.tool, source.code,
+      !compact && source.step != null && Number.isSafeInteger(source.step) && bt('bot.failure.sourceStep', { step: source.step }),
+      !compact && source.completed_calls != null && Number.isSafeInteger(source.completed_calls) && bt('bot.failure.sourceCompleted', { count: source.completed_calls }),
+      source.partial && bt('bot.failure.sourcePartial'),
+    ].filter(Boolean).join(' · ')}</span>}
     {open && <button className="btn sm" onClick={() => settings(network ? 'network' : 'models')}>
       {network ? bt('bot.failure.checkNetworkSettings') : bt('bot.failure.modelSettings')}</button>}
     {!compact && diagnostic && <details>

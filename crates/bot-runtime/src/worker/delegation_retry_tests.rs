@@ -97,6 +97,7 @@ fn poll_needs_confirmation_of_no_effect_before_automatic_retry() {
 fn pushed_failure_disables_repeating_the_parent_even_without_file_changes() {
     for payload in [
         BotEventPayload::TaskFailed {
+            source_failure: None,
             code: "failed".into(),
             message: "incomplete".into(),
             side_effects_possible: false,
@@ -143,4 +144,131 @@ fn pushed_failure_disables_repeating_the_parent_even_without_file_changes() {
         let restored: Job = serde_json::from_value(json!(worker)).unwrap();
         assert!(!restored.can_auto_retry());
     }
+}
+
+#[test]
+fn nested_review_retains_the_same_agent_cause_for_poll_and_push_after_restart() {
+    for push in [false, true] {
+        let (mut a, mut root) = coordinator();
+        let mut middle = a
+            .prepare_child(&root, "bot:worker", "prepare".into())
+            .unwrap();
+        middle.set(BotState::WaitingChildren, Phase::Idle);
+        let mut leaf = a
+            .prepare_child(&middle, "agent:default", "run".into())
+            .unwrap();
+        leaf.set(BotState::Running, Phase::Bridge("poll".into()));
+        let key = leaf.task.task_id.clone();
+        let source = BotSourceFailure {
+            stage: "model".into(),
+            code: "PROVIDER_FAILURE".into(),
+            diagnostic_id: Some("LLM-0123456789abcdef01234567".into()),
+            completed_calls: Some(105),
+            step: Some(10),
+            ..Default::default()
+        };
+        if push {
+            let event = BotDomainEvent {
+                event_id: id(),
+                seq: 1,
+                idempotency_key: id(),
+                correlation_id: root.task.task_id.clone(),
+                causation_id: None,
+                conversation_id: root.task.conversation_id.clone(),
+                task_id: key.clone(),
+                parent_task_id: Some(middle.task.task_id.clone()),
+                target: leaf.task.target.clone(),
+                source: "bot.agent.v1".into(),
+                timestamp_ms: now(),
+                payload: BotEventPayload::TaskFailed {
+                    code: source.code.clone(),
+                    message: "error".into(),
+                    source_failure: Some(source.clone()),
+                    side_effects_possible: true,
+                    retryable: false,
+                },
+            };
+            a.save(leaf);
+            assert!(a.ingest_bridge_event(event));
+        } else {
+            a.apply_bridge(
+                &mut leaf,
+                &json!({"status":"failed","text":"error","source_failure":source}),
+            );
+            a.save(leaf);
+        }
+        let task = &a.jobs[&key].task;
+        assert_eq!(task.failure.as_ref().unwrap().code, "DELEGATION_FAILED");
+        assert_eq!(task.source_failure.as_ref(), Some(&source));
+        a.adopt_legacy_reviews(&mut middle);
+        assert_eq!(
+            a.review_context(&middle)[0]["source_failure"],
+            json!(source)
+        );
+        assert!(a.blocked_review(&mut middle, "answer", ""));
+        let middle: Job = serde_json::from_value(json!(middle)).unwrap();
+        assert_eq!(
+            middle.task.failure.as_ref().unwrap().code,
+            "REQUIRED_REVIEW_MISSING"
+        );
+        assert_eq!(middle.task.source_failure.as_ref(), Some(&source));
+        a.save(middle);
+        a.adopt_legacy_reviews(&mut root);
+        assert!(a.blocked_review(&mut root, "answer", ""));
+        assert_eq!(
+            root.task.failure.as_ref().unwrap().code,
+            "REQUIRED_REVIEW_MISSING"
+        );
+        assert_eq!(root.task.source_failure.as_ref(), Some(&source));
+    }
+}
+
+#[test]
+fn unverified_delivery_cannot_satisfy_review_or_cross_request_boundaries() {
+    for mismatched in [false, true] {
+        let (mut a, mut root) = coordinator();
+        let mut leaf = a
+            .prepare_child(&root, "agent:default", "install".into())
+            .unwrap();
+        leaf.set(BotState::Running, Phase::Bridge("poll".into()));
+        let key = leaf.task.task_id.clone();
+        a.apply_bridge(
+            &mut leaf,
+            &json!({"status":"failed","text":"done","source_failure":{
+            "stage":"delivery","code":"DELIVERY_UNVERIFIED","partial":true}}),
+        );
+        a.save(leaf);
+        a.adopt_legacy_reviews(&mut root);
+        if mismatched {
+            a.jobs.get_mut(&key).unwrap().task.request_id = id();
+        }
+        let context = a.review_context(&root);
+        assert_eq!(context[0]["has_result"], false);
+        assert_eq!(context[0]["source_failure"].is_null(), mismatched);
+        assert!(a.blocked_review(&mut root, "answer", "completed"));
+        assert_eq!(root.task.state, BotState::Failed);
+        assert_eq!(root.task.source_failure.is_none(), mismatched);
+    }
+}
+
+#[test]
+fn independent_coordinator_failure_keeps_required_peer_cause() {
+    let (mut a, mut parent) = coordinator();
+    let mut leaf = a
+        .prepare_child(&parent, "agent:default", "read".into())
+        .unwrap();
+    leaf.set(BotState::Running, Phase::Bridge("poll".into()));
+    a.apply_bridge(
+        &mut leaf,
+        &json!({"status":"failed","source_failure":{
+        "stage":"tool","tool":"run_code","code":"EXECUTION_FAILED","completed_calls":2}}),
+    );
+    a.save(leaf);
+    a.adopt_legacy_reviews(&mut parent);
+    a.finish_decision_failure(&mut parent, "history selection failed");
+    assert_eq!(parent.task.failure.unwrap().code, "DECISION_FAILED");
+    assert_eq!(
+        parent.task.source_failure.unwrap().tool.as_deref(),
+        Some("run_code")
+    );
 }

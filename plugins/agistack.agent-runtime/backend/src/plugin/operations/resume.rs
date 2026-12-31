@@ -16,6 +16,8 @@ pub(super) fn retryable(r: &OperationReceipt) -> bool {
                         | "STREAM_IDLE_TIMEOUT"
                         | "STREAM_INTERRUPTED"
                         | "PARTIAL_RESPONSE"
+                        | "OUTPUT_LIMIT"
+                        | "INCOMPLETE_TOOL_CALL"
                         | "RATE_LIMITED"
                         | "PROVIDER_FAILURE"
                 )
@@ -59,7 +61,7 @@ impl Operations {
         let last_error_turn = match log.last_event().map(|e| &e.payload) {
             Some(Event::TurnEnd {
                 turn,
-                reason: TurnEndReason::Error,
+                reason: TurnEndReason::Error | TurnEndReason::MaxTokens,
             }) => Some(*turn),
             _ => None,
         };
@@ -122,6 +124,27 @@ impl Operations {
                         } else {
                             None
                         };
+                }
+                Event::AssistantMessage {
+                    turn: t,
+                    step,
+                    interrupted: true,
+                    tool_calls,
+                    ..
+                } if *t == turn
+                    && tool_calls.is_empty()
+                    && r.failure.as_ref().is_some_and(|f| {
+                        f.domain == FailureDomain::Model && f.code == "OUTPUT_LIMIT"
+                    })
+                    && matches!(
+                        log.last_event().map(|e| &e.payload),
+                        Some(Event::TurnEnd {
+                            reason: TurnEndReason::MaxTokens,
+                            ..
+                        })
+                    ) =>
+                {
+                    failed = Some(*step);
                 }
                 Event::AssistantMessage {
                     turn: t,

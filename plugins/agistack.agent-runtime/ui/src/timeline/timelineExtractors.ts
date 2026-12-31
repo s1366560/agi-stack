@@ -31,6 +31,7 @@ export type HitlDecisionKind = 'approve_once' | 'approve_session' | 'deny' | 'an
 
 export interface TimelineToolItem {
   resultSeq?: number;
+  resultCode?: string;
   callId: string;
   name: string;
   category: ProcessCategory;
@@ -190,6 +191,7 @@ export interface TimelineModifiedFile {
 }
 
 export interface TimelineTurn {
+  delivery?: ReturnType<typeof import('./turnDelivery').turnDelivery>;
   turn: number;
   anchorSeq: number;
   status: 'running' | 'awaiting_human' | 'completed' | 'stopped' | 'failed';

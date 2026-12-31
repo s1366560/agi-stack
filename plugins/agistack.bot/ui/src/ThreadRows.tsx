@@ -364,7 +364,7 @@ export function ThreadRow({ event, task, bots, room, reply, exchange, controls }
       {cancelling ? (
         <span>{bt('bot.thread.cancelRequested')}</span>
       ) : suppressedInput ? null : event.type === 'task.failed' ? (
-        <FailureNotice compact failure={task?.failure} />
+        <FailureNotice compact failure={task?.failure} source={task?.source_failure} />
       ) : (
         <MarkdownBody text={text || eventLabel} allowImages={false} />
       )}

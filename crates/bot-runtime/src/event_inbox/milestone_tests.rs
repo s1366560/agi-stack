@@ -298,3 +298,103 @@ fn milestone_during_cancellation_allows_independent_work_but_not_duplicate_dispa
     acc.observe(&mut owner, &duplicate).unwrap();
     assert_eq!(acc.jobs.len(), 3);
 }
+
+#[test]
+fn thirty_five_tool_updates_share_a_bounded_observer_without_delaying_attention() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    acc.jobs.get_mut(&child).unwrap().due = now() + 600_000;
+    let mut starts = 0;
+    for n in 0..35 {
+        let key = format!("activity-{n}");
+        let notice = progress(&key, Some(PROGRESS_PEER_TOOL_FINISHED));
+        assert!(acc.ingest_bridge_event(event(&child, &parent, &key, notice)));
+        if acc.jobs[&parent].phase == Phase::Observe && acc.jobs[&parent].due <= now() {
+            let owner = acc.claim().unwrap().unwrap();
+            assert_eq!(owner.task.task_id, parent);
+            starts += 1;
+            acc.complete(
+                &owner,
+                &Ok((json!({"arguments":{"action":"wait"},"usage":2473}), vec![])),
+            )
+            .unwrap();
+        }
+        // Advance the simulated scheduler by one coalescing window after each burst.
+        if n % 5 == 4 {
+            let job = acc.jobs.get_mut(&parent).unwrap();
+            job.last_observed_at -= NORMAL_COALESCE_MS;
+            job.due = 0;
+            *job = serde_json::from_value(json!(&job)).unwrap();
+        }
+    }
+    assert_eq!(starts, 6);
+    assert_eq!(acc.jobs[&parent].progress_budget()["remaining"], 0);
+    assert_eq!(acc.jobs[&parent].phase, Phase::Idle);
+    assert_eq!(acc.jobs[&child].task.progress, "activity-34");
+    let input = BotEventPayload::TaskInputRequired {
+        question_id: "q".into(),
+        prompt: "confirm".into(),
+    };
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "urgent", input)));
+    assert_eq!(acc.jobs[&parent].phase, Phase::Observe);
+    assert!(acc.jobs[&parent].due <= now());
+    let failed = BotEventPayload::TaskOrphaned {
+        reason: "closed".into(),
+        side_effects_possible: true,
+        last_heartbeat_ms: None,
+    };
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "end", failed)));
+    assert_eq!(acc.jobs[&parent].phase, Phase::Review);
+    assert!(acc.jobs[&parent].due <= now());
+}
+
+#[test]
+fn approval_and_tool_failure_bypass_the_exhausted_progress_budget() {
+    for payload in [
+        BotEventPayload::TaskApprovalRequired {
+            approval_id: "a".into(),
+            text: "Confirm?".into(),
+            approval: None,
+            changes: None,
+        },
+        progress("Failed web_fetch", Some(PROGRESS_PEER_TOOL_FAILED)),
+    ] {
+        let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+        acc.jobs.get_mut(&parent).unwrap().observation_starts = u8::MAX;
+        assert!(acc.ingest_bridge_event(event(
+            &child,
+            &parent,
+            "ordinary",
+            progress("Running", None)
+        )));
+        assert_eq!(acc.jobs[&parent].phase, Phase::Idle);
+        assert!(acc.ingest_bridge_event(event(&child, &parent, "urgent", payload)));
+        assert_eq!(acc.jobs[&parent].phase, Phase::Observe);
+        assert!(acc.jobs[&parent].due <= now());
+    }
+}
+
+#[test]
+fn progress_received_during_inference_waits_for_the_next_window() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    acc.jobs.get_mut(&child).unwrap().due = now() + 600_000;
+    let first = progress("Finished read", Some(PROGRESS_PEER_TOOL_FINISHED));
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "first", first)));
+    let lease = acc.claim().unwrap().unwrap();
+    for key in ["second", "third"] {
+        assert!(acc.ingest_bridge_event(event(
+            &child,
+            &parent,
+            key,
+            progress(key, Some(PROGRESS_PEER_MESSAGE))
+        )));
+    }
+    assert!(acc.jobs[&parent].holds(&lease));
+    acc.complete(
+        &lease,
+        &Ok((json!({"arguments":{"action":"wait"}}), vec![])),
+    )
+    .unwrap();
+    assert_eq!(acc.jobs[&parent].phase, Phase::Observe);
+    assert!(acc.jobs[&parent].due > now());
+    assert!(matches!(acc.claim(),Err(e) if e=="no work"));
+}

@@ -229,6 +229,8 @@ impl Account {
         }
         if j.phase == Phase::Observe {
             j.last_observed_at = t;
+            j.observation_starts = j.observation_starts.saturating_add(1);
+            j.progress_requested = false;
             // This observation already sees every earlier peer milestone.
             j.observe_requested = false;
         }

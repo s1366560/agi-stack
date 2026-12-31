@@ -324,6 +324,7 @@ pub enum TurnEndReason {
     Aborted,
     Error,
     MaxSteps,
+    MaxTokens,
     Refusal,
     AwaitingHuman,
 }

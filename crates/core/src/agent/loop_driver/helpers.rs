@@ -12,6 +12,28 @@ use crate::agent::session::{
 };
 use crate::ports::{CoreError, CoreResult};
 
+pub(super) fn model_code(code: &str) -> bool {
+    matches!(
+        code,
+        "FIRST_TOKEN_TIMEOUT"
+            | "STREAM_IDLE_TIMEOUT"
+            | "STREAM_INTERRUPTED"
+            | "INVALID_STREAM"
+            | "INCOMPLETE_TOOL_CALL"
+            | "OUTPUT_LIMIT"
+            | "ABORTED"
+            | "INSUFFICIENT_QUOTA"
+            | "RATE_LIMITED"
+            | "AUTH_ERROR"
+            | "EMPTY_RESPONSE"
+            | "CONTEXT_WINDOW_EXCEEDED"
+            | "IMAGE_OFFLOAD_REQUIRED"
+            | "TLS_FAILED"
+            | "CONNECT_FAILED"
+            | "TRANSPORT_FAILED"
+    )
+}
+
 /// Never store arbitrary model or plugin prose in a diagnostic code. The ID
 /// is immutable across history reads, including replay from another process.
 pub(super) fn attempt_diagnostic(
@@ -29,27 +51,7 @@ pub(super) fn attempt_diagnostic(
         CoreError::Llm(message) => message
             .split(':')
             .next()
-            .filter(|code| {
-                matches!(
-                    *code,
-                    "FIRST_TOKEN_TIMEOUT"
-                        | "STREAM_IDLE_TIMEOUT"
-                        | "STREAM_INTERRUPTED"
-                        | "INVALID_STREAM"
-                        | "INCOMPLETE_TOOL_CALL"
-                        | "OUTPUT_LIMIT"
-                        | "ABORTED"
-                        | "INSUFFICIENT_QUOTA"
-                        | "RATE_LIMITED"
-                        | "AUTH_ERROR"
-                        | "EMPTY_RESPONSE"
-                        | "CONTEXT_WINDOW_EXCEEDED"
-                        | "IMAGE_OFFLOAD_REQUIRED"
-                        | "TLS_FAILED"
-                        | "CONNECT_FAILED"
-                        | "TRANSPORT_FAILED"
-                )
-            })
+            .filter(|code| model_code(code))
             .unwrap_or("PROVIDER_FAILURE"),
         _ => "UNCLASSIFIED",
     };

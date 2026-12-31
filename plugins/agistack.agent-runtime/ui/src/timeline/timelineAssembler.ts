@@ -1,3 +1,4 @@
+import { turnDelivery } from './turnDelivery';
 import { failedAttempt } from '../networkFailure';
 
 import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
@@ -202,16 +203,19 @@ export function applyTimelineEvent(
           });
         } else if (reason === 'awaiting_human') {
           turn.status = 'awaiting_human';
-        } else if (reason === 'max_steps') {
+        } else if (reason === 'max_steps' || reason === 'max_tokens') {
           turn.status = 'stopped';
-          turn.items.push({
-            id: `turn-max-${ev.seq}`,
-            kind: 'turn_max_tokens',
-            seq: ev.seq,
-            reason: 'max_steps',
-          });
+          if (!turn.items.some(item => item.kind === 'turn_max_tokens' && item.reason === reason)) {
+            turn.items.push({
+              id: `turn-max-${ev.seq}`,
+              kind: 'turn_max_tokens',
+              seq: ev.seq,
+              reason,
+            });
+          }
         } else {
           turn.status = 'completed';
+          turn.delivery = turnDelivery(events[evIdx - 1], evTurn);
         }
         // Always release activeTurn cursor on turn_end (including awaiting_human)
         // so unrelated future turns never accidentally splice into this turn.
@@ -516,6 +520,8 @@ export function applyTimelineEvent(
             existing.status = isError ? 'failed' : 'succeeded';
             existing.isError = isError;
           }
+          existing.resultSeq = ev.seq;
+          existing.resultCode = errInfo.code;
           existing.endedAtMs = ev.timestamp_ms;
           if (existing.startedAtMs && ev.timestamp_ms >= existing.startedAtMs) {
             existing.durationMs = ev.timestamp_ms - existing.startedAtMs;

@@ -132,6 +132,19 @@ impl Account {
         })
     }
 
+    // Keep the original required peer failure even when the coordinator also
+    // failed independently. All other receipts remain in review_context.
+    pub(super) fn review_failure(&self, parent: &Job) -> Option<BotSourceFailure> {
+        parent
+            .reviews
+            .iter()
+            .filter(|(_, review)| review.required)
+            .filter_map(|(id, review)| self.peer(parent, id, review))
+            .filter(|p| p.task.state == BotState::Failed && p.task.source_failure.is_some())
+            .min_by_key(|p| p.seq)
+            .and_then(|p| p.task.source_failure.clone())
+    }
+
     pub(super) fn review_context(&self, parent: &Job) -> Vec<Value> {
         parent.reviews.iter().map(|(id, review)| {
             let receipt = self.peer(parent,id,review);
@@ -141,6 +154,7 @@ impl Account {
                 "input_revision":review.revision,"needs_recheck":review.needs_recheck(parent),
                 "historical":review.prior.is_some(),"source_task_id":review.prior_task(),
                 "evidence":evidence,
+                "source_failure":receipt.and_then(|p|p.task.source_failure.as_ref()),
                 "receipt_revision":receipt.and_then(|p|p.task.revision).or_else(||review.prior_revision()),
                 "state":receipt.map(|p|p.task.state), "has_result":evidence.is_some()})
         }).collect()

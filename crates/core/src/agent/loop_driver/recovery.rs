@@ -20,7 +20,19 @@ fn dispatch_key(payload: &serde_json::Value) -> Option<(u64, u64, &str)> {
 
 impl ReplayIndex {
     pub(super) fn build(session: &SessionLog, turn: u32) -> Self {
+        Self::collect(session, turn, false)
+    }
+
+    /// Also fence effects already committed before a truncated generation.
+    pub(super) fn for_repair(session: &SessionLog, turn: u32) -> Self {
+        Self::collect(session, turn, true)
+    }
+
+    fn collect(session: &SessionLog, turn: u32, include_current: bool) -> Self {
         let mut lineage = BTreeSet::new();
+        if include_current {
+            lineage.insert(u64::from(turn));
+        }
         let mut current = u64::from(turn);
         for event in session.iter_events().rev() {
             if let SessionEventPayload::PluginCustom {

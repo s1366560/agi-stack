@@ -290,6 +290,11 @@ struct Job {
     report_first: Option<review::Language>,
     #[serde(default)]
     last_observed_at: i64,
+    // Persist counts and pending progress across coordinator restarts.
+    #[serde(default)]
+    observation_starts: u8,
+    #[serde(default)]
+    progress_requested: bool,
     #[serde(default)]
     peer_accepted: bool,
     // A peer can rule out a retry without reporting changes to the workspace.
@@ -718,6 +723,8 @@ impl Job {
             parent_revision: None,
             report_first: None,
             last_observed_at: 0,
+            observation_starts: 0,
+            progress_requested: false,
             peer_accepted: false,
             auto_retry_blocked: false,
             retry_request_id: None,

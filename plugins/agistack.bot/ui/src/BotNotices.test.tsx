@@ -190,6 +190,22 @@ describe('Bot notice lifecycle', () => {
       severity: 'error', effect: 'unknown', diagnostic_id: 'd', actions: [] })).toEqual([zh, en]);
   });
 
+  it('shows source and missing review together while rejecting private source fields', () => {
+    const failure = {domain:'coordination',severity:'error',effect:'unknown',code:'REQUIRED_REVIEW_MISSING',
+      diagnostic_id:'12345678-abcd-4321-8abc-999999999999',actions:[]} as const;
+    const source = {stage:'model',code:'PROVIDER_FAILURE',diagnostic_id:'LLM-0123456789abcdef01234567',
+      step:10,completed_calls:105,partial:false,retryable:false};
+    const view = render(<FailureNotice failure={{...failure,actions:[]}} source={source} />);
+    expect(screen.getByText(/A required review is missing/)).toBeVisible();
+    expect(screen.getByText(/Agent model.*PROVIDER_FAILURE/)).toBeVisible();
+    expect(document.body.textContent).toContain('105');
+    fireEvent.click(screen.getByText('View diagnostic'));
+    expect(document.body.textContent).toContain(source.diagnostic_id);
+    view.rerender(<FailureNotice source={{...source,code:'PRIVATE_KEY',diagnostic_id:'private-data'}} />);
+    expect(document.body.textContent).not.toContain('PRIVATE_KEY');
+    expect(document.body.textContent).not.toContain('private-data');
+  });
+
   it('keeps unrecognized diagnostics private and requires confirmation for risky retries', () => {
     const failure = {domain:'model',severity:'error',effect:'unknown',code:'constructor',diagnostic_id:'private-path',actions:[]} as const;
     const current = task({state:'failed',failure:{...failure,actions:[]},result:'private-path'});

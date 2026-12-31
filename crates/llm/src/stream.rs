@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agistack_core::agent::session::{CompactStreamFrame, StopReason, ToolCallSpec};
-use agistack_core::ports::CoreResult;
+use agistack_core::agent::session::{CompactStreamFrame, StopReason, TokenUsage, ToolCallSpec};
+use agistack_core::ports::{CoreError, CoreResult};
 use futures::StreamExt;
 use serde_json::Value;
 use tokio::time::{timeout_at, Instant};
@@ -106,7 +106,18 @@ pub(crate) async fn consume(
     }
 }
 
-pub(crate) fn validate_calls(stop: StopReason, calls: &[ToolCallSpec]) -> CoreResult<()> {
+pub(crate) fn output_limit(usage: Option<&TokenUsage>) -> CoreError {
+    usage
+        .cloned()
+        .map(CoreError::OutputLimit)
+        .unwrap_or_else(|| stream_error(LlmErrorCode::OutputLimit))
+}
+
+pub(crate) fn validate_calls(
+    stop: StopReason,
+    calls: &[ToolCallSpec],
+    usage: Option<&TokenUsage>,
+) -> CoreResult<()> {
     let mut seen = BTreeSet::new();
     if (stop == StopReason::ToolUse) == calls.is_empty()
         || calls.iter().any(|call| {
@@ -119,11 +130,11 @@ pub(crate) fn validate_calls(stop: StopReason, calls: &[ToolCallSpec]) -> CoreRe
                 )
         })
     {
-        return Err(stream_error(if stop == StopReason::MaxTokens {
-            LlmErrorCode::OutputLimit
+        return Err(if stop == StopReason::MaxTokens {
+            output_limit(usage)
         } else {
-            LlmErrorCode::IncompleteToolCall
-        }));
+            stream_error(LlmErrorCode::IncompleteToolCall)
+        });
     }
     Ok(())
 }

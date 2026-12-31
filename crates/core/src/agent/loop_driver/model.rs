@@ -1,5 +1,6 @@
 //! One budget for all attempts at a logical model step, including routing,
 //! backoff and pre-generation context repair. No runtime-specific timers.
+use super::truncation::Truncation;
 use super::{
     helpers::{attempt_diagnostic, maybe_emit_request_header, reconstruct_partial_content},
     AgentLoopDriver, LoopCancellation, ModelStepOutput, ModelStepRequest, StepErrorRecovery,
@@ -8,7 +9,7 @@ use super::{
 use crate::agent::projections::AssistantStreamFrame;
 use crate::agent::session::{
     CacheControlHint, CompactStreamFrame, ContentBlock, EpochHeader, MessageSource,
-    SessionEventPayload as Event, SessionLog, SurfaceOp,
+    SessionEventPayload as Event, SessionLog, StopReason, SurfaceOp,
 };
 use crate::ports::{CoreError, CoreResult};
 use crate::tool_definition::ToolDefinition;
@@ -18,7 +19,7 @@ use std::sync::{atomic::Ordering, Mutex};
 const WINDOW_MS: u64 = 300_000;
 const MAX_STARTS: u32 = 6;
 const ATTEMPT: &str = "model.attempt.v1";
-const RUNTIME: &str = "agistack.agent-runtime";
+pub(super) const RUNTIME: &str = "agistack.agent-runtime";
 
 pub(super) fn already_started(event: &Event, turn: u32) -> bool {
     match event {
@@ -48,6 +49,9 @@ pub(super) struct ModelStep<'a> {
     pub digest: &'a str,
     pub header_generation: &'a mut u64,
     pub final_text: &'a mut Option<String>,
+    pub repair: &'a mut Option<String>,
+    pub tracker: &'a mut super::CostTracker,
+    pub turn_started_ms: u64,
 }
 
 fn transient(code: &str, err: &CoreError) -> bool {
@@ -148,11 +152,15 @@ impl AgentLoopDriver<'_> {
             digest,
             header_generation,
             final_text,
+            repair,
+            tracker,
+            turn_started_ms,
         } = scope;
         let mut route = StepRoute::default();
         let started = self.now_ms();
         let mut deadline = started.saturating_add(WINDOW_MS);
         let mut attempt = 1;
+        let mut earlier_text = Vec::new();
         // Commit the first reservation together with the existing pre-model
         // flush. A hard crash can predate both the first chunk and the error.
         // Subsequent attempts already have model.retry.v1 reservations.
@@ -187,7 +195,23 @@ impl AgentLoopDriver<'_> {
                 )?;
                 self.hooks.on_session_progress(session, turn, step).await?;
             }
-            let derived = session.derive_messages();
+            let mut derived = session.derive_messages();
+            super::retrieval::compact(session, turn, &mut derived, header);
+            super::turn_context::include(session, &mut derived, header, repair.as_deref());
+            let single;
+            let tools = if repair.is_some() {
+                single = tools
+                    .iter()
+                    .cloned()
+                    .map(|mut tool| {
+                        tool.exclusive = true;
+                        tool
+                    })
+                    .collect::<Vec<_>>();
+                single.as_slice()
+            } else {
+                tools
+            };
             route.last_input_seq = derived.iter().rev().find_map(|message| {
                 match &session.event(message.seq)?.payload {
                     Event::UserMessage {
@@ -244,11 +268,30 @@ impl AgentLoopDriver<'_> {
             } else {
                 out
             };
+            let mut frames = captured.into_inner().unwrap_or_default();
+            let mut stats = Truncation::from_frames(&frames);
+            let out = stats.validate(out, &mut frames, repair.is_some().then_some(tools));
+            if out
+                .as_ref()
+                .is_ok_and(|o| o.stop_reason == Some(StopReason::MaxTokens))
+            {
+                stats.record(
+                    session,
+                    header,
+                    (turn, step),
+                    "OUTPUT_LIMIT",
+                    self.now_ms(),
+                    digest,
+                )?;
+            }
             if remaining > 0 {
                 self.hooks.on_stream_frame(&AssistantStreamFrame::End {
                     turn,
                     step,
-                    interrupted: out.is_err(),
+                    interrupted: out.is_err()
+                        || out
+                            .as_ref()
+                            .is_ok_and(|o| o.stop_reason == Some(StopReason::MaxTokens)),
                 });
             }
             let err = match out {
@@ -259,7 +302,6 @@ impl AgentLoopDriver<'_> {
             if attempt == 1 {
                 deadline = now.min(deadline).saturating_add(WINDOW_MS);
             }
-            let mut frames = captured.into_inner().unwrap_or_default();
             let partial =
                 late || !frames.is_empty() || route.partial_decision.load(Ordering::Acquire);
             // Inspect *before* filtering. Reasoning and incomplete tool arguments
@@ -272,6 +314,13 @@ impl AgentLoopDriver<'_> {
             if partial && !err.is_cancelled() && !is_truncated_call {
                 code = "PARTIAL_RESPONSE".into();
             }
+            if is_truncated_call {
+                if let Some(usage) = &stats.usage {
+                    tracker.add_tokens(usage.prompt_tokens.saturating_add(usage.completion_tokens));
+                }
+                tracker.observe_wall_elapsed_ms(now.saturating_sub(turn_started_ms));
+                stats.record(session, header, (turn, step), &code, now, digest)?;
+            }
             session.append(
                 Event::AssistantAttempt {
                     failure_code: Some(code.clone()),
@@ -283,7 +332,7 @@ impl AgentLoopDriver<'_> {
                     turn,
                     step,
                     stream: frames.clone(),
-                    usage: None,
+                    usage: stats.usage,
                 },
                 now,
                 None,
@@ -291,8 +340,22 @@ impl AgentLoopDriver<'_> {
                 digest,
                 false,
             )?;
-            let recover_truncated_call = is_truncated_call && attempt == 1 && !err.is_cancelled();
-            if partial && !recover_truncated_call {
+            // No second identical request. A single, smaller, serial action may
+            // be proposed only if this step actually started emitting a tool.
+            let recover_truncated_call = is_truncated_call
+                && stats.tool_frame
+                && !tracker.over_budget()
+                && !tools.is_empty()
+                && repair.is_none()
+                && attempt == 1
+                && !err.is_cancelled()
+                && now < deadline;
+            if recover_truncated_call {
+                earlier_text = frames.clone();
+            } else if partial || !earlier_text.is_empty() {
+                if frames.is_empty() {
+                    frames = earlier_text;
+                }
                 let content = reconstruct_partial_content(&frames);
                 if let Some(ContentBlock::Text { text }) = content.first() {
                     *final_text = Some(text.clone());
@@ -339,10 +402,15 @@ impl AgentLoopDriver<'_> {
                 return Err(err);
             }
             attempt += 1;
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "turn": turn, "step": step, "attempt": attempt,
                 "deadline_ms": deadline, "delay_ms": delay_ms, "code": code,
             });
+            if recover_truncated_call {
+                *repair = Some(code.clone());
+                payload["strategy"] = "single_bounded_action".into();
+                payload["argument_bytes_limit"] = super::turn_context::ARGUMENT_BYTES.into();
+            }
             session.append(
                 Event::PluginCustom {
                     plugin_id: RUNTIME.into(),
