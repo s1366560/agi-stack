@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.llm-router"
 name = "LLM Providers & Models.dev Catalog"
 version = "0.4.3"
@@ -14,8 +14,15 @@ projections = []
 host_api = "^0.2.0"
 platforms = ["*"]
 
-[compatibility.service_contracts]
-llm-router = "^0.3.8"
+required_capabilities = ["host_port:model_provider:v1"]
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:llm" = 1 }
+requires = {  }
 
 [runtime]
 kind = "wasm_module"
@@ -31,7 +38,7 @@ mcp_servers = []
 required = [
     "event:publish:llm.model.rebound",
     "event:publish:llm.realtime.rebound",
-    "event:request:host.service.llm-router",
+    "event:request:host.model_provider",
     "llm:bind",
     "llm:use",
     "route:register:/status",

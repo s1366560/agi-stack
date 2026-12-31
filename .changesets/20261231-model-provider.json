@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261231-model-provider",
+  "summary": "Ship model wire protocols, provider selection and catalog presentation independently of the host.",
+  "changes": [
+    {
+      "plugin_id": "agistack.llm-router",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Ship model wire protocols, provider selection and catalog presentation independently of the host."
+    }
+  ]
+}

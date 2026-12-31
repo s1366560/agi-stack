@@ -10,37 +10,11 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["in-host"]
-in-host = [
-    "agistack-plugin-sdk/in-host",
-    "dep:agistack-bot-contracts",
-    "dep:agistack-bot-protocol",
-    "dep:agistack-core",
-    "dep:agistack-harness",
-    "dep:agistack-llm-router-contracts",
-    "dep:agistack-net-guard",
-    "dep:async-trait",
-    "dep:sha2",
-    "dep:tokio",
-    "dep:tracing",
-    "dep:uuid",
-]
+in-host = ["agistack-plugin-sdk/in-host", "dep:agistack-model-provider"]
 
 [dependencies]
-uuid = { version = "1", features = ["v4", "v5"], optional = true }
-agistack-bot-protocol = { version = "0.2.0", path = "../../../crates/bot-protocol", optional = true }
-agistack-net-guard = { version = "0.2.0", path = "../../../crates/net-guard", optional = true }
-sha2 = { version = "0.10", optional = true }
-agistack-plugin-sdk = { path = "../../../crates/plugin-sdk", version = "0.2.0" }
-agistack-bot-contracts = { version = "0.2.0", path = "../../agistack.bot/contracts", features = ["in-host"], optional = true }
-agistack-core = { version = "0.2.0", path = "../../../crates/core", optional = true }
-agistack-llm = { version = "0.2.0", path = "../../../crates/llm" }
-agistack-harness = { version = "0.2.0", path = "../../../crates/harness", optional = true }
-async-trait = { version = "0.1", optional = true }
-serde = { version = "1", features = ["derive"] }
+agistack-plugin-sdk = { version = "0.2.0", path = "../../../crates/plugin-sdk" }
+agistack-model-provider = { path = "../../../crates/model-provider", optional = true, features = ["legacy"] }
 serde_json = "1"
-tracing = { version = "0.1", optional = true }
-tokio = { version = "1", features = ["macros", "rt", "time", "sync", "io-util"], optional = true }
-agistack-llm-router-contracts = { version = "0.2.0", path = "../contracts", features = ["in-host"], optional = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-agistack-runtime = { version = "0.2.0", path = "../../../crates/runtime" }
+agistack-llm = { path = "../../../crates/llm", version = "0.2.0" }
+serde = { version = "1", features = ["derive"] }

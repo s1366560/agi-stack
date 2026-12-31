@@ -8,11 +8,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use agistack_harness::event_contracts::TOPIC_LLM_REBIND;
 use agistack_llm::{models_dev::current_time_ms, ImageBlobResolver, ModelsDevRegistry};
-use agistack_plugin_sdk::native::PluginFactory;
-use agistack_plugin_sdk::native::{
-    PluginManifestV2, PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi,
-    ZeroPrivilegePlugin,
-};
+#[cfg(any(feature = "legacy", test))]
+use agistack_plugin_sdk::native::{PluginFactory, PluginManifestV2, ZeroPrivilegePlugin};
+use agistack_plugin_sdk::native::{PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi};
+#[cfg(any(feature = "legacy", test))]
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -34,7 +33,7 @@ use agistack_llm_router_contracts::BoundModelHandle;
 pub const LLM_PLUGIN_ID: &str = "agistack.llm-router";
 
 #[derive(Clone)]
-pub struct LlmRouterPlugin {
+pub struct Provider {
     // Shared by every activation built by this service factory. Publication
     // and mutation must serialize even while the outgoing guest is draining.
     write_gate: Arc<tokio::sync::Mutex<()>>,
@@ -45,7 +44,7 @@ pub struct LlmRouterPlugin {
     default_base_url: String,
 }
 
-impl LlmRouterPlugin {
+impl Provider {
     pub fn new(
         models_registry: Arc<ModelsDevRegistry>,
         image_resolver: Option<Arc<dyn ImageBlobResolver>>,
@@ -63,6 +62,7 @@ impl LlmRouterPlugin {
         }
     }
 
+    #[cfg(any(feature = "legacy", test))]
     pub fn build_manifest(provider: &str, model: &str, base_url: &str) -> PluginManifestV2 {
         let mut m = crate::manifest();
         // A direct native mount has no Wasm policy to pin. Only the signed
@@ -75,8 +75,9 @@ impl LlmRouterPlugin {
     }
 }
 
+#[cfg(any(feature = "legacy", test))]
 #[async_trait]
-impl ZeroPrivilegePlugin for LlmRouterPlugin {
+impl ZeroPrivilegePlugin for Provider {
     fn manifest(&self) -> PluginManifestV2 {
         Self::build_manifest(
             &self.default_provider,
@@ -86,6 +87,40 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
     }
 
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+        let deps = self.prepare(host).await?;
+        Self::operations(host, deps)
+    }
+}
+
+impl Provider {
+    pub fn register(self, kernel: &agistack_runtime::HostKernel) -> RuntimeResult<()> {
+        kernel.register_resource_port(
+            LLM_PLUGIN_ID,
+            "host.model_provider",
+            agistack_runtime::manifest::resource_ports::CAP_MODEL_PROVIDER,
+            &["secret:self", "storage:kv:self", "llm:bind", "llm:use"],
+            move |host| {
+                let provider = self.clone();
+                async move {
+                    for r in &host.manifest().routes {
+                        let required = if r.method == "GET" {
+                            "agistack.llm-router:read"
+                        } else {
+                            "agistack.llm-router:configure"
+                        };
+                        if r.permission.as_deref() != Some(required) {
+                            return Err(RuntimeError::Other(
+                                "invalid model resource permission".into(),
+                            ));
+                        }
+                    }
+                    let deps = provider.prepare(&host).await?;
+                    host.resource_operations(|api| Self::operations(api, deps), operation)
+                }
+            },
+        )
+    }
+    async fn prepare(&self, host: &ScopedHostApi) -> RuntimeResult<LlmRouteDeps> {
         let allow_loopback = llm_allow_loopback_for_profile(host.runtime_profile());
         let active_meta = Arc::new(RwLock::new((
             self.default_provider.clone(),
@@ -115,7 +150,8 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
         let stored_binding = host
             .storage_get("default", ACTIVE_BINDING_STORAGE_KEY)
             .await?;
-        let restoring = host.has_stream_policy() && stored_binding.is_some();
+        let restoring = (host.has_stream_policy() || host.manifest().delivery.is_some())
+            && stored_binding.is_some();
         let boot_cfg = stored_binding.as_ref().unwrap_or(&initial_settings);
         let boot_provider = boot_cfg
             .get("provider")
@@ -482,6 +518,11 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
         if is_cloud {
             deps.follow_selection(host)?;
         }
+        Ok(deps)
+    }
+
+    fn operations(host: &ScopedHostApi, deps: LlmRouteDeps) -> RuntimeResult<()> {
+        let is_cloud = host.runtime_profile().eq_ignore_ascii_case("cloud");
         bot_ports::register_model(host, deps.clone())?;
         register_llm_routes(host, deps, is_cloud)?;
 
@@ -489,8 +530,10 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
     }
 }
 
-pub struct LlmRouterFactory(LlmRouterPlugin);
+#[cfg(any(feature = "legacy", test))]
+pub struct LlmRouterFactory(Provider);
 
+#[cfg(any(feature = "legacy", test))]
 impl LlmRouterFactory {
     pub fn new(
         models_registry: Arc<ModelsDevRegistry>,
@@ -499,7 +542,7 @@ impl LlmRouterFactory {
         default_model: String,
         default_base_url: String,
     ) -> Self {
-        Self(LlmRouterPlugin::new(
+        Self(Provider::new(
             models_registry,
             image_resolver,
             default_provider,
@@ -509,6 +552,7 @@ impl LlmRouterFactory {
     }
 }
 
+#[cfg(any(feature = "legacy", test))]
 impl PluginFactory for LlmRouterFactory {
     fn guest_contract(&self) -> PluginManifestV2 {
         crate::manifest()
@@ -520,5 +564,23 @@ impl PluginFactory for LlmRouterFactory {
 
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
         Arc::new(self.0.clone())
+    }
+}
+
+pub(super) fn operation(method: &str, path: &str) -> Option<&'static str> {
+    match (method, path) {
+        ("GET", "/status") => Some("read_binding"),
+        ("POST", "/test") => Some("probe_endpoint"),
+        ("GET", "/catalog") => Some("providers"),
+        ("GET", "/catalog/providers/{provider_id}") => Some("provider_metadata"),
+        ("GET", "/catalog/models") => Some("models"),
+        ("POST", "/catalog/refresh") => Some("sync_registry"),
+        ("POST", "/configure") => Some("bind_model"),
+        ("GET", "/realtime") => Some("read_realtime"),
+        ("POST", "/realtime") => Some("bind_realtime"),
+        ("DELETE", "/providers/{provider_id}/key") => Some("remove_key"),
+        ("EVENT", "llm.bot.generate") => Some("generate"),
+        ("EVENT", "llm.bot.models") => Some("model_options"),
+        _ => None,
     }
 }

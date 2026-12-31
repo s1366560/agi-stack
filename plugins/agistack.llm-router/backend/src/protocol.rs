@@ -147,3 +147,26 @@ fn normalize_chat(payload: &mut Value) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) fn order_providers(data: &mut Value, configured: bool, supported: bool) {
+    if let Some(items) = data["providers"].as_array_mut() {
+        items.retain(|p| {
+            (!configured || p["configured"] == true) && (!supported || p["supported"] == true)
+        });
+        items.sort_by_key(|p| {
+            (
+                p["active"] != true,
+                p["configured"] != true,
+                p["supported"] != true,
+            )
+        });
+    }
+}
+
+#[test]
+fn active_provider_stays_first_within_the_requested_catalog() {
+    let mut data = json!({"providers":[{"configured":true},{"active":true,"configured":true},{"active":true}]});
+    order_providers(&mut data, true, false);
+    assert_eq!(data["providers"].as_array().unwrap().len(), 2);
+    assert_eq!(data["providers"][0]["active"], true);
+}

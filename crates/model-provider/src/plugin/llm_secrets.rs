@@ -76,11 +76,12 @@ impl agistack_llm::policy::ModelPolicy for BoundPolicy {
         self.0
             .require_execution_capability("llm:use")
             .map_err(|_| denied())?;
-        let response = self
-            .0
-            .stream_policy(&caller, operation, input)
-            .await
-            .map_err(|_| denied())?;
+        let response = if self.0.manifest().delivery.is_some() {
+            self.0.resource_policy(&caller, operation, input).await
+        } else {
+            self.0.stream_policy(&caller, operation, input).await
+        }
+        .map_err(|_| denied())?;
         self.0
             .require_execution_capability("llm:use")
             .map_err(|_| denied())?;
@@ -91,7 +92,7 @@ impl agistack_llm::policy::ModelPolicy for BoundPolicy {
 #[async_trait::async_trait]
 impl ProviderKeys for ScopedHostApi {
     fn bind_policy(&self, cfg: LlmProviderConfig) -> LlmProviderConfig {
-        if self.has_stream_policy() {
+        if self.has_stream_policy() || self.manifest().delivery.is_some() {
             cfg.with_policy(Arc::new(BoundPolicy(self.clone())))
         } else {
             cfg

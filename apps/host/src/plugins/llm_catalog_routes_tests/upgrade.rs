@@ -136,7 +136,7 @@ impl agistack_runtime::scoped_api::service::GuestServiceGate for StreamCandidate
 #[async_trait::async_trait]
 impl agistack_runtime::ZeroPrivilegePlugin for StreamCandidate {
     fn manifest(&self) -> agistack_runtime::PluginManifestV2 {
-        agistack_llm_router::manifest()
+        agistack_llm_router::legacy_manifest()
     }
 
     async fn activate(&self, host: &agistack_runtime::ScopedHostApi) -> RuntimeResult<()> {
@@ -158,7 +158,7 @@ async fn failed_candidate_restore_keeps_the_previous_model_instead_of_echo() {
     ));
     let adapter = factory.clone();
     kernel
-        .register_guest_adapter(agistack_llm_router::manifest(), move || adapter)
+        .register_guest_adapter(agistack_llm_router::legacy_manifest(), move || adapter)
         .unwrap();
     let config = || Some(json!({"auto_sync_catalog":false}));
     kernel

@@ -278,10 +278,11 @@ pub fn register_llm_routes(
                             &h,
                         )
                         .await;
-                        if configured_only && !summary.configured {
+                        if h.manifest().delivery.is_none() && configured_only && !summary.configured
+                        {
                             continue;
                         }
-                        if supported_only && !summary.supported {
+                        if h.manifest().delivery.is_none() && supported_only && !summary.supported {
                             continue;
                         }
                         if let Some(q) = &needle {
@@ -302,13 +303,15 @@ pub fn register_llm_routes(
                         providers.push(summary);
                     }
 
-                    providers.sort_by_key(|p| {
-                        (
-                            u8::from(!p.active),
-                            u8::from(!p.configured),
-                            u8::from(!p.supported),
-                        )
-                    });
+                    if h.manifest().delivery.is_none() {
+                        providers.sort_by_key(|p| {
+                            (
+                                u8::from(!p.active),
+                                u8::from(!p.configured),
+                                u8::from(!p.supported),
+                            )
+                        });
+                    }
 
                     PluginHttpResponse::ok_json(&ModelsDevCatalogResponseDto {
                         status: sync_status_dto(sync),
