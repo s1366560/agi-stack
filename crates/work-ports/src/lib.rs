@@ -1,6 +1,7 @@
 //! Scoped resources for durable work queues and tool execution. No task,
 //! conversation, inference or approval state is interpreted by the scheduler.
 pub mod bot_ports;
+mod deferred;
 mod journal;
 mod legacy;
 mod tools;
@@ -46,15 +47,21 @@ pub fn register(kernel: &HostKernel) -> RuntimeResult<()> {
         "host_port:tool_access:v1",
         &[STORE],
         |host| async move {
-            let handler: agistack_runtime::host_api::ResourceHandler = Arc::new(move |p, v, _| {
-                let host = host.clone();
-                Box::pin(async move {
-                    verify(&host, &p)?;
-                    let result = tools::call(&host, &p, v).await?;
-                    verify(&host, &p)?;
-                    Ok(result)
-                })
-            });
+            let handler: agistack_runtime::host_api::ResourceHandler =
+                Arc::new(move |p, v, origin| {
+                    let host = host.clone();
+                    Box::pin(async move {
+                        verify(&host, &p)?;
+                        let result =
+                            if matches!(v["op"].as_str(), Some("worker_start" | "worker_poll")) {
+                                deferred::request(host.clone(), &p, v, &origin).await?
+                            } else {
+                                tools::call(&host, &p, v).await?
+                            };
+                        verify(&host, &p)?;
+                        Ok(result)
+                    })
+                });
             Ok(handler)
         },
     )

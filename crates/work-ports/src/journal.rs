@@ -123,7 +123,9 @@ impl Scheduler {
                             };
                             let payload = json!({"reserved":reserved,"starting":starting});
                             let _ = binding
-                                .run(h.events_request_to(&p, PACKAGE, TICK, payload))
+                                .run(deferred::scope(
+                                    h.events_request_to(&p, PACKAGE, TICK, payload),
+                                ))
                                 .await;
                         }
                     });

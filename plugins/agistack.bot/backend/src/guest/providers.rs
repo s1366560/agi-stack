@@ -3,6 +3,7 @@ use futures::FutureExt;
 pub(super) struct Providers {
     pub host: GuestHostApi,
     pub caller: Caller,
+    pub worker: bool,
 }
 impl Providers {
     pub fn principal(&self, c: &Caller) -> Result<(), String> {
@@ -186,6 +187,7 @@ impl Ports for Providers {
                     .await
                     .map_err(|e| e.message)
             }
+            "tools.invoke" | "bot.acp.v1" if self.worker => self.call_worker(topic, input).await,
             "workspace.snapshot" | "tools.catalog" | "tools.inventory" | "tools.invoke"
             | "bot.acp.v1" | "acp.preview" => bot_ports::tool(&self.host, topic, input).await,
             _ => Err("unknown Bot operation".into()),
@@ -194,6 +196,25 @@ impl Ports for Providers {
 }
 
 impl Providers {
+    async fn call_worker(&self, topic: &str, input: Value) -> Result<Value, String> {
+        let mut request = json!({"op":"worker_start","request":{"op":topic,"input":input}});
+        loop {
+            let mut reply = self
+                .host
+                .events_request("host.tool_access", request)
+                .await
+                .map_err(|_| format!("Provider unavailable or permission denied for {topic}"))?;
+            if reply["pending"] != true {
+                return reply
+                    .get_mut("reply")
+                    .map(Value::take)
+                    .ok_or_else(|| "Missing provider reply".into());
+            }
+            agistack_bot_runtime::check_worker_lease().await?;
+            request = json!({"op":"worker_poll"});
+        }
+    }
+
     async fn generate(&self, owner: &str, input: Value) -> Result<Value, String> {
         let context = self
             .host

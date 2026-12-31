@@ -26,9 +26,13 @@ const TICK: &str = "bot.worker.tick.v1";
 #[derive(Default)]
 pub struct BotGuest;
 
-async fn begin(host: &GuestHostApi) -> Result<(Runtime, Arc<Providers>, Invocation), String> {
+async fn begin(
+    host: &GuestHostApi,
+    worker: bool,
+) -> Result<(Runtime, Arc<Providers>, Invocation), String> {
     Runtime::begin(host, |caller| Providers {
         host: host.clone(),
+        worker,
         caller,
     })
     .await
@@ -58,7 +62,7 @@ impl AgiStackPlugin for BotGuest {
             ));
         }
         let error = |message: String| PluginError::new("bot", message);
-        let (rt, ports, _guard) = begin(host).await.map_err(error)?;
+        let (rt, ports, _guard) = begin(host, worker).await.map_err(error)?;
         let c = &ports.caller;
         if c.owner.tenant != env.tenant_id || c.owner.user != env.user_id {
             return Err(error("owner mismatch".into()));
@@ -104,7 +108,7 @@ impl AgiStackPlugin for BotGuest {
         req: PluginHttpRequest,
         host: &GuestHostApi,
     ) -> Result<PluginHttpResponse, PluginError> {
-        let mut reply = match begin(host).await {
+        let mut reply = match begin(host, false).await {
             Ok((rt, ports, _guard))
                 if req.principal.user_id == ports.caller.owner.user
                     && req.principal.tenant_id == ports.caller.owner.tenant =>
