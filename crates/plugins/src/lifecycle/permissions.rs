@@ -255,11 +255,20 @@ pub(super) fn validate_grants(
     Ok(())
 }
 
-fn invalid_grant(manifest: &PluginManifestV2, grants: &[String]) -> Option<usize> {
+pub(crate) fn declares_notifications(manifest: &PluginManifestV2) -> bool {
+    manifest.ui.notifications.is_some()
+        && manifest
+            .permissions
+            .optional
+            .iter()
+            .any(|p| p == PERM_UI_NOTIFY)
+}
+
+pub(crate) fn invalid_grant(manifest: &PluginManifestV2, grants: &[String]) -> Option<usize> {
     let allowed = &manifest.permissions;
     grants.iter().position(|grant| {
         grant.is_empty()
-            || (grant == PERM_UI_NOTIFY && manifest.ui.notifications.is_none())
+            || (grant == PERM_UI_NOTIFY && !declares_notifications(manifest))
             || !allowed
                 .required
                 .iter()

@@ -1,6 +1,8 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
+import type { ReactNode } from 'react';
 import { expect, it, vi } from 'vitest';
 import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
+import { DeliverablesProvider } from './provider';
 import { useChanges } from './useChanges';
 
 it('waits for a workspace snapshot and retries only a conflicted read, never a revert', async () => {
@@ -110,5 +112,74 @@ it('refuses stale, malformed or duplicate file identities before offering a reve
     expect(result.current.inspection).toBe(state);
   }
   expect(result.current.changes).toEqual([item]);
+  unmount();
+});
+
+const card = (id: string, session_id = 'a') => ({ id, session_id, title: id, content: id, kind: 'text' });
+function history(fetch: ReturnType<typeof vi.fn>) {
+  const host = createTestUiSdk('agistack.deliverables', { scope: { sessionId: 'a' }, fetch });
+  const view = renderHook(() => useChanges(host.sdk), {
+    wrapper: ({ children }: { children: ReactNode }) =>
+      <DeliverablesProvider sdk={host.sdk}>{children}</DeliverablesProvider>,
+  });
+  return { ...view, switchTo: host.setScope };
+}
+
+it('reads only the newest page and appends one older page per request', async () => {
+  let next!: (page: unknown) => void;
+  const fetch = vi.fn().mockResolvedValueOnce({ newest:true, items:[card('3')], next_cursor:2 })
+    .mockImplementationOnce(() => new Promise(resolve => { next = resolve; }));
+  const { result, unmount } = history(fetch);
+  await waitFor(() => expect(result.current.deliverables.map(c => c.id)).toEqual(['3']));
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/sessions/a/deliverables?newest=true&limit=1']);
+  act(() => { result.current.loadOlder?.(); result.current.loadOlder?.(); });
+  expect(result.current.loadingOlder).toBe(true);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls[1][0]).toBe('/sessions/a/deliverables?newest=true&limit=12&cursor=2');
+  await act(async () => next({ newest:true, items:[card('2'),card('1')], next_cursor:null }));
+  expect(result.current.deliverables.map(c => c.id)).toEqual(['3','2','1']);
+  expect(result.current.loadOlder).toBeUndefined();
+  expect(result.current.loadingOlder).toBe(false);
+  unmount();
+});
+
+it('discards late older pages when the active session changed', async () => {
+  let next!: (page: unknown) => void;
+  const fetch = vi.fn().mockResolvedValueOnce({ newest:true, items:[card('2')], next_cursor:1 })
+    .mockImplementationOnce(() => new Promise(resolve => { next = resolve; }))
+    .mockResolvedValueOnce({ newest:true, items:[card('other','b')], next_cursor:null });
+  const { result, switchTo, unmount } = history(fetch);
+  await waitFor(() => expect(result.current.loadOlder).toBeDefined());
+  act(() => { void result.current.loadOlder?.(); });
+  await act(async () => switchTo({ sessionId:'b' }));
+  await act(async () => next({ newest:true, items:[card('1')], next_cursor:null }));
+  expect(result.current.deliverables.map(c => c.id)).toEqual(['other']);
+  expect(result.current.loadingOlder).toBe(false);
+  expect(result.current.loadOlder).toBeUndefined();
+  unmount();
+});
+
+it('presents legacy forward-only history newest first', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce({ items:[card('1')], next_cursor:1 })
+    .mockResolvedValueOnce({ items:[card('2')], next_cursor:null });
+  const { result, unmount } = history(fetch);
+  await waitFor(() => expect(result.current.deliverables.map(c => c.id)).toEqual(['2','1']));
+  expect(fetch.mock.calls[1][0]).toBe('/sessions/a/deliverables?limit=32&cursor=1');
+  expect(result.current.loadOlder).toBeUndefined();
+  unmount();
+});
+
+it('keeps items on a transient load-more error and clears them on revoked access', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce({ newest:true, items:[card('2')], next_cursor:1 })
+    .mockRejectedValueOnce(new Error('timeout'))
+    .mockRejectedValueOnce(Object.assign(new Error('revoked'), {status:403}));
+  const { result, unmount } = history(fetch);
+  await waitFor(() => expect(result.current.loadOlder).toBeDefined());
+  await act(async () => result.current.loadOlder?.());
+  expect(result.current.failure).toBe('artifacts');
+  expect(result.current.deliverables.map(c => c.id)).toEqual(['2']);
+  await act(async () => result.current.loadOlder?.());
+  expect(result.current.deliverables).toEqual([]);
+  expect(result.current.loadOlder).toBeUndefined();
   unmount();
 });

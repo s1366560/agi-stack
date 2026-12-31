@@ -25,6 +25,8 @@ export interface AgentPorts {
   readonly canConfigureModel?: boolean;
   readonly refreshModelAccess?: () => void;
   readonly confirmLocalTarget?: (session: string) => Promise<boolean>;
+  readonly preview?: { selected?: string; toggle(id: string): void };
+  readonly canReviewChanges?: boolean;
   readonly media?: {
     copyText(text:string): Promise<void>;
     download(path:string,name:string): Promise<void>;

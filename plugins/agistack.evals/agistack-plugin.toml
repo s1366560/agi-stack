@@ -1,0 +1,186 @@
+schema_version = "3.0"
+id = "agistack.evals"
+name = "Evaluations"
+version = "0.1.0"
+description = "Evaluate agent capabilities and inspect run results"
+category = "developer-tools"
+keywords = ["evaluations", "agents", "benchmarks", "trials"]
+provides = ["capability:evals"]
+
+[compatibility]
+host_api = "^0.2.0"
+platforms = ["*"]
+required_capabilities = ["host_port:eval_transport:v1"]
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:evals" = 1 }
+requires = {}
+
+[runtime]
+kind = "wasm_module"
+entry = "backend/plugin.wasm"
+parallel = true
+
+[permissions]
+required = [
+    "event:request:host.eval_transport",
+    "evals:transport",
+    "secret:self",
+    "ui:view",
+    "ui:client_module",
+    "route:register:/catalog",
+    "route:register:/runs",
+    "route:register:/runs/{id}",
+    "route:register:/trials/{id}",
+    "route:register:/runs/{id}/export",
+    "route:register:/comparisons",
+    "route:register:/runs/estimate",
+    "route:register:/runs/{id}/cancel",
+    "route:register:/runs/{id}/retry",
+    "route:register:/suites",
+    "route:register:/suites/import",
+    "route:register:/suites/{id}/publish",
+    "route:register:/suites/{id}/revoke",
+    "route:register:/credentials",
+]
+
+[[permissions.declares]]
+id = "agistack.evals:read"
+description = "Inspect, compare and export authorized evaluation results"
+default_roles = ["owner", "admin", "member", "viewer"]
+
+[[permissions.declares]]
+id = "agistack.evals:run"
+description = "Create evaluation drafts and run evaluations"
+default_roles = ["owner", "admin", "member"]
+
+[[permissions.declares]]
+id = "agistack.evals:manage"
+description = "Manage tenant evaluation credentials"
+default_roles = ["owner", "admin"]
+
+[[routes]]
+method = "GET"
+path = "/catalog"
+auth = "required"
+permission = "agistack.evals:read"
+description = "List suites, models and credential availability"
+
+[[routes]]
+method = "GET"
+path = "/runs"
+auth = "required"
+permission = "agistack.evals:read"
+description = "List evaluation runs"
+
+[[routes]]
+method = "GET"
+path = "/runs/{id}"
+auth = "required"
+permission = "agistack.evals:read"
+description = "Inspect run status, metrics and trials"
+
+[[routes]]
+method = "GET"
+path = "/trials/{id}"
+auth = "required"
+permission = "agistack.evals:read"
+description = "Inspect a redacted trial trajectory"
+
+[[routes]]
+method = "GET"
+path = "/runs/{id}/export"
+auth = "required"
+permission = "agistack.evals:read"
+description = "Export redacted run results"
+
+[[routes]]
+method = "POST"
+path = "/comparisons"
+auth = "required"
+permission = "agistack.evals:read"
+description = "Compare accessible runs"
+
+[[routes]]
+method = "POST"
+path = "/runs/estimate"
+auth = "required"
+permission = "agistack.evals:run"
+description = "Estimate evaluation cost"
+
+[[routes]]
+method = "POST"
+path = "/runs"
+auth = "required"
+permission = "agistack.evals:run"
+description = "Submit an evaluation"
+
+[[routes]]
+method = "POST"
+path = "/runs/{id}/cancel"
+auth = "required"
+permission = "agistack.evals:run"
+description = "Cancel an evaluation"
+
+[[routes]]
+method = "POST"
+path = "/runs/{id}/retry"
+auth = "required"
+permission = "agistack.evals:run"
+description = "Retry an evaluation"
+
+[[routes]]
+method = "POST"
+path = "/suites"
+auth = "required"
+permission = "agistack.evals:run"
+description = "Create a suite draft"
+
+[[routes]]
+method = "POST"
+path = "/suites/import"
+auth = "required"
+permission = "agistack.evals:run"
+description = "Import an evaluation suite"
+
+[[routes]]
+method = "POST"
+path = "/suites/{id}/publish"
+auth = "required"
+permission = "agistack.evals:run"
+description = "Publish a suite"
+
+[[routes]]
+method = "POST"
+path = "/suites/{id}/revoke"
+auth = "required"
+permission = "agistack.evals:run"
+description = "Revoke a suite"
+
+[[routes]]
+method = "POST"
+path = "/credentials"
+auth = "required"
+permission = "agistack.evals:manage"
+description = "Bind or remove a tenant provider credential"
+
+[ui]
+isolation = "sandbox"
+
+[[ui.views]]
+id = "evals"
+title = "Evaluations"
+description = "Evaluate agent capabilities and inspect run results"
+icon = "chart-column"
+nav_group = "insights"
+order = 60
+chrome = "standard"
+renderer = "client_module"
+entry = "ui/client.mjs"
+
+[assets]
+ui_dir = "ui"

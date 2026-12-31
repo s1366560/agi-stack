@@ -13,6 +13,7 @@ type Props = {
   locale: string;
   platform: string;
   checked?: number;
+  revision?: string;
   busy: boolean;
   onDecision: (request: CuaApplicationDecisionRequest) => Promise<void>;
 };
@@ -20,6 +21,8 @@ type Props = {
 export function refusal(error: unknown) {
   const response = error as {status?:number;failure?:{code?:string}} | null;
   switch (response?.failure?.code) {
+    case 'CUA_INPUT_CLEANUP_UNCONFIRMED': return 'cleanup';
+    case 'CUA_PERMISSION_CONFLICT': return 'conflict';
     case 'INVALID_APP_ID': return 'invalid';
     case 'APP_TARGET_FORBIDDEN': return 'forbidden';
     case 'APP_NOT_AVAILABLE': case 'CATALOG_UNAVAILABLE': return 'gone';
@@ -29,7 +32,7 @@ export function refusal(error: unknown) {
   if ([401,403,404,422].includes(response?.status ?? 0)) return 'denied';
 }
 
-export function ApplicationDecisionEditor({ sdk, locale, platform, checked, busy, onDecision }: Props) {
+export function ApplicationDecisionEditor({ sdk, locale, platform, checked, revision, busy, onDecision }: Props) {
   const { t } = useI18n();
   const tr = (key: CuaI18nKey) => translateCua(key, locale, t);
   const [manual,setManual] = useState(false);
@@ -49,6 +52,8 @@ export function ApplicationDecisionEditor({ sdk, locale, platform, checked, busy
   const confirm = tr('cua.confirmDecision');
   const search = tr('cua.searchApps');
   const messages = {
+    cleanup: tr('cua.cleanupWarning'),
+    conflict: tr('cua.conflict'),
     invalid: tr('cua.invalidBundleId'),
     forbidden: tr('cua.controlForbidden'),
     denied: tr('cua.manageDenied'),
@@ -63,6 +68,7 @@ export function ApplicationDecisionEditor({ sdk, locale, platform, checked, busy
     setError(undefined);
     setRows(undefined);
   }
+  useEffect(() => { setDecision(undefined); }, [revision]);
   useEffect(() => {
     setError(previous => previous === 'unknown' ? undefined : previous);
   },[checked]);
@@ -121,13 +127,14 @@ export function ApplicationDecisionEditor({ sdk, locale, platform, checked, busy
       <button type="button" disabled={busy} onClick={() => edit(query)}>{tr('cua.changeApp')}</button>
     </div>}
     {decision ? <div role="group" aria-label={confirm}>
-      <p>{tr(decision === 'always_allow' ? 'cua.alwaysAllow' : 'cua.alwaysDeny')} · {chosen?.app_name} <code>{id}</code></p>
-      <p>{tr('cua.decisionHint')}</p>
+      <p>{tr(decision === 'always_view' ? 'cua.alwaysView' : decision === 'always_allow' ? 'cua.alwaysAllow' : 'cua.alwaysDeny')} · {chosen?.app_name} <code>{id}</code></p>
+      <p>{tr(decision === 'always_view' ? 'cua.viewHint' : decision === 'always_allow' ? 'cua.decisionHint' : 'cua.denyHint')}</p>
       <div className="cua-decision-actions">
         <button type="button" onClick={() => setDecision(undefined)}>{tr('cua.cancel')}</button>
         <button type="button" disabled={disabled} onClick={() => void save()}>{confirm}</button>
       </div>
     </div> : (manual || chosen) && <div className="cua-decision-actions">
+      <button type="button" disabled={disabled} onClick={() => setDecision('always_view')}>{tr('cua.alwaysView')}</button>
       <button type="button" disabled={disabled} onClick={() => setDecision('always_allow')}>{tr('cua.alwaysAllow')}</button>
       <button type="button" disabled={disabled} onClick={() => setDecision('always_deny')}>{tr('cua.alwaysDeny')}</button>
     </div>}

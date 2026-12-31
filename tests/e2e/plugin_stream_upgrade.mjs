@@ -101,7 +101,8 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   await waitUntil(async()=> (await get(api+'/operations/op-legacy?session_id=legacy')).status==='completed',
     {label:'legacy receipt',timeoutMs:5000});
   await migrate(router,['event:request:host.model_provider']);
-  await migrate(agent,['event:request:host.harness','event:request:cua.permission.check','event:request:opensky.sharing.check']);
+  await migrate(agent,['event:request:host.harness','event:request:cua.permission.check',
+    'event:request:cua.permission.review','event:request:opensky.sharing.check']);
   const ports={[agent]:'harness',[router]:'model_provider'};
   await assertResourceGrants(host,ports);
   // Vec<u8> expands each 0xff byte to four bytes in a JSON guest frame.

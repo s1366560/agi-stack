@@ -3,4 +3,4 @@
 /**
  * Persisted per-application decision displayed in Saved Application Permissions.
  */
-export type CuaApplicationDecision = "always_allow" | "always_deny";
+export type CuaApplicationDecision = "always_view" | "always_allow" | "always_deny";

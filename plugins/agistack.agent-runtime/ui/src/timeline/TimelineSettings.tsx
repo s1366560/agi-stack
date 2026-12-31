@@ -54,7 +54,7 @@ export function TimelineSettings() {
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
             {autoCollapseTurns && (
               <select
-                aria-label="Auto-collapse timing"
+                aria-label={t('settings.timeline.collapseTiming')}
                 className="select-input compact-select"
                 value={collapseTiming}
                 onChange={(e) => timelinePreferences.setCollapseTiming(e.target.value as CollapseTiming)}

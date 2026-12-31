@@ -14,6 +14,11 @@ fn project(package: &str, kind: GuestEventKind, topic: &str, payload: &mut Value
     }
     match package {
         "agistack.agent-runtime" => *payload = Value::Null,
+        // The CUA selector only chooses a method. Target, decision and
+        // revision stay on the authenticated native event.
+        "agistack.cua" if topic == crate::scoped_api::desktop::REVIEW_TOPIC => {
+            *payload = Value::Null
+        }
         "agistack.tools-workspace" => match topic {
             "tools.catalog" => {}
             "tools.invoke.bot_reference" | "tools.bot.root" => *payload = Value::Null,
@@ -81,6 +86,20 @@ mod tests {
             &mut evidence,
         );
         assert_eq!(evidence, Value::Null);
+    }
+
+    #[test]
+    fn inline_desktop_decisions_never_enter_the_guest_frame() {
+        let mut body = json!({
+            "target":{"app":"private"},"revision":"bound","action":"allow"
+        });
+        project(
+            "agistack.cua",
+            GuestEventKind::Request,
+            "cua.permission.review",
+            &mut body,
+        );
+        assert_eq!(body, Value::Null);
     }
 
     #[test]

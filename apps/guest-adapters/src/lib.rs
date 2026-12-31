@@ -18,6 +18,7 @@ pub use agistack_cloud_edge_contracts::{
 mod desktop_resources;
 mod dev_workspace;
 pub mod dev_workspace_registry;
+mod evals;
 mod harness_port;
 mod mounts;
 mod sandbox_port;
@@ -116,6 +117,11 @@ impl Resources {
                 }))
             }
         };
+        evals::register(
+            kernel,
+            &self.runtime_profile,
+            self.harness.session_project_id().to_owned(),
+        )?;
         desktop_resources::input(kernel, &self, load_device.clone())?;
         agistack_mcp_connections::register(
             kernel,
@@ -387,14 +393,30 @@ fn service_versions(
 ) -> Vec<agistack_runtime::ServiceContractSpec> {
     use agistack_runtime::ServiceContractSpec;
     let current_version = match service {
-        "cua" | "agent-runtime" => "1.1.0",
+        "cua" | "agent-runtime" => "1.2.0",
         _ => "1.0.0",
     };
     let mut result = vec![ServiceContractSpec::from_manifest(
         service,
         current_version,
-        current,
+        current.clone(),
     )];
+    // Previous signed packages could only inspect a recorded permission.
+    // Preserve their exact surface, never add a decision grant on upgrade.
+    if matches!(service, "cua" | "agent-runtime") {
+        let mut previous = current;
+        previous
+            .events
+            .handles
+            .retain(|e| e.topic != "cua.permission.review");
+        previous
+            .permissions
+            .required
+            .retain(|grant| !grant.ends_with(":cua.permission.review"));
+        result.push(ServiceContractSpec::from_manifest(
+            service, "1.1.0", previous,
+        ));
+    }
     for version in versions {
         if let Some(previous) = legacy(profile, version) {
             // 0.4.0 and 0.4.1 have the same original desktop authorization surface.

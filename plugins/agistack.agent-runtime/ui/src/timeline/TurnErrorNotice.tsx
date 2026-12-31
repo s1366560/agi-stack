@@ -40,10 +40,11 @@ export function TurnErrorNotice({
   const failed = item.kind === 'turn_error' ? item : undefined;
   const model = failed?.failure;
   const network = failed?.networkError;
+  const policyUnavailable = model?.domain === 'model' && model.code === 'MODEL_POLICY_UNAVAILABLE';
   const diagnostic = network?.diagnostic_id ?? model?.diagnostic_id;
   const partial = item.kind === 'turn_max_tokens' && item.reason === 'max_tokens'
     ? lastReply : failed?.partial;
-  const showSettings = network || (model?.domain === 'model' &&
+  const showSettings = network || policyUnavailable || (model?.domain === 'model' &&
     (model.actions.includes('open_settings') || model.code === 'AUTH_ERROR' || model.code === 'INSUFFICIENT_QUOTA'));
   const [continuation, setContinuation] = useState<string>();
   const [pendingRetryConfirm, setPendingRetryConfirm] = useState<'tools' | 'charges' | null>(null);
@@ -51,7 +52,7 @@ export function TurnErrorNotice({
     model?.code === 'OUTPUT_LIMIT' || model?.code === 'INCOMPLETE_TOOL_CALL';
   const canContinue = latest && onRetry && (truncated || (!hasToolCalls && partial && model &&
     ['STREAM_INTERRUPTED', 'STREAM_IDLE_TIMEOUT'].includes(model.code)));
-  const canRetry = failed && !truncated && onRetry && (prompt || images.length > 0);
+  const canRetry = failed && !truncated && !policyUnavailable && onRetry && (prompt || images.length > 0);
   const tone = failed ? 'error' : 'warning';
   const Icon = failed ? AlertCircle : AlertTriangle;
 

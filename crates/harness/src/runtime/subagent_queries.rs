@@ -378,6 +378,7 @@ impl HarnessRuntime {
         let mut out = self
             .subagents
             .list_for_session_for_tenant(session_id, expected_tenant);
+        let live_count = out.len();
         let mut seen: std::collections::BTreeSet<String> =
             out.iter().map(|r| r.child_session_id.clone()).collect();
         let norm_expected = expected_tenant.map(normalize_tenant_id);
@@ -414,8 +415,11 @@ impl HarnessRuntime {
             }
         }
 
-        if let Ok(session) = self.load_session(session_id).await {
-            for ev in session.iter_events() {
+        if let Ok(session) = self.parent_history(session_id, expected_tenant).await {
+            for ev in session
+                .iter_events()
+                .skip(session.inherited_event_count() as usize)
+            {
                 if let agistack_core::agent::session::SessionEventPayload::SubagentCatalogAdded {
                     entry,
                 } = &ev.payload
@@ -447,6 +451,7 @@ impl HarnessRuntime {
                     });
                 }
             }
+            super::subagent_storage::restore_child_outcomes(&session, &mut out[live_count..]);
         }
 
         out

@@ -27,6 +27,10 @@ use tokio_util::sync::CancellationToken;
 use crate::event_contracts::{ptc_callback_topic, tool_invoke_topic};
 
 pub use agistack_ptc_wasm_contracts::RUN_CODE_TOOL;
+mod delivery;
+pub(crate) use delivery::snapshot_for;
+pub use delivery::{capture_expected, provide_capture};
+
 pub const SPILL_READ_TOOL: &str = "spill_read";
 pub const SPILL_GREP_TOOL: &str = "spill_grep";
 
@@ -65,6 +69,7 @@ pub struct CompositeToolHost {
     inner_pipeline: Arc<ToolExecutionPipeline>,
     /// Allowed tool names for the current preset (`*` or explicit set).
     allowed_patterns: Vec<String>,
+    pub(crate) attachments: Option<Arc<dyn crate::AttachmentStorePort>>,
 }
 
 impl CompositeToolHost {
@@ -83,6 +88,7 @@ impl CompositeToolHost {
             ptc_audit_records: Arc::new(Mutex::new(Vec::new())),
             inner_pipeline,
             allowed_patterns: vec!["*".into()],
+            attachments: None,
         }
     }
 
@@ -763,10 +769,10 @@ impl ToolHost for CompositeToolHost {
                     .await
                     .map(ToolResult::text);
             }
-            for provider in &self.providers {
+            for provider in self.providers.iter().map(Arc::as_ref) {
                 if provider.can_dispatch(tool) {
-                    return provider
-                        .call_with_cancel(call_id, tool, input_json, cancel)
+                    return self
+                        .call_provider(provider, call_id, tool, input_json, cancel)
                         .await;
                 }
             }

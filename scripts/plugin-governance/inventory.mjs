@@ -3,6 +3,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { extractManifestContractSummary } from './contract-audit.mjs';
+import { FAMILY_TABLE, planProducts, readProductFamilies } from './products.mjs';
 import { parseToml } from './toml.mjs';
 
 function readJsonIfExists(filePath) {
@@ -222,6 +223,16 @@ export function loadWorkspaceInventory(repoRoot) {
   }
   officialPlugins.sort((a, b) => a.id.localeCompare(b.id));
 
+  // External workspaces without the AGI runtime only contain standalone packages.
+  const hasRuntime = existsSync(path.join(root, 'crates/runtime/src/lib.rs'));
+  const families = hasRuntime || existsSync(path.join(root, FAMILY_TABLE)) ? readProductFamilies(root) : [];
+  const products = planProducts(officialPlugins, families);
+  const owners = new Map(products.flatMap(p => p.modules.map(id => [id, p.id])));
+  for (const plugin of officialPlugins) {
+    plugin.productId = owners.get(plugin.id);
+    plugin.role = plugin.id === plugin.productId ? 'product' : 'component';
+  }
+
   const curatedPlugins = extractCuratedPlugins(root);
   const allPlugins = [...officialPlugins, ...curatedPlugins];
   const byId = new Map(allPlugins.map((p) => [p.id, p]));
@@ -236,6 +247,8 @@ export function loadWorkspaceInventory(repoRoot) {
     },
     workspaceMembers: Array.isArray(rootCargo?.workspace?.members) ? [...rootCargo.workspace.members] : [],
     trustedPublisherKeyIds: loadTrustedPublisherKeyIds(root),
+    products,
+    // Version allocation, grants and contract audits remain module-scoped.
     officialPlugins,
     curatedPlugins,
     allPlugins,

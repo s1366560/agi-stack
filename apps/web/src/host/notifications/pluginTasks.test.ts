@@ -3,6 +3,7 @@ import { PanelIssues } from './panels';
 import { NotificationStore } from './store';
 import { PluginTaskWatch } from './pluginTasks';
 import { hostApiClient } from '@/services/hostApiClient';
+import { hostEventStream } from '@/services/hostEventStream';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -443,6 +444,42 @@ it('resolves cluster-degraded alert and emits pluginDone when a degraded replica
   expect(panel.read().has('cluster-degraded:ctask-rec')).toBe(false);
   expect(store.read().current).toHaveLength(0);
   expect(store.read().recent.filter((row) => /completed/i.test(row.title))).toHaveLength(1);
+});
+
+it.each([true, false])('follows an active cluster queue even with live local SSE (cluster=%s)', async cluster => {
+  vi.useFakeTimers();
+  vi.spyOn(hostEventStream, 'getConnectionState').mockReturnValue('live');
+  vi.spyOn(hostEventStream, 'subscribe').mockReturnValue(() => {});
+  const status = vi.spyOn(hostEventStream, 'onStatus').mockReturnValue(() => {});
+  const store = new NotificationStore();
+  const run = new PluginTaskWatch(new PanelIssues(store, vi.fn()).for('plugins:tasks'));
+  const sync = {
+    desired_revision: 1, active_replicas: 1, synced_replicas: 1, syncing_replicas: 0,
+    degraded_replicas: 0, status: 'synced', replicas: [],
+  };
+  const queue = vi.spyOn(hostApiClient, 'listPluginTasks')
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ ...sample, cluster_sync: sync }])
+    .mockResolvedValue([{ ...sample, status: 'done', progress: 100, cluster_sync: sync, target_desired_revision: 1 }]);
+  const stop = run.start(true);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    run.beginRead()([], [], cluster ? sync : undefined);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(queue).toHaveBeenCalledTimes(1);
+    // Only the overview carries cluster metadata when a new install is enqueued.
+    run.submitted([{ ...sample, status: 'pending' }]);
+    // A topic change can open a replacement stream without a disconnected event.
+    status.mock.calls[0][0](true);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(queue).toHaveBeenCalledTimes(cluster ? 3 : 1);
+    expect(run.progress.receipt(sample.id)?.status).toBe(cluster ? 'done' : 'pending');
+    expect(store.read().recent).toHaveLength(cluster ? 1 : 0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(queue).toHaveBeenCalledTimes(cluster ? 3 : 1);
+  } finally {
+    stop();
+  }
 });
 
 it('applies monotonic SSE task events without losing terminal notifications to stale frames', () => {

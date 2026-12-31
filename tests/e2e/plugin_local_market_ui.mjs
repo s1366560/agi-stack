@@ -147,7 +147,6 @@ test('Chrome keeps personal preferences and signed plugin consent after restarti
   const storage = pgFixture();
   const { kit, archives, publish, webDist } = localProject(t, { notifications: true });
   publish(2);
-  kit.trust(kit.options.dataDir, 'cloud');
   const adminPassword = randomSecret() + '!Aa';
   // Strict Cloud forbids the development market. Inspect the signed archive
   // through Custom Install instead, with no implicit trust or risk exception.
@@ -165,7 +164,10 @@ test('Chrome keeps personal preferences and signed plugin consent after restarti
   };
   const browser = await launchChrome();
   try {
-    const { host, adminEmail } = await start();
+    const { host, adminEmail, adminAuth } = await start();
+    // The cluster reads publishers from PostgreSQL. Register just the test
+    // publisher on first boot and leave the installation and consent to Chrome.
+    await kit.install(host, [], adminAuth);
     const page = await loginChrome(browser, host, adminEmail, adminPassword);
     await page.getByTestId('nav-host:plugins').click();
     await page.getByRole('tab', { name: 'Custom Install' }).click();
@@ -175,16 +177,20 @@ test('Chrome keeps personal preferences and signed plugin consent after restarti
     const grant = review.getByTestId('notification-grant');
     assert.equal(await grant.isChecked(), false);
     await grant.check();
-    const queued = page.waitForResponse(response => new URL(response.url()).pathname === api + '/install');
-    await review.getByTestId('plugin-confirm-install').click();
-    const response = await queued;
-    assert.ok(response.ok());
+    const [response] = await Promise.all([
+      page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === api + '/install'),
+      review.getByTestId('plugin-confirm-install').click(),
+    ]);
+    assert.ok(response.ok(), 'custom install HTTP ' + response.status());
     const request = response.request().postDataJSON();
     assert.equal(request.allow_notifications, true);
     assert.equal(request.accept_risk, false);
     assert.match(request.expected_sha256, /^[a-f0-9]{64}$/);
     const task = await response.json();
     await page.getByTestId('plugin-task-receipt').getByRole('button').click();
+    const result = await host.pollPluginTask(task.id, { auth: adminAuth });
+    assert.equal(result.status, 'done',
+      `Custom install ${task.id} ${result.status} at ${result.stage}: ${result.error || 'no error reported'}`);
     await page.getByTestId('plugin-task-' + task.id).getByText('done (100%)').waitFor();
     await page.getByTestId('nav-view-' + localId + ':hello').click();
     await exerciseSignedNotice(page, 2, true);

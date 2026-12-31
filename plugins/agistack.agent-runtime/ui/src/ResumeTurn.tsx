@@ -1,3 +1,7 @@
+import type { DesktopReviewAction } from '@agistack/plugin-contracts/generated/DesktopReviewAction';
+import type { DesktopReviewRequest } from '@agistack/plugin-contracts/generated/DesktopReviewRequest';
+import { DesktopReview } from './DesktopReview';
+import { InterruptedProgress } from './timeline/InterruptedProgress';
 import { latestReceipt, operationPath } from './operationPath';
 import { useEffect, useRef, useState } from 'react';
 import type { AgentResumeRequest } from '@agistack/plugin-contracts/generated/AgentResumeRequest';
@@ -13,22 +17,30 @@ interface Props {
   routes: Pick<PluginUiSdk['routes'], 'fetch'>;
   navigate?: (view: string) => void;
   application?: string;
+  successorId?: string;
 }
 
-export function ResumeTurn({sessionId, operationId, routes, navigate, application}: Props) {
+export function ResumeTurn({sessionId, operationId, routes, navigate, application, successorId}: Props) {
   const { t, locale } = useI18n();
   const tr = (key: Parameters<typeof translateLocal>[0]) => translateLocal(key, locale, t);
+  const [verifyTarget, setVerifyTarget] = useState(false);
   const [receipt, setReceipt] = useState<OperationReceipt>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const request = useRef<{ id: string; body: AgentResumeRequest } | undefined>(undefined);
   const [refresh, setRefresh] = useState(0);
+  const serial = useRef(0);
   useEffect(() => {
+    const generation = ++serial.current;
     let stopped = false;
     setError(false);
     latestReceipt(routes, sessionId, operationId)
-      .then(r => { if (!stopped) setReceipt(r); })
-      .catch(() => { if (!stopped) setError(true); });
+      .then(r => {
+        if (stopped || serial.current !== generation) return;
+        if (r.desktop_review && (r.successor_id || r.desktop_review.state === 'waiting')) setVerifyTarget(false);
+        setReceipt(r);
+      })
+      .catch(() => { if (!stopped && serial.current === generation) setError(true); });
     return () => { stopped = true; };
   }, [sessionId, operationId, routes, refresh]);
 
@@ -37,7 +49,6 @@ export function ResumeTurn({sessionId, operationId, routes, navigate, applicatio
   const permission = consent ? tr('resume.application') : code === 'CUA_ACCESSIBILITY_REQUIRED' || code === 'OPENSKY_ACCESSIBILITY_REQUIRED'
     ? tr('resume.accessibility') : code === 'CUA_SCREEN_RECORDING_REQUIRED' || code === 'OPENSKY_SCREEN_RECORDING_REQUIRED'
       ? tr('resume.screen') : code === 'OPENSKY_MICROPHONE_REQUIRED' ? tr('resume.microphone') : null;
-  const [verifyTarget, setVerifyTarget] = useState(false);
   const submitting = useRef(false);
   useEffect(() => {
     if (!permission || busy) return;
@@ -45,6 +56,37 @@ export function ResumeTurn({sessionId, operationId, routes, navigate, applicatio
     window.addEventListener('focus', recheck);
     return () => window.removeEventListener('focus', recheck);
   }, [permission, busy]);
+
+  const waiting = receipt?.desktop_review?.state === 'waiting';
+  useEffect(() => {
+    if (!waiting || busy || error) return;
+    const timer = window.setTimeout(() => setRefresh(n => n + 1), 1200);
+    return () => window.clearTimeout(timer);
+  }, [waiting, busy, error, receipt]);
+
+  async function decide(action: DesktopReviewAction) {
+    if (submitting.current || busy || !receipt?.desktop_review || receipt.revision == null) return;
+    const id = receipt.operation_id;
+    const body: DesktopReviewRequest = {
+      session_id: sessionId, expected_revision: receipt.revision, request_id: crypto.randomUUID(),
+      permission_revision: receipt.desktop_review.revision, action,
+    };
+    submitting.current = true;
+    serial.current++;
+    setError(false);
+    setBusy(true);
+    setVerifyTarget(false);
+    try {
+      const next = await routes.fetch<OperationReceipt>(operationPath(id) + '/review?action=desktop', {
+        method: 'POST', body: JSON.stringify(body),
+      });
+      if (next.session_id !== sessionId || next.operation_id !== id) throw new Error();
+      setReceipt(next);
+    } catch {
+      setVerifyTarget(true);
+      setRefresh(n => n + 1);
+    } finally { submitting.current = false; setBusy(false); }
+  }
 
   async function resume() {
     if (submitting.current || busy || receipt?.revision == null) return;
@@ -68,7 +110,11 @@ export function ResumeTurn({sessionId, operationId, routes, navigate, applicatio
       } else setError(true);
     } finally { submitting.current = false; setBusy(false); }
   }
-  if (error) return <button className="btn sm" onClick={() => setRefresh(n => n + 1)}>
+  if (successorId && (receipt?.operation_id !== operationId || receipt.successor_id !== successorId ||
+    !consent || !receipt.desktop_review || !['allowed','revoked','cleanup_required'].includes(receipt.desktop_review.state))) {
+    return null;
+  }
+  if (error && !receipt?.desktop_review) return <button className="btn sm" onClick={() => setRefresh(n => n + 1)}>
     {tr('resume.connectionLost')}</button>;
   if (receipt?.status === 'completed') return <p role="status">{tr('resume.completed')}</p>;
   if (receipt && ['unknown','accepted','running','cancelling'].includes(receipt.status)) {
@@ -78,6 +124,10 @@ export function ResumeTurn({sessionId, operationId, routes, navigate, applicatio
     </div>;
   }
   if (permission && receipt?.status === 'failed') {
+    if (receipt.desktop_review && receipt.revision != null && receipt.operation_id === operationId) {
+      return <DesktopReview receipt={receipt} busy={busy} failed={verifyTarget || error}
+        decide={decide} resume={resume} recheck={() => { setVerifyTarget(false); setRefresh(n => n + 1); }} />;
+    }
     const ready = receipt.failure?.actions.includes('resume');
     const view = code?.startsWith('CUA_') ? 'agistack.cua:computer-use' : 'agistack.opensky:opensky-workbench';
     return <div role="status" className="turn-resume">
@@ -140,6 +190,8 @@ export function TurnProgress({events, turn, status, endReason, sessionId, operat
     }
   }
   const interrupted = status === 'failed' || (status === 'stopped' && endReason === 'max_tokens');
-  return interrupted && operationId
-    ? <ResumeTurn key={sessionId + '/' + operationId} {...{sessionId,operationId,routes,navigate,application}} /> : null;
+  return interrupted ? <>
+    <InterruptedProgress events={events} turn={turn} />
+    {operationId && <ResumeTurn key={sessionId + '/' + operationId} {...{sessionId,operationId,routes,navigate,application}} />}
+  </> : null;
 }

@@ -23,6 +23,24 @@ describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
     developerModeRuntime.resetDefaults();
   });
 
+  it('uses host bundle membership for installed rows without querying a remote index', async () => {
+    const plugin_ids = ['agistack.plan-todo', 'agistack.subagent-team'];
+    const plugins = plugin_ids.map(id => ({ ...sampleOverview.plugins[1], id, name: id }));
+    vi.mocked(hostApiClient.getPluginsOverview).mockResolvedValue({ ...sampleOverview, patchRevision: 6, plugins, tasks: [] });
+    vi.mocked(hostApiClient.listMarketPacks).mockResolvedValue([{
+      id: plugin_ids[0], name: 'Plans and teamwork', description: '', category: 'bundle',
+      plugin_ids, installed_count: 2, total_count: 2,
+    }]);
+    await act(async () => { render(<PluginsPanel access={admin} />); });
+    expect(hostApiClient.listMarketPacks).toHaveBeenCalledOnce();
+    const summary = screen.getByRole('button', { name: /Plans and teamwork/ });
+    expect(screen.getByTestId('installed-plugin-' + plugin_ids[0])).not.toBeVisible();
+    fireEvent.click(summary);
+    expect(screen.getByTestId('toggle-plugin-' + plugin_ids[1])).toBeVisible();
+    expect(hostApiClient.listMarketIndexes).not.toHaveBeenCalled();
+    expect(hostApiClient.searchPluginMarket).not.toHaveBeenCalled();
+  });
+
   it('keeps an unconfirmed publisher removal after an empty index form and a successful log clear', async () => {
     developerModeRuntime.setEnabled(true);
     vi.mocked(hostApiClient.listTrustedPublishers).mockResolvedValue([{key_id:'one', public_key_ed25519:'public'}]);

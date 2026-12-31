@@ -360,6 +360,7 @@ impl StatePersistencePort for SqliteStateAdapter {
                 kind: r.kind,
                 content: r.content,
                 path: r.path,
+                attachment: None,
                 created_at_ms: r.created_at_ms,
             })
             .collect())

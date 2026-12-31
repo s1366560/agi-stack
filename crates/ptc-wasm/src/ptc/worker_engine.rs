@@ -97,7 +97,7 @@ fn check_ancestors(parent: &Path, uid: u32, hops: u8) -> Option<PathBuf> {
 
 /// The parent selects a trusted directory or fresh per-mount scratch.
 /// No guest input or default Wasmtime cache paths participate.
-fn mount_cache(path: &Path) -> Option<Cache> {
+pub(super) fn mount_cache(path: &Path) -> Option<Cache> {
     if !path.is_absolute()
         || !path
             .components()

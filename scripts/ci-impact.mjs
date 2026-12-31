@@ -58,6 +58,8 @@ const DOC_OR_META_PATTERNS = [
 ];
 
 const RUST_METADATA_SCRIPT_PATTERNS = [
+  /^scripts\/lib\/cargo-metadata\.mjs$/,
+  /^scripts\/check-market-publication\.mjs$/,
   /^scripts\/plugin-workspace(?:\.test)?\.mjs$/,
   /^scripts\/(?:build-restricted-mcp\.mjs|examples\/restricted-mcp\/)/,
   /^scripts\/export-ts(?:\.test)?\.mjs$/,
@@ -442,7 +444,7 @@ export function planCiImpact({
       ) {
         runMarketPrograms = true;
       }
-      if (file === 'scripts/plugin-workspace.mjs') {
+      if (file === 'scripts/plugin-workspace.mjs' || file === 'scripts/lib/cargo-metadata.mjs') {
         runExportTsFull = true;
       }
       if (RUST_METADATA_SCRIPT_PATTERNS.some((re) => re.test(file))) {

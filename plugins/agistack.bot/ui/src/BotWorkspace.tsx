@@ -84,7 +84,7 @@ function Workspace({ sdk, host, visible = true }: WorkspaceProps) {
   const [detail, setDetail] = useState('');
   const [guide, setGuide] = useState(() => window.innerWidth >= 900);
   const [width, setWidth] = useState(320);
-  const [routinesOpen, setRoutinesOpen] = useState(false);
+  const [routinesOpen, setRoutinesOpen] = useState<boolean | { objective: string }>(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [pendingSideAsk, setPendingSideAsk] = useState<{ botId: string; question: string; seq: number } | null>(null);
   const [showGoalSeq, setShowGoalSeq] = useState(0);
@@ -600,7 +600,7 @@ function Workspace({ sdk, host, visible = true }: WorkspaceProps) {
             )}
           </div>
         </div>
-        : <Conversation key={key} conversation={key} bot={bot} data={data} client={client}
+        : <Conversation sdk={sdk} key={key} conversation={key} bot={bot} data={data} client={client}
             tasks={tasks} messages={messages} room={room} authorized={authorized} mentions={mentions}
             connections={openConnections} edit={() => edit(room ?? bot)}
             inspect={inspect} reply={reply} input={input} outbox={outbox} foreground={visible && !editor && !consoleTab && !paletteOpen && !memoryOpen && !(narrow && guide)}
@@ -609,7 +609,7 @@ function Workspace({ sdk, host, visible = true }: WorkspaceProps) {
             workspaceOnce={once?.scope === key ? once.root : undefined} clearOnce={() => setOnce(undefined)}
             onGoalCommand={handleGoalCommand}
             onSideCommand={handleSideCommand}
-            onRoutineCommand={() => setRoutinesOpen(true)}
+            onRoutineCommand={objective => setRoutinesOpen({objective: objective ?? ''})}
             library={() => { setMode('library'); setDetail(''); setGuide(true); }} />}
     </main>
 
@@ -678,7 +678,9 @@ function Workspace({ sdk, host, visible = true }: WorkspaceProps) {
         tasks={tasks}
         inspect={inspect}
         refresh={client.refresh}
-        controlledOpen={routinesOpen}
+        controlledOpen={Boolean(routinesOpen)}
+        startCreating={typeof routinesOpen === 'object'}
+        initialObjective={typeof routinesOpen === 'object' ? routinesOpen.objective : undefined}
         onControlledClose={() => setRoutinesOpen(false)}
         hideTrigger
       />

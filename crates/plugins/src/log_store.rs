@@ -1,7 +1,6 @@
 //! Structured JSONL operation log store, `installed-versions.json` ledger, and
 //! in-memory `PendingRestart` tracker (inspired by `dsh-plugin-hub`).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -302,6 +301,7 @@ impl PluginLogStore {
 
 /// Persistent version & provenance record stored in `installed-versions.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstalledVersionRecord {
     pub plugin_id: String,
     pub version: String,
@@ -311,7 +311,11 @@ pub struct InstalledVersionRecord {
     pub installed_at_ms: i64,
     pub updated_at_ms: i64,
     pub sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "ledger::trust",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub package_trust: Option<crate::agipkg::PackageTrust>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_installation: Option<SeedInstallation>,
@@ -320,6 +324,7 @@ pub struct InstalledVersionRecord {
 /// A Cloud bootstrap starts at a common UI revision regardless of the local
 /// install order. Serial updates retain the identity for eventual retirement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeedInstallation {
     pub id: String,
     pub revision: u64,
@@ -327,7 +332,8 @@ pub struct SeedInstallation {
 
 /// The default remains in packages for compatibility with existing readers.
 /// A preceding release is addressable only by an existing binding or rollback.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelRelease {
     pub installation: String,
     pub revision: u64,
@@ -339,7 +345,8 @@ pub struct ParallelRelease {
 
 /// The retirement and the removal of the active release share a single commit.
 /// The generation fences delayed confirmations and cleanup after a reinstall.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetiredInstallation {
     pub generation: String,
     pub version: String,
@@ -365,48 +372,15 @@ pub enum RetirementPhase {
     DeletionPending,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct InstalledVersionsLedger {
-    #[serde(default)]
-    pub packages: BTreeMap<String, InstalledVersionRecord>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub parallel: BTreeMap<String, ParallelRelease>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub retired: BTreeMap<String, RetiredInstallation>,
-    /// Published atomically with a seed uninstall. The next profile writer
-    /// must finish this exact retirement before it can claim a replacement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_seed_retirement: Option<PendingSeedRetirement>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingSeedRetirement {
     pub plugin_id: String,
     pub installation: String,
 }
 
-impl InstalledVersionsLedger {
-    pub fn load(path: &Path) -> Self {
-        Self::try_load(path).unwrap_or_default()
-    }
-
-    pub(crate) fn try_load(path: &Path) -> std::io::Result<Self> {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() => Ok(serde_json::from_slice(&std::fs::read(path)?)?),
-            Ok(_) => Err(std::io::Error::other("invalid plugin ledger")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
-        }
-        let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        crate::agipkg::write_atomic(path, raw.as_bytes())
-    }
-}
+mod ledger;
+pub use ledger::InstalledVersionsLedger;
 
 /// Pure in-memory restart/reload notification item (resets cleanly on host boot).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

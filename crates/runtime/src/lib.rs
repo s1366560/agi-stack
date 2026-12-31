@@ -100,6 +100,8 @@ pub use manifest::{
     PLUGIN_SCHEMA_VERSION_V2, PLUGIN_SCHEMA_VERSION_V2_1, PLUGIN_SCHEMA_VERSION_V2_2,
     PLUGIN_SCHEMA_VERSION_V3, SHARED_CATALOG_CAPABILITY,
 };
+mod families;
+pub use families::{plugin_owner, OwnerTable, PLUGIN_FAMILIES};
 pub use plugin::{
     dependency_version_matches, dependency_version_satisfies, CapabilityRegistry, FiberInfo,
     FiberState, PluginMetadata, PluginRegistry,

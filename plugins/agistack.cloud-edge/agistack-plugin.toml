@@ -1,7 +1,7 @@
 schema_version = "3.0"
 id = "agistack.cloud-edge"
 name = "Cloud-Edge Fusion & Device Hub"
-version = "0.3.0"
+version = "0.3.1"
 description = "Unified end-cloud execution: choose Local or Cloud execution per session, recognize logged-in user devices, and dispatch tasks from Cloud to Desktop devices over a reverse WebSocket tunnel."
 category = "cloud"
 keywords = ["cloud", "edge", "devices", "remote", "dispatch", "tunnel"]
@@ -306,6 +306,7 @@ external_imports = []
 id = "execution-target-selector"
 title = "Execution Target"
 slot = "composer.toolbar"
+export_name = "ExecutionTargetSelector"
 scope = "session_maybe"
 renderer = "client_module"
 entry = "ui/client.mjs"

@@ -1,7 +1,7 @@
 schema_version = "2.2"
 id = "agistack.observability"
 name = "Observability & Audit"
-version = "0.3.10"
+version = "0.3.11"
 description = "Review token usage, cache hits, and routing decisions for the active Agent."
 category = "observability"
 keywords = ["observability", "telemetry", "audit", "tokens"]

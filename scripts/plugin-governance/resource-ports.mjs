@@ -8,6 +8,7 @@ const ports = new Map([
   ['event:request:host.device_transport', { capability: 'host_port:device_transport:v1', grants: ['device:transport', 'storage:kv:self', 'storage:journal:self', 'secret:self'] }],
   ['event:request:host.tool_access', { capability: 'host_port:tool_access:v1', grants: ['storage:journal:self', 'event:handle:bot.worker.tick.v1'] }],
   ['event:request:host.journal_worker', { capability: 'host_port:journal_worker:v1', grants: ['storage:journal:self', 'storage:kv:self', 'event:request:bot.worker.tick.v1', 'event:handle:bot.worker.tick.v1'] }],
+  ['event:request:host.eval_transport', { capability: 'host_port:eval_transport:v1', grants: ['evals:transport', 'secret:self'] }],
   ['event:request:host.mcp_connections', { capability: 'host_port:mcp_connections:v1', grants: ['mcp:connections', 'secret:self'] }],
   ['event:request:host.harness', { capability: 'host_port:harness:v1', grants: ['llm:use', 'storage:journal:self'] }],
   ['event:request:host.model_provider', { capability: 'host_port:model_provider:v1', grants: ['llm:bind', 'llm:use', 'storage:kv:self', 'secret:self'] }],

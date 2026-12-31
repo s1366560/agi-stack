@@ -85,7 +85,10 @@ impl PluginManager {
         }
         let _lock = self.lock_profile().await?;
         let mut approved = Vec::new();
-        let mut notifications = None;
+        // An install over an existing release can have a standalone consent
+        // decision. The worker already verified the package binding and CAS.
+        let mut notifications =
+            binding.and_then(|_| task.request_json["allow_notifications"].as_bool());
         if let Some(review) = &review {
             let rev = task
                 .request_json
@@ -94,7 +97,8 @@ impl PluginManager {
                 .ok_or(STALE)?;
             if self.patch_revision()? != snap.head.desired_revision as u64
                 || (task.batch_id.is_none() && self.patch_revision()? != rev)
-                || (review.allow_notifications.is_some() && manifest.ui.notifications.is_none())
+                || (review.allow_notifications.is_some()
+                    && !crate::lifecycle::permissions::declares_notifications(manifest))
             {
                 return Err(STALE.into());
             }
@@ -111,7 +115,7 @@ impl PluginManager {
                 return Err(STALE.into());
             }
             approved.extend(review.missing_permissions.iter().map(String::as_str));
-            notifications = review.allow_notifications;
+            notifications = review.allow_notifications.or(notifications);
         }
         let cutover = adapter_cutover(&before, manifest);
         if cutover {
@@ -136,6 +140,15 @@ impl PluginManager {
         }
         let patch = build_patch_from_snapshot(snap);
         let old_grants = patch.granted_permissions_for(id, &before.permissions.required);
+        if binding.is_none()
+            && notifications == Some(true)
+            && (!crate::lifecycle::permissions::declares_notifications(&before)
+                || !old_grants
+                    .iter()
+                    .any(|g| g == agistack_runtime::manifest::PERM_UI_NOTIFY))
+        {
+            return Err("rollback cannot create notification consent".into());
+        }
         let grants = replacement_grants(
             manifest,
             Some(&before),
@@ -151,8 +164,9 @@ impl PluginManager {
         {
             return Err("replacement requires explicit permission review".into());
         }
-        row.granted_permissions_json =
-            (grants != manifest.permissions.required).then(|| serde_json::json!(grants));
+        row.granted_permissions_json = (row.granted_permissions_json.is_some()
+            || grants != manifest.permissions.required)
+            .then(|| serde_json::json!(grants));
         row.updated_at_ms = super::now_millis();
         Ok(row)
     }

@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
 import { draftBot } from './client';
 import { task, message } from './fixtures';
+import { DeliveredMaterial } from './Materials';
 import { Library } from './Library';
 
 import type { BotMaterial } from '@agistack/bot-contracts/generated/BotMaterial';
@@ -56,6 +57,19 @@ function setup(rows: BotMaterial[], allow = true, key = 'bot:host') {
 }
 
 describe('Personal Bot library', () => {
+  it('loads only the exact version for the original private task on demand', async () => {
+    const { sdk } = createTestUiSdk('agistack.bot');
+    const item = {...link, kind:'file', source:'task:root', title:'report.md'};
+    const fetch = vi.spyOn(sdk.routes, 'fetch').mockResolvedValue({...item,content:'Final report'});
+    const show = (conversation: string) => <DeliveredMaterial item={item} sdk={sdk} conversation={conversation} taskId="root" />;
+    const {rerender} = render(show('room:host'));
+    expect(screen.queryByText('report.md')).toBeNull();
+    rerender(show('bot:host'));
+    expect(fetch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('report.md'));
+    expect(await screen.findByText('Final report')).toBeVisible();
+    expect(fetch).toHaveBeenCalledWith('/material?conversation_id=bot%3Ahost&id=ref&version=2',expect.anything());
+  });
   it('merges deliveries by task and does not expose control messages as documents', async () => {
     const { fetch } = setup([], false, 'room:board');
     expect(await screen.findAllByText('Review')).toHaveLength(1);

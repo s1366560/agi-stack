@@ -11,7 +11,9 @@ pub const CAP_JOURNAL_WORKER: &str = "host_port:journal_worker:v1";
 const JOURNAL_WORKER: &str = "event:request:host.journal_worker";
 pub const CAP_TOOL_ACCESS: &str = "host_port:tool_access:v1";
 const TOOL_ACCESS: &str = "event:request:host.tool_access";
+pub const CAP_EVAL_TRANSPORT: &str = "host_port:eval_transport:v1";
 pub const CAP_MCP_CONNECTIONS: &str = "host_port:mcp_connections:v1";
+const EVAL_TRANSPORT: &str = "event:request:host.eval_transport";
 const MCP_CONNECTIONS: &str = "event:request:host.mcp_connections";
 pub const CAP_HARNESS: &str = "host_port:harness:v1";
 const HARNESS: &str = "event:request:host.harness";
@@ -36,6 +38,7 @@ pub fn capability(grant: &str) -> Option<&'static str> {
         DESKTOP_ASSISTANT => Some(CAP_DESKTOP_ASSISTANT),
         MODEL_PROVIDER => Some(CAP_MODEL_PROVIDER),
         HARNESS => Some(CAP_HARNESS),
+        EVAL_TRANSPORT => Some(CAP_EVAL_TRANSPORT),
         MCP_CONNECTIONS => Some(CAP_MCP_CONNECTIONS),
         TOOL_ACCESS => Some(CAP_TOOL_ACCESS),
         JOURNAL_WORKER => Some(CAP_JOURNAL_WORKER),
@@ -66,6 +69,7 @@ pub(super) fn permits(grant: &str, required: &[String]) -> bool {
             has("llm:bind") && has("llm:use") && has("secret:self") && has("storage:kv:self")
         }
         HARNESS => has("llm:use") && has("storage:journal:self"),
+        EVAL_TRANSPORT => has("secret:self") && has("evals:transport"),
         MCP_CONNECTIONS => has("secret:self") && has("mcp:connections"),
         TOOL_ACCESS => has("storage:journal:self") && has("event:handle:bot.worker.tick.v1"),
         JOURNAL_WORKER => {

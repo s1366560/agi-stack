@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::context::FiberRoot;
 use crate::effect::EffectStack;
+use crate::families::{Owner, OwnerTable};
 use crate::manifest::PluginRuntimeKind;
 
 /// Lifecycle state of a mounted plugin [`Fiber`](crate::Fiber).
@@ -106,10 +108,14 @@ pub struct FiberInfo {
     pub required_capabilities: Vec<String>,
     pub effect_count: usize,
     pub last_error: Option<String>,
+    /// Empty on component lookups. Family roots expose their independently
+    /// authorized members, including failed and previously disposed ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<FiberInfo>,
 }
 
 #[derive(Clone)]
-pub(crate) struct RegisteredFiber {
+pub(crate) struct RegisteredComponent {
     pub metadata: PluginMetadata,
     pub state: FiberState,
     pub scope_label: String,
@@ -119,7 +125,7 @@ pub(crate) struct RegisteredFiber {
     activation: u64,
 }
 
-impl RegisteredFiber {
+impl RegisteredComponent {
     pub(crate) fn to_info(&self) -> FiberInfo {
         FiberInfo {
             id: self.metadata.id.clone(),
@@ -130,6 +136,7 @@ impl RegisteredFiber {
             required_capabilities: self.metadata.inject.clone(),
             effect_count: self.effects.as_ref().map(EffectStack::len).unwrap_or(0),
             last_error: self.last_error.clone(),
+            components: Vec::new(),
         }
     }
 }
@@ -152,7 +159,48 @@ impl std::fmt::Debug for PluginRegistry {
 #[derive(Default, Clone)]
 pub(crate) struct PluginRegistryInner {
     next_seq: u64,
-    fibers: BTreeMap<String, RegisteredFiber>,
+    fibers: OwnerTable<RegisteredComponent, Arc<FiberRoot>>,
+}
+
+impl Owner<RegisteredComponent, Arc<FiberRoot>> {
+    fn info(&self, id: &str) -> (u64, FiberInfo) {
+        let mut entries: Vec<_> = self.members.values().collect();
+        entries.sort_unstable_by_key(|item| item.mount_seq);
+        let first = entries[0];
+        if !crate::PLUGIN_FAMILIES
+            .iter()
+            .any(|members| members[0] == id)
+        {
+            return (first.mount_seq, first.to_info());
+        }
+        // A member can be installed without its namesake product component.
+        // Do not synthesize a provider or give the owner its sibling's rights.
+        let primary = self.members.get(id);
+        let mut info = primary.unwrap_or(first).to_info();
+        if !primary.is_some_and(|m| m.state == FiberState::Active) {
+            info.id = id.to_owned();
+            info.metadata = PluginMetadata::simple(id);
+            info.metadata.version.clear();
+            info.provided_capabilities.clear();
+            info.required_capabilities.clear();
+        }
+        let state = entries
+            .iter()
+            .min_by_key(|entry| match entry.state {
+                FiberState::Active => 0,
+                FiberState::Loading => 1,
+                FiberState::Pending => 2,
+                FiberState::Unloading => 3,
+                FiberState::Failed => 4,
+                FiberState::Disposed => 5,
+            })
+            .expect("a registered root always has a component");
+        info.state = state.state;
+        info.last_error = state.last_error.clone();
+        info.components = entries.iter().map(|entry| entry.to_info()).collect();
+        info.effect_count = info.components.iter().map(|entry| entry.effect_count).sum();
+        (state.mount_seq, info)
+    }
 }
 
 impl PluginRegistry {
@@ -164,7 +212,7 @@ impl PluginRegistry {
         &self,
         metadata: PluginMetadata,
         scope_label: String,
-    ) -> Result<(), String> {
+    ) -> Result<Arc<FiberRoot>, String> {
         let mut guard = self
             .inner
             .write()
@@ -183,9 +231,9 @@ impl PluginRegistry {
         guard.next_seq = guard.next_seq.saturating_add(1);
         let seq = guard.next_seq;
         let id = metadata.id.clone();
-        guard.fibers.insert(
+        let root = guard.fibers.insert(
             id,
-            RegisteredFiber {
+            RegisteredComponent {
                 metadata,
                 state: FiberState::Loading,
                 scope_label,
@@ -201,7 +249,7 @@ impl PluginRegistry {
                 },
             },
         );
-        Ok(())
+        Ok(root.clone())
     }
 
     pub(crate) fn attach_effects(&self, id: &str, effects: &EffectStack) {
@@ -336,11 +384,12 @@ impl PluginRegistry {
         let Ok(guard) = self.inner.read() else {
             return false;
         };
-        guard.fibers.values().any(|f| {
+        let found = guard.fibers.values().any(|f| {
             f.state == FiberState::Active
                 && (f.metadata.id == capability
                     || f.metadata.provides.iter().any(|p| p == capability))
-        })
+        });
+        found
     }
 
     /// Return all unique capabilities (`provides`) declared by active plugins.
@@ -423,18 +472,46 @@ impl PluginRegistry {
         self.inner
             .read()
             .ok()
-            .and_then(|g| g.fibers.get(plugin_id).map(RegisteredFiber::to_info))
+            .and_then(|g| g.fibers.get(plugin_id).map(RegisteredComponent::to_info))
     }
 
-    /// Snapshot all tracked fibers ordered by mount sequence.
+    /// Inspect a product by any member ID. This does not resolve authority.
+    pub fn root_info(&self, plugin_id: &str) -> Option<FiberInfo> {
+        let id = crate::plugin_owner(plugin_id);
+        let guard = self.inner.read().ok()?;
+        Some(guard.fibers.roots.get(id)?.info(id).1)
+    }
+
+    /// Exact rows for reconciliation. A product root can be absent or inactive
+    /// while a different component under the root still has live grants.
+    pub fn active_component_ids(&self) -> Vec<String> {
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<_> = guard
+            .fibers
+            .values()
+            .filter(|entry| entry.state == FiberState::Active)
+            .collect();
+        rows.sort_unstable_by_key(|entry| entry.mount_seq);
+        rows.into_iter()
+            .map(|entry| entry.metadata.id.clone())
+            .collect()
+    }
+
+    /// Snapshot all tracked roots ordered by their first live member.
     pub fn list(&self) -> Vec<FiberInfo> {
         let Ok(guard) = self.inner.read() else {
             return Vec::new();
         };
-        let mut items: Vec<(&RegisteredFiber, u64)> =
-            guard.fibers.values().map(|f| (f, f.mount_seq)).collect();
-        items.sort_by_key(|(_, seq)| *seq);
-        items.into_iter().map(|(f, _)| f.to_info()).collect()
+        let mut items: Vec<_> = guard
+            .fibers
+            .roots
+            .iter()
+            .map(|(id, owner)| owner.info(id))
+            .collect();
+        items.sort_by_key(|(seq, _)| *seq);
+        items.into_iter().map(|(_, info)| info).collect()
     }
 
     /// Compute directed dependency edges `(dependent_plugin_id, provider_plugin_id)`.
@@ -447,7 +524,7 @@ impl PluginRegistry {
             return Vec::new();
         };
         let mut cap_providers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (id, fiber) in &guard.fibers {
+        for (id, fiber) in guard.fibers.iter() {
             if fiber.state != FiberState::Active {
                 continue;
             }
@@ -460,7 +537,7 @@ impl PluginRegistry {
         }
 
         let mut edges = BTreeSet::new();
-        for (id, fiber) in &guard.fibers {
+        for (id, fiber) in guard.fibers.iter() {
             if fiber.state != FiberState::Active {
                 continue;
             }

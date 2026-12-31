@@ -22,6 +22,7 @@ export function candidates() {
     return manifest.runtime.parallel && id !== router && id !== agent;
   });
   const cloudIds = new Set(['agistack.cloud-edge', 'agistack.cloud-sandbox']);
+  if (sources.some(row => row.id === 'agistack.evals')) cloudIds.add('agistack.evals');
   const targets = parallel.filter(row => !cloudIds.has(row.id));
   const cloud = parallel.filter(row => cloudIds.has(row.id));
   const hasPublishedOpensky = sources.some(row => row.id === 'agistack.opensky');
@@ -35,7 +36,7 @@ export function candidates() {
 export function baseVersion(id) {
   if (id === 'agistack.cloud-edge') return '0.2.6';
   if (id === 'agistack.cloud-sandbox') return '0.2.3';
-  if (id === 'agistack.opensky') return '0.1.0';
+  if (id === 'agistack.opensky' || id === 'agistack.evals') return '0.1.0';
   if (id === 'agistack.cua') return '0.3.2';
   // The original Bot and panel releases have different UI and route contracts.
   if (id === 'agistack.bot') return '0.5.0';
@@ -63,7 +64,7 @@ export async function loadTargets(targets, load) {
     if (id === 'agistack.cua') rejected.push(await load(id, '0.3.7'));
     const original = await load(id, base);
     for (const obsolete of rejected) assert.equal(obsolete.signer, original.signer, id);
-    if ((rejected.length || id === 'agistack.cloud-sandbox' || id === 'agistack.opensky') && version === base) {
+    if ((rejected.length || ['agistack.cloud-sandbox', 'agistack.opensky', 'agistack.evals'].includes(id)) && version === base) {
       pairs.set(id, { original, rejected });
       continue;
     }

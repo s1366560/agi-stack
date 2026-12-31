@@ -192,11 +192,13 @@ impl AgentLoopDriver<'_> {
         blocked: &mut Option<TurnEndReason>,
         generation_digest: &str,
     ) -> CoreResult<()> {
-        if outcome
-            .error
-            .as_ref()
-            .is_some_and(|e| e.desktop_permission() || e.code == "TOOL_PROVIDER_CHANGED")
-        {
+        if outcome.error.as_ref().is_some_and(|e| {
+            // The next model step could express the same physical input in
+            // a different script. A fingerprint alone cannot fence it.
+            e.desktop_permission()
+                || e.code == "TOOL_PROVIDER_CHANGED"
+                || (e.code == "CUA_OUTCOME_UNKNOWN" && e.outcome_unknown())
+        }) {
             *blocked = Some(TurnEndReason::Error);
         } else if blocked.is_none()
             && outcome

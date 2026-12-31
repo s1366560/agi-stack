@@ -14,8 +14,8 @@ const root = '/api/v1/plugins';
 const bootstrap = root + '/bootstrap';
 const tasks = root + '/tasks';
 const core = ['agistack.llm-router','agistack.agent-runtime','agistack.tools-workspace'];
-const headless = [...core,'agistack.skills-rules'];
-const cloud = [...core,'agistack.cloud-sandbox','agistack.cloud-edge','agistack.rightbar','agistack.skills-rules','agistack.deliverables'];
+const headless = [...core,'agistack.skills-rules','agistack.deliverables'];
+const cloud = [...core,'agistack.cloud-sandbox','agistack.cloud-edge','agistack.evals','agistack.rightbar','agistack.skills-rules','agistack.deliverables'];
 const desktop = [...core,'agistack.cloud-edge','agistack.rightbar','agistack.dev-workspace','agistack.skills-rules','agistack.deliverables'];
 const agent = '/api/v1/p/agistack.agent-runtime';
 
@@ -175,15 +175,39 @@ test('first boot and starter packs with signed release archives', {timeout:Math.
 
   await t.test('Cloud installs the UI without desktop tools and denies members access to provisioning',async child=>{
     kit.trust(dataDir,'cloud');
+    const bridge = 'agistack.bot-agent-bridge';
+    const distribution = join(kit.stage,'distribution');
+    const signed = join(kit.stage,'signed-cloud');
+    cpSync(seeds, signed, {recursive:true});
+    copyFileSync(source(bridge), join(signed, basename(source(bridge))));
+    kit.cli('bundle', signed, '--key', join(kit.stage,'publisher.key'), '--out-dir', distribution);
     const {host,adminAuth} = await startCloudWithSuperadmin(child,{
-      adminPassword: randomSecret()+'!Aa',hostOpts:{...opts,profile:'cloud'},
+      adminPassword: randomSecret()+'!Aa',
+      hostOpts:{...opts,profile:'cloud',extraArgs:['--seed-plugins-dir',distribution]},
     });
     const state = await settled(host,adminAuth);
+    assert.ok(state.completed, JSON.stringify(state));
     assert.deepEqual(state.installed_plugins,cloud);
-    assert.ok(state.completed);
+    // A single publication must install the two selected components of the
+    // agent product, without manufacturing the optional Bot bridge.
+    const ledger = JSON.parse(readFileSync(join(dataDir,'profiles','cloud','installed-versions.json'),'utf8'));
+    const rootId = 'agistack.agent-runtime';
+    const resultId = 'agistack.deliverables';
+    const {components} = ledger.packages[rootId];
+    assert.deepEqual(Object.keys(components).sort(),[rootId,resultId]);
+    assert.equal(ledger.packages[resultId],undefined);
+    assert.equal(components[rootId].parallel.revision,components[resultId].parallel.revision);
+    assert.equal(Object.keys(ledger.packages).length, cloud.length-1);
+    // Sharing a file never grants or activates the bridge without consent.
+    const plan = await host.json('POST',root+'/market/plan',{
+      auth:adminAuth,json:{specs:['pack:agistack.agent-runtime']},
+    });
+    assert.deepEqual(plan.unresolved,[]);
+    assert.deepEqual(plan.steps.filter(step=>!step.already_installed).map(step=>step.plugin_id),[bridge]);
     const {member} = await provisionTenantActors(host,adminAuth,{tenantId:'second',tenantName:'Second'});
     const {slots} = await host.json('GET','/api/v1/ui/assembly',{auth:member.auth});
     assert.ok(slots.some(s=>s.plugin_id==='agistack.rightbar' && s.slot==='workspace.rightbar' && s.module_url));
+    assert.ok(slots.some(s=>s.plugin_id==='agistack.deliverables' && s.slot==='rightbar.tab.body' && s.module_url));
     assert.ok(!slots.some(s=>s.plugin_id==='agistack.dev-workspace'));
     for (const [method,path,json] of [['GET',bootstrap],['POST',bootstrap+'/retry'],['GET',root+'/market/packs'],
       ['POST',root+'/market/plan',{specs:core}],['POST',root+'/install/batch',{specs:core,plan_sha256:'0'.repeat(64)}]]) {

@@ -3,6 +3,7 @@ import { Power, RefreshCw, ShieldCheck, Sliders, Trash2 } from 'lucide-react';
 import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import type { RenderTask } from './PluginListNavigation';
+import { installedCount, PluginInstalledRows, type InstalledBundle } from './PluginInstalledBundles';
 import { PluginRollback, type RollbackAction } from './PluginRollback';
 import { PluginRetirements } from './PluginRetirements';
 import { PluginGrantsEditor } from './PluginGrantsEditor';
@@ -25,6 +26,7 @@ export interface PluginInstalledTabProps extends PluginEditorOptions {
   progress?: RenderTask;
   renderSidecar?: (id:string) => React.ReactNode;
   plugins: InstalledPluginDto[];
+  bundles?: InstalledBundle[];
   updates?: PluginUpdateCandidateDto[];
   checkingUpdates?: boolean;
   batchState?: 'previewing' | 'review' | 'applying';
@@ -68,7 +70,7 @@ function sourceLabel(t: PluginTranslate, source: string): string {
 }
 
 export function PluginInstalledTab({
-  location, progress, renderSidecar, plugins, updates: candidates = [], checkingUpdates = false, batchState, patchRevision, refreshing,
+  location, progress, renderSidecar, plugins, bundles = [], updates: candidates = [], checkingUpdates = false, batchState, patchRevision, refreshing,
   access, sections = [], onConfigure,
   onToggle,
   onUpdatePermissions,
@@ -148,7 +150,7 @@ export function PluginInstalledTab({
   const filterButtons = filters.map(({ id, label }) => ({
     id,
     label,
-    count: id === 'all' ? listedPlugins.length : listedPlugins.filter((p) => p.kind === id).length,
+    count: id === 'all' ? installedCount(listedPlugins, bundles) : listedPlugins.filter((p) => p.kind === id).length,
   }));
 
   const pending = pendingAction && access.can_manage_plugins && pendingAction.revision === patchRevision
@@ -261,7 +263,8 @@ export function PluginInstalledTab({
             </div>
           </div>
         ))}
-        {visible.map((plugin) => {
+        <PluginInstalledRows plugins={visible} bundles={filter === 'all' ? bundles : []} expanded={expanded}>
+        {(plugin, hidden) => {
           const open = plugin.id === expanded;
           const sidecar = renderSidecar?.(plugin.id);
           const labelId = listId + '-' + encodeURIComponent(plugin.id);
@@ -281,7 +284,8 @@ export function PluginInstalledTab({
           const canConfigure = !bundle && !!onConfigure && (section || preconfigure);
           const pendingUpdate = updatesById.get(plugin.id);
           return (
-            <div key={plugin.id} data-plugin-item={plugin.id} className="card installed-plugin" data-testid={`installed-plugin-${plugin.id}`}>
+            <div key={plugin.id} data-plugin-item={plugin.id} hidden={hidden}
+              style={hidden ? { display: 'none' } : undefined} className="card installed-plugin" data-testid={`installed-plugin-${plugin.id}`}>
               <div className="plugin-summary">
                 <button type="button" className="plugin-name" data-list-control aria-expanded={open}
                   data-testid={'details-' + plugin.id} onClick={() => {
@@ -507,7 +511,8 @@ export function PluginInstalledTab({
               </div>}
             </div>
           );
-        })}
+        }}
+        </PluginInstalledRows>
       </div>
       {access.can_manage_plugins && access.can_manage_grants && !batchState && (
         <PluginRetirements key={patchRevision} onChanged={onRetirementChanged} />

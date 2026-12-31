@@ -111,6 +111,7 @@ pub struct BatchInstallResult {
     pub unresolved: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
 struct PackDefinition {
     id: &'static str,
     name: &'static str,
@@ -174,8 +175,23 @@ const OFFICIAL_PACKS: &[PackDefinition] = &[
     },
 ];
 
+pub(crate) struct ReviewedInstall {
+    pub plugin_id: String,
+    pub request: PluginInstallRequest,
+    pub remote: Option<crate::ResolvedRemotePackage>,
+    pub bundle_member: Option<String>,
+    pub binding: String,
+    pub allow_notifications: Option<bool>,
+}
+
+pub(crate) struct ReviewedBatch {
+    pub result: BatchInstallResult,
+    pub installs: Vec<ReviewedInstall>,
+}
+
 impl PluginManager {
-    /// Return official Starter Packs annotated with current installation progress.
+    /// Distribution bundles use the same membership as the signed archives.
+    /// The category lets newer clients offer a single review in the results list.
     pub async fn list_market_packs(&self) -> Vec<MarketPackSummary> {
         let installed: BTreeSet<String> = self
             .list_plugins()
@@ -184,8 +200,34 @@ impl PluginManager {
             .map(|p| p.id)
             .collect();
 
+        let bundles = crate::agipkg::bundle::GROUPS.iter().map(|&plugins| {
+            let (name, description) = match plugins[0] {
+                "agistack.agent-runtime" => (
+                    "Agent conversations and files",
+                    "Chat with the agent, view its files and connect bot conversations.",
+                ),
+                "agistack.plan-todo" => (
+                    "Plans and teamwork",
+                    "Track a plan and delegate tasks to a team of agents.",
+                ),
+                crate::agipkg::automations::ID => (
+                    "Schedules and workflows",
+                    "Run reusable workflows on a schedule and review pending steps.",
+                ),
+                id => (id, ""),
+            };
+            PackDefinition {
+                id: plugins[0],
+                name,
+                description,
+                category: "bundle",
+                plugins,
+            }
+        });
         OFFICIAL_PACKS
             .iter()
+            .copied()
+            .chain(bundles)
             .map(|pack| {
                 let plugin_ids: Vec<String> =
                     pack.plugins.iter().map(|s| (*s).to_string()).collect();
@@ -263,6 +305,41 @@ impl PluginManager {
         expected: Option<&str>,
         notification_grants: &[String],
     ) -> Result<BatchInstallResult, String> {
+        let ReviewedBatch {
+            mut result,
+            installs,
+        } = self
+            .reviewed_batch(
+                specs,
+                accept_risk,
+                allow_incompatible,
+                expected,
+                notification_grants,
+            )
+            .await?;
+        let mut tasks = Vec::with_capacity(installs.len());
+        for install in installs {
+            tasks.push(self.prepare_missing_with_notifications(
+                install.request,
+                install.remote,
+                install.bundle_member,
+                Some(install.binding),
+                install.allow_notifications,
+                Some(install.plugin_id),
+            )?);
+        }
+        result.enqueued_tasks = self.tasks.enqueue_batch(tasks)?;
+        Ok(result)
+    }
+
+    pub(crate) async fn reviewed_batch(
+        &self,
+        specs: &[String],
+        accept_risk: bool,
+        allow_incompatible: bool,
+        expected: Option<&str>,
+        notification_grants: &[String],
+    ) -> Result<ReviewedBatch, String> {
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
         }
@@ -291,7 +368,7 @@ impl PluginManager {
         {
             return Err("invalid batch notification grants".into());
         }
-        let mut result = BatchInstallResult {
+        let result = BatchInstallResult {
             requested: plan.requested,
             enqueued_tasks: Vec::new(),
             skipped_already_installed: plan
@@ -302,10 +379,10 @@ impl PluginManager {
                 .collect(),
             unresolved: plan.unresolved,
         };
+        let mut installs = Vec::new();
         if !result.unresolved.is_empty() {
-            return Ok(result);
+            return Ok(ReviewedBatch { result, installs });
         }
-        let mut tasks = Vec::new();
         for step in plan.steps {
             if let Some(source) = sources.remove(&step.plugin_id) {
                 let req = PluginInstallRequest {
@@ -314,18 +391,17 @@ impl PluginManager {
                     accept_risk: false,
                     risk_reason: None,
                 };
-                let binding = Some(source.binding);
-                tasks.push(self.prepare_missing_with_notifications(
-                    req,
-                    source.remote,
-                    binding,
-                    grants.contains(&step.plugin_id).then_some(true),
-                    Some(step.plugin_id.clone()),
-                )?);
+                installs.push(ReviewedInstall {
+                    allow_notifications: grants.contains(&step.plugin_id).then_some(true),
+                    plugin_id: step.plugin_id,
+                    request: req,
+                    remote: source.remote,
+                    bundle_member: source.bundle_member,
+                    binding: source.binding,
+                });
             }
         }
-        result.enqueued_tasks = self.tasks.enqueue_batch(tasks)?;
-        Ok(result)
+        Ok(ReviewedBatch { result, installs })
     }
 }
 

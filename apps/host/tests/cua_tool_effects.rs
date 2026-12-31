@@ -151,6 +151,16 @@ async fn rejected_operations_remain_visible_errors_without_stopping_the_turn() {
     for (index, (name, arguments, reason)) in [
         (
             "cua",
+            json!({"method":"getApp","params":{"selector":"com.apple.systempreferences"}}),
+            "APP_TARGET_FORBIDDEN",
+        ),
+        (
+            "cua_run_code",
+            json!({"code":"return await cua.getApp('com.apple.systempreferences');"}),
+            "APP_TARGET_FORBIDDEN",
+        ),
+        (
+            "cua",
             json!({"method":"getState","params":{"appHandle":"inactive"}}),
             "INVALID_APP_HANDLE",
         ),
@@ -189,7 +199,10 @@ async fn rejected_operations_remain_visible_errors_without_stopping_the_turn() {
             .unwrap()
             .contains(reason));
         let error = result.error.unwrap();
-        if reason == "CUA_HELPER_UNAVAILABLE" {
+        if matches!(
+            reason,
+            "CUA_HELPER_UNAVAILABLE" | "APP_TARGET_FORBIDDEN" | "INVALID_APP_HANDLE"
+        ) {
             assert_eq!(error.code, reason);
         }
         assert_eq!(error.effect, Some(ToolEffect::None), "{error:?}");
@@ -390,6 +403,10 @@ while True:
             "{program}: {error:?}"
         );
         assert_eq!(error.outcome_unknown(), unknown, "{program}: {error:?}");
+        if unknown {
+            assert_eq!(error.code, "CUA_OUTCOME_UNKNOWN", "{program}: {error:?}");
+            assert!(!error.desktop_permission());
+        }
     }
     kernel.dispose().await;
 }

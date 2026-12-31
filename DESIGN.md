@@ -75,6 +75,12 @@ Three independent user-configurable font roles persisted across sessions:
 - **Shared Surface Primitives**: `ConfirmDialog` (native `<dialog>`, zero `window.confirm()`), `Badge`, `Tabs`, `Select`, `EmptyState`, `StatusBanner`, and `Toast`.
 
 ### Domain Components
+
+#### Reply results
+
+Place the result title, file name or format, and one View control together after the answer. Keep the row available when the process folds. The expanded row changes to Close. Show the source version and the primary download action in the viewer header. Keep the working file link separate.
+
+Use the canvas background and a hairline divider for the preview. Constrain its width to the work area, expanding to the available width on small screens. Keep close, retry and keyboard dismissal available during loading. A failed preview leaves the conversation and draft intact. The worksheet selector appears for multiple visible sheets only. Keep page and zoom controls beside the document. Place domain permissions outside generated content.
 - **4-Group Left Navigation & Workspace/Session Sidebar (`260px` default, `220-380px` resizable)**:
   - Driven by `PluginUiViewDto.nav_group` with zero collapsed `"More views"` overflow bucket:
     - **Work**: Agent Chat + Project-scoped Workspace -> Session tree with live per-session status badges (`idle | running | awaiting_approval | failed` + pending approval count), Git branch badges, collapsible multi-folder tray, FTS5 + local hybrid search, and Bot workspaces.

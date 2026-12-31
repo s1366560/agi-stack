@@ -4,6 +4,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EventStreamFrameDto } from '@/generated/EventStreamFrameDto';
 import { localeRuntime } from '@/i18n/localeRuntime';
 import { hostEventStream } from '@/services/hostEventStream';
+import { PackageBindings, type Bindings } from '@/plugins/packages/composition';
+import { activeSession } from '@agistack/agent-runtime-ui/scope';
+import { useSessionStore } from '@agistack/agent-runtime-ui/testing';
+import { createPluginUiSdk, disposePluginUiSdk } from './PluginUiSdk';
 import { NotificationButton, NotificationCenter } from './notifications/NotificationCenter';
 import { NotificationStore } from './notifications/store';
 import { useWorkspaceStatusEvents, WorkspaceStatusBar } from './WorkspaceStatusBar';
@@ -24,6 +28,48 @@ describe('WorkspaceStatusBar', () => {
     cleanup();
     vi.restoreAllMocks();
     act(() => localeRuntime.setLocale('en'));
+  });
+
+  it('accepts only a live selector for the current runtime, generation and session', async () => {
+    const owner = 'agistack.cloud-edge';
+    const command = 'execution.target.status';
+    const sdkFor = (id: string, grant: boolean, version = 'current') => createPluginUiSdk(id, {
+      sources: { session: activeSession }, generation: version, notificationGeneration: 'current',
+      getActivePlugins: () => [id], navigate: vi.fn(), notify: vi.fn(),
+      getPrincipal: () => ({
+        tenant_id:'tenant', user_id:'user', email:'', role:'member', auth_method:'jwt',
+        permissions: grant ? [owner + ':read'] : [],
+      }),
+    });
+    const sdk = sdkFor(owner, true);
+    const frame = new AbortController();
+    const send = (session: string, mode: string, label?: string) =>
+      sdk.commands.execute(command, { session, mode, label, frame: frame.signal });
+    const store = useSessionStore.getState();
+    store.setActiveSession('one');
+    const chat = { activeSession } as Bindings['chat'];
+    render(<PackageBindings value={{ chat, cloudEdgeSdk:sdk }}>
+      <WorkspaceStatusBar profile="local" runtimeConnected hasHealth />
+    </PackageBindings>);
+    const target = screen.getByTestId('workspace-execution-target');
+    expect(target).toHaveTextContent('Target unconfirmed');
+    for (const denied of [sdkFor(owner, false), sdkFor('other', true), sdkFor(owner, true, 'old')]) {
+      expect(denied.commands.available(command)).toBe(false);
+      disposePluginUiSdk(denied);
+    }
+    await expect(sdk.commands.execute(command, { session: 'one', mode: 'cloud' })).rejects.toThrow();
+    await act(async () => { await send('one', 'remote', 'Work laptop'); });
+    expect(target).toHaveTextContent('Target: Work laptop');
+    act(() => store.setActiveSession('two'));
+    expect(target).toHaveTextContent('Target unconfirmed');
+    await expect(send('one', 'cloud')).rejects.toThrow();
+    await act(async () => { await send('two', 'cloud'); });
+    expect(target).toHaveTextContent('Cloud Remote');
+    act(() => frame.abort());
+    expect(target).toHaveTextContent('Target unconfirmed');
+    await expect(send('two', 'remote', 'Stale')).rejects.toThrow();
+    disposePluginUiSdk(sdk);
+    act(() => store.reset());
   });
 
   it('shows only a known host and the connection, never another session’s execution target', () => {

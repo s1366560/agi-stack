@@ -81,15 +81,17 @@ export function openSystemPermissionSettings(
 export function revokeApplicationGrant(
   sdk: PluginUiSdk,
   id: string,
+  revision?: string,
 ): Promise<{ revoked: boolean; id: string }> {
-  const body: CuaApplicationIdRequest = { id };
+  const body: CuaApplicationIdRequest = { id, revision };
   return postJson<{ revoked: boolean; id: string }>(sdk, '/access/revoke', body);
 }
 
 export function retryApplicationApproval(
   sdk: PluginUiSdk,
   id: string,
+  revision?: string,
 ): Promise<{ cleared: boolean; id: string }> {
-  const body: CuaApplicationIdRequest = { id };
+  const body: CuaApplicationIdRequest = { id, revision };
   return postJson<{ cleared: boolean; id: string }>(sdk, '/access/retry-approval', body);
 }

@@ -130,6 +130,26 @@ function assertCleanHeadMatchesSourceSha(root, sourceSha) {
   }
 }
 
+// A new curated catalog may stop exporting older releases. The prior ledger
+// still pins every one of those signed archives, including prereleases.
+function curatedHistory(id, previous) {
+  if (!previous) return new Set();
+  const exports = previous.exported_versions;
+  const versions = new Set(Array.isArray(exports) ? exports : []);
+  const active = previous.latest_stable_version ?? previous.latest_prerelease_version;
+  if (!versions.has(active) || versions.size !== exports.length
+    || Object.keys(previous.version_digests ?? {}).some((ver) => !versions.has(ver))) {
+    throw new Error(`Cannot refresh release-state: ${id} has inconsistent historical exports`);
+  }
+  for (const ver of versions) {
+    const digest = previous.version_digests?.[ver];
+    if (!SHA256_RE.test(digest ?? '') || (ver === active && digest !== previous.archive_sha256)) {
+      throw new Error(`Cannot refresh release-state: ${id}@${ver} has no consistent historical digest`);
+    }
+  }
+  return versions;
+}
+
 export function buildReleaseStateFromLiveIndex({
   repoRoot,
   v2Bytes = null,
@@ -201,10 +221,11 @@ export function buildReleaseStateFromLiveIndex({
     const rawPkg = rawV2ById.get(plugin.id);
     const prevPkg = prevState?.packages?.[plugin.id] ?? null;
     const planItem = plannedPublishById.get(plugin.id) ?? null;
+    const history = plugin.origin === 'curated' ? curatedHistory(plugin.id, prevPkg) : null;
     if (!planItem && prevPkg && prevPkg.exported_versions?.some(ver => hiddenRelease(distribution, plugin.id, ver))) {
       // A policy update changes distribution, never the original publication receipt or version floor.
-      const history = verifiedHistory(plugin, rawPkg, prevPkg, distribution, prevPkg.exported_versions, null, trustedKeyIds);
-      packages[plugin.id] = Object.keys(history).length > 1 ? { ...prevPkg, version_digests: history } : prevPkg;
+      const digests = verifiedHistory(plugin, rawPkg, prevPkg, distribution, prevPkg.exported_versions, null, trustedKeyIds);
+      packages[plugin.id] = Object.keys(digests).length > 1 ? { ...prevPkg, version_digests: digests } : prevPkg;
       if (prevPkg.content_digest) withDigestCount += 1;
       continue;
     }
@@ -227,15 +248,18 @@ export function buildReleaseStateFromLiveIndex({
     }
 
     const rawVersionsByVer = new Map((rawPkg.versions ?? []).map((v) => [v.version, v]));
+    if (plugin.origin === 'curated' && rawVersionsByVer.size !== rawPkg.versions.length) {
+      throw new Error(`Cannot refresh release-state: ${plugin.id} has duplicate versions in live v2 index`);
+    }
     const latestStable = plugin.origin === 'curated'
       ? (livePkg.latest_stable_version ?? null)
       : (isPrerelease(plugin.version) ? (livePkg.latest_stable_version ?? null) : plugin.version);
     const latestPre = plugin.origin === 'curated'
       ? (livePkg.latest_prerelease_version ?? null)
       : (isPrerelease(plugin.version) ? plugin.version : (livePkg.latest_prerelease_version ?? null));
-    const expectedVersions = plugin.origin === 'curated'
-      ? [...new Set([...(prevPkg?.exported_versions ?? []), ...plugin.exportedVersions])]
-      : [...new Set([...(prevPkg?.exported_versions ?? []), plugin.version, latestStable, latestPre].filter(Boolean))];
+    const expectedVersions = history
+      ? [...new Set([...history, ...plugin.exportedVersions])]
+      : [...new Set([...(prevPkg?.exported_versions ?? []), plugin.version, ...(latestStable ? [latestStable] : []), ...(latestPre ? [latestPre] : [])])];
 
     const versionDigests = verifiedHistory(plugin, rawPkg, prevPkg, distribution, expectedVersions, planItem, trustedKeyIds);
     const node = graph?.nodes.get(plugin.id) ?? null;
@@ -385,7 +409,7 @@ function verifiedHistory(plugin, rawPkg, previous, distribution, required, planI
       return [version, hidden.archive_sha256];
     }
     if (!asset) throw new Error(`Cannot initialize release-state: workspace ${plugin.origin} version ${tag} is not published in live index`);
-    if (pin && asset.sha256 !== pin) throw new Error(`Cannot refresh immutable historical digest for ${tag}`);
+    if (pin && asset.sha256 !== pin) throw new Error(`Cannot refresh ${tag}: immutable historical digest changed`);
     if (!SHA256_RE.test(asset.sha256 ?? '') || !trustedKeys.has(asset.signer_key_id)) {
       throw new Error(`Cannot initialize release-state: live asset ${tag} has invalid digest or untrusted signer`);
     }

@@ -18,20 +18,6 @@ impl crate::dsh_engine::CuaEffects {
         self.pause_for_app = enabled;
         self
     }
-
-    pub(crate) fn observe_app_consent(&self, req: &DshCuaRequest) {
-        if !self.pause_for_app || req.method != "getApp" {
-            return;
-        }
-        if let Some(id) = req.params["selector"]
-            .as_str()
-            .filter(|id| valid_application_id(id))
-        {
-            let _ = self
-                .permission
-                .set(("CUA_APP_CONSENT_REQUIRED", json!({"consent_app":id})));
-        }
-    }
 }
 
 fn window_key(row: &Value) -> Option<String> {

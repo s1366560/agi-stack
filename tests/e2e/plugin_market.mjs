@@ -52,7 +52,7 @@ test('6. signed offline market, DSH previews and full package restart', async t 
     copyFileSync(signedPaths[i], target);
     files.set(id, target);
   }
-  buildAutomationRelease(kit,files,packages);
+  const automationFile = buildAutomationRelease(kit,files,packages);
   const [first,second] = files.values();
   const compare = file => cli('verify',first,'--trusted-keys',join(stage,'trusted.json'),'--same-payload-as',file);
   compare(first);
@@ -76,34 +76,92 @@ test('6. signed offline market, DSH previews and full package restart', async t 
   ids.sort();
   assert.ok(parsed.items.every(p=>p.install_spec===p.id && p.versions[0].signer_key_id));
 
-  // Exercise every published pack and include any independent packages.
+  // Keep the original signed releases for older hosts. Run the whole new
+  // install through the physical distribution, including bundled members.
+  const distribution = join(stage, 'distribution');
+  cli('bundle', packages, '--out-dir', distribution, '--key', join(stage, 'publisher.key'));
+  const outputs = readdirSync(distribution);
+  const children = ['agistack.orchestration', 'agistack.workflows'];
+  const families = [
+    ['agistack.agent-runtime', 'agistack.deliverables', 'agistack.bot-agent-bridge'],
+    ['agistack.plan-todo', 'agistack.subagent-team'],
+    [envelope, ...children],
+  ];
+  const standalone = ids.filter(id => !families.flat().includes(id));
+  const bundles = families.slice(0, 2).map(([root]) => root + '.agibundle');
+  const expected = [...bundles, basename(automationFile), ...standalone.map(id => basename(files.get(id)))];
+  assert.deepEqual(outputs.sort(), expected.sort());
+  assert.equal(outputs.length, ids.length - 4);
+  assert.deepEqual(readFileSync(join(distribution, basename(automationFile))), readFileSync(automationFile));
+  for (const file of [...bundles, basename(automationFile)]) {
+    cli('verify', join(distribution, file), '--trusted-keys', join(stage, 'trusted.json'));
+  }
   kit.trust(kit.options.dataDir,kit.options.profile);
-  host = await startHost({...kit.options,skipDefaultPlugins:true,extraArgs:['--seed-plugins-dir',packages]});
+  host = await startHost({...kit.options,skipDefaultPlugins:true,extraArgs:['--seed-plugins-dir',distribution]});
   const packs = () => host.json('GET','/api/v1/plugins/market/packs');
   const initial = await packs();
-  assert.equal(initial.length,4);
+  assert.equal(initial.filter(p=>p.category!=='bundle').length,4);
+  const products = initial.filter(p=>p.category==='bundle');
+  assert.equal(products.length, families.length);
+  for (const family of families) {
+    assert.deepEqual(products.find(p=>p.id===family[0])?.plugin_ids.toSorted(), family.toSorted());
+  }
   assert.ok(initial.every(p=>p.installed_count===0));
   assert.ok(initial.find(p=>p.id==='developer-workstation')?.plugin_ids.includes('agistack.rightbar'));
-  const grouped = new Set(initial.flatMap(p=>p.plugin_ids));
-  const specs = [...initial.map(p=>'pack:'+p.id), ...ids.filter(id=>!grouped.has(id))];
-  // Full-catalog inspection and confirmation each validate every guest sequentially.
+  // The old memory preset names the independent children. Install the new
+  // envelope only after its runtime provider is active, then replay all presets.
+  const selected = initial.filter(p=>p.id!==envelope && p.id!=='memory-and-workflows');
+  const grouped = new Set(selected.flatMap(p=>p.plugin_ids));
+  const independent = ids.filter(id=>!children.includes(id));
+  const specs = [...selected.map(p=>'pack:'+p.id), ...independent.filter(id=>!grouped.has(id))];
   const catalogTimeout = Math.max(DEFAULT_TIMEOUT_MS,ids.length * 12000);
-  const plan = await host.json('POST','/api/v1/plugins/market/plan',{json:{specs},timeoutMs:catalogTimeout});
-  assert.deepEqual(plan.unresolved,[]);
-  assert.equal(plan.to_install_count,ids.length);
-  assert.deepEqual(plan.steps.map(s=>s.plugin_id).sort(),ids);
-  const order = plan.steps.map(s=>s.plugin_id);
-  assert.ok(order.indexOf('agistack.mcp') < order.indexOf('agistack.lsp'));
-  const batch = await host.json('POST','/api/v1/plugins/install/batch',{json:{specs,plan_sha256:plan.plan_sha256},timeoutMs:catalogTimeout});
-  assert.equal(batch.enqueued_tasks.length,ids.length);
-  for (const entry of batch.enqueued_tasks) {
-    const task=await host.pollPluginTask(entry.id,{timeoutMs:Math.max(60000,DEFAULT_TIMEOUT_MS)});
-    assert.equal(task.status,'done',entry.plugin_id+' '+(task.error||task.status));
+  const resolve = specs => host.json('POST','/api/v1/plugins/market/plan',{json:{specs},timeoutMs:catalogTimeout});
+  async function installPlan(specs, targets) {
+    const plan = await resolve(specs);
+    assert.deepEqual(plan.unresolved,[]);
+    assert.equal(plan.to_install_count,targets.length);
+    const order = plan.steps.map(s=>s.plugin_id);
+    assert.deepEqual(order.toSorted(),targets.toSorted());
+    const batch = await host.json('POST','/api/v1/plugins/install/batch',{json:{specs,plan_sha256:plan.plan_sha256},timeoutMs:catalogTimeout});
+    assert.equal(batch.enqueued_tasks.length,targets.length);
+    for (const entry of batch.enqueued_tasks) {
+      const task=await host.pollPluginTask(entry.id,{timeoutMs:Math.max(60000,DEFAULT_TIMEOUT_MS)});
+      assert.equal(task.status,'done',entry.plugin_id+' '+(task.error||task.status));
+    }
+    return order;
   }
+  const order = await installPlan(specs,independent);
+  assert.ok(order.indexOf('agistack.mcp') < order.indexOf('agistack.lsp'));
+  await installPlan(['pack:'+envelope],[envelope]);
+  const all = [...ids,envelope].sort();
+  const rows = async () => (await host.json('GET','/api/v1/plugins')).plugins;
+  const assertAutomation = async enabled => {
+    const installed = new Map((await rows()).map(row=>[row.id,row]));
+    assert.deepEqual(installed.get(envelope).permissions_granted,[]);
+    for (const id of children) {
+      const row = installed.get(id);
+      assert.equal(row.source,'component:'+envelope);
+      assert.equal(row.can_uninstall,false);
+      assert.equal(row.enabled,enabled.includes(id));
+      assert.equal(row.permissions_granted.includes('ui:notify'),false);
+      if (row.enabled) assert.deepEqual(row.permissions_granted.toSorted(),row.permissions_required.toSorted());
+    }
+  };
+  await assertAutomation([]);
+  for (const [index,id] of children.entries()) {
+    await host.json('POST','/api/v1/plugins/'+id+'/toggle',{json:{enabled:true,cascade:false}});
+    await assertAutomation(children.slice(0,index+1));
+  }
+  const replay = await resolve(initial.map(p=>'pack:'+p.id));
+  assert.deepEqual(replay.unresolved,[]);
+  assert.equal(replay.to_install_count,0);
+  assert.deepEqual(replay.steps.map(s=>s.plugin_id).sort(),[...new Set(initial.flatMap(p=>p.plugin_ids))].sort());
   assert.ok((await packs()).every(p=>p.installed_count===p.total_count));
   const assertStates = async state => {
-    const {plugins:rows} = await host.json('GET','/api/v1/plugins');
-    assert.deepEqual(rows.filter(r=>r.state===state).map(r=>r.id).sort(),ids);
+    const plugins = await rows();
+    assert.deepEqual(plugins.map(r=>r.id).sort(),all);
+    assert.deepEqual(plugins.filter(r=>r.state===state).map(r=>r.id).sort(),all);
+    if (state==='active') await assertAutomation(children);
   };
   await assertStates('active');
   const {slots} = await host.json('GET','/api/v1/ui/assembly');
@@ -112,7 +170,7 @@ test('6. signed offline market, DSH previews and full package restart', async t 
     'agistack.deliverables:changes','agistack.plan-todo:plan']) {
     assert.ok(tabs.some(s=>s.plugin_id+':'+s.id===pair), 'missing signed panel '+pair);
   }
-  t.diagnostic(ids.length+' signed packages active');
+  t.diagnostic(all.length+' signed components active in '+outputs.length+' products');
   const api='/api/v1/p/agistack.';
   const get = path => host.json('GET',api+path);
   const {session_id} = await host.createSession({title:'delivery'});

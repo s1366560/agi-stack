@@ -13,9 +13,9 @@ import {
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
 
-test('loadWorkspaceInventory discovers all 26 official plugins and 4 curated packages on real repo', () => {
+test('loadWorkspaceInventory discovers all 27 official plugins and 4 curated packages on real repo', () => {
   const inv = loadWorkspaceInventory(REPO_ROOT);
-  assert.equal(inv.officialPlugins.length, 26);
+  assert.equal(inv.officialPlugins.length, 27);
   assert.equal(inv.curatedPlugins.length, 4);
   assert.equal(inv.toolchain.rustChannel, '1.100.1');
   assert.equal(inv.toolchain.nodeVersion, '26.15.1');
@@ -35,6 +35,10 @@ test('loadWorkspaceInventory discovers all 26 official plugins and 4 curated pac
   assert.equal(opensky.kind, 'wasm_module');
   assert.equal(opensky.hasUi, true);
   assert.deepEqual(opensky.versionParityErrors, []);
+  const evals = inv.byId.get('agistack.evals');
+  assert.equal(evals.kind, 'wasm_module');
+  assert.equal(evals.hasUi, true);
+  assert.deepEqual(evals.versionParityErrors, []);
 
   const browser = inv.byId.get('agistack.browser');
   assert.equal(browser.kind, 'mcp');
@@ -43,7 +47,9 @@ test('loadWorkspaceInventory discovers all 26 official plugins and 4 curated pac
 
   const jsonTools = inv.byId.get('agistack-plugin-json-tools');
   assert.equal(jsonTools.origin, 'curated');
-  assert.deepEqual(jsonTools.exportedVersions, ['2.0.0', '2.0.1']);
+  assert.deepEqual(jsonTools.versionParityErrors, []);
+  assert.match(jsonTools.version, /^\d+\.\d+\.\d+$/);
+  assert.deepEqual(jsonTools.exportedVersions, [jsonTools.version]);
 });
 
 test('resolvePluginGraph matches exact real-repo wasm32 and native MCP workspace dependency matrix', () => {
@@ -51,28 +57,30 @@ test('resolvePluginGraph matches exact real-repo wasm32 and native MCP workspace
   const graph = resolvePluginGraph(REPO_ROOT, inv);
 
   // Verify exact blast radius for shared crates measured during audit:
-  // 1) Guest SDK/transport code affects only the 23 wasm_module plugins (not native MCP browser/lsp)
+  // 1) Guest SDK/transport code affects only the 24 wasm_module plugins (not native MCP browser/lsp)
   const sdkImpact = affectedPluginsForFiles(graph, ['crates/plugin-sdk/src/lib.rs']);
-  assert.equal(sdkImpact.size, 23);
+  assert.equal(sdkImpact.size, 24);
   assert.equal(sdkImpact.has('agistack.browser'), false);
   assert.equal(sdkImpact.has('agistack.lsp'), false);
   assert.equal(sdkImpact.has('agistack.agent-runtime'), true);
   assert.equal(sdkImpact.has('agistack.opensky'), true);
+  assert.equal(sdkImpact.has('agistack.evals'), true);
 
-  // 2) Manifest serialization (PluginManifestV2 -> agistack-plugin.json) affects ALL 30 packages including browser & lsp
+  // 2) Manifest serialization (PluginManifestV2 -> agistack-plugin.json) affects ALL 31 packages including browser & lsp
   const manifestImpact = affectedPluginsForFiles(graph, ['crates/plugin-abi/src/manifest.rs']);
-  assert.equal(manifestImpact.size, 30);
+  assert.equal(manifestImpact.size, 31);
   assert.equal(manifestImpact.has('agistack.browser'), true);
   assert.equal(manifestImpact.has('agistack.lsp'), true);
   assert.equal(manifestImpact.has('agistack.agent-runtime'), true);
   assert.equal(manifestImpact.has('agistack.opensky'), true);
   const manifestSubImpact = affectedPluginsForFiles(graph, ['crates/plugin-abi/src/manifest/execution.rs']);
-  assert.equal(manifestSubImpact.size, 30);
+  assert.equal(manifestSubImpact.size, 31);
   assert.equal(manifestSubImpact.has('agistack.browser'), true);
   assert.equal(manifestSubImpact.has('agistack.lsp'), true);
 
   const bundlerImpact = affectedPluginsForFiles(graph, ['packages/plugin-bundler/src/index.mjs']);
-  assert.equal(bundlerImpact.size, 19);
+  assert.equal(bundlerImpact.size, 20);
+  assert.equal(bundlerImpact.has('agistack.evals'), true);
   assert.equal(bundlerImpact.has('agistack.browser'), true);
   assert.equal(bundlerImpact.has('agistack.opensky'), true);
   assert.equal(bundlerImpact.has('agistack.lsp'), false);
@@ -113,7 +121,7 @@ test('resolvePluginGraph matches exact real-repo wasm32 and native MCP workspace
 
   // Path-only Cargo.lock change conservatively flags plugins with Cargo lock subgraphs
   const lockImpact = affectedPluginsForFiles(graph, ['Cargo.lock']);
-  assert.equal(lockImpact.size, 25);
+  assert.equal(lockImpact.size, 26);
   assert.equal(lockImpact.has('agistack.agent-runtime'), true);
   assert.equal(lockImpact.has('agistack.browser'), true);
   assert.equal(lockImpact.has('agistack.opensky'), true);

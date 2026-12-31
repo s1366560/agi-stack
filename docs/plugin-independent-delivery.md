@@ -8,7 +8,7 @@
 
 ### 代码边界与发布影响
 
-当前第一方目录的 26 份清单中有 23 个 Wasm、2 个 MCP 和 1 个声明式包。所有清单均启用并行安装，没有一个请求 `host.service.*`。新装的默认宿主不编译插件 backend。历史包通过显式的兼容特性使用旧服务。判断一次变更是否需要重发宿主时，应同时核对[资源端口](../crates/plugin-abi/src/manifest/resource_ports.rs)、清单权限和客户端已公布的能力。
+当前第一方目录的 27 份清单中有 24 个 Wasm、2 个 MCP 和 1 个声明式包。所有清单均启用并行安装，没有一个请求 `host.service.*`。新装的默认宿主不编译插件 backend。历史包通过显式的兼容特性使用旧服务。判断一次变更是否需要重发宿主时，应同时核对[资源端口](../crates/plugin-abi/src/manifest/resource_ports.rs)、清单权限和客户端已公布的能力。
 
 | 变更 | 负责校验的代码 | 发布影响 |
 | --- | --- | --- |
@@ -35,6 +35,7 @@
 | cloud-edge | 设备操作、目标选择和调度策略 | 设备连接、隧道、任务回执和转发 |
 | cua | 技能目录、激活和操作选择 | 设备同意、输入仲裁和签名助手 |
 | opensky | 桌面命令、工作流策略和流式显示 | 授权、窗口、录制、语音和工作流执行 |
+| evals | 评测命令准入、请求校验和界面 | 绑定原请求的 Cloud 控制面传输、租户身份和凭据 |
 
 端口以及受保护的操作集合也有兼容边界。修改能力实现、增加宿主尚不支持的操作或扩大受信任范围，仍需先发布宿主。CUA 助手和 Opensky 桌面程序沿用各自的签名程序、包标识和平台校验，不开放任意原生插件入口。
 
@@ -62,6 +63,12 @@ pkg=$(find "$work/releases" -name '*.agipkg' -print -quit)
 - 仓外开发时，若本机没有可用的已发布 SDK，可设置 `AGISTACK_SDK_ROOT` 指向这份仓库。先执行 `agistack-plugin check example.notes --strict`，确认生成并保留 `backend/Cargo.lock`，再执行锁定构建。离线构建需要一份已解析且本机已有依赖缓存的锁文件。
 - `verify` 校验内容及签名。配置 `--trusted-keys` 才能要求签名来自指定信任源。安装并行包始终要求本机信任该发布者。临时签名不会自动获得宿主信任。
 - `archive_sha256` 标识归档原始字节，`checksums_sha256` 用于比较相同版本的有效载荷。安装目录摘要、审批绑定和这两个摘要各有用途，不可混用。不要用 `--overwrite` 改写已发布版本。
+
+### 单包和产品下载
+
+仓库的 27 个模块可组合成 22 个产品下载项。Agent、Plan 的 `.agibundle` 从签名的 v3 索引选择各成员的稳定版本，逐包核对签名和摘要，再签名分发。成员沿用各自的版本，升级一个成员无需重发同组模块。Automations 的 `.agipkg` 内嵌两个签名组件，更新组件会触发重新封装。下载页在任一选定成员被下架时隐藏整个产品，其他可用模块仍可从索引单独获取。
+
+用 `agistack-plugin bundle <signed-dir> --out-dir <new-dir> --key <publisher.key>` 构建离线产品。用 `agistack-plugin verify <distribution.agibundle> --trusted-keys <keys.json>` 校验来源。涉及本地配置和账本的 `plugin migrate` 由 `agistack-host` 持写锁执行，不能在同一配置运行时并行迁移。
 
 ### 选择发布范围
 

@@ -1,7 +1,7 @@
 schema_version = "3.0"
 id = "agistack.cua"
 name = "Desktop Computer Use"
-version = "0.5.1"
+version = "0.6.0"
 description = "Inspect and control desktop applications with per-app consent. Actual input requires operating system permissions."
 category = "automation"
 keywords = ["cua", "computer-use", "desktop", "automation", "ptc"]
@@ -51,6 +51,7 @@ required = [
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.cua",
     "event:handle:cua.permission.check",
+    "event:handle:cua.permission.review",
     "event:handle:tools.invoke.cua_run_code",
     "event:handle:tools.invoke.cua_reset",
     "event:handle:tools.invoke.cua_get_api_reference",
@@ -101,6 +102,10 @@ description = "Published when a validated CUA operation is submitted after conse
 [[events.publishes]]
 topic = "cua.operation.prepare"
 description = "Published immediately before a CUA operation executes on the native provider"
+
+[[events.handles]]
+topic = "cua.permission.review"
+description = "Review one local owner decision on a bound Computer Use operation"
 
 [[events.handles]]
 topic = "cua.permission.check"

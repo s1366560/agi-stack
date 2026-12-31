@@ -30,11 +30,26 @@ fn refusal(status: u16, code: &str) -> PluginHttpResponse {
     PluginHttpResponse::json(status, &json!({"error":code,"failure":failure}))
 }
 
+fn decision_failure(error: agistack_adapters_cua::DshCuaError) -> PluginHttpResponse {
+    match error.code {
+        "CUA_PERMISSION_CONFLICT" | "APP_NOT_AVAILABLE" => refusal(409, error.code),
+        "CUA_INPUT_CLEANUP_UNCONFIRMED" => {
+            let mut failure = FailureInfo::new(FailureDomain::Permission, error.code);
+            failure.effect = EffectStatus::Applied;
+            PluginHttpResponse::json(409, &json!({"error":error.code, "failure":failure}))
+        }
+        _ => err_resp(500, error.code, &error.message),
+    }
+}
+
 async fn save_decision(
     host: &ScopedHostApi,
     engine: &DshCuaEngine,
     request: &PluginHttpRequest,
 ) -> PluginHttpResponse {
+    if request.principal.auth_method != "local_ipc" {
+        return refusal(403, "DESKTOP_OWNER_REQUIRED");
+    }
     if host
         .check_principal_permission(&request.principal, "agistack.cua:manage")
         .is_err()
@@ -48,6 +63,7 @@ async fn save_decision(
     let CuaApplicationDecisionRequest {
         id,
         decision,
+        revision,
         from_catalog,
     } = match request.json_body() {
         Ok(parsed) => parsed,
@@ -60,42 +76,56 @@ async fn save_decision(
         return refusal(400, "INVALID_APP_ID");
     }
     let from_catalog = from_catalog.unwrap_or_default();
-    let app_name = if from_catalog {
-        let rows = match catalog::applications(host, engine, request).await {
-            Ok(rows) => rows,
-            Err(error) => return error,
-        };
-        let Some(selected) = rows.into_iter().find(|candidate| candidate.id == id) else {
-            return refusal(409, "APP_NOT_AVAILABLE");
-        };
+    let state = engine.applications();
+    if revision.as_ref().is_some_and(|r| r != &state.revision) {
+        return refusal(409, "CUA_PERMISSION_CONFLICT");
+    }
+    // Restrict an existing grant even if the app has closed. Do not
+    // accidentally rebind that grant to a different build with the same ID.
+    let restrict = decision == CuaApplicationDecision::AlwaysDeny
+        || (decision == CuaApplicationDecision::AlwaysView
+            && state.grants.iter().any(|r| r.id == id));
+    let app = if from_catalog || (!restrict && engine.requires_verified_app(&id)) {
         if !catalog::authorized(host, request) {
             return refusal(403, "DESKTOP_OWNER_REQUIRED");
         }
-        selected.app_name
+        if super::listing::Listing::select(host, &request.principal)
+            .await
+            .is_err()
+        {
+            return refusal(403, "LISTING_DISABLED");
+        }
+        let target = json!({"consent_app":id});
+        let selected = match engine
+            .recheck_consent_app("desktop-settings", &target)
+            .await
+        {
+            Ok(app) => app,
+            Err(error) => return decision_failure(error),
+        };
+        if !catalog::authorized(host, request) || !host.is_current() {
+            return refusal(403, "DESKTOP_OWNER_REQUIRED");
+        }
+        selected
     } else {
-        id.clone()
-    };
-    let app = CuaAppDescriptor {
-        app_name,
-        icon_target: from_catalog.then(|| id.clone()),
-        id,
-        executable_path: None,
-        attributes: Default::default(),
+        CuaAppDescriptor {
+            app_name: id.clone(),
+            icon_target: None,
+            id,
+            executable_path: None,
+            attributes: Default::default(),
+        }
     };
     let choice = match decision {
+        CuaApplicationDecision::AlwaysView => CuaConsentChoice::AlwaysView,
         CuaApplicationDecision::AlwaysAllow => CuaConsentChoice::AlwaysAllow,
         CuaApplicationDecision::AlwaysDeny => CuaConsentChoice::AlwaysDeny,
     };
     if let Err(error) = engine
-        .permissions
-        .record_decision("desktop-settings", &app, choice)
+        .save_app_decision("desktop-settings", &app, choice, Some(&state.revision))
+        .await
     {
-        return err_resp(500, "PERMISSION_STORE_ERROR", &error);
-    }
-    if choice == CuaConsentChoice::AlwaysDeny {
-        if let Err(error) = engine.retire_app(&app.id).await {
-            return err_resp(500, error.code, &error.message);
-        }
+        return decision_failure(error);
     }
     PluginHttpResponse::ok_json(&engine.applications())
 }
@@ -334,51 +364,36 @@ pub(crate) fn register_routes(
             }),
         )?;
     }
-    {
+    for (path, clear_refusal) in [("/access/revoke", false), ("/access/retry-approval", true)] {
         let eng = Arc::clone(&engine);
+        let access = host.clone();
         host.routes_register(
             "POST",
-            "/access/revoke",
+            path,
             route_handler(move |req| {
                 let eng = Arc::clone(&eng);
+                let access = access.clone();
                 async move {
-                    let parsed: CuaApplicationIdRequest = match serde_json::from_slice(&req.body) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            return err_resp(400, "INVALID_BODY", &e.to_string());
-                        }
-                    };
-                    let revoked = match eng.permissions.revoke(&parsed.id) {
-                        Ok(removed) => removed,
-                        Err(err) => return err_resp(500, "PERMISSION_STORE_ERROR", &err),
-                    };
-                    if let Err(error) = eng.retire_app(&parsed.id).await {
-                        return err_resp(500, error.code, &error.message);
+                    if req.principal.auth_method != "local_ipc"
+                        || access
+                            .check_principal_permission(&req.principal, "agistack.cua:manage")
+                            .is_err()
+                    {
+                        return refusal(403, "DESKTOP_OWNER_REQUIRED");
                     }
-                    PluginHttpResponse::ok_json(&json!({"revoked":revoked,"id":parsed.id}))
-                }
-            }),
-        )?;
-    }
-    {
-        let eng = Arc::clone(&engine);
-        host.routes_register(
-            "POST",
-            "/access/retry-approval",
-            route_handler(move |req| {
-                let eng = Arc::clone(&eng);
-                async move {
-                    let parsed: CuaApplicationIdRequest = match serde_json::from_slice(&req.body) {
+                    let parsed: CuaApplicationIdRequest = match req.json_body() {
                         Ok(v) => v,
-                        Err(e) => {
-                            return err_resp(400, "INVALID_BODY", &e.to_string());
-                        }
+                        Err(e) => return err_resp(400, "INVALID_BODY", &e),
                     };
-                    match eng.retry_approval(&parsed.id) {
-                        Ok(cleared) => PluginHttpResponse::ok_json(
-                            &json!({ "cleared": cleared, "id": parsed.id }),
-                        ),
-                        Err(err) => err_resp(500, err.code, &err.message),
+                    match eng
+                        .remove_app_decision(&parsed.id, clear_refusal, parsed.revision.as_deref())
+                        .await
+                    {
+                        Ok(removed) => {
+                            let key = if clear_refusal { "cleared" } else { "revoked" };
+                            PluginHttpResponse::ok_json(&json!({(key):removed, "id":parsed.id}))
+                        }
+                        Err(error) => decision_failure(error),
                     }
                 }
             }),

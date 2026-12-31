@@ -32,7 +32,9 @@ pub fn legacy_service_manifest(profile: &str, base_version: &str) -> Option<Plug
     contract.permissions.required.retain(|s| {
         !matches!(
             s.as_str(),
-            "event:request:cua.permission.check" | "event:request:opensky.sharing.check"
+            "event:request:cua.permission.check"
+                | "event:request:cua.permission.review"
+                | "event:request:opensky.sharing.check"
         )
     });
     if matches!(base_version, "0.4.0" | "0.4.1") {

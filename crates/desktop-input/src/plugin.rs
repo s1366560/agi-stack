@@ -38,6 +38,8 @@ mod control;
 mod desktop;
 #[path = "listing.rs"]
 mod listing;
+#[path = "review.rs"]
+mod review;
 use listing::Listing;
 
 #[path = "routes.rs"]
@@ -93,6 +95,7 @@ struct EnginePtcInvoker {
     engine: Arc<DshCuaEngine>,
     session_id: String,
     effects: CuaEffects,
+    last_rejection: std::sync::Mutex<Option<(&'static str, String)>>,
 }
 
 // A program can pause after a confirmed write. Do not return a no-effect
@@ -108,7 +111,7 @@ fn permission_pause(effects: &CuaEffects) -> Option<Value> {
 
 fn operation_error(env: &EventEnvelope, effects: &CuaEffects, message: String) -> RuntimeError {
     if effects.may_have_written() {
-        RuntimeError::Other(message)
+        RuntimeError::Other(format!("CUA_OUTCOME_UNKNOWN: {message}"))
     } else {
         env.reject_tool(message)
     }
@@ -135,6 +138,7 @@ impl PtcToolInvoker for EnginePtcInvoker {
             .await
         {
             Ok(result) => {
+                *self.last_rejection.lock().expect("diagnostic") = None;
                 let result = self.listing.apply(&req.method, result);
                 let preview = result.to_string();
                 Ok(PtcToolCallRecord {
@@ -148,13 +152,16 @@ impl PtcToolInvoker for EnginePtcInvoker {
             }
             Err(err) => {
                 let msg = err.to_string();
+                let preview: String = msg.chars().take(200).collect();
+                *self.last_rejection.lock().expect("diagnostic") =
+                    Some((err.code, preview.clone()));
                 Ok(PtcToolCallRecord {
                     call_id: call_id.to_string(),
                     tool: tool.to_string(),
                     arguments,
-                    output: json!({ "error": msg }),
+                    output: json!({ "error": msg, "code": err.code }),
                     is_error: true,
-                    result_preview: msg.chars().take(200).collect(),
+                    result_preview: preview,
                 })
             }
         }
@@ -503,6 +510,7 @@ impl CuaPlugin {
                             engine: Arc::clone(&eng),
                             session_id: session_id.clone(),
                             effects,
+                            last_rejection: Default::default(),
                         });
                         let result = ptc.execute_with_arc_invoker(&req, invoker.clone()).await;
                         // A script can catch a helper error or exit while a write
@@ -538,9 +546,20 @@ impl CuaPlugin {
                             }
                             Err(err) => {
                                 let cleanup = eng.sessions.needs_input_cleanup(&session_id);
-                                let message = cua_run_failure(&eng, &session_id, err).await;
+                                let mut message = cua_run_failure(&eng, &session_id, err).await;
+                                // Preserve a propagated native rejection. A caught failure followed
+                                // by an unrelated script error, timeout or budget limit is separate.
+                                if let Some((code, preview)) =
+                                    invoker.last_rejection.lock().expect("diagnostic").as_ref()
+                                {
+                                    if message.contains(preview) && !message.starts_with(code) {
+                                        message = format!("{code}: {message}");
+                                    }
+                                }
                                 if cleanup {
-                                    Err(RuntimeError::Other(message))
+                                    Err(RuntimeError::Other(format!(
+                                        "CUA_OUTCOME_UNKNOWN: {message}"
+                                    )))
                                 } else {
                                     Err(operation_error(&env, &invoker.effects, message))
                                 }
@@ -653,14 +672,18 @@ pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginMa
     let mut previous = crate::manifest();
     previous.version = version.into();
     previous.runtime.desktop_helper = None;
-    previous
-        .events
-        .handles
-        .retain(|e| e.topic != "cua.permission.check");
-    previous
-        .permissions
-        .required
-        .retain(|s| s != "event:handle:cua.permission.check");
+    previous.events.handles.retain(|e| {
+        !matches!(
+            e.topic.as_str(),
+            "cua.permission.check" | "cua.permission.review"
+        )
+    });
+    previous.permissions.required.retain(|s| {
+        !matches!(
+            s.as_str(),
+            "event:handle:cua.permission.check" | "event:handle:cua.permission.review"
+        )
+    });
     if matches!(version, "0.4.0" | "0.4.1") {
         return Some(previous);
     }

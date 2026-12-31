@@ -149,7 +149,8 @@ impl PgPluginRegistryStore {
         mutation: &DesiredStateMutation,
     ) -> CoreResult<()> {
         for pkg in &mutation.upsert_packages {
-            self.reclaim_namespace(tx, pkg).await?;
+            self.reclaim_namespace(tx, pkg, mutation.prevent_retained_reclaim)
+                .await?;
         }
         let Some(keys) = &mutation.retire_scoped_keys else {
             return Ok(());
@@ -241,10 +242,14 @@ impl PgPluginRegistryStore {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         pkg: &PluginDesiredPackageRecord,
+        prevent_retained_reclaim: bool,
     ) -> CoreResult<()> {
         let id = &pkg.plugin_id;
         let retirement = retired(tx, id).await?;
         if let Some(row) = &retirement {
+            if prevent_retained_reclaim && !row.purged {
+                return Err(CoreError::Plan(format!("{id} requires explicit reinstall")));
+            }
             if !drained(tx, row).await? {
                 return Err(conflict());
             }

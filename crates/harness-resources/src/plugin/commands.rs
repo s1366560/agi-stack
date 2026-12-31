@@ -225,6 +225,8 @@ impl HarnessResources {
                         if events::private_caller(&env).is_some() && res.delivery.is_some() {
                             reply["delivery"] = json!(res.delivery);
                         }
+                        effects::reply_metadata(&rt, &env.source_plugin, sid, res.turn, &mut reply)
+                            .await;
                         if matches!(
                             env.source_plugin.as_str(),
                             "agistack.workflows" | "agistack.orchestration"
@@ -395,6 +397,8 @@ impl HarnessResources {
                         if events::private_caller(&env).is_some() && res.delivery.is_some() {
                             reply["delivery"] = json!(res.delivery);
                         }
+                        effects::reply_metadata(&rt, &env.source_plugin, sid, res.turn, &mut reply)
+                            .await;
                         Ok(reply)
                     })
                 }),

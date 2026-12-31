@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
+import { FAMILY_TABLE } from './products.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { MULTI_PLATFORM_TARGETS, resolvePluginGraph } from './dependency-graph.mjs';
 import { isPrerelease, maxSemver } from './semver.mjs';
@@ -24,6 +26,11 @@ export function createSyntheticWorkspace(t, opts = {}) {
     mkdirSync(path.dirname(full), { recursive: true });
     writeFileSync(full, content);
   };
+
+  if (opts.automations) {
+    const family = JSON.stringify([AUTOMATIONS, ...COMPONENTS]);
+    write(FAMILY_TABLE, `pub const PLUGIN_FAMILIES: &[&[&str]] = &[&${family}];\n`);
+  }
 
   const rustChannel = opts.rustChannel ?? '1.100.1';
   const nodeVersion = opts.nodeVersion ?? '26.15.1';

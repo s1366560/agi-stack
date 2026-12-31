@@ -39,6 +39,7 @@ pub enum CuaPermissionStatus {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
 pub enum CuaApplicationDecision {
+    AlwaysView,
     AlwaysAllow,
     AlwaysDeny,
 }
@@ -78,7 +79,7 @@ pub struct CuaSystemPermissionStateDto {
     pub responsible_process: Option<CuaPermissionProcessDto>,
 }
 
-/// One saved application permission row (Always allow or Always deny).
+/// One saved application permission row, including the granted access level.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
@@ -97,6 +98,8 @@ pub struct CuaApplicationGrantDto {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
 pub struct CuaApplicationStateDto {
+    #[serde(default)]
+    pub revision: String,
     pub grants: Vec<CuaApplicationGrantDto>,
     pub refusals: Vec<CuaApplicationGrantDto>,
     pub persistence_available: bool,
@@ -179,6 +182,9 @@ pub struct CuaPermissionActionRequest {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
 pub struct CuaApplicationIdRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revision: Option<String>,
     pub id: String,
 }
 
@@ -198,6 +204,9 @@ pub struct CuaApplicationCandidateDto {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
 pub struct CuaApplicationDecisionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub from_catalog: Option<bool>,

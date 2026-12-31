@@ -6,7 +6,11 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::{cluster_hub_log_to_entry, cluster_task_to_snapshot, now_millis};
+use super::{
+    cluster_hub_log_to_entry, cluster_task_to_snapshot,
+    install_review::{update_basis, PACKAGE_BINDING},
+    now_millis,
+};
 use crate::agipkg::{self, TrustedPublisherEntry};
 use crate::cluster_backend::{
     ClusterCompatExemptionRecord, ClusterDesiredMutation, ClusterEnqueueTaskInput,
@@ -18,7 +22,6 @@ use crate::log_store::{PluginLogEntry, PluginLogQuery};
 use crate::manager::PluginManager;
 use crate::manifest::{CompatibilityExemption, AGISTACK_PLUGIN_API_VERSION};
 use crate::market::{MarketIndexConfig, MarketIndexKind};
-use crate::market_packs::BatchInstallResult;
 use crate::task_queue::PluginTaskSnapshot;
 
 impl PluginManager {
@@ -408,7 +411,7 @@ impl PluginManager {
 
     // --- Cluster Task Enqueue Endpoints (with Idempotency-Key & ActivePluginConflict) ---
 
-    async fn enqueue_cluster_task_record(
+    pub(super) async fn enqueue_cluster_task_record(
         &self,
         plugin_id: &str,
         operation: ClusterTaskOperation,
@@ -496,15 +499,24 @@ impl PluginManager {
             return Err("install spec must not be empty".into());
         }
         let plugin_id = infer_cluster_plugin_id(&spec);
+        let revision = self
+            .cluster_review_revision(
+                opts.allow_notifications,
+                opts.expected_sha256.as_deref(),
+                None,
+            )
+            .await?;
         self.enqueue_cluster_task_record(
             &plugin_id,
             ClusterTaskOperation::Install,
             opts.idempotency_key,
-            None,
+            revision,
             None,
             json!({
                 "spec": spec,
                 "expected_sha256": opts.expected_sha256,
+                "sha256_kind": PACKAGE_BINDING,
+                "allow_notifications": opts.allow_notifications,
                 "allow_incompatible": req.allow_incompatible,
             }),
         )
@@ -534,6 +546,25 @@ impl PluginManager {
                 )
             };
         }
+        if let Some(review) = &opts.review {
+            if review.plugin_id != plugin_id
+                || req.expected_sha256.as_ref() != Some(&review.expected_sha256)
+                || req
+                    .target_version
+                    .as_ref()
+                    .is_some_and(|v| v != &review.target_version)
+            {
+                return Err("update does not match the reviewed release".into());
+            }
+        }
+        let choice = opts
+            .review
+            .as_ref()
+            .and_then(|r| r.allow_notifications)
+            .or(opts.allow_notifications);
+        let revision = self
+            .cluster_review_revision(choice, req.expected_sha256.as_deref(), opts.review.as_ref())
+            .await?;
         let spec = req
             .local_spec
             .clone()
@@ -547,14 +578,16 @@ impl PluginManager {
             plugin_id,
             ClusterTaskOperation::Update,
             opts.idempotency_key,
-            None,
+            revision,
             None,
             json!({
                 "spec": spec,
                 "target_version": req.target_version,
                 "expected_sha256": req.expected_sha256,
                 "review": opts.review,
-                "review_revision": self.patch_revision()?,
+                "review_revision": revision,
+                "sha256_kind": PACKAGE_BINDING,
+                "allow_notifications": choice,
                 "allow_incompatible": req.allow_incompatible,
                 "allow_downgrade": req.allow_downgrade,
                 "force": req.force,
@@ -623,15 +656,25 @@ impl PluginManager {
         if !self.is_cluster_mode() {
             return self.enqueue_confirmed_updates(reviews).await;
         }
-        if reviews.is_empty() {
+        let mut seen = BTreeSet::new();
+        if reviews.is_empty() || !reviews.iter().all(|r| seen.insert(&r.plugin_id)) {
             return Err("expected a non-empty selection of distinct plugin updates".into());
         }
         let batch_id = format!(
             "ubatch-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..10]
         );
+        let snapshot = self.cluster_load_snapshot().await?;
+        let revision = snapshot.head.desired_revision.max(0) as u64;
+        let bases = reviews
+            .iter()
+            .map(|r| {
+                self.validate_review(r, revision)?;
+                update_basis(&snapshot, &r.plugin_id)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let mut tasks = Vec::with_capacity(reviews.len());
-        for review in reviews {
+        for (review, basis) in reviews.into_iter().zip(bases) {
             let spec = format!("{}@{}", review.plugin_id, review.target_version);
             let item_idem = idempotency_key
                 .as_ref()
@@ -648,7 +691,10 @@ impl PluginManager {
                         "target_version": review.target_version,
                         "expected_sha256": review.expected_sha256,
                         "review": review,
-                        "review_revision": self.patch_revision()?,
+                        "review_revision": revision,
+                        "allow_notifications": review.allow_notifications,
+                        "review_basis":basis,
+                        "sha256_kind": PACKAGE_BINDING,
                     }),
                 )
                 .await?;
@@ -708,55 +754,6 @@ impl PluginManager {
             json!({ "plugin_id": plugin_id }),
         )
         .await
-    }
-
-    pub async fn enqueue_batch_install_cluster(
-        self: &Arc<Self>,
-        specs: &[String],
-        accept_risk: bool,
-        accept_compat_exception: bool,
-        plan_sha256: &str,
-        notification_grants: &[String],
-        idempotency_key: Option<String>,
-    ) -> Result<BatchInstallResult, String> {
-        self.ensure_writes_allowed()?;
-        if self.external_plugins_disabled() {
-            return Err("external plugins disabled".into());
-        }
-        if !self.is_cluster_mode() {
-            return self
-                .enqueue_batch_install_with_notifications(
-                    specs,
-                    accept_risk,
-                    accept_compat_exception,
-                    plan_sha256,
-                    notification_grants,
-                )
-                .await;
-        }
-        let batch_id = format!("batch-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
-        let mut tasks = Vec::with_capacity(specs.len());
-        for (i, spec) in specs.iter().enumerate() {
-            let pid = infer_cluster_plugin_id(spec);
-            let item_idem = idempotency_key.as_ref().map(|k| format!("{k}:{i}"));
-            let task = self
-                .enqueue_cluster_task_record(
-                    &pid,
-                    ClusterTaskOperation::Install,
-                    item_idem,
-                    None,
-                    Some(batch_id.clone()),
-                    json!({ "spec": spec.trim() }),
-                )
-                .await?;
-            tasks.push(task);
-        }
-        Ok(BatchInstallResult {
-            requested: specs.to_vec(),
-            enqueued_tasks: tasks,
-            skipped_already_installed: Vec::new(),
-            unresolved: Vec::new(),
-        })
     }
 }
 

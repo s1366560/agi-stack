@@ -215,7 +215,30 @@ pub fn validate_dsh_request(
         }
     }
 
+    if params.contains_key("installed") || params.contains_key("identity") {
+        return Err(DshCuaError::new(
+            "INVALID_PARAMS",
+            "Application identity is resolved by the local provider",
+        ));
+    }
+    if req.method != "getApp"
+        && (params.contains_key("access") || params.contains_key("launchIfNeeded"))
+    {
+        return Err(DshCuaError::new(
+            "INVALID_PARAMS",
+            "access and launchIfNeeded are only for getApp",
+        ));
+    }
     if req.method == "getApp" {
+        if params
+            .keys()
+            .any(|k| !matches!(k.as_str(), "access" | "selector" | "launchIfNeeded"))
+        {
+            return Err(DshCuaError::new(
+                "INVALID_PARAMS",
+                "unexpected getApp option",
+            ));
+        }
         let selector = params
             .get("selector")
             .and_then(Value::as_str)
@@ -225,6 +248,14 @@ pub fn validate_dsh_request(
             return Err(DshCuaError::new(
                 "INVALID_PARAMS",
                 "getApp requires a non-empty selector string",
+            ));
+        }
+        if req.params["launchIfNeeded"] == true
+            && (req.params["access"] != "control" || !crate::valid_application_id(selector))
+        {
+            return Err(DshCuaError::new(
+                "INVALID_PARAMS",
+                "launchIfNeeded requires explicit control and an exact application ID",
             ));
         }
         if is_forbidden_app_target(selector) {
@@ -349,6 +380,9 @@ fn validate_method_parameters(req: &DshCuaRequest) -> Result<(), DshCuaError> {
             return Err(invalid(&format!("{key} must not be blank")));
         }
     }
+    if has("expectedField") && !matches!(req.method.as_str(), "invoke" | "setValue") {
+        return Err(invalid("unexpected field condition"));
+    }
     if (has("match") || has("timeoutMs")) && req.method != "waitForElement" {
         return Err(invalid("cannot use wait options"));
     }
@@ -428,6 +462,12 @@ fn validate_method_parameters(req: &DshCuaRequest) -> Result<(), DshCuaError> {
 
 fn parameter_schema(system_input_blocked: bool, max_click_hold_ms: u64) -> Value {
     let mut param_props = json!({
+        "expectedField": {"type":"object", "additionalProperties":false,
+            "properties":{"elementId":{"type":"string","minLength":1},"value":{"type":"string"}},
+            "required":["elementId","value"],
+            "description":"Only for invoke or setValue. Check the original field in the same window and snapshot immediately before the action."},
+        "access": {"enum":["view", "control"], "description":"Only for getApp. Defaults to view. Use control for a task that requires actions."},
+        "launchIfNeeded": {"type":"boolean", "description":"Only for getApp with access control when launching the app is requested and supported."},
         "selector": { "type": "string", "description": "Only for getApp. Use the exact authorized application ID (macOS bundle ID)." },
         "query": { "type": ["string", "null"] },
         "appHandle": { "type": "string", "description": "Opaque appHandle returned by getApp in this session. Never pass a bundle ID here." },
@@ -533,7 +573,7 @@ pub(crate) fn catalog_entries(plugin_id: &str, policy: DshValidationPolicy) -> V
         json!({
             "plugin_id": plugin_id,
             "name": TOOL_CUA_RUN_CODE,
-            "description": "Fresh QuickJS with no timers. Check await cua.getCapabilities() first. Use background controls. Query win.getInputCapabilities() when advertised before virtual input. Never activate or escalate automatically. Use await cua.getApp(exactId), require one matching window in await app.getWindows(), then await win.getSnapshot(). Use fresh element IDs with win.setValue or win.invoke. Verify via win.waitForElement(match) without replaying input. On macOS use win.selectItem for selectable Finder rows. If supported, read local OCR with win.getText() or inspect(await win.getScreenshot()). Await every operation.",
+            "description": "Fresh QuickJS with no timers. Check await cua.getCapabilities() first. For a test with no specified app, report capabilities and stop without probing other apps. Use background controls. Query win.getInputCapabilities() when advertised before virtual input. Never activate or escalate automatically. Use await cua.getApp(exactId) for viewing or await cua.getApp(exactId,{access:'control'}) for actions. Add launchIfNeeded:true only for a requested launch when supported. Let the desktop owner respond to the inline consent card. Preserve existing content and require one matching window in await app.getWindows(), then await win.getSnapshot(). Use fresh element IDs with win.setValue or win.invoke. Verify via win.waitForElement(match) without replaying input. On macOS use win.selectItem for selectable Finder rows. If supported, read local OCR with win.getText() or inspect(await win.getScreenshot()). Await every operation.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -566,7 +606,7 @@ pub(crate) fn catalog_entries(plugin_id: &str, policy: DshValidationPolicy) -> V
         json!({
             "plugin_id": plugin_id,
             "name": TOOL_CUA,
-            "description": "One low-level desktop operation. Use background controls. Query win.getInputCapabilities() when advertised before virtual input. Never activate or escalate automatically. First getApp with params.selector, then listWindows with the returned appHandle. Use those exact appHandle and windowId values for screenshot or getState. Never guess IDs. Every window element operation needs appHandle, windowId, snapshotId and elementId together. For editable fields use setValue with those four IDs and value directly. For multiple operations prefer cua_run_code. Check getCapabilities for supported methods.",
+            "description": "One low-level desktop operation. Use background controls. Query win.getInputCapabilities() when advertised before virtual input. Never activate or escalate automatically. First getApp with params.selector and access (view by default, control for actions), then listWindows with the returned appHandle. Use those exact appHandle and windowId values for screenshot or getState. Never guess IDs. Every window element operation needs appHandle, windowId, snapshotId and elementId together. For editable fields use setValue with those four IDs and value directly. For multiple operations prefer cua_run_code. Check getCapabilities for supported methods.",
             "input_schema": raw_tool_schema(policy),
             "read_only": false,
             "mutating": true,

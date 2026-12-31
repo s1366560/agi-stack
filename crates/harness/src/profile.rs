@@ -469,6 +469,7 @@ mod tests {
                 "agistack.tools-workspace",
                 "agistack.cloud-sandbox",
                 "agistack.cloud-edge",
+                "agistack.evals",
                 "agistack.rightbar",
                 "agistack.skills-rules",
                 "agistack.deliverables",
@@ -481,6 +482,7 @@ mod tests {
                 "agistack.agent-runtime",
                 "agistack.tools-workspace",
                 "agistack.skills-rules",
+                "agistack.deliverables",
             ]
         );
         assert_eq!(headless.sandbox.mode, "os_local");

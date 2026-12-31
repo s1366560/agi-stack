@@ -50,6 +50,8 @@ function makeSnapshot(overrides: Partial<SessionSnapshotDto> = {}): SessionSnaps
   };
 }
 
+const noDeliveries = { newest: true, items: [], next_cursor: null };
+
 function jsonRes(body: unknown, status = 200): Response {
   return {
     ok: status >= 200 && status < 300,
@@ -206,8 +208,8 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
       }
       if (url === '/api/v1/p/agistack.plan-todo/sessions/sess-1/plan') return jsonRes(null);
       if (url === '/api/v1/p/agistack.plan-todo/sessions/sess-1/todos') return jsonRes([]);
-      if (url === '/api/v1/p/agistack.deliverables/sessions/sess-1/deliverables?latest=true') {
-        return jsonRes([]);
+      if (url === '/api/v1/p/agistack.deliverables/sessions/sess-1/deliverables?newest=true&limit=1') {
+        return jsonRes(noDeliveries);
       }
       return jsonRes({}, 404);
     }) as unknown as typeof fetch;
@@ -317,7 +319,7 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
       await vi.advanceTimersByTimeAsync(200);
     });
     expect(requestedUrls).toEqual([
-      '/api/v1/p/agistack.deliverables/sessions/sess-1/deliverables?latest=true',
+      '/api/v1/p/agistack.deliverables/sessions/sess-1/deliverables?newest=true&limit=1',
     ]);
     requestedUrls.length = 0;
 
@@ -415,14 +417,10 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
       if (url.endsWith('/plan')) {
         return jsonRes({ title: 'Plan v1', status: 'draft', markdown: '# Plan' });
       }
-      if (
-        url.endsWith('/approvals') ||
-        url.endsWith('/attachments') ||
-        url.endsWith('/todos') ||
-        url.endsWith('/deliverables?latest=true')
-      ) {
+      if (url.endsWith('/approvals') || url.endsWith('/attachments') || url.endsWith('/todos')) {
         return jsonRes([]);
       }
+      if (url.endsWith('/deliverables?newest=true&limit=1')) return jsonRes(noDeliveries);
       return jsonRes({}, 404);
     }) as unknown as typeof fetch;
 
@@ -582,11 +580,11 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
         url.includes('/events') ||
         url.endsWith('/approvals') ||
         url.endsWith('/attachments') ||
-        url.endsWith('/todos') ||
-        url.endsWith('/deliverables?latest=true')
+        url.endsWith('/todos')
       ) {
         return jsonRes([]);
       }
+      if (url.endsWith('/deliverables?newest=true&limit=1')) return jsonRes(noDeliveries);
       return jsonRes({}, 404);
     }) as unknown as typeof fetch;
 
@@ -639,7 +637,7 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
     expect(requestedUrls.sort()).toEqual([
       '/api/v1/p/agistack.agent-runtime/sessions/sess-A/approvals',
       '/api/v1/p/agistack.agent-runtime/sessions/sess-A/attachments',
-      '/api/v1/p/agistack.deliverables/sessions/sess-A/deliverables?latest=true',
+      '/api/v1/p/agistack.deliverables/sessions/sess-A/deliverables?newest=true&limit=1',
       '/api/v1/p/agistack.plan-todo/sessions/sess-A/mode',
       '/api/v1/p/agistack.plan-todo/sessions/sess-A/plan',
       '/api/v1/p/agistack.plan-todo/sessions/sess-A/todos',

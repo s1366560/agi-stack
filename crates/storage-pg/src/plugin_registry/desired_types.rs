@@ -113,6 +113,8 @@ pub struct DesiredStateMutation {
     pub activate_artifacts: Vec<(String, i64)>,
     pub upsert_packages: Vec<PluginDesiredPackageRecord>,
     pub delete_packages: Vec<String>,
+    /// Bootstrap and batch "install missing" cannot reclaim a retained namespace.
+    pub prevent_retained_reclaim: bool,
     /// Set only for an uninstall. The CAS transaction revokes profile-scoped
     /// config secrets and retires the shared namespace when its last owner leaves.
     pub retire_scoped_keys: Option<Vec<String>>,

@@ -40,7 +40,7 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
   const commit = (action:string, version?:string) =>
     sdk.commands.execute<boolean>('file.review',{epoch:shared?.epoch, action, version}).catch(() => false);
   const autoInspect = workspaceRevision !== undefined || folderCount > 0;
-  const { id, items, phase, report, refreshDeliverables, loadHistory, active: artifactsActive } = useDeliverables();
+  const { id, items, phase, report, refreshDeliverables, loadOlder, active: artifactsActive } = useDeliverables();
   const failed = phase === 'failed' || phase === 'historyFailed';
   const [changes, setChanges] = useState<WorkspaceChangeDto[]>([]);
   const reviewed = useRef<WorkspaceChangeDto[]>([]);
@@ -223,10 +223,11 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
   }
 
   return {
-    versioned, canRevert, failure, copy, changes, scope, sessionId, refreshDeliverables, loadHistory,
+    versioned, canRevert, failure, copy, changes, scope, sessionId, refreshDeliverables,
     writable: shared?.writable !== false, copyFile, clipboard, resultMsg,
     deliveryPhase: id === sessionId ? phase : artifactsActive && sessionId ? 'loading' : 'idle',
     selectedKey, setSelectedKey, sharedVersion: shared?.version, busyKey, load:refresh, inspection, revert,
+    loadOlder: id === sessionId ? loadOlder : undefined, loadingOlder: id === sessionId && phase === 'history',
     deliverables: id === sessionId ? items : [], isMultiFolder: folderCount > 1,
   };
 }

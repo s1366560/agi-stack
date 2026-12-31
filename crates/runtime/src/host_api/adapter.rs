@@ -53,9 +53,10 @@ impl Plugin for ZeroPrivilegeFiberAdapter {
         let plugin_id = self.manifest.id.clone();
         // Context has reserved this ID and checked dependencies. A rejected
         // duplicate must never be able to replace another fiber's grants.
-        self.kernel
+        let restore_grants = self
+            .kernel
             .permissions
-            .set_plugin_grants(&plugin_id, self.grants.clone());
+            .stage_plugin_grants(&plugin_id, &self.grants);
         let ns = format!("plugin:{plugin_id}");
         let settings = self.kernel.effective_settings(&self.manifest);
         let schema = settings
@@ -180,17 +181,28 @@ impl Plugin for ZeroPrivilegeFiberAdapter {
             .context()
             .plugin_registry()
             .attach_effects(&plugin_id, ctx.effects());
-        if self.manifest.requires_resource_rpc() {
-            scoped_api.resources.artifact = self.plugin.package_artifact().map(str::to_owned);
+        let activated = async {
+            if self.manifest.requires_resource_rpc() {
+                scoped_api.resources.artifact = self.plugin.package_artifact().map(str::to_owned);
+            }
+            // The package loader binds a signed helper only after checking its
+            // bytes. In that case defer mounting until the binding is available.
+            if scoped_api.runtime_profile() != "desktop"
+                || self.manifest.runtime.desktop_helper.is_none()
+            {
+                self.kernel.mount_resources(&mut scoped_api).await?;
+            }
+            self.plugin.activate(&scoped_api).await
         }
-        // The package loader binds a signed helper only after checking its
-        // bytes. In that case defer mounting until the binding is available.
-        if scoped_api.runtime_profile() != "desktop"
-            || self.manifest.runtime.desktop_helper.is_none()
-        {
-            self.kernel.mount_resources(&mut scoped_api).await?;
+        .await;
+        if let Err(error) = activated {
+            // Cleanup requests (disconnect, unmount) use the activating
+            // component's grants. Drain its idempotent stack before restoring
+            // the previous policy, never the parent or a sibling's stack.
+            ctx.effects().dispose().await;
+            restore_grants();
+            return Err(error);
         }
-        self.plugin.activate(&scoped_api).await?;
 
         // Track active manifest transactionally with monotonic registration_id so
         // concurrent drafts and stale disposers never clobber newer registrations.

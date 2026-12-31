@@ -251,7 +251,11 @@ impl Operations {
                                 Err(err) => response(Err(err), Some(id)),
                             }
                         }
-                        result => response(result, Some(id)),
+                        Ok(mut receipt) => {
+                            receipt.desktop_review = ops.desktop_preview(&store, &receipt).await;
+                            response(Ok(receipt), Some(id))
+                        }
+                        Err(e) => response(Err(e), Some(id)),
                     },
                     _ => response(Err(error("INVALID_OPERATION")), None),
                 }
@@ -276,6 +280,11 @@ impl Operations {
                             journal: journal?,
                         };
                         match req.query_param("action") {
+                            Some("desktop") if req.body.len() <= 4096 => {
+                                let input =
+                                    req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
+                                ops.review_desktop(&store, id, input).await
+                            }
                             Some("resume") if req.body.len() <= 4096 => {
                                 let input =
                                     req.json_body().map_err(|_| error("INVALID_OPERATION"))?;

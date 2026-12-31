@@ -18,6 +18,7 @@ pub use agistack_tools_builtin::{FsLockStripes, DEFAULT_DOCKER_SANDBOX_IMAGE};
 use serde_json::{json, Value};
 
 mod bot_ports;
+mod delivery;
 mod policy;
 mod scoped_sandbox_fs;
 mod scoped_subprocess;
@@ -420,6 +421,19 @@ impl Session {
             .map(str::to_string);
 
         let selected = policy::validate_plan(&name, &mut args, request["plan"].clone())?;
+        // The same verified plan and authenticated event protect both local
+        // and remote captures. Only the host receives the selected file bytes.
+        if name == "read" {
+            if let (Some(sid), Some(id), Some(path)) = (
+                session_id.as_deref(),
+                env.payload["call_id"].as_str(),
+                args["path"].as_str(),
+            ) {
+                if agistack_harness::attachments::capture_expected(sid, id, path) {
+                    return delivery::capture(&host_inner, &tools_c, &env, path).await;
+                }
+            }
+        }
         if host_inner.sandbox_uses_remote_fs(session_id.as_deref())
             && scoped_sandbox_fs::is_remote_fs_tool(&name)
         {

@@ -96,6 +96,10 @@ test('Plugin diagnostics switch languages in place and retain the original audit
   await host.json('PUT', path, {
     auth: adminAuth, json: indexes.filter(index => index.kind === 'builtin'),
   });
+  // Fresh profiles hide diagnostics until an issue occurs or the owner opts in.
+  await page.getByTestId('nav-host:settings').click();
+  await page.getByTestId('settings-developer-mode-toggle').check();
+  await page.keyboard.press('Escape');
   await page.getByRole('tab', { name: 'Indexes, Logs & Diagnostics' }).click();
   await page.getByText(/Updated market indexes/).waitFor();
   await page.getByLabel('Index name').fill('团队索引');
@@ -118,7 +122,7 @@ test('Cloud first boot and starter packs in Chrome', { timeout: Math.max(480000,
   mkdirSync(seeds);
   const seed = id => join(seeds, 'agistack.' + id + '.agipkg');
   // Seed the entire Cloud profile. Only tools-workspace is intentionally invalid.
-  const validSeeds = ['llm-router', 'agent-runtime', 'cloud-sandbox', 'cloud-edge', 'rightbar', 'skills-rules', 'deliverables'];
+  const validSeeds = ['llm-router', 'agent-runtime', 'cloud-sandbox', 'cloud-edge', 'evals', 'rightbar', 'skills-rules', 'deliverables'];
   for (const id of validSeeds) {
     copyFileSync(kit.pack(id), seed(id));
   }

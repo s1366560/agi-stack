@@ -10,7 +10,7 @@ import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {releaseTimeout,signedPackages} from './lib/signed_packages.mjs';
 
 test('standalone Host runs the complete signed first-party catalog', {
-  timeout: releaseTimeout(1800000,25),
+  timeout: releaseTimeout(1800000,26),
 }, async t => {
   const kit = signedPackages();
   let host;
@@ -26,7 +26,7 @@ test('standalone Host runs the complete signed first-party catalog', {
     'mcp', 'ptc-wasm', 'plugin-tools', 'skills-rules', 'memory-graph',
     'plan-todo', 'deliverables', 'subagent-team', 'orchestration', 'workflows',
     'bot-agent-bridge', 'bot-acp', 'bot', 'cloud-edge', 'cloud-sandbox',
-    'cua', 'opensky', 'observability', 'rightbar', 'browser', 'lsp',
+    'cua', 'opensky', 'evals', 'observability', 'rightbar', 'browser', 'lsp',
   ];
   const expectedIds = ids.map(id => 'agistack.' + id);
   const catalog = readdirSync(REPO_ROOT + '/plugins', {withFileTypes:true})
@@ -50,6 +50,10 @@ test('standalone Host runs the complete signed first-party catalog', {
     }
   };
   checkStandalone(await programs());
+
+  // Cloud-only resources mount on Desktop for inspection, without accepting
+  // a local device identity or loading control credentials.
+  assert.equal((await host.request('GET', '/api/v1/p/agistack.evals/catalog')).status, 403);
 
   const {session_id} = await host.createSession({title:'Standalone signed plugins'});
   const okProbes = [

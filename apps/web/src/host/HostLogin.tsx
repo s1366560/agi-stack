@@ -127,7 +127,7 @@ export function HostLogin({sessionRejected, onSignedIn}: {
 
   return (
     <form className="host-login" data-testid="host-login" onSubmit={signIn}
-      autoComplete="off" aria-busy={busy}>
+      autoComplete="on" aria-busy={busy}>
       <header>
         <Layers size={18} aria-hidden/> AGI Stack
         {nextLocale && <button type="button" className="btn ghost sm"
@@ -140,12 +140,12 @@ export function HostLogin({sessionRejected, onSignedIn}: {
       <label>
         {t('auth.email')}
         <input ref={email} data-testid="host-login-email" className="text-input"
-          name="email" type="email" required readOnly={busy || !!choice} autoCapitalize="none" />
+          name="email" autoComplete="username" type="email" required readOnly={busy || !!choice} autoCapitalize="none" />
       </label>
       <label hidden={!!choice}>
         {t('auth.password')}
         <input ref={password} data-testid="host-login-password" className="text-input"
-          name="password" type="password" required readOnly={busy || !!choice} autoComplete="off" />
+          name="password" type="password" required readOnly={busy || !!choice} autoComplete="current-password" />
       </label>
       {choice ? <>
         <label>

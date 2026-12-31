@@ -5,6 +5,7 @@ use agistack_automation_control::{AutomationRequest, Refusal};
 use agistack_plugin_sdk::native::{route_handler, PluginHttpResponse as Response};
 
 pub(super) fn register(host: &ScopedHostApi, engine: Arc<DshCuaEngine>) -> RuntimeResult<()> {
+    super::review::register(host, engine.clone())?;
     if host.runtime_profile() == "desktop"
         && host
             .manifest()
@@ -119,18 +120,37 @@ pub(super) fn register(host: &ScopedHostApi, engine: Arc<DshCuaEngine>) -> Runti
 /// Reading a receipt can only check a stored grant. With an explicit resume,
 /// ask the provider to resolve the exact app, without launching it or sending input.
 async fn check_application(eng: &DshCuaEngine, sid: &str, target: &Value, confirm: bool) -> bool {
-    use agistack_adapters_cua::{valid_application_id, CuaAccessOutcome};
+    use agistack_adapters_cua::{valid_application_id, CuaAccess, CuaAccessOutcome};
     let Some(id) = target["consent_app"]
         .as_str()
         .filter(|id| valid_application_id(id))
     else {
         return false;
     };
-    if !matches!(
-        eng.permissions.check_access(sid, id, &Default::default()),
-        CuaAccessOutcome::Allowed
-    ) {
+    let access = match target.get("access") {
+        None => CuaAccess::Control,
+        Some(v) if v == "control" => CuaAccess::Control,
+        Some(v) if v == "view" => CuaAccess::View,
+        _ => return false,
+    };
+    if target["launch_if_needed"] == true {
+        return eng.recheck_consent_app(sid, target).await.is_ok_and(|app| {
+            app.id == id
+                && eng
+                    .permissions
+                    .check_access_for(sid, id, &app.attributes, access)
+                    == CuaAccessOutcome::Allowed
+        });
+    }
+    if eng
+        .permissions
+        .check_access_for(sid, id, &Default::default(), access)
+        != CuaAccessOutcome::Allowed
+    {
         return false;
+    }
+    if confirm && target.get("app").is_some() {
+        return eng.recheck_target(sid, target).await;
     }
     !confirm
         || eng

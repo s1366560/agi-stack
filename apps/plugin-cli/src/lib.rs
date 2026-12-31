@@ -12,15 +12,19 @@ const HELP: &str = "Usage: agistack-plugin <command>
 Usage: agistack-host plugin <command>
   init <dir> --template rust-wasm-v3|rust-wasm|rust-process|ts-fullstack|ui-only|mcp-bundle|declarative
   check <dir> [--strict]
+  migrate <data-dir> (host CLI only) --profile cloud|desktop|headless|acp [--rollback]
   preview <index.json|package.json> [--base-url <https://...>]
   dev <dir> (host CLI only) [--host http://127.0.0.1:8000] [--once] [--accept-risk]
   pack <dir> [--locked] [--prebuilt] [--out-dir ./dist] [--overwrite]
   bundle-automations --orchestration <signed.agipkg> --workflows <signed.agipkg> --version <version> [--out-dir ./dist]
+  bundle <signed-dir> --out-dir <new-dir> --key <publisher.key>
   keygen --out <publisher.key>
   sign <package.agipkg> --key <publisher.key>
   payload-digest <package.agipkg> [--trusted-keys <keys.json>]
-  verify <package.agipkg> [--trusted-keys <keys.json>] [--same-payload-as <file>]
+  verify <package.agipkg|distribution.agibundle> [--trusted-keys <keys.json>] [--same-payload-as <file>]
   publish <dir-or-agipkg> --key <publisher.key> --target <oci://...|dir://...> [--base-url <https://...>] [--index-out <index.json> --v3-output <v3/index.json> --policy <market-policy.json>] [--locked] [--title <title>] [--sign-index] [--include-prerelease] [--prebuilt] [--dry-run] [--overwrite]
+    --dry-run checks the package locally without publishing or updating the index
+    --overwrite replaces a different package in a dir:// target
   index-gen --input <sources.yaml> --output <index.json> [--v2-output <v2/index.json>] [--v3-output <v3/index.json>] [--policy <market-policy.json>] [--compat-policy <host-compatibility.json>] [--title <title>] [--sign-key <publisher.key>] [--include-prerelease]
   index-verify <index.json> [--trusted-keys <keys.json>]";
 
@@ -37,6 +41,7 @@ impl Args {
             "dev" => (true, &["--host"], &["--once", "--accept-risk"]),
             "preview" => (true, &["--base-url"], &[]),
             "check" => (true, &[], &["--strict"]),
+            "migrate" => (true, &["--profile"], &["--rollback"]),
             "pack" => (
                 true,
                 &["--out-dir"],
@@ -47,6 +52,7 @@ impl Args {
                 &["--orchestration", "--workflows", "--version", "--out-dir"],
                 &[],
             ),
+            "bundle" => (true, &["--out-dir", "--key"], &[]),
             "keygen" => (false, &["--out"], &[]),
             "sign" => (true, &["--key"], &[]),
             "payload-digest" => (true, &["--trusted-keys"], &[]),
@@ -137,6 +143,18 @@ impl Args {
 }
 
 pub async fn run(args: &[String]) -> Result<(), String> {
+    run_with_migration(args, |_, _, _| {
+        Err("use agistack-host plugin migrate to update a local profile".into())
+    })
+    .await
+}
+
+/// The host owns the single-writer profile lock. Keep all local profile
+/// operations behind that lock while sharing argument validation.
+pub async fn run_with_migration(
+    args: &[String],
+    migrate: impl FnOnce(&Path, &str, bool) -> Result<(), String>,
+) -> Result<(), String> {
     let Some((command, tail)) = args.split_first() else {
         return Err(HELP.into());
     };
@@ -167,6 +185,11 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         args.require(option).map_err(|e| usage_error(command, e))?;
     }
     match command.as_str() {
+        "migrate" => migrate(
+            args.path(),
+            args.require("--profile")?,
+            args.flags.contains("--rollback"),
+        )?,
         "init" => {
             project::init(args.path(), args.require("--template")?)?;
             println!("Created {}", args.path().display());
@@ -245,6 +268,15 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             let out = args.opts.get("--out-dir").map_or("./dist", String::as_str);
             pack_to(stage.path(), Path::new(out), &manifest, false)?;
         }
+        "bundle" => {
+            let out = Path::new(args.require("--out-dir")?);
+            let count =
+                agipkg::bundle::distribute(args.path(), out, Path::new(args.require("--key")?))?;
+            println!(
+                "Created {count} signed distribution archives in {}",
+                out.display()
+            );
+        }
         "keygen" => {
             let id = agipkg::keygen(Path::new(args.require("--out")?))?;
             println!("Created publisher {id}");
@@ -260,6 +292,32 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "verify" => {
             let trusted = args.opts.get("--trusted-keys").map(Path::new);
             let bytes = agipkg::read_archive(args.path())?;
+            if args
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "agibundle")
+            {
+                if args.opts.contains_key("--same-payload-as") {
+                    return Err("compare the original .agipkg releases individually".into());
+                }
+                let bundle = agipkg::bundle::verify(&bytes, trusted)?;
+                if trusted.is_some() && !bundle.trusted {
+                    return Err("publisher is not trusted".into());
+                }
+                println!(
+                    "Verified {} {} publisher={} modules={} sha256={:x}",
+                    bundle.root,
+                    if bundle.trusted {
+                        "trusted"
+                    } else {
+                        "self-signed"
+                    },
+                    bundle.signer_key_id,
+                    bundle.members.keys().cloned().collect::<Vec<_>>().join(","),
+                    Sha256::digest(bytes)
+                );
+                return Ok(());
+            }
             let verified = agipkg::verify(&bytes, trusted)?;
             let id = verified.signer_key_id.ok_or("package has no signature")?;
             if trusted.is_some() && !verified.trusted {

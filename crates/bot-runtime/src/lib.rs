@@ -601,6 +601,7 @@ impl Account {
                 } else {
                     String::new()
                 },
+                artifact: None,
                 deliverables: if kind == BotKind::Result && t.control != Some(true) {
                     vec![text.into()]
                 } else {

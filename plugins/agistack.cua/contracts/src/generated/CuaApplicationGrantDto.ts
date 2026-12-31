@@ -2,6 +2,6 @@
 import type { CuaApplicationDecision } from "./CuaApplicationDecision";
 
 /**
- * One saved application permission row (Always allow or Always deny).
+ * One saved application permission row, including the granted access level.
  */
 export type CuaApplicationGrantDto = { id: string, app_name: string, executable_path: string | null, icon_target: string | null, decision: CuaApplicationDecision, updated_at_ms: number, };

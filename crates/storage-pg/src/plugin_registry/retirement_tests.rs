@@ -227,6 +227,18 @@ async fn pg_live_retirement_fences_replicas_reinstalls_and_explicit_deletion() {
         .commit_desired_mutation(&install(2, SHA_2))
         .await
         .is_err());
+    // A signed market pack may include this ID as a transitive dependency.
+    // A retained owner must be restored through the individual install flow.
+    let automatic = DesiredStateMutation {
+        prevent_retained_reclaim: true,
+        ..install(2, SHA_1)
+    };
+    let refusal = last.commit_desired_mutation(&automatic).await.unwrap_err();
+    assert!(refusal.to_string().contains("requires explicit reinstall"));
+    assert_eq!(
+        last.list_retired_data().await.unwrap()[0].generation,
+        generation
+    );
     last.commit_desired_mutation(&install(2, SHA_1))
         .await
         .unwrap();

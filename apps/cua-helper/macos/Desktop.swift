@@ -5,6 +5,7 @@ import ScreenCaptureKit
 func capabilities() -> Object {
   let ax = AXIsProcessTrusted()
   let screen = CGPreflightScreenCaptureAccess()
+  let status = DesktopStatus.current
   var methods = [
     "getCapabilities", "listApps", "findApps", "getApp", "getHeldInputs", "releaseHeldInputs",
   ]
@@ -21,7 +22,8 @@ func capabilities() -> Object {
   }
   var result: Object = [
     "protocol_version": version, "platform": "darwin", "methods": methods,
-    "accessibility": ax, "screenRecording": screen, "captureAvailable": screen && ax,
+    "accessibility": ax, "screenRecording": screen, "captureAvailable": screen && ax && status == .ready,
+    "launchIfNeeded": true, "expectedField": true, "rendererAccessibility": true,
     "rootElementId": ax, "captureRegion": screen && ax,
     "keyboard": ax ? ["app", "window"] : [], "systemInput": false,
     "appLevelAccessibility": ax, "coordinateSpace": "screenshot",
@@ -30,7 +32,10 @@ func capabilities() -> Object {
       "parentPid": getppid(), "path": CommandLine.arguments[0],
     ] as Object,
   ]
-  if !ax || !screen {
+  if status != .unavailable { result["desktopLocked"] = status == .locked }
+  if status != .ready {
+    result["recoveryGuidance"] = "Unlock the local desktop and check again."
+  } else if !ax || !screen {
     result["recoveryGuidance"] =
       "In System Settings > Privacy & Security, enable the requested permission for the listed app. Return here to check again."
   }
@@ -82,6 +87,9 @@ final class Session {
     if p["useSystemInput"] as? Bool == true {
       throw Failure("unsupported", "system input is unsupported")
     }
+    if !["getCapabilities", "getHeldInputs", "releaseHeldInputs"].contains(method) {
+      try DesktopStatus.current.requireReady()
+    }
     switch method {
     case "getCapabilities": return capabilities()
     case "requestPermission", "openSettings": return try permissionAction(method, p)
@@ -117,26 +125,69 @@ final class Session {
       return icons
     case "listApps", "list_apps", "findApps":
       let query = p["query"] as? String ?? ""
+      if method == "findApps", p["installed"] as? Bool == true {
+        try InstalledApplication.checkID(query)
+        let matches = running.filter { $0.bundleIdentifier == query }
+        guard matches.count <= 1 else {
+          throw Failure("app_ambiguous", "select one running application")
+        }
+        if matches.isEmpty {
+          let installed = try InstalledApplication.lookup(query)
+          return [["id": query, "bundleId": query, "name": installed.name,
+            "identity": installed.identity, "isRunning": false] as Object]
+        }
+      }
       let apps: [Object] = running.compactMap { app in
         guard let id = app.bundleIdentifier else { return nil }
+        if p["installed"] as? Bool == true && id != query { return nil }
         let name = app.localizedName ?? id
         guard
           query.isEmpty || id.localizedCaseInsensitiveContains(query)
             || name.localizedCaseInsensitiveContains(query)
         else { return nil }
-        return [
+        var row: Object = [
           "id": id, "bundleId": id, "name": name, "pid": app.processIdentifier, "isRunning": true,
         ]
+        row["identity"] = InstalledApplication.runningIdentity(app)
+        return row
       }
       if method == "list_apps" { return ["apps": apps] }
       return apps
-    case "getApp":
+    case "getApp", "getOrLaunchApp":
       guard let selector = p["selector"] as? String else {
         throw Failure("invalid_selector", "bundle ID required")
       }
+      try InstalledApplication.checkID(selector)
       let matches = running.filter { $0.bundleIdentifier == selector }
-      guard matches.count == 1, let app = matches.first else {
-        throw Failure("app_unavailable", "use the exact bundle ID of one running application")
+      guard matches.count <= 1 else {
+        throw Failure("app_ambiguous", "multiple running applications match this identifier")
+      }
+      let app: NSRunningApplication
+      var launched = false
+      var identity: String?
+      if method == "getOrLaunchApp" {
+        guard let expected = p["identity"] as? String, !expected.isEmpty,
+          p["access"] as? String == "control", p["launchIfNeeded"] as? Bool == true
+        else { throw Failure("invalid_selector", "verified launch identity required") }
+        if let current = matches.first {
+          guard InstalledApplication.runningIdentity(current) == expected else {
+            throw Failure("target_access_denied", "running application changed")
+          }
+          app = current
+        } else {
+          let installed = try InstalledApplication.lookup(selector)
+          (app, launched) = try await installed.open(expected: expected)
+        }
+        identity = expected
+      } else {
+        guard p["launchIfNeeded"] as? Bool != true, let current = matches.first else {
+          throw Failure("app_unavailable", "no running instance selected")
+        }
+        app = current
+        identity = InstalledApplication.runningIdentity(app)
+        if let expected = p["identity"] as? String, expected != identity {
+          throw Failure("target_access_denied", "running application changed")
+        }
       }
       // A new QuickJS program selects the app again. Retire the oldest
       // handles without reusing identifiers or reviving revoked snapshots.
@@ -150,13 +201,18 @@ final class Session {
         targets.values.first {
           !$0.app.isTerminated && $0.app.processIdentifier == app.processIdentifier
         }?.directory ?? WindowDirectory()
-      targets[handle] = Target(app, directory: directory)
-      return [
+      let target = Target(app, directory: directory)
+      targets[handle] = target
+      let requested = p["access"] as? String == "control" && identity != nil
+        && p["identity"] as? String == identity && target.requestRendererIfMissing()
+      var selected: Object = [
         "appHandle": handle, "appId": selector, "appName": app.localizedName ?? selector,
         "pid": app.processIdentifier,
         "processStart": app.launchDate.map { String($0.timeIntervalSince1970.bitPattern) } ?? "",
-        "retiredAppHandles": retired,
-      ] as Object
+        "retiredAppHandles": retired, "launched": launched, "rendererAccessibilityRequested": requested,
+      ]
+      selected["identity"] = identity
+      return selected
     default:
       guard let handle = p["appHandle"] as? String, let target = targets[handle],
         !target.app.isTerminated
@@ -164,7 +220,11 @@ final class Session {
       guard AXIsProcessTrusted() else {
         throw Failure("accessibility_required", "Accessibility permission required")
       }
-      return try await target.dispatch(method, p, inputs: inputs)
+      let result = try await target.dispatch(method, p, inputs: inputs)
+      if method == "screenshot" || method == "getText" || method == "getState" {
+        try DesktopStatus.current.requireReady()
+      }
+      return result
     }
   }
 }

@@ -84,6 +84,7 @@ test('in-process resource ports bind all protected grants and require target cap
     ['device_transport', ['device:transport', 'storage:kv:self', 'storage:journal:self', 'secret:self']],
     ['tool_access', ['storage:journal:self', 'event:handle:bot.worker.tick.v1']],
     ['journal_worker', ['storage:journal:self', 'storage:kv:self', 'event:request:bot.worker.tick.v1', 'event:handle:bot.worker.tick.v1']],
+    ['eval_transport', ['evals:transport', 'secret:self']],
     ['mcp_connections', ['mcp:connections', 'secret:self']],
     ['harness', ['llm:use', 'storage:journal:self']],
     ['model_provider', ['llm:bind', 'llm:use', 'storage:kv:self', 'secret:self']],

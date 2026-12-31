@@ -528,6 +528,7 @@ mod tests {
             agistack_runtime::manifest::resource_ports::CAP_MODEL_PROVIDER,
             agistack_runtime::manifest::resource_ports::CAP_HARNESS,
             agistack_runtime::manifest::resource_ports::CAP_TOOL_RUNTIME,
+            agistack_runtime::manifest::resource_ports::CAP_EVAL_TRANSPORT,
             agistack_runtime::manifest::resource_ports::CAP_MCP_CONNECTIONS,
             agistack_runtime::manifest::resource_ports::CAP_DEVICE_TRANSPORT,
             agistack_runtime::manifest::resource_ports::CAP_JOURNAL_WORKER,
@@ -564,6 +565,7 @@ mod tests {
             for service in [
                 "cloud-edge",
                 "opensky",
+                "evals",
                 "bot-acp",
                 #[cfg(feature = "legacy-bot-agent-bridge")]
                 "bot-agent-bridge",

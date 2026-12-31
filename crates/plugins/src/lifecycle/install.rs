@@ -8,6 +8,7 @@ mod enqueue;
 pub(crate) mod intent;
 mod missing;
 pub(crate) mod parallel;
+pub(super) mod product;
 mod session_approval;
 mod skipped;
 mod updates;
@@ -46,6 +47,7 @@ struct UpdateExecutionOptions {
     expected_id: Option<String>,
     bootstrap: bool,
     pinned_remote: Option<crate::ResolvedRemotePackage>,
+    bundle_member: Option<String>,
     preferred_index_id: Option<String>,
     allow_downgrade: bool,
     force: bool,
@@ -84,12 +86,24 @@ impl PluginManager {
 
         let mut download = None;
         let local_market = spec.starts_with(LOCAL_SPEC_PREFIX);
-        let local_src = if options.pinned_remote.is_some() || local_market {
-            None
-        } else {
-            resolve_local_source(spec)?
-        };
-        let source_label = if local_market {
+        let local_src =
+            if options.pinned_remote.is_some() || local_market || options.bundle_member.is_some() {
+                None
+            } else {
+                resolve_local_source(spec)?
+            };
+        let source_label = if let Some(id) = options.bundle_member.clone() {
+            let path = Path::new(spec).to_owned();
+            let profile = self.profile_dir.clone();
+            let dest = staging_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let bytes = agipkg::bundle::read_member(&path, &profile, &id)?;
+                agipkg::extract(&bytes, &dest, true)
+            })
+            .await
+            .map_err(|_| "failed to stage bundled module")??;
+            format!("local:{spec}")
+        } else if local_market {
             ctx.report(
                 18,
                 "extracting",
@@ -238,7 +252,8 @@ impl PluginManager {
             return Err(format!("invalid plugin id '{}'", manifest.id));
         }
         if options.allow_notifications.is_some()
-            && (binding.expected_sha256.is_none() || manifest.ui.notifications.is_none())
+            && (binding.expected_sha256.is_none()
+                || !super::permissions::declares_notifications(&manifest))
         {
             return Err(
                 "notification selection requires a reviewed notification declaration".into(),
@@ -285,15 +300,7 @@ impl PluginManager {
             return Err("automations requires a signed parallel release".into());
         }
         if options.only_missing {
-            if self
-                .ledger
-                .read()
-                .map_err(|_| "package ledger unavailable")?
-                .retired
-                .contains_key(&manifest.id)
-            {
-                return Err(format!("{} requires explicit reinstall", manifest.id));
-            }
+            self.ensure_not_retired(&manifest.id)?;
             if !self
                 .patch
                 .read()
@@ -438,22 +445,8 @@ impl PluginManager {
 
         // The archive, publisher and compatibility have been checked. Claim
         // before any publication locks, never from a lease read transaction.
-        let seed_installation = if options.bootstrap && self.profile_name == "cloud" {
-            self.ui_leases
-                .backend()?
-                .map(|backend| {
-                    if !trust.portable || !trust.trusted || trust.signer_key_id.is_none() {
-                        return Err("shared bootstrap requires a trusted signed package".into());
-                    }
-                    backend.claim_seed_installation(&manifest.id, &sha256)
-                })
-                .transpose()?
-        } else {
-            None
-        };
-
         let seed_installation =
-            seed_installation.map(|id| crate::log_store::SeedInstallation { id, revision: 0 });
+            self.bootstrap_seed(options.bootstrap, &manifest.id, &trust, &sha256)?;
         if manifest.runtime.parallel {
             let pending = parallel::Candidate {
                 seed_installation,

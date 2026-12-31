@@ -564,6 +564,16 @@ impl AroundExecuteMiddleware for FsObservationPolicy {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
 
+        // A delivery snapshot is never shown to the model. It must not grant
+        // a subsequent edit a fresh observed version or replace a stale one.
+        if exec.name == "read"
+            && raw_path.is_some_and(|path| {
+                crate::attachments::capture_expected(&exec.session_id, &exec.call_id, path)
+            })
+        {
+            return res;
+        }
+
         match &res {
             Ok(tool_result) => {
                 // Observe the complete, unspilled `output_json` BEFORE finalize_success

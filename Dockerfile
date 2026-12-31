@@ -46,6 +46,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates bubblewrap git curl tini \
+    libreoffice-writer libreoffice-impress fonts-noto-cjk fonts-liberation util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 agistack \
     && useradd -m -u 10001 -g 10001 agistack \

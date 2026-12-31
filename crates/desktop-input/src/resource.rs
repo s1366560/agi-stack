@@ -132,6 +132,7 @@ pub(super) fn operation(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/automation") => Some("automation_state"),
         ("POST", "/automation") => Some("set_automation"),
         ("EVENT", "cua.permission.check") => Some("check_consent"),
+        ("EVENT", "cua.permission.review") => Some("review_consent"),
         ("EVENT", "tools.invoke.cua") => Some("dispatch"),
         ("EVENT", "tools.invoke.cua_run_code") => Some("run_script"),
         ("EVENT", "tools.invoke.cua_reset") => Some("release_session"),

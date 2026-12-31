@@ -1,5 +1,6 @@
 use super::*;
 use crate::provider_registry::MockCuaProvider;
+use crate::{CuaAppDescriptor, CuaConsentChoice};
 
 #[tokio::test]
 async fn engine_enforces_consent_tracks_handles_and_releases_held_inputs_on_reset() {

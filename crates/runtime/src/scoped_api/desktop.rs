@@ -15,6 +15,56 @@ use crate::host_ports::{
 };
 use crate::security::PrincipalContext;
 
+pub(super) const REVIEW_TOPIC: &str = "cua.permission.review";
+
+impl ScopedHostApi {
+    /// Host-only dispatch for the receipt owner. This has no Wasm import.
+    /// The harness verifies the decision against the journal and reconstructs
+    /// the failed operation's target before calling this method.
+    pub async fn review_desktop_permission(
+        &self,
+        principal: &PrincipalContext,
+        payload: serde_json::Value,
+    ) -> RuntimeResult<serde_json::Value> {
+        const GRANT: &str = "event:request:cua.permission.review";
+        const AGENT: &str = "agistack.agent-runtime";
+        self.require_capability(&principal.tenant_id, GRANT)?;
+        let harness = if self.manifest.schema_version == crate::PLUGIN_SCHEMA_VERSION_V3 {
+            self.resources.port == Some("host.harness")
+        } else {
+            // The compatibility adapter also backs native fixture mounts.
+            super::service::service_name(&self.manifest)? == Some("agent-runtime")
+        };
+        if !harness
+            || self.plugin_id() != AGENT
+            || self.package_id() != AGENT
+            || self.runtime_profile() != "desktop"
+            || principal.auth_method != "local_ipc"
+            || !self.is_current()
+            || !self
+                .manifest
+                .permissions
+                .required
+                .iter()
+                .any(|c| c == GRANT)
+        {
+            return Err(RuntimeError::PermissionDenied {
+                plugin: self.plugin_id.clone(),
+                capability: GRANT.into(),
+                reason: "desktop review requires the current local harness".into(),
+            });
+        }
+        let env = crate::EventEnvelope::new(REVIEW_TOPIC, AGENT, principal, payload);
+        let result = self
+            .kernel
+            .events()
+            .request_to_in(self.scope(), "agistack.cua", env)
+            .await;
+        self.require_capability(&principal.tenant_id, GRANT)?;
+        result
+    }
+}
+
 impl ScopedHostApi {
     /// Monotonic generation ID uniquely identifying this plugin activation on its [`crate::HostKernel`].
     pub fn generation(&self) -> u64 {

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::sync::OnceLock;
 
-const ID: &str = "example.harness";
+const ID: &str = "agistack.agent-runtime";
 const PORT: &str = "host.harness";
 
 #[derive(Default)]
@@ -22,7 +22,8 @@ impl ZeroPrivilegePlugin for Module {
             "runtime":{"kind":"wasm_module","entry":"backend/plugin.wasm","parallel":true},
             "delivery":{"abi_major":3,"data_read_min":1,"data_read_max":1,"data_write":1},
             "permissions":{"required":["event:request:host.harness","llm:use","storage:journal:self",
-                "event:handle:session.run","route:register:/sessions/{id}"]},
+                "event:handle:session.run","route:register:/sessions/{id}",
+                "event:request:cua.permission.review"]},
             "events":{"handles":[{"topic":"session.run"}]},
             "routes":[{"method":"GET","path":"/sessions/{id}","auth":"required"}]
         })).unwrap()
@@ -166,6 +167,82 @@ fn private_operations_use_the_original_request_and_same_generation_policy() {
         assert!(kernel.events().request(event()).await.is_err());
         drop(fiber);
     })
+}
+
+#[test]
+fn desktop_review_is_reserved_for_the_receipt_owner_even_with_a_guest_grant() {
+    futures::executor::block_on(async {
+        let kernel = HostKernel::new("desktop");
+        let private = Arc::new(OnceLock::new());
+        let capture = private.clone();
+        kernel
+            .register_resource_port(
+                ID,
+                PORT,
+                "host_port:harness:v1",
+                &["llm:use", "storage:journal:self"],
+                move |host| {
+                    let capture = capture.clone();
+                    async move {
+                        capture.set(host.clone()).map_err(|_| denied())?;
+                        host.resource_operations(|_| Ok(()), |_, _| None)
+                    }
+                },
+            )
+            .unwrap();
+        let module = Arc::new(Module::default());
+        let _fiber = kernel
+            .mount_plugin(module.clone(), None, None)
+            .await
+            .unwrap();
+        let guest = module.0 .0.get().unwrap();
+        let api = private.get().unwrap();
+        let effects = crate::EffectStack::new();
+        let caller = PrincipalContext::local_desktop();
+        let topic = "cua.permission.review";
+        kernel
+            .events()
+            .handle(
+                "agistack.cua",
+                topic,
+                Arc::new(|env| {
+                    assert_eq!(env.source_plugin, ID);
+                    Box::pin(async move { Ok(env.payload) })
+                }),
+                &effects,
+            )
+            .unwrap();
+        let request = json!({"action":"preview"});
+        assert!(guest
+            .events_request(&caller, topic, request.clone())
+            .await
+            .is_err());
+        assert!(guest
+            .events_request_to(&caller, "agistack.cua", topic, request.clone())
+            .await
+            .is_err());
+        assert!(guest
+            .review_desktop_permission(&caller, request.clone())
+            .await
+            .is_err());
+        assert_eq!(
+            api.review_desktop_permission(&caller, request.clone())
+                .await
+                .unwrap(),
+            request
+        );
+        let mut remote = caller.clone();
+        remote.auth_method = "session_tool".into();
+        assert!(api
+            .review_desktop_permission(&remote, request.clone())
+            .await
+            .is_err());
+        kernel.permissions().revoke_plugin_grants(ID);
+        assert!(api
+            .review_desktop_permission(&caller, request)
+            .await
+            .is_err());
+    });
 }
 
 #[test]

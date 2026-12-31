@@ -312,7 +312,42 @@ test('signed desktop permission pause survives a helper upgrade and Host restart
     await kit.install(host,['llm-router','agent-runtime']);
     assert.ok((await host.configureMockLlm(mock)).ok);
     await install(one);
-    await host.json('POST',api+'cua/access/decision',{json:{id:'com.demo.Alpha',decision:'always_allow'}});
+    // Authorize control once in the conversation, before any system permission.
+    const consentSid = 'application-consent';
+    const consentOp = api+'agent-runtime/operations/application-pending';
+    await host.createSession({session_id:consentSid,title:consentSid});
+    call('select', 'return (await cua.getApp("com.demo.Alpha", {access:"control"})).appId');
+    await Promise.all([
+      host.request('POST',session(consentSid)+'/messages',{json:{message:'Prepare the app',operation_id:'application-pending'},timeoutMs:60000}),
+      approveFixtureTools(host,consentSid,[['select','cua_run_code']]),
+    ]);
+    const readConsent = () => host.json('GET',consentOp,{query:{session_id:consentSid}});
+    const pending = await readConsent();
+    assert.equal(pending.desktop_review?.state,'request',JSON.stringify(pending));
+    assert.equal(pending.desktop_review.access,'control');
+    assert.equal(pending.desktop_review.application_id,'com.demo.Alpha');
+    const decision = {session_id:consentSid,request_id:'authorize',action:'allow',
+      expected_revision:pending.revision,permission_revision:pending.desktop_review.revision};
+    const review = json => host.request('POST',consentOp+'/review?action=desktop',{json});
+    assert.notEqual((await review({...decision,application_id:'com.demo.Zeta'})).status,200);
+    if (process.env.AGISTACK_CUA_ELECTRON_RESTART === '1') {
+      await host.stop({keepDirs:true});
+      const {reviewApplication} = await import('./cua/review_permissions.mjs');
+      await reviewApplication(kit,consentSid,consentOp);
+      host = await startHost(kit.options);
+      assert.ok((await host.configureMockLlm(mock)).ok);
+    } else {
+      assert.equal((await review(decision)).status,200);
+    }
+    await waitUntil(async () => {
+      const parent=await readConsent();
+      if (!parent.successor_id) return false;
+      return (await host.json('GET',api+'agent-runtime/operations/'+parent.successor_id,
+        {query:{session_id:consentSid}})).status==='completed';
+    },{label:'inline authorization resumed the original task'});
+    const grant=await host.json('GET',api+'cua/access/applications');
+    assert.equal(grant.grants[0].decision,'always_allow');
+    assert.deepEqual(desktop.actions(),[]);
     await host.createSession({session_id:sid,title:sid});
     const windows = 'const app = await cua.getApp("com.demo.Alpha"); return await app.getWindows()';
     call('before','await cua.listApps(); '+windows);
@@ -335,6 +370,35 @@ test('signed desktop permission pause survives a helper upgrade and Host restart
     assert.notEqual(host.child.pid,pid);
     assert.ok((await host.configureMockLlm(mock)).ok);
     assert.equal((await receipt()).failure.actions.includes('resume'),false);
+    // Both sessions are blocked on the same permission. Only the one which
+    // explicitly opened the OS flow can resume on the late native signal.
+    if (process.platform==='darwin') {
+      const autoSid = 'permission-auto';
+      const autoOp = api+'agent-runtime/operations/permission-auto';
+      const readAuto = () => host.json('GET',autoOp,{query:{session_id:autoSid}});
+      await host.createSession({session_id:autoSid,title:autoSid});
+      call('await-os',windows);
+      await Promise.all([
+        host.request('POST',session(autoSid)+'/messages',{json:{message:'Check this window',operation_id:autoSid},timeoutMs:60000}),
+        approveFixtureTools(host,autoSid,[['await-os','cua_run_code']]),
+      ]);
+      const wait = await readAuto();
+      assert.equal(wait.desktop_review?.state,'system',JSON.stringify(wait));
+      const auto = await host.json('POST',autoOp+'/review?action=desktop',{json:{
+        session_id:autoSid,request_id:'open-accessibility',expected_revision:wait.revision,
+        permission_revision:wait.desktop_review.revision,action:'request_system',
+      }});
+      assert.equal(auto.desktop_review.state,'waiting');
+      assert.ok(existsSync(join(kit.stage,'requested')));
+      assert.equal((await receipt()).successor_id,undefined);
+      writeFileSync(join(kit.stage,'authorized'),'');
+      await waitUntil(async () => {
+        const next = (await readAuto()).successor_id;
+        return next && (await host.json('GET',api+'agent-runtime/operations/'+next,
+          {query:{session_id:autoSid}})).status==='completed';
+      },{label:'only the requesting session continues'});
+      assert.equal((await receipt()).successor_id,undefined);
+    }
     writeFileSync(join(kit.stage,'authorized'),'');
     const ready = await receipt();
     assert.ok(ready.failure.actions.includes('resume'));

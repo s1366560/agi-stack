@@ -32,6 +32,26 @@ function fixture(route: (url: string, init?: RequestInit) => unknown, permission
   return { sdk, fetch, listeners, view: { sdk } as ClientPluginViewProps, settings: { sdk } as PluginSettingsViewProps };
 }
 
+it('reports only the active session’s verified target and flags an unconfirmed write', async () => {
+  const { sdk } = fixture((path, init) => {
+    if (path === '/cloud/status') return bound;
+    if (path === '/devices') return { devices: [desktop] };
+    if (init?.method === 'PUT') throw Error('lost reply');
+    return { session_id: 'chat', target: { mode: 'device', device_id: 'edge' } };
+  });
+  const execute = vi.fn(async () => undefined);
+  const client = { ...sdk, commands: { available: () => true, execute } } as PluginUiSdk;
+  render(<ExecutionTargetSelector sdk={client} />);
+  await waitFor(() => expect(execute).toHaveBeenLastCalledWith('execution.target.status', {
+    session: 'chat', mode: 'remote', label: 'Laptop',
+  }));
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'local' } });
+  await screen.findByRole('alert');
+  expect(execute).toHaveBeenLastCalledWith('execution.target.status', {
+    session: 'chat', mode: 'unknown', label: undefined,
+  });
+});
+
 it('does not display local execution for an unknown target or change an inactive session', async () => {
   const { sdk, fetch } = fixture(url => url === '/devices' ? { devices: [] } : bound);
   const { rerender } = render(<ExecutionTargetSelector sdk={sdk} sessionId={null} />);

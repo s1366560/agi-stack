@@ -21,11 +21,12 @@ interface Options {
   open?: boolean;
   hideTrigger?: boolean;
   conversation?: string;
+  initialDraft?: () => BotRoutine;
 }
 
-export function useRoutines({ sdk, data, client, refresh, open = true, hideTrigger, conversation }: Options) {
+export function useRoutines({ sdk, data, client, refresh, open = true, hideTrigger, conversation, initialDraft }: Options) {
   const { locale } = useBotI18n();
-  const [editing, setEditing] = useState<BotRoutine | null>(null);
+  const [editing, setEditing] = useState<BotRoutine | null>(() => initialDraft?.() ?? null);
   const [conflicted, setConflicted] = useState(false);
   const [records, setRecords] = useState<BotRoutine[]>([]);
   const [loading, setLoading] = useState(true);

@@ -16,6 +16,15 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Requested application access. An explicit control grant also admits reads.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CuaAccess {
+    #[default]
+    View,
+    Control,
+}
+
 /// Access check outcome before dispatching a CUA operation for an application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CuaAccessOutcome {
@@ -27,6 +36,7 @@ pub enum CuaAccessOutcome {
 /// Consent choice recorded by a user or unattended harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CuaConsentChoice {
+    AlwaysView,
     AlwaysAllow,
     SessionOnly,
     AlwaysDeny,
@@ -58,6 +68,16 @@ struct PersistedGrantRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedStoreFile {
+    #[serde(default)]
+    revision: String,
+    // An old Host recognizes IDs only. Hide both view-only decisions and
+    // signature-bound control grants from it. Split only on disk.
+    #[serde(
+        default,
+        alias = "view_records",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    scoped_records: BTreeMap<String, PersistedGrantRecord>,
     #[serde(default = "default_system_input_blocked")]
     system_input_blocked: bool,
     #[serde(default)]
@@ -71,6 +91,8 @@ fn default_system_input_blocked() -> bool {
 impl Default for PersistedStoreFile {
     fn default() -> Self {
         Self {
+            revision: "initial".to_owned(),
+            scoped_records: BTreeMap::new(),
             system_input_blocked: true,
             records: BTreeMap::new(),
         }
@@ -162,21 +184,98 @@ impl CuaPermissionStore {
         })
     }
 
-    /// Check authorization precedence matching DSH:
-    /// saved denial -> saved grant -> session refusal -> session grant -> NeedsConsent.
+    pub fn revision(&self) -> String {
+        self.inner
+            .lock()
+            .expect("permission store lock")
+            .persisted
+            .revision
+            .clone()
+    }
+
+    pub(crate) fn saved_identity(&self, id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("permission store lock")
+            .persisted
+            .records
+            .get(id)?
+            .attributes
+            .get("cua.identity")?
+            .first()
+            .cloned()
+    }
+
+    /// Legacy callers require the full permission.
     pub fn check_access(
         &self,
         session_id: &str,
         app_id: &str,
         attributes: &BTreeMap<String, Vec<String>>,
     ) -> CuaAccessOutcome {
+        self.check_access_for(session_id, app_id, attributes, CuaAccess::Control)
+    }
+
+    /// Check authorization precedence matching DSH:
+    /// saved denial -> saved grant -> session refusal -> session grant -> NeedsConsent.
+    pub fn check_access_for(
+        &self,
+        session_id: &str,
+        app_id: &str,
+        attributes: &BTreeMap<String, Vec<String>>,
+        access: CuaAccess,
+    ) -> CuaAccessOutcome {
         let guard = self.inner.lock().expect("permission store lock");
+        // Ordinary native calls have no aliases. Keep this path a single indexed
+        // lookup with no snapshot clone, allocation, I/O or helper request.
+        if attributes.is_empty() {
+            if let Some(record) = guard.persisted.records.get(app_id) {
+                return match record.decision {
+                    CuaApplicationDecision::AlwaysDeny => CuaAccessOutcome::Denied,
+                    CuaApplicationDecision::AlwaysView if access == CuaAccess::Control => {
+                        CuaAccessOutcome::NeedsConsent
+                    }
+                    _ => CuaAccessOutcome::Allowed,
+                };
+            }
+        }
         let matched = find_connected_records(&guard.persisted.records, app_id, attributes);
         if matched
             .iter()
             .any(|r| r.decision == CuaApplicationDecision::AlwaysDeny)
         {
             return CuaAccessOutcome::Denied;
+        }
+        if let Some(expected) = attributes.get("cua.identity") {
+            if matched.iter().any(|r| {
+                r.id == app_id
+                    && r.attributes
+                        .get("cua.identity")
+                        .is_some_and(|saved| saved != expected)
+            }) {
+                return CuaAccessOutcome::NeedsConsent;
+            }
+        }
+        if matched
+            .iter()
+            .any(|r| r.decision == CuaApplicationDecision::AlwaysView)
+        {
+            return if access == CuaAccess::View {
+                CuaAccessOutcome::Allowed
+            } else {
+                CuaAccessOutcome::NeedsConsent
+            };
+        }
+        if let Some(launch) = attributes.get("cua.launch") {
+            return if matched.iter().any(|r| {
+                r.decision == CuaApplicationDecision::AlwaysAllow
+                    && r.id == app_id
+                    && r.attributes.get("cua.launch") == Some(launch)
+            }) {
+                CuaAccessOutcome::Allowed
+            } else {
+                CuaAccessOutcome::NeedsConsent
+            };
         }
         if matched
             .iter()
@@ -208,9 +307,21 @@ impl CuaPermissionStore {
         app: &CuaAppDescriptor,
         choice: CuaConsentChoice,
     ) -> Result<(), String> {
+        self.record_if_current(session_id, app, choice, None)
+            .map(|_| ())
+    }
+
+    pub(crate) fn record_if_current(
+        &self,
+        session_id: &str,
+        app: &CuaAppDescriptor,
+        choice: CuaConsentChoice,
+        expected: Option<&str>,
+    ) -> Result<Vec<String>, String> {
         let mut guard = self.inner.lock().expect("permission store lock");
+        check_revision(&guard.persisted, expected)?;
         match choice {
-            CuaConsentChoice::DenyOnce => Ok(()),
+            CuaConsentChoice::DenyOnce => Ok(Vec::new()),
             CuaConsentChoice::SessionOnly => {
                 guard
                     .session_refusals
@@ -222,33 +333,57 @@ impl CuaPermissionStore {
                     .entry(session_id.to_string())
                     .or_default()
                     .insert(app.id.clone());
-                Ok(())
+                Ok(Vec::new())
             }
-            CuaConsentChoice::AlwaysAllow | CuaConsentChoice::AlwaysDeny => {
-                let decision = if choice == CuaConsentChoice::AlwaysAllow {
-                    CuaApplicationDecision::AlwaysAllow
-                } else {
-                    CuaApplicationDecision::AlwaysDeny
+            _ => {
+                let decision = match choice {
+                    CuaConsentChoice::AlwaysAllow => CuaApplicationDecision::AlwaysAllow,
+                    CuaConsentChoice::AlwaysView => CuaApplicationDecision::AlwaysView,
+                    _ => CuaApplicationDecision::AlwaysDeny,
                 };
-                let mut sanitized_attrs = app.attributes.clone();
+                let mut updated = guard.persisted.clone();
+                let keys = connected_keys_for_id(&updated.records, &app.id);
+                let old = updated.records.get(&app.id);
+                let existing = old.filter(|_| app.app_name == app.id);
+                let mut sanitized_attrs = old.map(|r| r.attributes.clone()).unwrap_or_default();
+                if app
+                    .attributes
+                    .get("cua.identity")
+                    .is_some_and(|id| Some(id) != sanitized_attrs.get("cua.identity"))
+                {
+                    sanitized_attrs.remove("cua.launch");
+                }
+                sanitized_attrs.extend(app.attributes.clone());
                 sanitized_attrs.remove("cua.id");
+                if choice != CuaConsentChoice::AlwaysAllow {
+                    sanitized_attrs.remove("cua.launch");
+                }
                 let record = PersistedGrantRecord {
                     id: app.id.clone(),
-                    app_name: app.app_name.clone(),
-                    executable_path: app.executable_path.clone(),
-                    icon_target: app.icon_target.clone(),
+                    app_name: existing.map_or_else(|| app.app_name.clone(), |r| r.app_name.clone()),
+                    executable_path: app
+                        .executable_path
+                        .clone()
+                        .or_else(|| existing.and_then(|r| r.executable_path.clone())),
+                    icon_target: app
+                        .icon_target
+                        .clone()
+                        .or_else(|| existing.and_then(|r| r.icon_target.clone())),
                     decision,
                     attributes: sanitized_attrs,
                     updated_at_ms: now_ms(),
                 };
-                let mut updated = guard.persisted.clone();
-                updated.records.insert(app.id.clone(), record);
-                self.flush_locked(&updated)?;
-                guard.persisted = updated;
-                for grants in guard.session_grants.values_mut() {
-                    grants.remove(&app.id);
+                if choice != CuaConsentChoice::AlwaysAllow {
+                    updated.records.retain(|key, r| {
+                        !keys.contains(key) || r.decision == CuaApplicationDecision::AlwaysDeny
+                    });
                 }
-                Ok(())
+                updated.records.insert(app.id.clone(), record);
+                self.commit(&mut guard, updated)?;
+                for grants in guard.session_grants.values_mut() {
+                    grants.retain(|id| !keys.contains(id));
+                }
+                Ok(keys)
             }
         }
     }
@@ -268,59 +403,73 @@ impl CuaPermissionStore {
                 updated_at_ms: rec.updated_at_ms,
             };
             match rec.decision {
-                CuaApplicationDecision::AlwaysAllow => grants.push(dto),
+                CuaApplicationDecision::AlwaysAllow | CuaApplicationDecision::AlwaysView => {
+                    grants.push(dto)
+                }
                 CuaApplicationDecision::AlwaysDeny => refusals.push(dto),
             }
         }
         grants.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then(a.id.cmp(&b.id)));
         refusals.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then(a.id.cmp(&b.id)));
         CuaApplicationStateDto {
+            revision: guard.persisted.revision.clone(),
             grants,
             refusals,
             persistence_available: self.persistence_available(),
         }
     }
 
-    /// Remove saved always-allow consent (and connected attribute records) without interrupting active sessions.
+    /// Forget saved grants and their connected identities in one atomic update.
     pub fn revoke(&self, app_id: &str) -> Result<bool, String> {
-        let mut guard = self.inner.lock().expect("permission store lock");
-        let keys = connected_keys_for_id(&guard.persisted.records, app_id);
-        let mut updated = guard.persisted.clone();
-        updated.records.retain(|key, rec| {
-            rec.decision != CuaApplicationDecision::AlwaysAllow || !keys.contains(key)
-        });
-        let mut removed = updated.records.len() != guard.persisted.records.len();
-        if removed {
-            self.flush_locked(&updated)?;
-            guard.persisted = updated;
-        }
-        for grants in guard.session_grants.values_mut() {
-            let before = grants.len();
-            grants.retain(|key| !keys.contains(key));
-            removed |= before != grants.len();
-        }
-        Ok(removed)
+        self.remove_if_current(app_id, false, None).map(|r| r.0)
     }
 
-    /// Clear saved always-deny decisions and session refusals so future selections prompt again.
+    /// Clear saved refusals so future selections prompt again.
     pub fn retry_approval(&self, app_id: &str) -> Result<bool, String> {
+        self.remove_if_current(app_id, true, None).map(|r| r.0)
+    }
+
+    pub(crate) fn remove_if_current(
+        &self,
+        app_id: &str,
+        refusal: bool,
+        expected: Option<&str>,
+    ) -> Result<(bool, Vec<String>), String> {
         let mut guard = self.inner.lock().expect("permission store lock");
+        check_revision(&guard.persisted, expected)?;
         let keys = connected_keys_for_id(&guard.persisted.records, app_id);
         let mut updated = guard.persisted.clone();
         updated.records.retain(|key, rec| {
-            rec.decision != CuaApplicationDecision::AlwaysDeny || !keys.contains(key)
+            (rec.decision == CuaApplicationDecision::AlwaysDeny) != refusal || !keys.contains(key)
         });
         let mut removed = updated.records.len() != guard.persisted.records.len();
         if removed {
-            self.flush_locked(&updated)?;
-            guard.persisted = updated;
+            self.commit(&mut guard, updated)?;
         }
-        for set in guard.session_refusals.values_mut() {
+        let sessions = if refusal {
+            &mut guard.session_refusals
+        } else {
+            &mut guard.session_grants
+        };
+        for set in sessions.values_mut() {
             let before = set.len();
             set.retain(|key| !keys.contains(key));
             removed |= before != set.len();
         }
-        Ok(removed)
+        Ok((removed, keys))
+    }
+
+    fn commit(
+        &self,
+        guard: &mut StoreInner,
+        mut updated: PersistedStoreFile,
+    ) -> Result<(), String> {
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).map_err(|e| format!("permission revision: {e}"))?;
+        updated.revision = format!("{:032x}", u128::from_le_bytes(nonce));
+        self.flush_locked(&updated)?;
+        guard.persisted = updated;
+        Ok(())
     }
 
     /// Clear session-only grants and refusals for a disposed session.
@@ -338,7 +487,19 @@ impl CuaPermissionStore {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create permission store dir: {e}"))?;
         }
-        let body = serde_json::to_vec_pretty(persisted)
+        let mut disk = persisted.clone();
+        disk.records.retain(|id, r| {
+            if r.decision == CuaApplicationDecision::AlwaysView
+                || (r.decision == CuaApplicationDecision::AlwaysAllow
+                    && (r.attributes.contains_key("cua.identity")
+                        || r.attributes.contains_key("cua.launch")))
+            {
+                disk.scoped_records.insert(id.clone(), r.clone());
+                return false;
+            }
+            true
+        });
+        let body = serde_json::to_vec_pretty(&disk)
             .map_err(|e| format!("failed to serialize permission store: {e}"))?;
         let mut suffix = [0; 16];
         getrandom::getrandom(&mut suffix).map_err(|e| format!("permission store nonce: {e}"))?;
@@ -368,12 +529,46 @@ impl CuaPermissionStore {
 
 fn load_file(path: &Path) -> Option<PersistedStoreFile> {
     let raw = std::fs::read(path).ok()?;
-    serde_json::from_slice(&raw).ok()
+    let mut disk: PersistedStoreFile = serde_json::from_slice(&raw).ok()?;
+    if disk.revision.is_empty() {
+        use sha2::{Digest, Sha256};
+        disk.revision = format!("{:x}", Sha256::digest(&raw));
+    }
+    for (key, record) in std::mem::take(&mut disk.scoped_records) {
+        let identity = record.attributes.get("cua.identity");
+        let signed_control = record.decision == CuaApplicationDecision::AlwaysAllow
+            && identity.is_some_and(|ids| ids.len() == 1 && valid_signature(&ids[0]))
+            && record
+                .attributes
+                .get("cua.launch")
+                .is_none_or(|launch| Some(launch) == identity);
+        if key == record.id
+            && (record.decision == CuaApplicationDecision::AlwaysView || signed_control)
+            && !disk
+                .records
+                .get(&key)
+                .is_some_and(|r| r.decision == CuaApplicationDecision::AlwaysDeny)
+        {
+            disk.records.insert(key, record);
+        }
+    }
+    Some(disk)
+}
+
+pub(crate) fn valid_signature(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn check_revision(store: &PersistedStoreFile, expected: Option<&str>) -> Result<(), String> {
+    if expected.is_some_and(|revision| revision != store.revision) {
+        return Err("CUA_PERMISSION_CONFLICT".to_string());
+    }
+    Ok(())
 }
 
 fn shares_attribute(a: &BTreeMap<String, Vec<String>>, b: &BTreeMap<String, Vec<String>>) -> bool {
     a.iter().any(|(k, vals)| {
-        k != "cua.id"
+        !matches!(k.as_str(), "cua.id" | "cua.identity" | "cua.launch")
             && b.get(k)
                 .is_some_and(|other| vals.iter().any(|v| other.contains(v)))
     })
@@ -384,6 +579,12 @@ fn find_connected_records<'a>(
     app_id: &str,
     attributes: &BTreeMap<String, Vec<String>>,
 ) -> Vec<&'a PersistedGrantRecord> {
+    if attributes
+        .keys()
+        .all(|key| matches!(key.as_str(), "cua.id" | "cua.identity" | "cua.launch"))
+    {
+        return records.get(app_id).into_iter().collect();
+    }
     records
         .values()
         .filter(|rec| rec.id == app_id || shares_attribute(&rec.attributes, attributes))

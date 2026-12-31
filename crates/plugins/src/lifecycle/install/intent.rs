@@ -7,6 +7,7 @@ use agistack_runtime::{
 };
 
 use crate::config::patch::ProfilePatchFile;
+use crate::lifecycle::permissions::declares_notifications;
 use crate::manager::PluginManager;
 
 #[cfg(test)]
@@ -113,10 +114,10 @@ pub(crate) fn replacement_grants(
     allowed.extend(approved.iter().map(|s| s.to_string()));
     // A broader historical capability never implies consent. Nor can an
     // undeclared exact grant saved by an older host turn into consent.
-    let retained = previous.is_some_and(|m| m.ui.notifications.is_some())
-        && allowed.iter().any(|p| p == PERM_UI_NOTIFY);
+    let retained =
+        previous.is_some_and(declares_notifications) && allowed.iter().any(|p| p == PERM_UI_NOTIFY);
     allowed.retain(|p| p != PERM_UI_NOTIFY);
-    if manifest.ui.notifications.is_some() && allow_notifications.unwrap_or(retained) {
+    if declares_notifications(manifest) && allow_notifications.unwrap_or(retained) {
         allowed.push(PERM_UI_NOTIFY.into());
     }
     let mut seen = BTreeSet::new();

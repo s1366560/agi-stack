@@ -682,6 +682,9 @@ async fn send_turn_result(
         "turn": reply["turn"].as_u64().unwrap_or(0),
         "text": if pending { None } else { reply.get("final_text") },
     });
+    if reason == "completed" && reply["deliverables"].is_array() {
+        result["deliverables"] = reply["deliverables"].clone();
+    }
     if let Some(sid) = session {
         result["sessionId"] = json!(sid);
         result["steps_executed"] = json!(reply["steps_executed"].as_u64().unwrap_or(0));

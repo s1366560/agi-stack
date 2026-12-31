@@ -410,6 +410,11 @@ test('public catalog accepts only reviewed grants for specific upgrade pairs', a
     ['opensky', '0.1.0', '0.2.0', ['event:handle:opensky.sharing.check', 'route:register:/sharing']],
     ['subagent-team', '0.3.0', '0.5.1', ['route:register:/control']],
     ['cua', '0.3.9', '0.5.0', ['route:register:/automation', 'route:register:/access/catalog', 'event:handle:cua.permission.check']],
+    ['cua', '0.3.9', '0.5.1', ['route:register:/automation', 'route:register:/access/catalog', 'event:handle:cua.permission.check']],
+    ['cua', '0.3.9', '0.6.0', ['route:register:/automation', 'route:register:/access/catalog',
+      'event:handle:cua.permission.check', 'event:handle:cua.permission.review']],
+    ['cua', '0.5.1', '0.6.0', ['event:handle:cua.permission.review']],
+    ['agent-runtime', '0.6.0', '0.7.0', ['event:request:cua.permission.review']],
   ]) {
     const {api, report, sent} = fixture(t);
     const id = 'agistack.' + name;
@@ -443,4 +448,25 @@ test('a busy rollback must fail for the expected reason without changing the led
     return busy;
   };
   await assert.rejects(attempt());
+});
+
+test('the initial evals release requires authenticated Cloud and a configured control plane', async () => {
+  const id = 'agistack.evals';
+  const load = async (id, version) => ({ id, version, signer: pkg.signer, client: 'fixture' });
+  const release = (await loadTargets([{ id, version: '0.1.0' }], load)).get(id);
+  assert.equal(release.original.version, '0.1.0');
+  assert.equal(release.updated, undefined);
+  assert.deepEqual(release.rejected, []);
+  for (const profile of ['desktop', 'cloud']) {
+    const host = {
+      request: async (method, path) => {
+        assert.equal(method, 'GET');
+        assert.equal(path, '/api/v1/p/agistack.evals/catalog');
+        return profile === 'cloud'
+          ? { status: 503, json: { error: 'evals_unavailable' } }
+          : { status: 403, json: { error: 'forbidden' } };
+      },
+    };
+    await (await businessProbe({ id, host, profile }))('original');
+  }
 });

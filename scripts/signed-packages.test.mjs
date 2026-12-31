@@ -229,11 +229,23 @@ test('stream and checkpoint fixtures keep v2 services isolated from v3 signed bu
     assert.doesNotMatch(manifest, /\[delivery\]|host_port:|parallel = true/);
     assert.match(manifest, /\[compatibility.service_contracts\]/);
     assert.match(guest, /delegate_service!|__agistack_service_v1_agent-runtime/);
+    if (manifest.includes('id = "agistack.agent-runtime"')) {
+      if (manifest.includes('version = "0.2.6"')) {
+        assert.match(manifest, /agent-runtime = "\^1\.0\.0"/);
+        assert.doesNotMatch(manifest, /cua\.permission\.(check|review)/);
+      } else {
+        assert.match(manifest, /agent-runtime = "\^1\.2\.0"/);
+        assert.match(manifest, /"event:request:cua\.permission\.review"/);
+      }
+    }
   }
   assert.equal(services.filter(row => row.guest.includes('injected activation fault')).length, 1);
   for (const {manifest} of built.filter(row => !services.includes(row))) {
     assert.match(manifest, /schema_version = "3.0"/);
     assert.match(manifest, /host_port:(harness|model_provider):v1/);
+    if (manifest.includes('host_port:harness:v1')) {
+      assert.match(manifest, /"event:request:cua\.permission\.review"/);
+    }
   }
 });
 

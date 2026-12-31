@@ -2,7 +2,7 @@
   "schema_version": "2.1",
   "id": "agistack.agent-runtime",
   "name": "Agent Loop & Sessions",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Event-sourced SessionLog, AgentLoopDriver, CompactionSeam, HITL approvals, and attachments.",
   "category": "runtime",
   "keywords": [
@@ -23,7 +23,7 @@
       "*"
     ],
     "service_contracts": {
-      "agent-runtime": "^1.1.0"
+      "agent-runtime": "^1.2.0"
     }
   },
   "runtime": {
@@ -109,6 +109,7 @@
       "ui:client_module",
       "event:request:workspace.snapshot",
       "event:request:cua.permission.check",
+      "event:request:cua.permission.review",
       "event:request:opensky.sharing.check",
       "event:request:agent.execution.dispatch",
       "event:request:agent.execution.control",

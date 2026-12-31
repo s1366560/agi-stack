@@ -173,7 +173,17 @@ impl AgentLoopDriver<'_> {
             }
             let mut derived = session.derive_messages();
             super::retrieval::compact(session, turn, &mut derived, header);
-            super::turn_context::include(session, &mut derived, header, repair.as_deref());
+            super::turn_context::include(
+                session,
+                &mut derived,
+                header,
+                repair.as_deref(),
+                turn,
+                tracker.near_limits(
+                    self.max_steps_per_turn,
+                    self.now_ms().saturating_sub(turn_started_ms),
+                ),
+            );
             let single;
             let tools = if repair.is_some() {
                 single = tools
@@ -293,7 +303,13 @@ impl AgentLoopDriver<'_> {
             let signal = RetrySignal::from_error(&err, &code);
             let is_truncated_call =
                 matches!(code.as_str(), "OUTPUT_LIMIT" | "INCOMPLETE_TOOL_CALL");
-            if partial && !err.is_cancelled() && !is_truncated_call {
+            // Even with visible draft text a policy denial is terminal. A
+            // generic partial response would expose a paid continuation.
+            if partial
+                && !err.is_cancelled()
+                && !is_truncated_call
+                && code != "MODEL_POLICY_UNAVAILABLE"
+            {
                 code = "PARTIAL_RESPONSE".into();
             }
             if is_truncated_call {

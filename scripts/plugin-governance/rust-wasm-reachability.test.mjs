@@ -205,10 +205,10 @@ test('evalRustCfgExpr implements exact Kleene 3-valued logic for wasm32 --no-def
   }
 });
 
-test('real workspace: all 23 wasm_module plugins resolve complete=true with exact reachable and excluded sets', () => {
+test('real workspace: all 24 wasm_module plugins resolve complete=true with exact reachable and excluded sets', () => {
   const inv = loadWorkspaceInventory(REPO_ROOT);
   const wasmPlugins = inv.officialPlugins.filter((p) => p.kind === 'wasm_module');
-  assert.equal(wasmPlugins.length, 23);
+  assert.equal(wasmPlugins.length, 24);
 
   const byId = new Map();
   for (const plugin of wasmPlugins) {
@@ -276,6 +276,7 @@ test('real workspace: all 23 wasm_module plugins resolve complete=true with exac
     'plugins/agistack.deliverables/backend/src/guest.rs',
     'plugins/agistack.deliverables/backend/src/guest/records.rs',
     'plugins/agistack.deliverables/backend/src/lib.rs',
+    'plugins/agistack.deliverables/backend/src/page.rs',
     'plugins/agistack.deliverables/backend/src/remote_fs.rs',
   ]);
 

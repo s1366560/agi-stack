@@ -8,6 +8,73 @@ use agistack_core::{DerivedModelMessage, EpochHeader, ModelStepOutput, SurfaceMo
 use std::sync::atomic::{AtomicBool, Ordering};
 struct FailingOnce(AtomicBool);
 
+#[tokio::test]
+async fn child_policy_error_is_a_redacted_terminal_receipt_even_after_restart() {
+    struct Policy;
+    #[async_trait::async_trait]
+    impl SurfaceModelPort for Policy {
+        async fn generate_step(
+            &self,
+            _: &EpochHeader,
+            _: &[DerivedModelMessage],
+        ) -> CoreResult<ModelStepOutput> {
+            Err(CoreError::Llm(
+                "MODEL_POLICY_UNAVAILABLE: private detail".into(),
+            ))
+        }
+    }
+    let db = Arc::new(InMemorySessionPersistence::new());
+    let boot = || {
+        let rt =
+            HarnessRuntime::new(HarnessConfig::default(), db.clone(), Arc::new(Policy)).into_arc();
+        rt.rebind_model("local", "test", Arc::new(Policy), true);
+        rt
+    };
+    let rt = boot();
+    rt.create_session_header_if_absent_for_tenant("parent", "a", None, None, None)
+        .await
+        .unwrap();
+    let mut req = SubagentSpawnRequest::simple("parent", "verify", None, 1);
+    req.mode = SubagentMode::Spawn;
+    let failed = rt.spawn_subagent_managed(req, Some("a")).await.unwrap();
+    assert_eq!(failed.reason, "model_policy_unavailable");
+    let log = rt.load_session("parent").await.unwrap();
+    assert!(!serde_json::to_string(log.events())
+        .unwrap()
+        .contains("private detail"));
+    drop(rt);
+    let restored = boot();
+    let receipt = restored
+        .wait_subagent_for_tenant("parent", &failed.child_session_id, None, Some("a"))
+        .await
+        .unwrap();
+    assert!(receipt.failed);
+    assert_eq!(receipt.stop_reason, "model_policy_unavailable");
+    assert!(receipt.summary.contains("MODEL_POLICY_UNAVAILABLE"));
+    let list = restored
+        .list_subagents_durable_with_pauses("parent", Some("a"))
+        .await
+        .unwrap();
+    let record = list
+        .iter()
+        .find(|s| s.child_session_id == failed.child_session_id)
+        .unwrap();
+    assert_eq!(record.status, SubagentStatus::Failed);
+    assert_eq!(
+        record.stop_reason.as_deref(),
+        Some("model_policy_unavailable")
+    );
+    assert!(restored
+        .list_subagents_durable_with_pauses("parent", Some("other"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        log.events(),
+        restored.load_session("parent").await.unwrap().events()
+    );
+}
+
 #[async_trait::async_trait]
 impl SurfaceModelPort for FailingOnce {
     async fn generate_step(

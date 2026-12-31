@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261231-evals-standalone",
+  "summary": "Deliver evaluation operations as a signed Wasm package. Keep credentials and Cloud transport private.",
+  "changes": [
+    {
+      "plugin_id": "agistack.evals",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Use the v3 evaluation transport with request-bound Cloud permissions and tenant credentials."
+    }
+  ]
+}

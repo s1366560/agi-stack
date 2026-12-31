@@ -17,6 +17,7 @@ const defaults = [
   'agistack.rightbar',
   'agistack.dev-workspace',
   'agistack.skills-rules',
+  'agistack.deliverables',
 ];
 const indexUrl = 'https://s1366560.github.io/agi-stack/v2/index.json';
 const releaseBase = 'https://github.com/s1366560/agi-stack/releases/download/';

@@ -5,7 +5,7 @@
 //   L3) Multi-version official stable + prerelease receipt binding (no false digest mismatch).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
+import { initGitRepo, makeLiveV2, makeSigner } from './market-fixtures.mjs';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -18,68 +18,12 @@ import { archiveFixtureArgs, createSyntheticWorkspace } from './fixtures.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { evaluatePrGovernanceGate } from './pr-gate.mjs';
 import { DISPATCH_MODE, evaluatePublishDispatch } from './publish-dispatch.mjs';
-import { buildReleaseStateFromLiveIndex, computeKeyId } from './release-state.mjs';
+import { buildReleaseStateFromLiveIndex } from './release-state.mjs';
 import { applyReleasePlanTransaction } from './tx-sync.mjs';
 import { computePlanSha256 } from './version-planner.mjs';
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const CLI_PATH = path.join(REPO_ROOT, 'scripts/plugin-governance/cli.mjs');
-
-function makeSigner() {
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  const spki = publicKey.export({ format: 'der', type: 'spki' });
-  const rawPub = spki.subarray(spki.length - 32);
-  const keyId = computeKeyId(rawPub);
-  const pubB64 = rawPub.toString('base64');
-  const signBytes = (payloadBytes) => Buffer.from(JSON.stringify({
-    created_at_utc: '2026-12-25T07:00:00Z',
-    key_id: keyId,
-    public_key_ed25519: pubB64,
-    signature: cryptoSign(null, payloadBytes, privateKey).toString('base64'),
-  }));
-  return { keyId, pubB64, rawPub, signBytes };
-}
-
-function makeLiveV2(fx, keyId, overrides = {}) {
-  const inv = loadWorkspaceInventory(fx.root);
-  return {
-    version: 2,
-    schema_version: 2,
-    title: 'Synthetic Market',
-    generated_at: '2026-12-25T07:00:00Z',
-    host_releases: [],
-    packages: inv.allPlugins.map((plugin) => {
-      const ov = overrides[plugin.id] ?? {};
-      const versions = ov.versions ?? (plugin.origin === 'curated' ? [...plugin.exportedVersions].reverse() : [plugin.version]);
-      return {
-        id: plugin.id,
-        version: ov.topVersion ?? versions[0],
-        versions: versions.map((ver, idx) => ({
-          version: ver,
-          sha256: ov.sha256ByVer?.[ver] ?? ov.sha256 ?? (idx === 0 ? 'a'.repeat(64) : 'b'.repeat(64)),
-          signer_key_id: keyId,
-          published_at: ov.publishedAt ?? '2026-12-25T06:00:00Z',
-          download_url: `https://github.com/s1366560/agi-stack/releases/download/${encodeURIComponent(`${plugin.id}@${ver}`)}/${plugin.id}-${ver}.agipkg`,
-          prerelease: ver.includes('-'),
-          contracts: {
-            host_api: plugin.hostApiRange ?? '^0.2.0',
-            schema_version: plugin.schemaVersion ?? '2.1',
-          },
-        })),
-      };
-    }),
-  };
-}
-
-function initGitRepo(root) {
-  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  git('init', '-q');
-  git('config', 'user.email', 'test@example.com');
-  git('config', 'user.name', 'Test');
-  git('add', '.');
-  git('commit', '-q', '-m', 'chore: initial bootstrap');
-  return git;
-}
 
 function runCliJson(args) {
   const out = execFileSync('node', [CLI_PATH, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -87,7 +31,7 @@ function runCliJson(args) {
 }
 
 test('automation release needs independent signed index repair before reusing an omitted component', (t) => {
-  const fx = createSyntheticWorkspace(t);
+  const fx = createSyntheticWorkspace(t, { automations: true });
   const kp = makeSigner();
   const [changed, reused] = COMPONENTS;
   fx.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));
@@ -551,6 +495,60 @@ test('Stage 4B L3: official stable + newer prerelease binds archive receipts to 
   assert.equal(dAgent.mode, DISPATCH_MODE.EXECUTE_RELEASE_PLAN);
   assert.deepEqual(dAgent.publish_targets.map((p) => p.tag), ['agistack.agent-runtime@0.3.15']);
   assert.ok(dAgent.reuse_targets.some((r) => r.tag === 'agistack.bot@0.4.0-rc.1'));
+});
+
+test('curated ledger refresh pins signed history after the catalog stops exporting old versions', async (t) => {
+  const fx = createSyntheticWorkspace(t);
+  const kp = makeSigner();
+  fx.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));
+  const id = 'agistack-plugin-json-tools';
+  function refresh(index, prevState = null) {
+    const v2Bytes = Buffer.from(JSON.stringify(index));
+    return buildReleaseStateFromLiveIndex({
+      repoRoot: fx.root, v2Bytes, v2SigBytes: kp.signBytes(v2Bytes), prevState,
+    });
+  }
+  const previous = refresh(makeLiveV2(fx, kp.keyId));
+  const catalog = 'crates/plugins/src/builtin_catalog.rs';
+  fx.write(catalog, readFileSync(path.join(fx.root, catalog), 'utf8').replace('2.0.0', '2.1.0'));
+  const digests = { '2.1.0': 'c'.repeat(64), ...previous.packages[id].version_digests };
+  const index = makeLiveV2(fx, kp.keyId, {
+    [id]: { versions: ['2.1.0', '2.0.0', '2.0.1'], sha256ByVer: digests },
+  });
+  await t.test('adds the new release and preserves both historical receipts on rerun', () => {
+    const next = refresh(index, previous);
+    assert.deepEqual(next.packages[id].exported_versions, ['2.1.0', '2.0.1', '2.0.0']);
+    assert.deepEqual(next.packages[id].version_digests, digests);
+    assert.equal(next.packages[id].archive_sha256, digests['2.1.0']);
+    assert.deepEqual(refresh(index, next), next);
+  });
+  await t.test('rejects an omitted former active release', () => {
+    const missing = structuredClone(index);
+    missing.packages.find((pkg) => pkg.id === id).versions.pop();
+    assert.throws(() => refresh(missing, previous), /json-tools@2\.0\.1.*not published/);
+  });
+  await t.test('rejects a changed historical digest even with a trusted signature', () => {
+    const changed = structuredClone(index);
+    changed.packages.find((pkg) => pkg.id === id).versions[1].sha256 = 'd'.repeat(64);
+    assert.throws(() => refresh(changed, previous), /json-tools@2\.0\.0.*digest/);
+  });
+  await t.test('rejects missing digest evidence in the signed index or previous ledger', () => {
+    const missing = structuredClone(index);
+    delete missing.packages.find((pkg) => pkg.id === id).versions[1].sha256;
+    assert.throws(() => refresh(missing, previous), /json-tools@2\.0\.0.*digest/);
+    const incomplete = structuredClone(previous);
+    delete incomplete.packages[id].version_digests['2.0.0'];
+    assert.throws(() => refresh(index, incomplete), /json-tools@2\.0\.0.*digest/);
+  });
+  await t.test('rejects missing historical exports and ambiguous signed receipts', () => {
+    const incomplete = structuredClone(previous);
+    incomplete.packages[id].exported_versions.pop();
+    assert.throws(() => refresh(index, incomplete), /json-tools.*historical exports/);
+    const duplicate = structuredClone(index);
+    const versions = duplicate.packages.find((pkg) => pkg.id === id).versions;
+    versions.unshift({ ...versions[1], sha256: 'd'.repeat(64) });
+    assert.throws(() => refresh(duplicate, previous), /json-tools.*duplicate/);
+  });
 });
 
 test('Stage 4B L4: post-publication ledger refresh skips brand-new unpublished plugins while failing closed on missing published plugins', (t) => {

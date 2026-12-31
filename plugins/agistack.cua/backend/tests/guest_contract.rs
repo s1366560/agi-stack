@@ -14,12 +14,18 @@ fn before_runtime_skills(version: &str) -> PluginManifestV2 {
     let mut m = manifest();
     m.version = version.into();
     m.runtime.desktop_helper = None;
-    m.events
-        .handles
-        .retain(|e| e.topic != "cua.permission.check");
-    m.permissions
-        .required
-        .retain(|s| s != "event:handle:cua.permission.check");
+    m.events.handles.retain(|e| {
+        !matches!(
+            e.topic.as_str(),
+            "cua.permission.check" | "cua.permission.review"
+        )
+    });
+    m.permissions.required.retain(|s| {
+        !matches!(
+            s.as_str(),
+            "event:handle:cua.permission.check" | "event:handle:cua.permission.review"
+        )
+    });
     m.dependencies.clear();
     m.routes
         .retain(|r| !matches!(r.path.as_str(), "/automation" | "/access/catalog"));

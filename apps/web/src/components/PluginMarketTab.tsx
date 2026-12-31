@@ -15,6 +15,7 @@ import {
   type ReviewMode,
   type UpdatePlugin,
 } from './PluginInstallReview';
+import { marketListings, PluginMarketListings } from './PluginMarketListings';
 import { PluginMarketPacks, type PluginMarketPacksProps } from './PluginMarketPacks';
 import { PluginMarketSearch, type PluginMarketSearchProps } from './PluginMarketSearch';
 import { MarketConnection } from './MarketConnection';
@@ -190,6 +191,7 @@ export function PluginMarketTab({
     }
   };
 
+  const offers = !local && !filtered && onPlanInstall && onBatchInstall ? packs : [];
   const totalPages = market ? Math.max(1, Math.ceil(market.total / Math.max(1, market.page_size))) : 1;
 
   const allItems = market?.items ?? [];
@@ -202,7 +204,8 @@ export function PluginMarketTab({
   const visibleItems = filteringBySystem ? allItems.filter(item => !isHiddenSystemItem(item)) : allItems;
   const hiddenSystemCount = allItems.length - visibleItems.length;
   const hasSystemItems = allItems.some(isHiddenSystemItem);
-  const displayTotal = market ? Math.max(0, market.total - hiddenSystemCount) : 0;
+  const listings = marketListings(visibleItems, offers, allItems, profile);
+  const displayTotal = market ? Math.max(0, market.total - allItems.length + listings.length) : 0;
 
   return (
     <div className="plugin-market">
@@ -247,7 +250,7 @@ export function PluginMarketTab({
         <PluginMarketPacks
           canManageGrants={canManageGrants}
           writesPaused={writesPaused}
-          packs={packs}
+          packs={packs.filter(pack => pack.category !== 'bundle')}
           onPlanInstall={onPlanInstall}
           onBatchInstall={onBatchInstall}
         />
@@ -316,7 +319,9 @@ export function PluginMarketTab({
         </div>
       )}
       <div className="panel-grid" data-testid="plugin-market-grid">
-        {visibleItems.map((item) => {
+        <PluginMarketListings listings={listings} writesPaused={writesPaused}
+          canManageGrants={canManageGrants} onPlanInstall={onPlanInstall} onBatchInstall={onBatchInstall}>
+        {(item) => {
           const compatState = item.compatibility?.state ?? 'compatible';
           const resolution = item.resolution;
           const resStatus = resolution?.status;
@@ -511,7 +516,8 @@ export function PluginMarketTab({
               )}
             </div>
           );
-        })}
+        }}
+        </PluginMarketListings>
       </div>
 
       {onPageChange && market && totalPages > 1 && (

@@ -17,9 +17,7 @@ use crate::dsh_protocol::{
     is_forbidden_app_target, method_requires_app_consent, validate_dsh_request, DshCuaError,
     DshCuaRequest, DshValidationPolicy, DEFAULT_MAX_CLICK_HOLD_MS,
 };
-use crate::permission_store::{
-    CuaAccessOutcome, CuaAppDescriptor, CuaConsentChoice, CuaPermissionStore,
-};
+use crate::permission_store::CuaPermissionStore;
 use crate::provider_registry::{CuaProvider, CuaProviderRegistry};
 use crate::session_state::{CuaHeldInput, CuaSessionState};
 
@@ -67,7 +65,7 @@ pub struct DshCuaEngine {
     pub sessions: Arc<CuaSessionState>,
     pub(crate) helper_bin: String,
     max_click_hold_ms: u64,
-    unattended_consent: bool,
+    pub(crate) unattended_consent: bool,
     observer: Option<Arc<dyn CuaOperationObserver>>,
 }
 
@@ -287,9 +285,7 @@ impl DshCuaEngine {
             self.execute_once(session_id, req, effects).await
         };
         if let Err(err) = &result {
-            if err.code == "APP_CONSENT_REQUIRED" {
-                effects.observe_app_consent(req);
-            } else if matches!(
+            if matches!(
                 err.code,
                 "CUA_ACCESSIBILITY_REQUIRED" | "CUA_SCREEN_RECORDING_REQUIRED"
             ) {
@@ -346,7 +342,16 @@ impl DshCuaEngine {
                 None
             };
 
-        // Consent check & target resolution.
+        // Only the host can construct an internal launch request or supply its identity.
+        let launch = if req.may_launch() {
+            let id = req.params["selector"].as_str().unwrap_or_default().trim();
+            Some(self.launch_candidate(session_id, &provider, id).await?)
+        } else {
+            None
+        };
+        let authorize = |id: &str, name: &str| {
+            self.enforce_consent(session_id, req, effects, id, name, launch.as_ref())
+        };
         let (app_id, app_name) = if req.method == "getApp" {
             let selector = req
                 .params
@@ -356,13 +361,13 @@ impl DshCuaEngine {
                 .trim()
                 .to_string();
             self.ensure_helper_ready()?;
-            self.enforce_consent(session_id, &selector, &selector)?;
+            authorize(&selector, &selector)?;
             if self.registry.capabilities().is_none() {
                 if let Some(value) = provider.initial_capabilities().await? {
                     let caps = crate::capabilities::Capabilities::from_response(&value)?;
                     self.registry
                         .update_capabilities(&provider, Some(caps), None);
-                    self.enforce_consent(session_id, &selector, &selector)?;
+                    authorize(&selector, &selector)?;
                 }
             }
             (Some(selector.clone()), Some(selector))
@@ -386,7 +391,7 @@ impl DshCuaEngine {
                         format!("appHandle '{handle_id}' is not active in this session; call cua.getApp() first"),
                     )
                 })?;
-            self.enforce_consent(session_id, &handle.app_id, &handle.app_name)?;
+            authorize(&handle.app_id, &handle.app_name)?;
             if req.params.get("elementId").is_some() || req.params.get("snapshotId").is_some() {
                 let snapshot = req.params.get("snapshotId").and_then(Value::as_str);
                 let window = req.params.get("windowId").and_then(Value::as_str);
@@ -415,6 +420,7 @@ impl DshCuaEngine {
         if let Some(caps) = self.registry.capabilities() {
             caps.check(req)?;
         } else if matches!(req.method.as_str(), "getText" | "getInputCapabilities")
+            || req.params.get("expectedField").is_some()
             || req.params.get("rootElementId").is_some()
             || req.params.get("region").is_some()
         {
@@ -459,9 +465,19 @@ impl DshCuaEngine {
             }
         }
 
-        // getApp requires consent but only obtains a session-local handle.
-        // Launching or activating the application are separate operations.
-        let write = req.method != "getApp" && crate::method_is_mutating(&req.method);
+        let renderer = req.method == "getApp"
+            && req.access() == crate::CuaAccess::Control
+            && app_id
+                .as_deref()
+                .and_then(|id| self.permissions.saved_identity(id))
+                .is_some()
+            && self
+                .registry
+                .capabilities()
+                .is_some_and(|c| c.renderer_accessibility);
+        let write = renderer
+            || req.may_launch()
+            || (req.method != "getApp" && crate::method_is_mutating(&req.method));
         // The session lock serializes even concurrent QuickJS calls. Catching
         // an error must not allow another write after an uncertain dispatch.
         if write
@@ -490,7 +506,10 @@ impl DshCuaEngine {
             None
         };
         let mut full;
-        let native = if req.method == "getState" && req.params["showDiff"] == true {
+        let native = if req.method == "getApp" {
+            full = self.native_selection(req, launch.as_ref(), renderer);
+            &full
+        } else if req.method == "getState" && req.params["showDiff"] == true {
             full = req.clone();
             full.params["showDiff"] = json!(false);
             full.params["details"] = json!(true);
@@ -570,7 +589,16 @@ impl DshCuaEngine {
                         "the resolved application does not match the exact authorized application ID"));
                 }
                 // Permission may have been revoked while the provider was resolving the ID.
-                self.enforce_consent(session_id, resolved_id, name)?;
+                authorize(resolved_id, name)?;
+                if self
+                    .permissions
+                    .saved_identity(resolved_id)
+                    .is_some_and(|id| output["identity"] != id)
+                    || (req.may_launch() && output["launched"].as_bool().is_none())
+                    || (renderer && output["rendererAccessibilityRequested"].as_bool().is_none())
+                {
+                    return Err(DshCuaError::new("APP_TARGET_MISMATCH", "The verified application identity changed. Review this application's access."));
+                }
                 self.sessions.register_handle(
                     session_id,
                     handle.into(),
@@ -629,7 +657,12 @@ impl DshCuaEngine {
         }
         if matches!(
             req.method.as_str(),
-            "getState" | "getText" | "screenshot" | "getInputCapabilities"
+            "getState"
+                | "getText"
+                | "screenshot"
+                | "getInputCapabilities"
+                | "listWindows"
+                | "listActions"
         ) {
             let id = &req.params["appHandle"];
             if self
@@ -643,14 +676,19 @@ impl DshCuaEngine {
                 ));
             }
             if let Some(app) = app_id.as_deref() {
-                self.enforce_consent(session_id, app, app)?;
+                authorize(app, app)?;
             }
         }
         if write {
             if input_kind_for_method(&req.method).is_some() {
                 self.sessions.publish_input(session_id, req, &output);
             }
-            effects.wrote.store(true, Ordering::Release);
+            if req.method != "getApp"
+                || output["launched"] == true
+                || output["rendererAccessibilityRequested"] == true
+            {
+                effects.wrote.store(true, Ordering::Release);
+            }
             effects.pending.fetch_sub(1, Ordering::AcqRel);
         }
         Ok(output)
@@ -701,46 +739,6 @@ impl DshCuaEngine {
                 "no computer-use provider is currently registered",
             )
         })
-    }
-
-    fn enforce_consent(
-        &self,
-        session_id: &str,
-        app_id: &str,
-        app_name: &str,
-    ) -> Result<(), DshCuaError> {
-        match self
-            .permissions
-            .check_access(session_id, app_id, &BTreeMap::new())
-        {
-            CuaAccessOutcome::Allowed => Ok(()),
-            CuaAccessOutcome::Denied => Err(DshCuaError::new(
-                "APP_ACCESS_DENIED",
-                format!("access to application '{app_name}' ({app_id}) was denied"),
-            )),
-            CuaAccessOutcome::NeedsConsent => {
-                if self.unattended_consent {
-                    let desc = CuaAppDescriptor {
-                        id: app_id.to_string(),
-                        app_name: app_name.to_string(),
-                        executable_path: None,
-                        icon_target: None,
-                        attributes: BTreeMap::new(),
-                    };
-                    self.permissions
-                        .record_decision(session_id, &desc, CuaConsentChoice::SessionOnly)
-                        .map_err(|e| DshCuaError::new("PERMISSION_STORE_ERROR", e))?;
-                    Ok(())
-                } else {
-                    Err(DshCuaError::new(
-                        "APP_CONSENT_REQUIRED",
-                        format!(
-                            "application '{app_name}' ({app_id}) requires user consent before computer use. Ask an administrator to approve this exact application ID in Computer Use settings."
-                        ),
-                    ))
-                }
-            }
-        }
     }
 }
 

@@ -1,7 +1,7 @@
 schema_version = "3.0"
 id = "agistack.opensky"
 name = "Opensky Desktop Assistant"
-version = "0.2.1"
+version = "0.2.2"
 description = "Zero-privilege desktop assistant with floating surface bar, strict protocol directives, audited agent risk review, isolated browser control, and replayable workflows."
 category = "automation"
 keywords = ["opensky", "desktop", "assistant", "voice", "workflows", "automation"]

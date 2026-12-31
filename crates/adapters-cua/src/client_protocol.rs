@@ -9,7 +9,8 @@ pub(super) fn mutates(method: &str) -> bool {
     }
     matches!(
         method,
-        "openSettings"
+        "getOrLaunchApp"
+            | "openSettings"
             | "requestPermission"
             | "perform_action"
             | "activate_app"

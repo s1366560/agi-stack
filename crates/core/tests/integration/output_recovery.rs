@@ -22,6 +22,7 @@ enum Reply {
     Prose,
     Call(&'static str),
     Complete,
+    ServiceFailure,
     Denied,
     LimitWithCall,
 }
@@ -74,6 +75,7 @@ impl SurfaceModelPort for Fixture {
             .expect("unexpected extra generation")
         {
             Reply::Blank => return Err(CoreError::Llm("OUTPUT_LIMIT: no text".into())),
+            Reply::ServiceFailure => return Err(CoreError::Llm("PROVIDER_FAILURE".into())),
             Reply::Denied => {
                 return Err(CoreError::Llm("INSUFFICIENT_QUOTA: private-detail".into()))
             }
@@ -205,6 +207,107 @@ impl Fixture {
 }
 
 #[test]
+fn resumed_model_uses_late_receipts_once_without_replaying_writes_or_queued_prompts() {
+    use agistack_core::{fold_session_inbox, StaticToolStepProvider, TurnRunOptions};
+
+    let f = Fixture::new([
+        Reply::Call("part1"),
+        Reply::ServiceFailure,
+        Reply::Call("part1"),
+        Reply::Call("part2"),
+        Reply::Complete,
+    ]);
+    let mut log = SessionLog::new("late");
+    f.run(&mut log, 1);
+    enqueue_session_input(
+        &mut log,
+        InboxTarget::NextTurn,
+        QueuedInput {
+            message_id: "later".into(),
+            content: vec![text("unrelated prompt")],
+            source: MessageSource::User,
+        },
+        101,
+    )
+    .unwrap();
+    for id in ["child-a", "child-b", "child-c"] {
+        enqueue_session_input(
+            &mut log,
+            InboxTarget::NextTurn,
+            QueuedInput {
+                message_id: format!("sub-settled-v2:[\"{id}\",\"{id}\",\"\",true]"),
+                content: vec![text(id)],
+                source: MessageSource::SubagentSettled {
+                    sender_session_id: id.into(),
+                    summary: id.into(),
+                    stop_reason: "model_policy_unavailable".into(),
+                },
+            },
+            102,
+        )
+        .unwrap();
+    }
+    let mut log = SessionLog::from_events("late", log.events().to_vec(), 0).unwrap();
+    assert_eq!(f.requests.lock().unwrap().len(), 2);
+    log.append(
+        Event::PluginCustom {
+            plugin_id: "agistack.agent-runtime".into(),
+            event_type: "operation.bound.v1".into(),
+            payload: serde_json::json!({"turn":2,"parent":{"turn":1}}),
+        },
+        103,
+        None,
+        vec![],
+        "test",
+        true,
+    )
+    .unwrap();
+    let driver = AgentLoopDriver {
+        model: &f,
+        tools: &f,
+        pipeline: &ToolExecutionPipeline::default(),
+        spill: None,
+        hooks: &NoopLoopHook,
+        clock: &f,
+        max_steps_per_turn: 10,
+    };
+    let tools = ToolStep::from_definitions(vec![ToolDefinition::name_only("write")], &[]);
+    futures::executor::block_on(driver.run_admitted_turn(
+        &mut log,
+        TurnRunOptions {
+            turn: 2,
+            header: &EpochHeader {
+                provider: "stub".into(),
+                model: "model-a".into(),
+                reasoning_effort: None,
+                max_tokens: Some(8192),
+                tool_names: vec![],
+            },
+            tool_step_provider: &StaticToolStepProvider(&tools),
+            budget: CostBudget::default(),
+            cancel: None,
+            max_parallel_tool_calls: 1,
+            generation_digest: "",
+            context_window: None,
+        },
+        true,
+    ))
+    .unwrap();
+    let requests = f.requests.lock().unwrap();
+    for id in ["child-a", "child-b", "child-c"] {
+        assert_eq!(requests[2].0.matches(id).count(), 1);
+    }
+    assert!(!requests[2].0.contains("unrelated prompt"));
+    let pending = fold_session_inbox(&log).unwrap().next_turn;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message_id, "later");
+    assert_eq!(
+        *f.writes.lock().unwrap(),
+        [call("part1").raw_arguments, call("part2").raw_arguments]
+    );
+}
+
+#[test]
 fn s14_recovery_changes_request_and_never_replays_committed_writes() {
     let f = Fixture::new([
         Reply::Call("part1"),
@@ -227,6 +330,33 @@ fn s14_recovery_changes_request_and_never_replays_committed_writes() {
     assert!(events.contains("TOOL_ALREADY_COMPLETED") && events.contains("model.truncation.v1"));
     assert!(!events.contains("private-"));
 }
+#[test]
+fn receipts_and_last_round_are_request_only_and_do_not_hide_duplicate_submissions() {
+    let f = Fixture::new([
+        Reply::Call("part1"),
+        Reply::Call("part1"),
+        Reply::Complete,
+        Reply::Complete,
+    ]);
+    let mut s = SessionLog::new("receipt");
+    f.run_config(&mut s, 1, "model-a", CostBudget::rounds(3));
+    f.run(&mut s, 2);
+    let req = f.requests.lock().unwrap();
+    assert_eq!(req.len(), 4);
+    assert!(!req[0].0.contains("model rounds left"));
+    assert!(req[1].0.contains("2/3 model rounds left"));
+    assert!(req[1].0.contains("submission receipt"));
+    assert!(req[2].0.contains("1/3 model rounds left"));
+    assert!(req[2].0.contains("same tool and arguments"));
+    assert!(!req[2].0.contains("report_delivery"));
+    assert!(!req[3].0.contains("same tool and arguments"));
+    assert!(!req[3].0.contains("model rounds left"));
+    assert_eq!(f.writes.lock().unwrap().len(), 2);
+    let stored = serde_json::to_string(s.events()).unwrap();
+    assert!(!stored.contains("model rounds left"));
+    assert!(!stored.contains("same tool and arguments"));
+}
+
 #[test]
 fn s14_to_s18_error_survives_fork_and_does_not_pollute_subsequent_turns() {
     let f = Fixture::new([

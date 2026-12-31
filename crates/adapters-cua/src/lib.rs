@@ -2,6 +2,9 @@
 //! plus the agent-facing [`ToolHost`]. Contract documented in
 //! `docs/cua/agistack-computer-use-replication-plan.md`.
 
+mod app_consent;
+#[cfg(test)]
+mod app_consent_tests;
 mod ax_tree;
 mod capabilities;
 mod catalog;
@@ -46,7 +49,7 @@ pub use dsh_protocol::{
 pub use error::CuaError;
 pub use host::{validate_tool_input, CuaToolEffect, CuaToolHost};
 pub use permission_store::{
-    CuaAccessOutcome, CuaAppDescriptor, CuaConsentChoice, CuaPermissionStore,
+    CuaAccess, CuaAccessOutcome, CuaAppDescriptor, CuaConsentChoice, CuaPermissionStore,
 };
 pub use permission_target::valid_application_id;
 pub use provider_registry::{

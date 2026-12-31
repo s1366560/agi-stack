@@ -23,6 +23,7 @@ export const WASM_GUEST_CRATES = Object.freeze([
   'agistack-cua-plugin',
   'agistack-cloud-edge',
   'agistack-cloud-sandbox',
+  'agistack-evals',
   'agistack-memory-graph-plugin',
   'agistack-orchestration-plugin',
   'agistack-skills-rules-plugin',
@@ -50,6 +51,7 @@ export const SIGNED_SUITE_FILES = Object.freeze({
     'tests/e2e/plugin_market.mjs',
     'tests/e2e/plugin_local_market.mjs',
     'tests/e2e/plugin_first_boot.mjs',
+    'tests/e2e/plugin_evals.mjs',
     'tests/e2e/plugin_profiles.mjs',
     'tests/e2e/plugin_opensky_upgrade.mjs',
     'tests/e2e/tiers/tier2_core_store.test.mjs',
@@ -100,6 +102,7 @@ export const PLUGIN_E2E_SUITES = Object.freeze({
   'agistack.cloud-sandbox': Object.freeze(['catalog']),
   'agistack.cua': Object.freeze(['catalog', 'tools-e2e']),
   'agistack.deliverables': Object.freeze(['catalog', 'tools-e2e', 'sessions']),
+  'agistack.evals': Object.freeze(['catalog']),
   'agistack.dev-workspace': Object.freeze(['catalog', 'tools-e2e', 'sessions']),
   'agistack.llm-router': Object.freeze(['catalog', 'tools-e2e', 'sessions', 'automation']),
   'agistack.lsp': Object.freeze(['catalog', 'tools-e2e']),
@@ -128,9 +131,10 @@ export const MARKET_PROGRAM_CRATE_DIRS = Object.freeze([
   'apps/cua-helper/linux',
 ]);
 
-// Extra-Cargo crate -> owning plugin mappings for native UI companions whose crate
-// is packaged into the plugin .agipkg without a direct Cargo.toml edge from backend/.
+// Select signed E2E suites for native companions and Host resources with
+// no direct Cargo dependency from the guest backend.
 export const PLUGIN_COMPANION_CRATES = Object.freeze({
+  'crates/eval-transport': 'agistack.evals',
   'apps/opensky-ui': 'agistack.opensky',
   'apps/cua-helper/linux': 'agistack.cua',
 });

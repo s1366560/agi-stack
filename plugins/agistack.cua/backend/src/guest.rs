@@ -89,6 +89,7 @@ impl AgiStackPlugin for CuaGuest {
                 return Ok(json!({"payload":env.payload}));
             }
             "cua.permission.check" => "check_consent",
+            "cua.permission.review" => "review_consent",
             "tools.invoke.cua" => "dispatch",
             "tools.invoke.cua_run_code" => "run_script",
             "tools.invoke.cua_reset" => "release_session",

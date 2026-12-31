@@ -31,6 +31,11 @@ async fn spa_documents_bind_the_script_policy_to_each_response() {
         format!(r#"<meta name="agistack-plugin-frame" content="1">{html}"#),
     )
     .unwrap();
+    std::fs::write(
+        web.join("delivery-frame.html"),
+        r#"<meta name="agistack-delivery-frame" content="1">"#,
+    )
+    .unwrap();
     std::fs::write(web.join("app.js"), "export default 1").unwrap();
     std::fs::write(web.join("other.html"), "<script>init()</script>").unwrap();
     let app = build_router(state, Some(web));
@@ -74,6 +79,18 @@ async fn spa_documents_bind_the_script_policy_to_each_response() {
     assert!(directives.contains(&"sandbox allow-scripts allow-forms"));
     assert!(directives.contains(&"form-action 'none'"));
     assert!(directives.contains(&"default-src 'none'"));
+    let viewer = fetch(&app, "/delivery-frame.html", "").await;
+    assert_eq!(viewer.status(), 200);
+    let policy = viewer.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    let directives: Vec<_> = policy.split(';').map(str::trim).collect();
+    assert!(directives.contains(&"sandbox allow-scripts"));
+    assert!(directives.contains(&"frame-src blob:"));
+    assert!(directives.contains(&"default-src 'none'"));
+    assert!(directives.contains(&"form-action 'none'"));
+    assert!(!policy.contains("allow-same-origin"));
+    assert!(!policy.contains("https:"));
     let head = app
         .clone()
         .oneshot(Request::head("/").body(Body::empty()).unwrap())

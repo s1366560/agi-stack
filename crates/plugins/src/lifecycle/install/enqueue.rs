@@ -51,7 +51,9 @@ impl PluginManager {
         if local_id.is_some() && options.expected_id.is_some() && local_id != options.expected_id {
             return Err("install plan identity changed".into());
         }
-        let local_id = local_id.or_else(|| options.expected_id.clone());
+        let local_id = local_id
+            .or_else(|| options.expected_id.clone())
+            .or_else(|| options.bundle_member.clone());
         let target_label = local_id
             .clone()
             .unwrap_or_else(|| guess_plugin_id_from_spec(&spec));

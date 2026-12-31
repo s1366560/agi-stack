@@ -36,6 +36,7 @@
         "event:request:host.device_transport",
         "event:request:host.tool_access",
         "event:request:host.journal_worker",
+        "event:request:host.eval_transport",
         "event:request:host.mcp_connections",
         "event:request:host.harness",
         "event:request:host.mounts",
@@ -132,6 +133,13 @@
             "then": { "properties": {
               "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "storage:journal:self" } }, { "contains": { "const": "storage:kv:self" } }] } } },
               "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:journal_worker:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.eval_transport" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "evals:transport" } }, { "contains": { "const": "secret:self" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:eval_transport:v1" } } } }
             } }
           },
           {

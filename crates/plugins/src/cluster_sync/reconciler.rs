@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(super) use super::projection::build_patch_from_snapshot;
-use agistack_runtime::{FiberState, PluginManifestV2};
+use agistack_runtime::PluginManifestV2;
 
 use super::{now_millis, sanitize_cluster_error};
 use crate::agipkg::{TrustedPublisherEntry, TrustedPublisherStore};
@@ -271,11 +271,8 @@ impl PluginManager {
         let active_fibers: Vec<String> = self
             .kernel
             .context()
-            .list_fibers()
-            .into_iter()
-            .filter(|f| f.state == FiberState::Active)
-            .map(|f| f.id)
-            .collect();
+            .plugin_registry()
+            .active_component_ids();
 
         for fid in active_fibers {
             let backing_pkg = self
@@ -490,11 +487,8 @@ impl PluginManager {
         let active_ids: Vec<String> = self
             .kernel
             .context()
-            .list_fibers()
-            .into_iter()
-            .filter(|f| f.state == FiberState::Active)
-            .map(|f| f.id)
-            .collect();
+            .plugin_registry()
+            .active_component_ids();
         for active_id in active_ids {
             let row = snap.rows.iter().find(|r| r.row_id == active_id);
             let backing_pkg = self

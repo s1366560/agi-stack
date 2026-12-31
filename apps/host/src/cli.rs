@@ -261,7 +261,7 @@ Headless Mode:
 
 Advanced & Testing:
   --metrics-bind <ADDR>   Isolated Prometheus /metrics listen address (env: AGISTACK_METRICS_BIND)
-  --plugin-package <PATH> Additional .agipkg package to provision (repeatable)
+  --plugin-package <PATH> Provision a signed .agipkg or .agibundle (repeatable)
   --disable-external-plugins
                           Safe mode: disable external disk-installed plugins
   --seed-plugins-dir <DIR>
@@ -368,7 +368,7 @@ pub async fn dispatch_early_cli() -> Result<bool, Box<dyn std::error::Error>> {
                 );
                 return Ok(true);
             }
-            agistack_plugin_cli::run(&raw_args[1..])
+            agistack_plugin_cli::run_with_migration(&raw_args[1..], crate::plugin_migration::run)
                 .await
                 .map_err(CliDiagnostic)?;
             Ok(true)

@@ -27,7 +27,7 @@ import { useComposerDraft } from './composer/useComposerDraft';
 import { ActionPopover } from './ActionPopover';
 import { CopySessionId } from './CopySessionId';
 import { useAgentRuntime } from './AgentRuntimeContext';
-import { TurnProgress } from './ResumeTurn';
+import { ResumeTurn, TurnProgress } from './ResumeTurn';
 import { operationBindings } from './operationPath';
 import { DeliveryNotice } from './DeliveryNotice';
 import { download } from './media';
@@ -116,7 +116,7 @@ export function ChatWorkbench({
   const { t, locale } = useI18n();
   const { waitingForSession, restoreIssue, retryRestore, handleLoadOlderEvents, localSession, editDraft } = useAgentRuntime();
   const routes = sdk.routes;
-  const { mode: savedMode, pendingApproval: hasPendingPlan, planGate, todoCount, changeMode, PlanReviewCard, workspace, media } = useAgentPorts();
+  const { preview, canReviewChanges, mode: savedMode, pendingApproval: hasPendingPlan, planGate, todoCount, changeMode, PlanReviewCard, workspace, media } = useAgentPorts();
   const executionMode = localSession?.mode ?? savedMode;
   const onChangeExecutionMode = localSession && changeMode
     ? (mode:'execute'|'plan') => editDraft?.({mode}) : changeModeOverride ?? changeMode;
@@ -245,6 +245,13 @@ export function ChatWorkbench({
   const lastTurn = timelineTurns[timelineTurns.length - 1];
   const bindings = useMemo(() => operationBindings(events), [events]);
   const operationFor = (turn: typeof lastTurn) => bindings.get(turn.turn) ?? turn.userMessages[0]?.operationId;
+  const previous = timelineTurns.at(-2);
+  // A continuation starts a new turn. Keep only its originating application
+  // card available for reductions, never historical approval or retry buttons.
+  const retainedGrant = useMemo(() => previous?.status === 'failed' && events.some(({payload}) =>
+    payload.type === 'tool_result' && payload.data.turn === previous.turn &&
+    payload.data.error?.code === 'CUA_APP_CONSENT_REQUIRED'), [previous, events]);
+  const successorId = retainedGrant && lastTurn ? operationFor(lastTurn) : undefined;
   const currentTurn = Math.max(snapshot?.current_turn ?? 0, lastTurn?.turn ?? 0);
   const awaitingHuman = effectiveApprovals.length > 0 || unresolvedHitlCalls.length > 0 ||
     (!hasResolvingApprovals && (lastTurn?.status === 'awaiting_human' ||
@@ -655,14 +662,18 @@ export function ChatWorkbench({
                       return <TimelineTurnView
                         key={`turn-${turn.turn}`}
                         turn={displayTurn}
+                        session={activeSessionId} preview={preview}
                         progress={activeSessionId && !awaitingHuman && turn === lastTurn
                           ? <TurnProgress events={events} turn={turn.turn} status={turn.status} endReason={turn.endReason}
                               sessionId={activeSessionId} operationId={boundId} routes={routes} navigate={view => sdk.ui.navigate(view)} />
-                          : undefined}
+                          : activeSessionId && turn === previous && boundId && successorId
+                            ? <ResumeTurn key={boundId} sessionId={activeSessionId} operationId={boundId}
+                                successorId={successorId} routes={routes} />
+                            : undefined}
                         isLatestTurn={idx === timelineTurns.length - 1}
                         attachmentMetaById={attachmentMetaById}
                         onOpenFile={onOpenFile}
-                        onOpenChanges={onOpenChanges}
+                        onOpenChanges={canReviewChanges === false ? undefined : onOpenChanges}
                         onFork={() => onFork(turnForkBoundarySeq(turn))}
                         onRetry={boundRecovery ? undefined : retries.retry}
                         onRewrite={retries.rewrite}

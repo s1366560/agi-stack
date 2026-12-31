@@ -22,6 +22,7 @@ use serde_json::json;
 mod approval;
 mod automation;
 mod desktop;
+mod desktop_review;
 mod endpoints;
 mod reconcile;
 mod recovery;
@@ -115,6 +116,7 @@ impl OperationBinding {
 
 #[derive(Clone)]
 pub(crate) struct Operations {
+    reviews: Arc<desktop_review::Reviews>,
     device_local: bool,
     follow_up: Option<agistack_harness::runtime::FollowUp>,
     rt: Arc<HarnessRuntime>,
@@ -149,6 +151,7 @@ impl Operations {
     pub(super) fn new(rt: Arc<HarnessRuntime>) -> Self {
         Self {
             rt,
+            reviews: Default::default(),
             device_local: false,
             follow_up: None,
             live: Default::default(),

@@ -290,6 +290,7 @@ pub(crate) struct DynamicEventBusToolStepProvider {
     pub workspace_binding: Option<Arc<SessionWorkspaceBinding>>,
     pub can_spawn_subagents: bool,
     pub allowed_patterns: Option<Vec<String>>,
+    pub attachments: Option<Arc<dyn crate::AttachmentStorePort>>,
     pub concurrency_safe_tools: Vec<String>,
     pub event_bus: Option<HostEventBus>,
     pub persistence: Arc<dyn SessionPersistencePort>,
@@ -322,6 +323,7 @@ impl DynamicEventBusToolStepProvider {
         .with_provider(Arc::new(
             agistack_core::agent::delivery::DeliveryTool::for_turn(session, turn),
         ));
+        composite.attachments = self.attachments.clone();
         let mut safe_names = self.concurrency_safe_tools.clone();
 
         let mut event_host_arc = None;

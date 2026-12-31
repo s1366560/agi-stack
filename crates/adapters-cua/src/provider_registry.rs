@@ -1,5 +1,8 @@
 //! Exclusive single-provider CUA registry (mirroring DSH `ctx.computerUse`) plus
 //! pluggable `--helper-bin` and in-process mock providers.
+mod failures;
+use failures::native_error;
+pub(crate) use failures::public_failure;
 use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -515,48 +518,6 @@ impl CuaProvider for HelperCuaProvider {
             ));
         }
         Ok(())
-    }
-}
-
-fn native_error(err: crate::CuaError) -> DshCuaError {
-    let error = DshCuaError::new("NATIVE_HELPER_ERROR", err.to_string());
-    match err {
-        crate::CuaError::HelperSpawnFailed(_) => error.rejected(),
-        // Native preconditions fail before invoking an OS action. Never infer
-        // this from the message or include post-action AX failures here.
-        crate::CuaError::Request { kind, .. }
-            if matches!(
-                kind.as_str(),
-                "invalid_context"
-                    | "session_owner_mismatch"
-                    | "invalid_session"
-                    | "invalid_selector"
-                    | "app_unavailable"
-                    | "invalid_app_handle"
-                    | "permission_required"
-                    | "desktop_locked"
-                    | "desktop_unavailable"
-                    | "target_access_denied"
-                    | "unsupported"
-                    | "ax_unavailable"
-                    | "invalid_window"
-                    | "stale_window"
-                    | "screenshot_required"
-                    | "invalid_point"
-                    | "out_of_bounds"
-                    | "ambiguous_hit"
-                    | "no_focus"
-                    | "invalid_element"
-                    | "stale_element"
-                    | "not_pressable"
-                    | "invalid_value"
-                    | "missing_text"
-                    | "invalid_selection"
-            ) =>
-        {
-            error.rejected()
-        }
-        _ => error,
     }
 }
 

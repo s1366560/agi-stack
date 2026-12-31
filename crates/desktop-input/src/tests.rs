@@ -44,15 +44,15 @@ async fn cua_run_code_executes_dsh_object_api_inside_quickjs_wasm() {
     let ptc = WasmtimePtcRuntime::new();
 
     let code = r#"
-            const app = await cua.getApp("com.demo.Notes");
-            const wins = await app.getWindows();
-            const win = await app.getWindow(wins[0].windowId);
-            const tree = await win.getAccessibilityTree({ maxDepth: 4 });
-            const clickRes = await win.click("el-1");
-            const shot = await win.getScreenshot();
-            inspect("tree", tree, shot);
-            return { windowId: win.windowId, clicked: clickRes.dispatched };
-        "#;
+        const app = await cua.getApp("com.demo.Notes");
+        const wins = await app.getWindows();
+        const win = await app.getWindow(wins[0].windowId);
+        const tree = await win.getAccessibilityTree({ maxDepth: 4 });
+        const clickRes = await win.click("el-1");
+        const shot = await win.getScreenshot();
+        inspect("tree", tree, shot);
+        return { windowId: win.windowId, clicked: clickRes.dispatched };
+    "#;
 
     let req = PtcRequest {
         program_id: "test-cua-ptc".into(),
@@ -66,6 +66,7 @@ async fn cua_run_code_executes_dsh_object_api_inside_quickjs_wasm() {
         engine: Arc::clone(&engine),
         session_id: "sess-ptc".into(),
         effects: CuaEffects::default(),
+        last_rejection: Default::default(),
     });
     let outcome = ptc.execute_with_arc_invoker(&req, invoker).await.unwrap();
 

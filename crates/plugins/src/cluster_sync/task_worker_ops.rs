@@ -1,17 +1,51 @@
 //! Cluster rollback, data-retaining uninstall and single-replica first-boot bootstrap.
 
-use serde_json::json;
+use agistack_runtime::manifest::PERM_UI_NOTIFY;
+use serde_json::{json, Value};
 
+use super::control_plane::package_declares_notifications;
 use super::now_millis;
 use super::task_worker::MAX_COMMIT_RETRIES;
 use crate::agipkg;
 use crate::cluster_backend::{
     ClusterArtifactGcState, ClusterBootstrapStatus, ClusterCommitOutcome, ClusterDesiredMutation,
-    ClusterDesiredPackageRecord, ClusterDesiredRowRecord, ClusterRowSource, ClusterTaskRecord,
+    ClusterDesiredPackageRecord, ClusterDesiredRowRecord, ClusterEnqueueTaskInput,
+    ClusterRowSource, ClusterTaskOperation, ClusterTaskRecord,
 };
+use crate::lifecycle::permissions::declares_notifications;
 use crate::manager::PluginManager;
 
 impl PluginManager {
+    pub(crate) async fn enqueue_cluster_bootstrap_task(
+        &self,
+        default_plugins: &[String],
+    ) -> Result<(), String> {
+        let Some(rt) = self.cluster_runtime() else {
+            return Ok(());
+        };
+        // Rely on `idx_plugin_tasks_active_plugin` (`plugin_id = '__cluster_bootstrap__'`)
+        // for single-flight active deduplication without permanently pinning a one-shot
+        // `idempotency_key` so explicit retries after transient failure can enqueue cleanly (I3).
+        let _ = rt
+            .backend
+            .state
+            .enqueue_task(&ClusterEnqueueTaskInput {
+                task_id: format!(
+                    "bootstrap-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..10]
+                ),
+                batch_id: None,
+                plugin_id: "__cluster_bootstrap__".to_string(),
+                operation: ClusterTaskOperation::Bootstrap,
+                idempotency_key: None,
+                expected_patch_revision: Some(0),
+                request_json: json!({ "default_plugins": default_plugins }),
+            })
+            .await;
+        rt.trigger_task_worker();
+        Ok(())
+    }
+
     pub(super) async fn execute_cluster_rollback(
         &self,
         task: &ClusterTaskRecord,
@@ -127,6 +161,32 @@ impl PluginManager {
                 .await?;
             self.check_cluster_parallel_slots(pkg, &verified.manifest, &prev_dir)
                 .await?;
+            // A rollback never creates notification consent. Only carry an
+            // explicit grant across two releases which both declare it.
+            let mut upsert_rows = vec![row];
+            let retain_notifications = declares_notifications(&verified.manifest)
+                && package_declares_notifications(rt, pkg).await?;
+            if !retain_notifications {
+                for mut row in snap
+                    .rows
+                    .into_iter()
+                    .filter(|row| row.plugin_id == *plugin_id && row.row_id != *plugin_id)
+                {
+                    let Some(grants) = row
+                        .granted_permissions_json
+                        .as_mut()
+                        .and_then(Value::as_array_mut)
+                    else {
+                        continue;
+                    };
+                    let count = grants.len();
+                    grants.retain(|p| p != PERM_UI_NOTIFY);
+                    if grants.len() != count {
+                        row.updated_at_ms = now_millis();
+                        upsert_rows.push(row);
+                    }
+                }
+            }
 
             // Swap current <-> previous at a NEW monotonic `desired_revision + 1`!
             let swapped = ClusterDesiredPackageRecord {
@@ -150,7 +210,7 @@ impl PluginManager {
                 expected_desired_revision: snap.head.desired_revision,
                 artifact_gc_grace_ms: rt.backend.config.artifact_gc_grace_ms,
                 upsert_packages: vec![swapped],
-                upsert_rows: vec![row],
+                upsert_rows,
                 ..Default::default()
             };
             match rt.backend.state.commit_desired_mutation(&mutation).await? {
@@ -368,6 +428,7 @@ impl PluginManager {
         let mutation = ClusterDesiredMutation {
             expected_desired_revision: snap.head.desired_revision,
             bootstrap_status: Some(ClusterBootstrapStatus::Completed),
+            prevent_retained_reclaim: true,
             bootstrap_meta_json: Some(json!({
                 "provisioned_by": rt.backend.replica_id,
                 "installed_plugins": installed,

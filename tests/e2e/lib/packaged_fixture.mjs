@@ -45,10 +45,10 @@ export function stageCuaFixture(dir, path) {
 }
 
 // Reproduce the previous service ABI using the same checkout and signer as
-// the v3 release. The agent's pre-stream contract predates the two new checks.
+// the v3 release. The agent's pre-stream contract predates the desktop checks and inline review.
 export function legacyServiceManifest(manifest, id, schema = '2.1') {
   const [port, contract] = {
-    'agent-runtime': ['harness', '^1.1.0'],
+    'agent-runtime': ['harness', '^1.2.0'],
     'llm-router': ['model_provider', '^0.3.8'],
   }[id];
   return manifest.replace('schema_version = "3.0"', 'schema_version = "' + schema + '"')

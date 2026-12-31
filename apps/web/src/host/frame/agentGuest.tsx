@@ -197,8 +197,17 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
       skillsRevision,mode,todoCount,pendingApproval,planGate}=state();
     useLayoutEffect(()=>plugin.useTimelinePreferences.setState(timeline),[timeline]);
     useLayoutEffect(()=>bindChatLinks(href=>send('externalLink',href)),[]);
-    const ports:AgentPorts={...common,workspace:workspaceInfo===undefined?undefined:workspace,workspaceRevision,
-      canConfigureModel:state().canConfigureModel,
+    const {preview,canPreview,canReviewChanges}=state();
+    useLayoutEffect(()=>{
+      if (!preview || !bound) return;
+      function escape(e:KeyboardEvent) {
+        if (e.key==='Escape' && !e.isComposing && !e.defaultPrevented) { e.preventDefault(); send('preview',preview); }
+      }
+      window.addEventListener('keydown',escape);
+      return ()=>window.removeEventListener('keydown',escape);
+    },[preview,bound]);
+    const ports:AgentPorts={...common,canReviewChanges,canConfigureModel:state().canConfigureModel,
+      preview:bound && canPreview ? {selected:preview,toggle:id=>send('preview',id)} : undefined,workspace:workspaceInfo===undefined?undefined:workspace,workspaceRevision,
       skillsRevision,mode,todoCount,pendingApproval,planGate,changeMode:plan?changeMode:undefined,applyDraftMode:plan?applyDraftMode:undefined};
     return <RecoveryProvider value={recovery}><Ports value={ports}><Provider sdk={sdk} hostRuntime={runtime}>
       <Publish/>

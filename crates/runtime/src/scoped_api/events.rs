@@ -256,6 +256,15 @@ impl ScopedHostApi {
         topic: String,
         payload: Value,
     ) -> RuntimeResult<EventEnvelope> {
+        // A Wasm request may choose a payload. Desktop decisions must use
+        // the failed operation's server-side target and reviewed revision.
+        if topic == super::desktop::REVIEW_TOPIC {
+            return Err(RuntimeError::PermissionDenied {
+                plugin: self.plugin_id.clone(),
+                capability: format!("event:request:{topic}"),
+                reason: "desktop review requires an authenticated receipt".into(),
+            });
+        }
         self.require_capability(&principal.tenant_id, &format!("event:request:{topic}"))?;
         Ok(EventEnvelope::new(
             topic,
@@ -438,7 +447,7 @@ impl ScopedHostApi {
         let unavailable = || RuntimeError::Other("bound event source unavailable".into());
         let source = self.execution_activation(target).ok_or_else(unavailable)?;
         let reply = if let Some(registration) = registration {
-            let env = EventEnvelope::new(topic, self.plugin_id.clone(), principal, payload);
+            let env = self.request_envelope(principal, topic.into(), payload)?;
             self.kernel
                 .events()
                 .request_bound(self.scope(), env, registration)

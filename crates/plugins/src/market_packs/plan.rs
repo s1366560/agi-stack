@@ -1,3 +1,4 @@
+use crate::agipkg;
 use std::collections::VecDeque;
 
 use agistack_runtime::{is_valid_plugin_id, PluginManifestV2};
@@ -25,7 +26,17 @@ fn roots(specs: &[String]) -> VecDeque<String> {
     for spec in specs {
         let spec = spec.trim();
         let name = spec.strip_prefix("pack:").unwrap_or(spec);
-        if let Some(pack) = OFFICIAL_PACKS.iter().find(|pack| pack.id == name) {
+        if name == agipkg::automations::ID {
+            // The signed release already contains both disabled components.
+            // Listing the children here would race their explicit adoption.
+            roots.push_back(name.to_owned());
+        } else if let Some(group) = spec
+            .strip_prefix("pack:")
+            .and_then(agipkg::bundle::group)
+            .filter(|group| group[0] == name)
+        {
+            roots.extend(group.iter().map(|id| id.to_string()));
+        } else if let Some(pack) = OFFICIAL_PACKS.iter().find(|pack| pack.id == name) {
             roots.extend(pack.plugins.iter().map(|id| id.to_string()));
         } else {
             roots.push_back(spec.to_owned());

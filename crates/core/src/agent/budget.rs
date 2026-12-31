@@ -132,6 +132,37 @@ impl CostTracker {
         self.tokens
     }
 
+    /// Snapshot *before* a model request. One round may contain several calls
+    /// and provider attempts, so it must not be labelled a request quota.
+    pub(crate) fn near_limits(
+        &self,
+        step_limit: u32,
+        elapsed_ms: u64,
+    ) -> impl Iterator<Item = (&'static str, u64, u64)> {
+        let rounds = self
+            .budget
+            .max_rounds
+            .unwrap_or(u64::MAX)
+            .min(step_limit.into());
+        [
+            ("model rounds", Some(rounds), self.rounds, 2),
+            ("tool calls", self.budget.max_tool_calls, self.tool_calls, 1),
+            ("total tokens", self.budget.max_tokens, self.tokens, 0),
+            (
+                "wall ms",
+                self.budget.max_wall_ms,
+                elapsed_ms.max(self.elapsed_wall_ms),
+                0,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(unit, limit, used, reserve)| {
+            let limit = limit?;
+            let left = limit.saturating_sub(used);
+            (left <= (limit / 4).max(reserve)).then_some((unit, left, limit))
+        })
+    }
+
     pub fn cost_micro_usd(&self) -> u64 {
         self.cost_micro_usd
     }
@@ -177,6 +208,33 @@ impl CostTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn near_limits_separates_counters_and_never_changes_enforcement() {
+        let mut c = CostTracker::new(CostBudget {
+            max_rounds: Some(30),
+            max_tool_calls: Some(4),
+            max_tokens: Some(u64::MAX),
+            max_wall_ms: Some(80),
+            ..Default::default()
+        });
+        assert_eq!(c.near_limits(8, 59).count(), 0);
+        c.seed_usage(6, 3, u64::MAX - 2, 0);
+        c.observe_wall_elapsed_ms(72);
+        assert_eq!(
+            c.near_limits(8, 60).collect::<Vec<_>>(),
+            [
+                ("model rounds", 2, 8),
+                ("tool calls", 1, 4),
+                ("total tokens", 2, u64::MAX),
+                ("wall ms", 8, 80),
+            ]
+        );
+        assert_eq!(c.near_limits(30, 99).last(), Some(("wall ms", 0, 80)));
+        assert!(!c.over_budget());
+        c.record_tool_call();
+        assert!(c.over_budget());
+    }
 
     #[test]
     fn cost_tracker_is_pure_arithmetic() {

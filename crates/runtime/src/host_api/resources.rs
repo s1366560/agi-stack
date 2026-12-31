@@ -263,6 +263,18 @@ impl ScopedHostApi {
         req: &crate::PluginHttpRequest,
     ) -> agistack_plugin_abi::PluginHttpRequest {
         let mut guest = agistack_plugin_abi::PluginHttpRequest::from(req);
+        if self.package_id() == "agistack.evals" {
+            // Never expose provider bindings, bearer headers or arbitrary
+            // query strings. Large imports stay behind the invocation proof
+            // to avoid expanding archives to JSON byte arrays in Wasm.
+            guest.headers.clear();
+            guest.query.clear();
+            guest.full_path.clear();
+            if req.relative_path.trim_matches('/') == "credentials" || req.body.len() > 512 * 1024 {
+                guest.body.clear();
+            }
+            return guest;
+        }
         if !self.manifest.requires_resource_rpc() || req.body.is_empty() {
             return guest;
         }
