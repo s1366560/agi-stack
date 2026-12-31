@@ -448,6 +448,43 @@ fn a_late_ready_model_cannot_win_the_timer_race_or_dispatch_tools() {
 }
 
 #[test]
+fn policy_failure_keeps_its_diagnostic_without_retry_even_after_partial_output() {
+    for partial in [false, true] {
+        let model = Model {
+            code: "MODEL_POLICY_UNAVAILABLE",
+            frames: if partial {
+                vec![CompactStreamFrame::TextDelta {
+                    text: "draft".into(),
+                }]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        };
+        let log = simulate(&model, &VirtualClock::default());
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        assert!(log.iter_events().any(|e| matches!(&e.payload,
+            Event::AssistantAttempt { failure_code: Some(code), .. } if code == model.code)));
+        let facts = log
+            .iter_events()
+            .find_map(|e| match &e.payload {
+                Event::PluginCustom {
+                    event_type,
+                    payload,
+                    ..
+                } if event_type == "model.failure.v1" => Some(payload),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(facts["code"], model.code);
+        assert_eq!(facts["provider_category"], model.code);
+        assert_eq!(facts["retry_eligible"], false);
+        assert_eq!(facts["partial"], partial);
+        assert!(!facts.to_string().contains("injected"));
+    }
+}
+
+#[test]
 fn rate_limited_429_and_provider_503_retry_with_retry_after() {
     struct FlakyModel {
         calls: AtomicUsize,

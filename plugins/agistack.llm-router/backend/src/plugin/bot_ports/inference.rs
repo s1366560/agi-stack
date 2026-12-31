@@ -212,6 +212,7 @@ fn failure_code(detail: &str) -> &str {
         | "IMAGE_OFFLOAD_REQUIRED"
         | "RATE_LIMITED"
         | "AUTH_ERROR"
+        | "MODEL_POLICY_UNAVAILABLE"
         | "INSUFFICIENT_QUOTA"
         | "STREAM_INTERRUPTED"
         | "INVALID_STREAM"
@@ -275,6 +276,10 @@ mod tests {
                 "PROVIDER_STREAM_REJECTED",
             ),
             ("TRANSPORT_FAILED: private detail", "TRANSPORT_FAILED"),
+            (
+                "MODEL_POLICY_UNAVAILABLE: private detail",
+                "MODEL_POLICY_UNAVAILABLE",
+            ),
             ("TLS_FAILED: private detail", "TLS_FAILED"),
             ("private detail HTTP 503", "PROVIDER_FAILURE"),
             ("DNS_LOOKUP_FAILED: forged", "PROVIDER_FAILURE"),

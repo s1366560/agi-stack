@@ -23,6 +23,7 @@ fn before_follow_up_and_starters() -> PluginManifestV2 {
             "route:register:/sessions/{id}/follow-up"
                 | "route:register:/starters"
                 | "event:request:cua.permission.check"
+                | "event:request:cua.permission.review"
                 | "event:request:opensky.sharing.check"
         )
     });
@@ -84,17 +85,25 @@ async fn desktop_upgrade_preserves_the_original_agent_and_cua_grants_on_both_040
         agent.permissions.required.retain(|cap| {
             !matches!(
                 cap.as_str(),
-                "event:request:cua.permission.check" | "event:request:opensky.sharing.check"
+                "event:request:cua.permission.check"
+                    | "event:request:cua.permission.review"
+                    | "event:request:opensky.sharing.check"
             )
         });
         let mut cua = agistack_cua_plugin::manifest();
         cua.runtime.desktop_helper = None;
-        cua.events
-            .handles
-            .retain(|e| e.topic != "cua.permission.check");
-        cua.permissions
-            .required
-            .retain(|cap| cap != "event:handle:cua.permission.check");
+        cua.events.handles.retain(|e| {
+            !matches!(
+                e.topic.as_str(),
+                "cua.permission.check" | "cua.permission.review"
+            )
+        });
+        cua.permissions.required.retain(|cap| {
+            !matches!(
+                cap.as_str(),
+                "event:handle:cua.permission.check" | "event:handle:cua.permission.review"
+            )
+        });
         for (service, mut manifest, legacy) in [
             (
                 "agent-runtime",
@@ -169,13 +178,14 @@ async fn desktop_upgrade_keeps_local_chat_without_granting_execution_routing() {
     let current = agistack_agent_runtime::manifest();
     assert_eq!(previous.routes.len() + 2, current.routes.len());
     assert_eq!(
-        previous.permissions.required.len() + 5,
+        previous.permissions.required.len() + 6,
         current.permissions.required.len()
     );
     previous.version = "0.3.14".into();
     kernel.preflight_guest_service(&previous).unwrap();
     for cap in [
         "event:request:cua.permission.check",
+        "event:request:cua.permission.review",
         "event:request:opensky.sharing.check",
         "route:register:/sessions/{id}/follow-up",
         "route:register:/starters",
@@ -216,6 +226,7 @@ async fn desktop_upgrade_keeps_local_chat_without_granting_execution_routing() {
         DISPATCH,
         CONTROL,
         "event:request:cua.permission.check",
+        "event:request:cua.permission.review",
         "event:request:opensky.sharing.check",
         "route:register:/sessions/{id}/follow-up",
         "route:register:/starters",
@@ -463,4 +474,42 @@ async fn memory_graph_upgrade_requires_standalone_package_on_packaged_desktop() 
         assert!(kernel.preflight_guest_service(&legacy).is_err());
     }
     kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn desktop_upgrade_retains_read_only_permission_contract_without_review_authority() {
+    let temp = tempfile::tempdir().unwrap();
+    let pm = boot_packaged_profile(HostProfile::Desktop, temp.path()).await;
+    let kernel = pm.kernel();
+    for (name, current) in [
+        ("agent-runtime", agistack_agent_runtime::manifest()),
+        ("cua", agistack_cua_plugin::manifest()),
+    ] {
+        let mut previous = current.clone();
+        previous
+            .events
+            .handles
+            .retain(|e| e.topic != "cua.permission.review");
+        previous
+            .permissions
+            .required
+            .retain(|p| !p.ends_with(":cua.permission.review"));
+        assert_ne!(current.permissions.required, previous.permissions.required);
+        let mut contracts = agistack_runtime::CompatibilityContracts::default();
+        contracts
+            .service_contracts
+            .insert(name.into(), "^1.1.0".into());
+        kernel
+            .preflight_guest_service_with_contracts(&previous, &contracts)
+            .unwrap();
+        contracts
+            .service_contracts
+            .insert(name.into(), "^1.2.0".into());
+        assert!(kernel
+            .preflight_guest_service_with_contracts(&previous, &contracts)
+            .is_err());
+        kernel
+            .preflight_guest_service_with_contracts(&current, &contracts)
+            .unwrap();
+    }
 }

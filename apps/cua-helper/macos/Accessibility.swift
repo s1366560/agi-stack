@@ -13,6 +13,7 @@ func element(_ el: AXUIElement, _ key: String) -> AXUIElement? {
 }
 
 private func set(_ el: AXUIElement, _ key: String, _ value: CFTypeRef) throws {
+  try DesktopStatus.current.requireReady()
   guard AXUIElementSetAttributeValue(el, key as CFString, value) == .success else {
     throw Failure("ax_write_failed", "control rejected the requested change")
   }
@@ -93,6 +94,7 @@ struct ControlActions {
 final class WindowDirectory {
   var windows = [String: AXUIElement]()
   var screenshot: PressMap?
+  var rendererRequested = false
 }
 
 @MainActor
@@ -102,6 +104,7 @@ final class Target {
   // Window identities survive a new JS program selecting the same running
   // app in this session. AX element snapshots remain private to each handle.
   let directory: WindowDirectory
+  let electron: Bool
   private var snapshot: Observation?
   private var screenshot: PressMap? {
     get { directory.screenshot }
@@ -112,6 +115,10 @@ final class Target {
     self.app = app
     self.directory = directory
     root = AXUIElementCreateApplication(app.processIdentifier)
+    electron = app.bundleURL.map {
+      FileManager.default.fileExists(atPath: $0.appendingPathComponent(
+        "Contents/Frameworks/Electron Framework.framework").path)
+    } ?? false
     AXUIElementSetMessagingTimeout(root, 1)
   }
 
@@ -229,6 +236,14 @@ final class Target {
         "snapshotId": observation.id, "tree": observation.lines.joined(separator: "\n"),
         "truncated": observation.truncated,
       ]
+      // A shell-only Electron tree can look complete during renderer startup.
+      // Do not infer control absence or produce a diff against that frame.
+      if observation.truncated {
+        state["observationStatus"] = observation.reachedLimit ? "limit" : "refreshing"
+      } else if electron && win != nil && p["rootElementId"] == nil && !observation.hasWebArea {
+        state["truncated"] = true
+        state["observationStatus"] = "not_exposed"
+      }
       state["appHandle"] = p["appHandle"]
       state["windowId"] = windowID
       if observation.details { state["elements"] = observation.rows }
@@ -284,8 +299,36 @@ final class Target {
           "elementId expired or absent. Read getElements() in this program and select the current elementId from the returned array"
         )
       }
+      // A React input event may already have changed the DOM while Chromium
+      // still serves the previous AX value. Allow one publication interval,
+      // then require the same snapshot, live window and complete field value.
+      if electron && (method == "setValue" || method == "selectText" || p["expectedField"] != nil) {
+        do { try await Task.sleep(for: .milliseconds(100)) } catch {
+          throw Failure("stale_element", "content check interrupted")
+        }
+        guard snapshot?.id == observation.id, !app.isTerminated else {
+          throw Failure("stale_element", "refresh before editing")
+        }
+        if let win, let windowID {
+          guard let current = directory.windows[windowID], CFEqual(current, win),
+            isMinimized(win) == false
+          else { throw Failure("stale_window", "refresh before editing") }
+        }
+        try DesktopStatus.current.requireReady()
+      }
       try verify(control, win)
       try observation.revalidate(control, key: key)
+      if let guardValue = p["expectedField"] {
+        guard let expected = guardValue as? Object, let fieldKey = expected["elementId"] as? String,
+          let value = expected["value"] as? String, let field = observation.elements[fieldKey],
+          win != nil, method == "invoke" || method == "setValue"
+        else { throw Failure("invalid_value", "expected a field from this window snapshot") }
+        try verify(field, win)
+        try observation.revalidate(field, key: fieldKey)
+        guard try observation.currentValue(field, key: fieldKey) == value else {
+          throw Failure("stale_element", "existing content differs from the expected value")
+        }
+      }
       switch method {
       case "mouseMove": return try await pointer(control)
       case "click" where !plainClick(p) || !inputs.held.isEmpty:
@@ -317,14 +360,16 @@ final class Target {
         guard let text = p["value"] as? String else {
           throw Failure("invalid_value", "expected text")
         }
-        let before = attribute(control, kAXValueAttribute) as? String
+        let before = try observation.currentValue(control, key: key)
         try set(control, kAXValueAttribute, text as CFString)
-        if let after = readBack(control, win) as? String {
-          if before == after { effect = "unchanged" }
-          else if after == text { effect = "matched" }
+        effect = await textEffect(before: before, requested: text) {
+          guard DesktopStatus.current == .ready, (try? observation.revalidate(control, key: key)) != nil
+          else { return nil }
+          return self.readBack(control, win) as? String
         }
       case "selectText":
         screenshot = nil
+        _ = try observation.currentValue(control, key: key)
         try selectText(control, p)
       default:
         screenshot = nil
@@ -352,6 +397,7 @@ final class Target {
   private func perform(_ name: String, _ control: AXUIElement, _ available: ControlActions) throws {
     guard available.names.contains(name)
     else { throw Failure("unsupported", "control does not offer the requested AX action") }
+    try DesktopStatus.current.requireReady()
     guard AXUIElementPerformAction(control, name as CFString) == .success else {
       throw Failure("ax_write_failed", "the requested AX action could not be confirmed")
     }
@@ -384,6 +430,7 @@ final class Target {
         "not_pressable",
         "no AXPress action. For editable text use setValue(elementId, value) directly")
     }
+    try DesktopStatus.current.requireReady()
     guard AXUIElementPerformAction(control, kAXPressAction as CFString) == .success else {
       throw Failure("ax_press_failed", "control did not accept AXPress")
     }

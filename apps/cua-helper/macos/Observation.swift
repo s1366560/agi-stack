@@ -76,9 +76,12 @@ struct Observation {
   var items = [String: FinderSelection]()
   var elements = [String: AXUIElement]()
   var identities = [String: SHA256.Digest]()
+  var values = [String: FieldValue]()
   var rows = [Object]()
   var lines = [String]()
   var truncated = false
+  var reachedLimit = false
+  var hasWebArea = false
   var visited = 0
 
   func revalidate(_ el: AXUIElement, key: String) throws {
@@ -87,11 +90,19 @@ struct Observation {
     }
   }
 
+  func currentValue(_ el: AXUIElement, key: String) throws -> String {
+    guard let current = attribute(el, kAXValueAttribute) as? String,
+      values[key]?.matches(current) == true
+    else { throw Failure("stale_element", "field changed or unavailable; inspect the current value") }
+    return current
+  }
+
   mutating func visit(
     _ el: AXUIElement, pid: pid_t, depth: Int, limit: Int, maxDepth: Int, parent: String? = nil
   ) {
     guard visited < limit, depth <= maxDepth else {
       truncated = true
+      reachedLimit = true
       return
     }
     visited += 1
@@ -118,6 +129,7 @@ struct Observation {
     elements[key] = el
     identities[key] = identity.digest
     let role = identity.role
+    if role == "AXWebArea" { hasWebArea = true }
     let file = finder && windowID != nil && acceptsInput(el) ? FinderSelection(el, pid: pid) : nil
     if let file { items[key] = file }
     var editable = DarwinBoolean(false)
@@ -127,9 +139,11 @@ struct Observation {
       && editable.boolValue
     var row: Object = ["elementId": key, "role": role, "canSetValue": canSet]
     if let parent { row["parentId"] = parent }
+    let value = readAttribute(el, kAXValueAttribute, incomplete: &truncated)
+    if let text = value as? String { values[key] = FieldValue(text) }
     let fields: [(String, Any?)] = [
       ("title", identity.title), ("description", identity.description),
-      ("value", readAttribute(el, kAXValueAttribute, incomplete: &truncated)),
+      ("value", value),
     ]
     let text = fields.compactMap { name, v -> String? in
       if let s = v as? String {
@@ -177,7 +191,10 @@ struct Observation {
     }
     guard count > 0 else { return }
     let requested = min(count, limit - visited)
-    if requested < count { truncated = true }
+    if requested < count || depth == maxDepth {
+      reachedLimit = true
+      truncated = true
+    }
     var children: CFArray?
     guard requested > 0, depth < maxDepth,
       AXUIElementCopyAttributeValues(el, attr, 0, requested, &children) == .success,
@@ -189,6 +206,7 @@ struct Observation {
     for child in list {
       guard visited < limit else {
         truncated = true
+        reachedLimit = true
         break
       }
       visit(child, pid: pid, depth: depth + 1, limit: limit, maxDepth: maxDepth, parent: key)

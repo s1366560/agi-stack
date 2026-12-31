@@ -221,7 +221,9 @@ export async function exerciseSettings(page, app) {
   assert.equal(await editor.getByRole('navigation').getByRole('button').count(), 6);
   await editor.getByRole('button',{name:'Connections & collaboration'}).click();
   await editor.getByRole('checkbox',{name:'agent:default',exact:true}).waitFor({timeout:5000});
-  assert.equal(await editor.getByRole('checkbox',{name:/^agent:builtin:/}).count(),2);
+  const builtins = editor.getByRole('checkbox',{name:/^agent:builtin:/});
+  assert.deepEqual(await builtins.evaluateAll(rows => rows.map(row => row.getAttribute('aria-label'))),
+    ['agent:builtin:all-access']);
   await capture(page, profile + '-bot');
   await page.keyboard.press('Escape');
   await editor.waitFor({state:'hidden',timeout:4000});

@@ -84,7 +84,11 @@ test('Chrome workspace, skills and MCP pages keep their own signed UI and route 
         assert.equal(await page.locator('iframe[data-workspace-role="'+role+'"]').getAttribute('data-lease'),
           tickets.get('agistack.dev-workspace'));
       }
-      await workspace.getByLabel('Execd transport mode').waitFor();
+      const mount = workspace.getByTestId('execd-mount-disclosure');
+      const transport = mount.getByLabel('Execd transport mode');
+      if (!await transport.isVisible()) await mount.locator('summary').click();
+      await transport.waitFor();
+      await mount.locator('summary').click();
       assert.ok(calls.has('mcp-access:'+tickets.get(mcp)), 'workspace checks execd through its MCP page lease');
       assert.equal(await workspace.getByText('generation-two-dev-workspace',{exact:false}).count(),Number(v2));
       const created=page.waitForResponse(r=>r.request().method()==='POST' &&

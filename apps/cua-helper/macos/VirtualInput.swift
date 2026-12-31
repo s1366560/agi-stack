@@ -70,6 +70,7 @@ final class VirtualInput {
   }
 
   func preflight(_ target: InputDestination) throws -> CGWindowID {
+    try DesktopStatus.current.requireReady()
     let number = try target.checkedWindow()
     guard held.allSatisfy({
       $0.number == number && $0.target.matches(target) && $0.valid()
@@ -183,6 +184,7 @@ final class VirtualInput {
     var posted = false
     func flush() throws {
       guard !buffer.isEmpty else { return }
+      try DesktopStatus.current.requireReady()
       guard try target.checkedWindow() == number, CFEqual(try target.focusedControl(), focus)
       else { throw Failure("no_focus", "keyboard focus changed") }
       let press = try keyEvent(0, down: true, flags: [])

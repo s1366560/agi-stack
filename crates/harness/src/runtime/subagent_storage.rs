@@ -28,7 +28,7 @@ use crate::subagent_tools::{SubagentRunnerPort, SubagentSpawnOutcome, SubagentSp
 
 mod pause;
 mod recovery;
-pub(super) use recovery::previous_spawn;
+pub(super) use recovery::{previous_spawn, restore_child_outcomes};
 
 pub(crate) struct WeakHarnessSubagentRunner {
     pub runtime: Weak<HarnessRuntime>,
@@ -605,6 +605,19 @@ pub(crate) async fn execute_managed_child(
                         .unwrap_or_else(|| format!("subagent {} finished", spec.path));
                     let stop = turn_end_reason_str(res.reason).to_string();
                     (summary, stop, failed, res.turn, res.steps_executed)
+                }
+                Err(CoreError::Llm(detail))
+                    if detail.split(':').next() == Some("MODEL_POLICY_UNAVAILABLE") =>
+                {
+                    // A child cannot authorize its own retry. Persist only the
+                    // policy code, never the raw policy or provider response.
+                    (
+                        "MODEL_POLICY_UNAVAILABLE".into(),
+                        "model_policy_unavailable".into(),
+                        true,
+                        1,
+                        0,
+                    )
                 }
                 Err(err) => {
                     let stop = if err.is_cancelled() {

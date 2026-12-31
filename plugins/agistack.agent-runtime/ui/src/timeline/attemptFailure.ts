@@ -12,6 +12,7 @@ const REASON_KEYS: Readonly<Record<string, I18nKey>> = {
   PROVIDER_FAILURE: 'timeline.failure.PROVIDER_FAILURE',
   RATE_LIMITED: 'timeline.failure.RATE_LIMITED',
   AUTH_ERROR: 'timeline.failure.AUTH_ERROR',
+  MODEL_POLICY_UNAVAILABLE: 'timeline.failure.MODEL_POLICY_UNAVAILABLE',
   CONTEXT_WINDOW_EXCEEDED: 'timeline.failure.CONTEXT_WINDOW_EXCEEDED',
   EMPTY_RESPONSE: 'timeline.failure.EMPTY_RESPONSE',
   TRANSPORT_FAILED: 'timeline.failure.TRANSPORT_FAILED',

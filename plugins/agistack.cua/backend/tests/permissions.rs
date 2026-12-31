@@ -88,6 +88,9 @@ async fn with_mock(profile: &str) -> (HostKernel, Arc<MockCuaProvider>) {
     (kernel, provider)
 }
 
+#[path = "permissions/levels.rs"]
+mod levels;
+
 #[tokio::test]
 async fn explicit_managed_consent_permits_exact_id_then_denies_and_invalidates_handles() {
     let (kernel, provider) = with_mock("desktop").await;
@@ -736,7 +739,7 @@ async fn captured_errors_are_counted_even_if_the_script_returns_success() {
     assert_eq!(result["output"]["result"], true);
     assert_eq!(
         result["execution"],
-        json!({"status":"partial_failure","total":2,"failed":1,"succeeded":1})
+        json!({"status":"partial_failure","total":2,"failed":1,"succeeded":1,"failure_codes":["APP_CONSENT_REQUIRED"]})
     );
     assert!(!result.to_string().contains("com.private.Target"));
     kernel.dispose().await;
@@ -762,3 +765,6 @@ async fn permission_preview_requires_a_complete_checkpoint() {
     assert!(provider.dispatched_methods().is_empty());
     kernel.dispose().await;
 }
+
+#[path = "permissions/review.rs"]
+mod review;

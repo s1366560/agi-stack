@@ -7,8 +7,10 @@ import struct
 import sys
 
 apps = [
-    {"id": "com.two.Editor", "name": "Editor", "bundleId": "com.two.Editor", "pid": 2},
-    {"id": "com.one.Editor", "name": "Editor", "bundleId": "com.one.Editor", "pid": 1},
+    {"id": "com.two.Editor", "name": "Editor", "bundleId": "com.two.Editor", "pid": 2,
+     "isRunning": True, "identity": "a" * 64},
+    {"id": "com.one.Editor", "name": "Editor", "bundleId": "com.one.Editor", "pid": 1,
+     "isRunning": True},
     {"id": "com.other.Demo", "name": "Demo", "bundleId": "com.other.Demo", "pid": 3},
     {"id": "com.apple.Passwords", "name": "Passwords", "pid": 4},
 ]
@@ -27,7 +29,7 @@ while header := sys.stdin.buffer.read(4):
         assert set(params["ids"]) <= {row["id"] for row in apps[:3]}
         result = {app: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" for app in params["ids"]}
     elif method == "getCapabilities":
-        result = dict(accessibility=False, screenRecording=False, systemInput=False)
+        result = dict(accessibility=False, screenRecording=False, systemInput=False, launchIfNeeded=True)
     elif method in ("releaseHeldInputs", "end_session", "stop_session"):
         result = dict(stopped=True, released=0)
     else:

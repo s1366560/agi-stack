@@ -56,6 +56,69 @@ vocabulary!(OperationStatus {
     AwaitingUser
 });
 
+vocabulary!(DesktopScope { View, Control });
+vocabulary!(DesktopSystemPermission {
+    Accessibility,
+    ScreenRecording
+});
+vocabulary!(DesktopReviewState {
+    Request,
+    System,
+    Waiting,
+    Allowed,
+    Declined,
+    Unavailable,
+    Revoked,
+    CleanupRequired,
+    Paused
+});
+vocabulary!(DesktopReviewAction {
+    Allow,
+    Decline,
+    RequestSystem,
+    CancelAuto,
+    Downgrade,
+    Revoke
+});
+
+/// Only the local user can decide. The target comes from the bound tool result.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct DesktopReviewRequest {
+    pub session_id: String,
+    pub request_id: String,
+    #[ts(type = "number")]
+    pub expected_revision: u64,
+    pub permission_revision: String,
+    pub action: DesktopReviewAction,
+}
+
+/// Authenticated, read-only projection. Never store native handles or input in a receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct DesktopReview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub launch_if_needed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub system_permission: Option<DesktopSystemPermission>,
+    pub application_id: String,
+    pub application_name: String,
+    pub access: DesktopScope,
+    pub granted: Option<DesktopScope>,
+    pub state: DesktopReviewState,
+    pub revision: String,
+}
+
 /// A read-only action reference. Display text, placement and navigation stay with
 /// the host. The opaque id is returned only to the current owning plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -174,8 +237,12 @@ impl FailureInfo {
             (FailureDomain::Configuration, _)
             | (
                 FailureDomain::Model,
-                "SSRF_DENIED" | "NETWORK_DENIED" | "INSUFFICIENT_QUOTA" | "AUTH_ERROR"
-                | "MODEL_NETWORK",
+                "SSRF_DENIED"
+                | "NETWORK_DENIED"
+                | "INSUFFICIENT_QUOTA"
+                | "AUTH_ERROR"
+                | "MODEL_NETWORK"
+                | "MODEL_POLICY_UNAVAILABLE",
             ) => vec![OpenSettings],
             (
                 FailureDomain::Model,
@@ -219,6 +286,9 @@ impl FailureInfo {
     export_to = "../../../packages/plugin-contracts/src/generated/"
 )]
 pub struct OperationReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub desktop_review: Option<DesktopReview>,
     pub operation_id: String,
     pub status: OperationStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,6 +320,7 @@ pub struct OperationReceipt {
 impl OperationReceipt {
     pub fn new(operation_id: impl Into<String>, status: OperationStatus) -> Self {
         Self {
+            desktop_review: None,
             operation_id: operation_id.into(),
             status,
             session_id: None,

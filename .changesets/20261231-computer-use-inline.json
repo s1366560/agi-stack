@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "20261231-computer-use-inline",
+  "summary": "Review desktop application access in the interrupted conversation and preserve verified progress across interruptions.",
+  "changes": [
+    {
+      "plugin_id": "agistack.cua",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Add owner-scoped view and control grants, checked macOS launch, inline decisions, observation safeguards and targeted system permission checks."
+    },
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Bind user decisions to the failed operation, verify readiness before resuming once and show interrupted work with late child results."
+    },
+    {
+      "plugin_id": "agistack.llm-router",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Preserve unavailable model policy as a distinct structured failure in Bot inference."
+    }
+  ]
+}

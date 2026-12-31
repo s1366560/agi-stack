@@ -4,4 +4,4 @@ import type { CuaApplicationGrantDto } from "./CuaApplicationGrantDto";
 /**
  * Saved application grants and refusals (session-only grants stay internal).
  */
-export type CuaApplicationStateDto = { grants: Array<CuaApplicationGrantDto>, refusals: Array<CuaApplicationGrantDto>, persistence_available: boolean, };
+export type CuaApplicationStateDto = { revision: string, grants: Array<CuaApplicationGrantDto>, refusals: Array<CuaApplicationGrantDto>, persistence_available: boolean, };

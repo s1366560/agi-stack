@@ -2,18 +2,8 @@
 import AppKit
 import CryptoKit
 
-typealias Object = [String: Any]
 let version = "AgiStackComputerUseIPC-4"
 private let frameLimit = 8 * 1024 * 1024
-
-struct Failure: Error {
-  let kind: String
-  let detail: String
-  init(_ kind: String, _ detail: String) {
-    self.kind = kind
-    self.detail = detail
-  }
-}
 
 private func readExactly(_ count: Int) throws -> Data {
   var data = Data()

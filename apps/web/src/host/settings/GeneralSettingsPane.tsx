@@ -35,7 +35,12 @@ export function GeneralSettingsPane(): React.JSX.Element {
       : COMMON_TIMEZONES;
 
   function canSyncPreferences(): boolean {
-    return Boolean(getHostAuthToken() || verifiedPrincipal());
+    const principal = verifiedPrincipal();
+    // Local and platform identities have no user preferences record on the host.
+    if (principal && ['local_ipc', 'local_dev', 'system', 'none'].includes(principal.auth_method)) {
+      return false;
+    }
+    return Boolean(getHostAuthToken() || principal);
   }
 
   function handleLocaleChange(next: string): void {

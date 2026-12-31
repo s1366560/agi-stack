@@ -126,11 +126,28 @@ async fn synthetic_local_catalog_requires_its_grant_and_rechecks_the_selected_id
         .1;
     assert_eq!(before["persistence_available"], true);
     assert_eq!(before["grants"], json!([]));
+    // A helper advertising signed identities must prove one even for manual
+    // grants. A missing digest must never silently fall back to the bundle ID.
+    for from_catalog in [true, false] {
+        let missing =
+            json!({"id":rows[0]["id"],"decision":"always_view","from_catalog":from_catalog});
+        let (status, error) = call(&kernel, "/access/decision", "", missing).await;
+        assert_eq!(status, 409, "{error}");
+        assert_eq!(error["failure"]["code"], "APP_NOT_AVAILABLE");
+    }
     let decision = json!({"id":rows[1]["id"],"decision":"always_allow","from_catalog":true});
     let (status, saved) = call(&kernel, "/access/decision", "", decision.clone()).await;
     assert_eq!(status, 200, "{saved}");
     assert_eq!(saved["grants"][0]["id"], "com.two.Editor");
     assert_eq!(saved["grants"][0]["app_name"], "Editor");
+    let disk: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("permissions.json")).unwrap()).unwrap();
+    assert!(disk["records"].get("com.two.Editor").is_none());
+    assert_eq!(
+        disk["scoped_records"]["com.two.Editor"]["attributes"]["cua.identity"][0],
+        "a".repeat(64)
+    );
+    assert!(!saved.to_string().contains(&"a".repeat(64)));
     kernel.dispose().await;
     let limited = mount(&dir, false).await;
     assert_eq!(
@@ -145,6 +162,10 @@ async fn synthetic_local_catalog_requires_its_grant_and_rechecks_the_selected_id
         .await
         .1;
     assert_eq!(persisted["grants"], saved["grants"]);
+    let downgrade = json!({"id":"com.two.Editor","decision":"always_view"});
+    let (status, changed) = call(&limited, "/access/decision", "", downgrade).await;
+    assert_eq!(status, 200, "{changed}");
+    assert_eq!(changed["grants"][0]["decision"], "always_view");
     let manual = json!({"id":"com.one.Editor","decision":"always_deny"});
     assert_eq!(call(&limited, "/access/decision", "", manual).await.0, 200);
     limited.dispose().await;

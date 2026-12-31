@@ -14,7 +14,7 @@ host_api = "^0.2.0"
 platforms = ["*"]
 
 [compatibility.service_contracts]
-agent-runtime = "^1.1.0"
+agent-runtime = "^1.2.0"
 
 [runtime]
 kind = "wasm_module"
@@ -98,6 +98,7 @@ required = [
     "ui:client_module",
     "event:request:workspace.snapshot",
     "event:request:cua.permission.check",
+    "event:request:cua.permission.review",
     "event:request:opensky.sharing.check",
     "event:request:agent.execution.dispatch",
     "event:request:agent.execution.control",

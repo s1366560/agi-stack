@@ -2,6 +2,57 @@
 use super::*;
 use crate::agent::session::{ToolEffect, ToolErrorInfo};
 
+#[test]
+fn only_output_limit_recovery_requests_a_standalone_answer_from_the_first_word() {
+    let mut log = SessionLog::new("standalone");
+    append(&mut log, Event::TurnStart { turn: 1 });
+    append(
+        &mut log,
+        Event::AssistantMessage {
+            turn: 1,
+            step: 1,
+            content: vec![ContentBlock::Text { text: "C-".into() }],
+            tool_calls: vec![],
+            stream: vec![],
+            usage: None,
+            interrupted: true,
+        },
+    );
+    append(
+        &mut log,
+        Event::TurnEnd {
+            turn: 1,
+            reason: TurnEndReason::MaxTokens,
+        },
+    );
+    let header = EpochHeader {
+        provider: "stub".into(),
+        model: "test".into(),
+        reasoning_effort: None,
+        max_tokens: None,
+        tool_names: vec![],
+    };
+    for mode in [None, Some("INCOMPLETE_TOOL_CALL"), Some("OUTPUT_LIMIT")] {
+        let mut messages = log.derive_messages();
+        include(&log, &mut messages, &header, mode);
+        assert_eq!(
+            messages.last().map(|m| m.role == DerivedRole::Assistant),
+            Some(mode != Some("OUTPUT_LIMIT"))
+        );
+        assert_eq!(
+            log.derive_messages().last().unwrap().role,
+            DerivedRole::Assistant
+        );
+        let note = serde_json::to_string(&messages).unwrap();
+        for phrase in [
+            "complete, self-contained answer",
+            "full first word or identifier",
+        ] {
+            assert_eq!(note.contains(phrase), mode == Some("OUTPUT_LIMIT"));
+        }
+    }
+}
+
 fn append(log: &mut SessionLog, event: Event) {
     let surface = event
         .is_surface_event()

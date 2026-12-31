@@ -148,6 +148,8 @@ export class AgistackI18nRuntime {
     this.i18n.use(backendModule);
     void this.i18n.init({
       lng: initialLocale,
+      // Locale descriptors define fallbacks. Don't infer extra packs such as zh for zh-CN.
+      load: 'currentOnly',
       fallbackLng: (code) => this.buildFallbackChain(code),
       ns: [...this.namespaces],
       defaultNS: this.defaultNamespace,

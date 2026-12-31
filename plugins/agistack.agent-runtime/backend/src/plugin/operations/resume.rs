@@ -51,6 +51,17 @@ impl Operations {
         r: &'a OperationReceipt,
         confirm: bool,
     ) -> RuntimeResult<ResumeCheckpoint<'a>> {
+        self.checked_checkpoint(store, r, Some(confirm)).await
+    }
+
+    /// A pending permission decision needs the same identity, tail and turn
+    /// checks as a resume, but cannot require the permission to exist yet.
+    pub(super) async fn checked_checkpoint<'a>(
+        &self,
+        store: &Store,
+        r: &'a OperationReceipt,
+        confirm: Option<bool>,
+    ) -> RuntimeResult<ResumeCheckpoint<'a>> {
         let stale = || error("STALE_OPERATION");
         let sid = r.session_id.as_deref().ok_or_else(stale)?;
         let parent_message = r.message_id.as_deref().ok_or_else(stale)?;
@@ -59,7 +70,18 @@ impl Operations {
             .load_session(sid)
             .await
             .map_err(|_| error("OPERATION_STORAGE"))?;
-        let last_error_turn = match log.last_event().map(|e| &e.payload) {
+        // A child may settle while a model continuation is waiting. Never use
+        // this exception to widen permission approval or crash recovery.
+        let boundary = if r
+            .failure
+            .as_ref()
+            .is_some_and(|f| f.domain == FailureDomain::Model)
+        {
+            ResumeCheckpoint::model_boundary(&log)
+        } else {
+            log.last_event().map(|e| &e.payload)
+        };
+        let last_error_turn = match boundary {
             Some(Event::TurnEnd {
                 turn,
                 reason: TurnEndReason::Error | TurnEndReason::MaxTokens,
@@ -138,7 +160,7 @@ impl Operations {
                         f.domain == FailureDomain::Model && f.code == "OUTPUT_LIMIT"
                     })
                     && matches!(
-                        log.last_event().map(|e| &e.payload),
+                        boundary,
                         Some(Event::TurnEnd {
                             reason: TurnEndReason::MaxTokens,
                             ..
@@ -177,8 +199,13 @@ impl Operations {
             }
             last_completed_step.saturating_add(1).max(1)
         };
-        if !desktop::ready(store, r, &log, turn, confirm).await {
-            return Err(stale());
+        if let Some(confirm) = confirm {
+            if !desktop::ready(store, r, &log, turn, confirm).await {
+                return Err(stale());
+            }
+            if desktop::permission(r).is_some() && self.declined(store, &r.operation_id).await? {
+                return Err(stale());
+            }
         }
         Ok(ResumeCheckpoint {
             upgrade: None,

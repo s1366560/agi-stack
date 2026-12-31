@@ -31,6 +31,9 @@ fn model_code(code: &str) -> &str {
 }
 
 fn tool_code(code: &str) -> &str {
+    if let Some(code) = crate::agent::tool_pipeline::desktop_diagnostic(code) {
+        return code;
+    }
     match code {
         "TOOL_TIMEOUT"
         | "TOOL_CANCELLED"
@@ -217,6 +220,19 @@ pub(super) fn include(
     }
     if let Some(code) = recovery {
         note.push_str(&format!("Recovery after {code}. No incomplete calls were dispatched. Use one complete small tool call at a time (at most {ARGUMENT_BYTES} UTF-8 bytes of arguments), verify each part before continuing, or report the remaining work and stop. Do not repeat completed writes.\n"));
+    }
+    if recovery == Some("OUTPUT_LIMIT") {
+        // A final assistant message is a generation prefix on some providers.
+        // Keep the draft in history, but do not make the next independent
+        // answer start in the middle of an identifier. Preserve tool pairs.
+        if messages.last().is_some_and(|m| {
+            m.role == DerivedRole::Assistant && m.tool_calls.is_empty()
+                && session.event(m.seq).is_some_and(|e|matches!(&e.payload,
+                    Event::AssistantMessage { interrupted:true, tool_calls, .. } if tool_calls.is_empty()))
+        }) {
+            messages.pop();
+        }
+        note.push_str("The previous reply is an interrupted draft. Your final response is delivered independently. Give a complete, self-contained answer from the beginning in the user's requested format. Include the full first word or identifier even if the draft cut it short. Never assume the reader will prepend the draft.\n");
     }
     // A configured route need not be the one a broker actually selected.
     if let Some(route) = session.fold_request_context() {

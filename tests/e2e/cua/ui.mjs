@@ -23,6 +23,8 @@ async function launch(kit, run) {
   try {
     const page = await app.firstWindow();
     page.setDefaultTimeout(15000);
+    // Attach before the first CUA navigation, after the Electron shell has booted.
+    await page.getByTestId('nav-view-agistack.cua:computer-use').waitFor();
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.name));
     page.on('console', (msg) => {
@@ -70,7 +72,9 @@ async function submit(page, button, action, body) {
   await button.click();
   const res = await response;
   assert.equal(res.status(), 200, action);
-  assert.deepEqual(res.request().postDataJSON(), body);
+  const {revision, ...decision} = res.request().postDataJSON();
+  assert.ok(typeof revision === 'string' && revision.length > 0);
+  assert.deepEqual(decision, body);
   return res.json();
 }
 
@@ -115,7 +119,7 @@ test(
       await panel.getByRole('button', { name: /^(Enter ID manually|手动输入 ID)$/ }).click();
       const input = cua.getByPlaceholder('com.example.Editor');
       for (const [id, decision, name, list] of [
-        [allowId, 'always_allow', /^(Always allow|始终允许)$/, 'grants'],
+        [allowId, 'always_allow', /^(View and control|查看和操作)$/, 'grants'],
         [denyId, 'always_deny', /^(Always deny|始终拒绝)$/, 'refusals'],
       ]) {
         const button = panel.getByRole('button', { name });
@@ -168,7 +172,7 @@ test(
       await page.keyboard.press('Escape');
       await cua
         .getByTestId('cua-app-row-' + allowId)
-        .getByText('始终允许')
+        .getByText('查看和操作')
         .waitFor();
       await cua
         .getByTestId('cua-app-row-' + denyId)

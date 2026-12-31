@@ -68,7 +68,7 @@ impl PtcToolInvoker for McpCuaInvoker {
                     call_id: call_id.to_string(),
                     tool: tool.to_string(),
                     arguments,
-                    output: json!({ "error": msg }),
+                    output: json!({ "error": msg, "code": err.code }),
                     is_error: true,
                     result_preview: msg.chars().take(200).collect(),
                 })

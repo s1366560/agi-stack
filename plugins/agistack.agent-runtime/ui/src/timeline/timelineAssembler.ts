@@ -410,6 +410,9 @@ export function applyTimelineEvent(
 
         const uncommitted = inserted.filter((item) => {
           if (!item || typeof item !== 'object') return false;
+          // A late child report belongs to the parent checkpoint. Treating
+          // it as steering creates a phantom turn and hides the resume action.
+          if (item.source?.kind === 'subagent_settled') return false;
           const mid = (item as Record<string, unknown>).message_id;
           return !(typeof mid === 'string' && settledMessageIds.has(mid));
         });

@@ -229,7 +229,7 @@ export async function exerciseModules(page, reload, dir, native) {
   // The root opens Schedules. A pending job belongs only on the Jobs tab.
   await page.getByTestId('nav-view-agistack.orchestration:schedules').click();
   await page.waitForURL(url => url.hash === '#/automations/schedules');
-  await tabs.getByRole('tab', { name: /^(Schedules|定时与任务)$/, selected: true }).waitFor();
+  await tabs.getByRole('tab', { name: /^(Schedules|定时计划)$/, selected: true }).waitFor();
   assert.equal(await issue.count(), 0);
   await tabs.getByRole('tab', jobTab).click();
   await page.waitForURL(url => url.hash === '#/automations/schedules/jobs');

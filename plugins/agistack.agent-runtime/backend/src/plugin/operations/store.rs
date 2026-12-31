@@ -86,7 +86,7 @@ fn normalize_legacy_receipt(receipt: &mut OperationReceipt) {
 }
 
 impl Store {
-    fn channel(&self, id: &str) -> String {
+    pub(super) fn channel(&self, id: &str) -> String {
         // IDs contain neither colons nor whitespace. The project is host-assigned.
         format!("{}:{id}", self.project)
     }

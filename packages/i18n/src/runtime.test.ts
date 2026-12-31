@@ -85,6 +85,30 @@ describe('AgistackI18nRuntime (i18next)', () => {
     expect(rt.translate('plugin.custom')).toBe('plugin.custom');
   });
 
+  it('uses bundled regional translations and only requests the declared lazy language pack', async () => {
+    const loader = vi.fn(async () => ({ 'common.save': 'Enregistrer' }));
+    const rt = createAgistackI18n({
+      storageKey: 'test.locale.regional',
+      initialResources: {
+        en: { translation: { 'common.save': 'Save', 'common.onlyEn': 'Fallback' } },
+        'zh-CN': { translation: { 'common.save': '保存' } },
+      },
+      loader,
+    });
+
+    rt.setLocale('zh-CN');
+    expect(loader).not.toHaveBeenCalled();
+    expect(rt.translate('common.save')).toBe('保存');
+    expect(rt.translate('common.onlyEn')).toBe('Fallback');
+
+    rt.addLanguage({ id: 'fr-CA', label: 'Français', fallback: 'en' });
+    rt.setLocale('fr-CA');
+    await vi.waitFor(() => expect(rt.getSnapshot().active).toBe('fr-CA'));
+    expect(loader.mock.calls).toEqual([['fr-CA', 'translation']]);
+    expect(rt.translate('common.save')).toBe('Enregistrer');
+    expect(rt.translate('common.onlyEn')).toBe('Fallback');
+  });
+
   it('lazily loads additional language packs without bloating built-in JS bundles', async () => {
     const loader = vi.fn(async (localeId: string) => {
       if (localeId === 'ja') {
