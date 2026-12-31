@@ -176,8 +176,16 @@ test-admin-e2e:
 test-desktop:
 	pnpm --filter @agistack/desktop test && node --test scripts/desktop-update-manifest.test.mjs scripts/desktop-host-contracts.test.mjs scripts/desktop-stage-resources.test.mjs scripts/desktop-stage-resources-cli.test.mjs scripts/desktop-verify-os-signature.test.mjs scripts/desktop-mac-notarize-dmg.test.mjs
 
-.PHONY: plugin-test-host plugin-test-web
-plugin-test-host: cua-helper
+.PHONY: check-plugin-host-deps plugin-test-host plugin-test-web
+# Check the default dependency graph even when CI builds the transition
+# binary for tests that start from a signed legacy archive.
+check-plugin-host-deps:
+	@set -eu; deps="$$(cargo tree --locked $(HOST_PACKAGES) -p agistack-plugin-cli -e normal,build --prefix none)"; \
+	if printf '%s\n' "$$deps" | tr '\\' '/' | grep -E '/plugins/[^/]+/backend\)'; then \
+	  echo "Unexpected plugin backend in standalone Host, worker or CLI"; exit 1; \
+	fi
+
+plugin-test-host: check-plugin-host-deps cua-helper
 	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES) --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
 
 plugin-test-web:
@@ -240,9 +248,7 @@ test-plugin-desktop-public: plugin-test-host
 test-plugin-cloud-public: plugin-test-host
 	node --test tests/e2e/plugin_cloud_dual_mount.mjs
 
-test-plugin-standalone: cua-helper
-	@set -eu; deps="$$(cargo tree --locked -p agistack-host -e normal --prefix none)"; \
-	if printf '%s\n' "$$deps" | grep -E '/plugins/[^/]+/backend\)'; then echo "Unexpected plugin backend in standalone Host"; exit 1; fi
+test-plugin-standalone: check-plugin-host-deps cua-helper
 	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	AGISTACK_HOST_BIN="$${CARGO_TARGET_DIR:-target}/debug/agistack-host" node --test tests/e2e/plugin_standalone.mjs
 
