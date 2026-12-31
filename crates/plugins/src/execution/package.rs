@@ -23,6 +23,9 @@ pub(crate) struct PackageZeroPrivilegePlugin {
 
 #[async_trait]
 impl ZeroPrivilegePlugin for PackageZeroPrivilegePlugin {
+    fn package_artifact(&self) -> Option<&str> {
+        self.compiled.as_ref()?.package_artifact()
+    }
     fn manifest(&self) -> PluginManifestV2 {
         self.manifest.clone()
     }
@@ -31,7 +34,7 @@ impl ZeroPrivilegePlugin for PackageZeroPrivilegePlugin {
         let plugin_id = host.plugin_id().to_owned();
 
         if self.manifest.runtime.kind == PluginRuntimeKind::WasmModule {
-            let bound;
+            let mut bound;
             let host = if let Some(helper) = self
                 .manifest
                 .runtime
@@ -47,6 +50,7 @@ impl ZeroPrivilegePlugin for PackageZeroPrivilegePlugin {
                     program.sha256.clone(),
                     Arc::new(program),
                 )?;
+                bound.mount_desktop_resources().await?;
                 &bound
             } else {
                 host

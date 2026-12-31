@@ -44,7 +44,7 @@ test('v3 process ports require explicit matching signed capability declarations'
     const m = manifest();
     m.permissions.required.push('event:request:host.' + port);
     assert.equal(auditPluginContractChange({ manifest: m }).code, 'BLOCK_INVALID_DELIVERY');
-    m.permissions.required.push(port === 'sandbox' ? 'sandbox:provider:bind' : 'sandbox:duplex', 'secret:self');
+    m.permissions.required.push(...(port === 'sandbox' ? ['sandbox:provider:bind', 'storage:kv:self', 'secret:self'] : ['sandbox:duplex', 'secret:self', 'process:acp']));
     assert.equal(auditPluginContractChange({ manifest: m }).code, 'BLOCK_UNDECLARED_RUNTIME_FEATURE');
     m.compatibility.required_capabilities.push('host_port:' + port + ':v1');
     const accepted = auditPluginContractChange({ manifest: m });
@@ -58,7 +58,7 @@ test('process permission pairs are exact and resource ports also support in-proc
   const port = 'event:request:host.sandbox';
   const capability = 'host_port:sandbox:v1';
   sample.compatibility.required_capabilities.push(capability);
-  sample.permissions.required.push(port, 'sandbox:provider:bind', 'secret:self');
+  sample.permissions.required.push(port, 'sandbox:provider:bind', 'secret:self', 'storage:kv:self');
   const code = m => auditPluginContractChange({ manifest: m }).code;
   for (const mutate of [
     m => { m.permissions.required.push('process:acp'); },
@@ -82,14 +82,14 @@ test('process permission pairs are exact and resource ports also support in-proc
 test('in-process resource ports bind all protected grants and require target capabilities', () => {
   for (const [port, grants] of [
     ['device_transport', ['device:transport', 'storage:kv:self', 'storage:journal:self', 'secret:self']],
-    ['tool_access', ['storage:journal:self']],
-    ['journal_worker', ['storage:journal:self', 'storage:kv:self']],
+    ['tool_access', ['storage:journal:self', 'event:handle:bot.worker.tick.v1']],
+    ['journal_worker', ['storage:journal:self', 'storage:kv:self', 'event:request:bot.worker.tick.v1', 'event:handle:bot.worker.tick.v1']],
     ['mcp_connections', ['mcp:connections', 'secret:self']],
     ['harness', ['llm:use', 'storage:journal:self']],
     ['model_provider', ['llm:bind', 'llm:use', 'storage:kv:self', 'secret:self']],
     ['desktop_control', ['desktop:control']],
-    ['desktop_assistant', ['desktop:surface', 'desktop:consent']],
-    ['mounts', ['workspace:mounts']],
+    ['desktop_assistant', ['desktop:surface', 'desktop:consent', 'desktop:input', 'desktop:inspect', 'desktop:audio', 'desktop:browser_isolated', 'storage:kv:self', 'storage:journal:self']],
+    ['mounts', ['workspace:mounts', 'storage:kv:self']],
     ['tool_runtime', ['sandbox:exec', 'network:public_https']],
   ]) {
     const sample = manifest();
@@ -114,7 +114,7 @@ test('in-process resource ports bind all protected grants and require target cap
 
 test('only approved desktop programs can be bound to a v3 host resource', () => {
   for (const [id, bucket, key, program, port, grants] of [
-    ['agistack.opensky', 'ui', 'native_companion', 'agistack-opensky-ui', 'desktop_assistant', ['desktop:surface','desktop:consent']],
+    ['agistack.opensky', 'ui', 'native_companion', 'agistack-opensky-ui', 'desktop_assistant', ['desktop:surface', 'desktop:consent', 'desktop:input', 'desktop:inspect', 'desktop:audio', 'desktop:browser_isolated', 'storage:kv:self', 'storage:journal:self']],
     ['agistack.cua', 'runtime', 'desktop_helper', 'agistack-cua-helper', 'desktop_control', ['desktop:control']],
   ]) {
     const sample = manifest();
@@ -144,7 +144,7 @@ test('only approved desktop programs can be bound to a v3 host resource', () => 
 
 test('workspace sockets only run on the declared instance and transport port', () => {
   for (const [id, path, port, grants] of [
-    ['agistack.dev-workspace', '/terminals/{id}', 'mounts', ['workspace:mounts']],
+    ['agistack.dev-workspace', '/terminals/{id}', 'mounts', ['workspace:mounts', 'storage:kv:self']],
     ['agistack.cloud-edge', '/device-tunnel', 'device_transport', ['device:transport','storage:journal:self','storage:kv:self','secret:self']],
   ]) {
     const sample = manifest();

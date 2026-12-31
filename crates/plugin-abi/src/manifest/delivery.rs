@@ -62,6 +62,7 @@ impl PluginDeliverySpec {
 
 impl PluginManifestV2 {
     pub(super) fn validate_delivery(&self) -> Result<(), String> {
+        self.validate_resource_ports()?;
         let spec = match (&self.delivery, self.schema_version.as_str()) {
             (None, PLUGIN_SCHEMA_VERSION_V3) => return Err("Schema 3.0 requires delivery".into()),
             (None, _) => return Ok(()),
@@ -111,8 +112,19 @@ impl PluginManifestV2 {
                 return Err("delegated handler requires a declared source, provider, permission and journal".into());
             }
         }
-        if self.ui.native_companion.is_some() {
-            return Err("v3 native programs must use restricted stdio".into());
+        if self.ui.native_companion.as_ref().is_some_and(|c| {
+            self.id != "agistack.opensky"
+                || c.program != "agistack-opensky-ui"
+                || self.runtime.kind != PluginRuntimeKind::WasmModule
+                || !self
+                    .permissions
+                    .required
+                    .iter()
+                    .any(|g| g == "event:request:host.desktop_assistant")
+        }) {
+            return Err(
+                "v3 native programs must use restricted stdio or a bound desktop surface".into(),
+            );
         }
         if self.runtime.kind == PluginRuntimeKind::Mcp
             && (self.runtime.mcp_servers.is_empty()

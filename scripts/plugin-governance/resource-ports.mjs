@@ -3,17 +3,17 @@
 const DUPLEX = 'event:request:host.sandbox_duplex';
 const SANDBOX = 'event:request:host.sandbox';
 const ports = new Map([
-  [DUPLEX, { capability: 'host_port:sandbox_duplex:v1', grants: ['sandbox:duplex'] }],
-  [SANDBOX, { capability: 'host_port:sandbox:v1', grants: ['sandbox:provider:bind'] }],
+  [DUPLEX, { capability: 'host_port:sandbox_duplex:v1', grants: ['sandbox:duplex', 'secret:self', 'process:acp'] }],
+  [SANDBOX, { capability: 'host_port:sandbox:v1', grants: ['sandbox:provider:bind', 'storage:kv:self', 'secret:self'] }],
   ['event:request:host.device_transport', { capability: 'host_port:device_transport:v1', grants: ['device:transport', 'storage:kv:self', 'storage:journal:self', 'secret:self'] }],
-  ['event:request:host.tool_access', { capability: 'host_port:tool_access:v1', grants: ['storage:journal:self'] }],
-  ['event:request:host.journal_worker', { capability: 'host_port:journal_worker:v1', grants: ['storage:journal:self', 'storage:kv:self'] }],
+  ['event:request:host.tool_access', { capability: 'host_port:tool_access:v1', grants: ['storage:journal:self', 'event:handle:bot.worker.tick.v1'] }],
+  ['event:request:host.journal_worker', { capability: 'host_port:journal_worker:v1', grants: ['storage:journal:self', 'storage:kv:self', 'event:request:bot.worker.tick.v1', 'event:handle:bot.worker.tick.v1'] }],
   ['event:request:host.mcp_connections', { capability: 'host_port:mcp_connections:v1', grants: ['mcp:connections', 'secret:self'] }],
   ['event:request:host.harness', { capability: 'host_port:harness:v1', grants: ['llm:use', 'storage:journal:self'] }],
   ['event:request:host.model_provider', { capability: 'host_port:model_provider:v1', grants: ['llm:bind', 'llm:use', 'storage:kv:self', 'secret:self'] }],
   ['event:request:host.desktop_control', { capability: 'host_port:desktop_control:v1', grants: ['desktop:control'] }],
-  ['event:request:host.desktop_assistant', { capability: 'host_port:desktop_assistant:v1', grants: ['desktop:surface', 'desktop:consent'] }],
-  ['event:request:host.mounts', { capability: 'host_port:mounts:v1', grants: ['workspace:mounts'] }],
+  ['event:request:host.desktop_assistant', { capability: 'host_port:desktop_assistant:v1', grants: ['desktop:surface', 'desktop:consent', 'desktop:input', 'desktop:inspect', 'desktop:audio', 'desktop:browser_isolated', 'storage:kv:self', 'storage:journal:self'] }],
+  ['event:request:host.mounts', { capability: 'host_port:mounts:v1', grants: ['workspace:mounts', 'storage:kv:self'] }],
   ['event:request:host.tool_runtime', { capability: 'host_port:tool_runtime:v1', grants: ['sandbox:exec', 'network:public_https'] }],
 ]);
 const processGrants = new Map([

@@ -15,6 +15,7 @@ mod extensions;
 mod notifications;
 pub use extensions::*;
 pub use notifications::*;
+pub mod resource_ports;
 mod settings;
 mod ui;
 

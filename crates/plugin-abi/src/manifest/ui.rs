@@ -358,10 +358,21 @@ impl super::PluginManifestV2 {
             || self.runtime.execution.is_some()
             || !self.runtime.mcp_servers.is_empty()
             || self.ui.native_companion.is_some()
-            || services
-                .next()
-                .is_none_or(|s| s.is_empty() || s.contains('*'))
-            || services.next().is_some()
+            || if self.delivery.is_some() {
+                self.id != "agistack.cua"
+                    || helper.program != "agistack-cua-helper"
+                    || !self
+                        .permissions
+                        .required
+                        .iter()
+                        .any(|g| g == "event:request:host.desktop_control")
+                    || services.next().is_some()
+            } else {
+                services
+                    .next()
+                    .is_none_or(|s| s.is_empty() || s.contains('*'))
+                    || services.next().is_some()
+            }
         {
             return Err("runtime.desktop_helper requires one parallel Wasm service without other native programs".into());
         }

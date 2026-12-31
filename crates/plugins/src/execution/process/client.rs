@@ -399,7 +399,9 @@ async fn callback(
         | HostCall::EventsRequestTo { .. }
         | HostCall::EventsRequestCapabilityBound { .. }
         | HostCall::EventsRequestBound { .. }
-        | HostCall::EventsPublish { .. }) => Box::pin(callback_events(host, principal, call)).await,
+        | HostCall::EventsPublish { .. }) => {
+            Box::pin(callback_events(host, journal_caller, principal, call)).await
+        }
         call @ (HostCall::StorageGet { .. }
         | HostCall::StorageSet { .. }
         | HostCall::StorageDelete { .. }
@@ -470,12 +472,13 @@ async fn callback(
 #[inline(never)]
 async fn callback_events(
     host: &ScopedHostApi,
+    journal_caller: &JournalCaller,
     principal: &PrincipalContext,
     call: HostCall,
 ) -> Result<Value, abi::PluginError> {
     match call {
         HostCall::EventsRequest { topic, payload } => host
-            .events_request(principal, topic, payload)
+            .events_request_with_origin(principal, topic, payload, journal_caller.resource_origin())
             .await
             .map_err(|e| map_host_err("event_request", e)),
         HostCall::EventsRequestTo {

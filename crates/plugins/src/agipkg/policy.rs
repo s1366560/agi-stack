@@ -72,6 +72,17 @@ fn check_host_requirements(
         .iter()
         .any(|cap| cap == agistack_runtime::CAP_HOST_PORT_PTC_EVAL);
     for grant in &manifest.permissions.required {
+        if let Some(cap) = agistack_plugin_abi::manifest::resource_ports::capability(grant) {
+            if !contracts
+                .required_capabilities
+                .iter()
+                .any(|requested| requested == cap)
+            {
+                return Err(format!(
+                    "resource grant '{grant}' requires explicit capability '{cap}'"
+                ));
+            }
+        }
         let retired = match grant.as_str() {
             "event:request:host.ptc.eval" => !has_ptc_port_cap,
             "event:request:host.agent.op"

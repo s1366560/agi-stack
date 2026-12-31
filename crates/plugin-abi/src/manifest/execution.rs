@@ -459,6 +459,7 @@ impl PluginManifestV2 {
             }
         }
         let ctx = ProcessGrantContext {
+            resource_grants: self.delivery.as_ref().map(|_| grants.as_slice()),
             paths: &paths,
             slots: &slots,
             publishes: &publishes,
@@ -601,6 +602,7 @@ fn process_v1_permission(grant: &str, paths: &BTreeSet<&str>, slots: &BTreeSet<&
 }
 
 struct ProcessGrantContext<'a> {
+    resource_grants: Option<&'a [String]>,
     paths: &'a BTreeSet<&'a str>,
     slots: &'a BTreeSet<&'a str>,
     publishes: &'a BTreeSet<&'a str>,
@@ -611,6 +613,12 @@ struct ProcessGrantContext<'a> {
 }
 
 fn process_permission(grant: &str, ctx: &ProcessGrantContext<'_>) -> bool {
+    if ctx
+        .resource_grants
+        .is_some_and(|grants| resource_ports::permits(grant, grants))
+    {
+        return true;
+    }
     if grant == "event:request:ptc.callback.*" {
         return ctx.has_ptc_eval;
     }
