@@ -57,6 +57,16 @@ pub use event_bus::{
     TopicCatalogEntry, TopicKind,
 };
 pub use host_api::{route_handler, HostKernel, PluginFactory, ZeroPrivilegePlugin};
+
+/// Authenticated input captured at the dispatch boundary. Never decoded from
+/// guest-provided JSON. Protected effects can require the exact original input.
+#[derive(Default, Clone)]
+pub enum ResourceOrigin {
+    #[default]
+    None,
+    Event(std::sync::Arc<EventEnvelope>),
+    Route(std::sync::Arc<PluginHttpRequest>),
+}
 pub use host_capabilities::{
     authorization_contract_fingerprint, contract_version_satisfies, CompatibilityContracts,
     HostCapabilitiesSnapshot, ServiceContractSpec, ServiceContractSummary,

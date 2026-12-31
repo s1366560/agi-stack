@@ -14,20 +14,21 @@ mod capabilities;
 mod desktop;
 mod lifecycle;
 mod policy_runs;
+pub(crate) mod resources;
 use crate::registry::Registry;
 use adapter::ZeroPrivilegeFiberAdapter;
 pub(crate) use lifecycle::release_retired;
 pub use lifecycle::{LifecycleBatch, LifecycleView};
 pub use policy_runs::PolicyRunGuard;
+pub use resources::ResourceHandler;
 
 use async_trait::async_trait;
-use futures::future::BoxFuture;
 use serde_json::{json, Value};
 
 use crate::context::{Context, Fiber, RuntimeError, RuntimeResult};
 use crate::event_bus::{EventEnvelope, HostEventBus};
 use crate::manifest::PluginManifestV2;
-use crate::routes::{HostRouteRegistry, PluginRouteHandler};
+use crate::routes::HostRouteRegistry;
 use crate::security::{PermissionGrantTable, PrincipalContext};
 use crate::ws_routes::{HostWsRouteRegistry, ScopedWsPort};
 use crate::{EffectStack, EffectState, ScopePath};
@@ -62,6 +63,7 @@ pub(super) struct ActiveManifestEntry {
 #[derive(Clone)]
 pub struct HostKernel {
     pub(crate) services: crate::scoped_api::service::Services,
+    resource_ports: resources::Ports,
     scope: ScopePath,
     lifecycle: Arc<Mutex<Option<lifecycle::Pending>>>,
     policy_runs: policy_runs::Admissions,
@@ -120,6 +122,7 @@ impl HostKernel {
         let _ = events.execution_grants.set(permissions.clone());
         Self {
             services: Default::default(),
+            resource_ports: Default::default(),
             scope: ScopePath::Global,
             lifecycle: Default::default(),
             policy_runs: Default::default(),
@@ -775,18 +778,16 @@ pub trait PluginFactory: Send + Sync {
 /// The single uniform trait implemented by every plugin in AGI Stack (zero privilege).
 #[async_trait]
 pub trait ZeroPrivilegePlugin: Send + Sync {
+    /// Trusted digest from the signed loader, never a self-asserted manifest version.
+    fn package_artifact(&self) -> Option<&str> {
+        None
+    }
+
     fn manifest(&self) -> PluginManifestV2;
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()>;
 }
 
-/// Convenience helper for building a [`PluginRouteHandler`] from an async closure.
-pub fn route_handler<F, Fut>(f: F) -> PluginRouteHandler
-where
-    F: Fn(crate::routes::PluginHttpRequest) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = crate::routes::PluginHttpResponse> + Send + 'static,
-{
-    Arc::new(move |req| Box::pin(f(req)) as BoxFuture<'static, crate::routes::PluginHttpResponse>)
-}
+pub use crate::routes::route_handler;
 
 #[cfg(test)]
 #[path = "host_api_tests.rs"]

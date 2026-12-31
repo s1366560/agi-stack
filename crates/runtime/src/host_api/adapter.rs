@@ -157,10 +157,11 @@ impl Plugin for ZeroPrivilegeFiberAdapter {
             model_cleanup_kernel.clear_active_model_if_owner(&model_owner_id);
             model_cleanup_kernel
                 .clear_active_realtime_model_if_owner_generation(&model_owner_id, generation);
-            model_cleanup_kernel.clear_active_sandbox_provider_if_owner(&model_owner_id);
+            model_cleanup_kernel.clear_sandbox_generation(&model_owner_id, generation);
         });
 
-        let scoped_api = ScopedHostApi {
+        let mut scoped_api = ScopedHostApi {
+            resources: Default::default(),
             desktop_helper: None,
             service: None,
             package_id: self.package_id.clone(),
@@ -179,6 +180,16 @@ impl Plugin for ZeroPrivilegeFiberAdapter {
             .context()
             .plugin_registry()
             .attach_effects(&plugin_id, ctx.effects());
+        if self.manifest.requires_resource_rpc() {
+            scoped_api.resources.artifact = self.plugin.package_artifact().map(str::to_owned);
+        }
+        // The package loader binds a signed helper only after checking its
+        // bytes. In that case defer mounting until the binding is available.
+        if scoped_api.runtime_profile() != "desktop"
+            || self.manifest.runtime.desktop_helper.is_none()
+        {
+            self.kernel.mount_resources(&mut scoped_api).await?;
+        }
         self.plugin.activate(&scoped_api).await?;
 
         // Track active manifest transactionally with monotonic registration_id so

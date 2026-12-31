@@ -273,13 +273,14 @@ impl ScopedHostApi {
             )));
         }
         self.require_capability(self.mount_tenant(), "sandbox:provider:bind")?;
-        let binding = crate::host_ports::HostSandboxProviderBinding::new(
+        let mut binding = crate::host_ports::HostSandboxProviderBinding::new(
             self.plugin_id.clone(),
             provider_id,
             display_name,
             remote_fs_enabled,
             handle,
         );
+        binding.generation = self.generation;
         self.kernel
             .set_active_sandbox_provider(&self.effects, binding)
     }

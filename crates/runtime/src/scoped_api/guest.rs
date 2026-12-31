@@ -168,6 +168,12 @@ fn bind_catalog(host: &ScopedHostApi) -> RuntimeResult<()> {
 
 pub fn bind_guest(host: &ScopedHostApi, guest: Arc<dyn GuestCallbacks>) -> RuntimeResult<()> {
     let manifest = host.manifest();
+    if manifest.requires_resource_rpc() {
+        host.resources
+            .policy
+            .set(Arc::downgrade(&guest))
+            .map_err(|_| crate::RuntimeError::Other("resource guest already bound".into()))?;
+    }
     let on_tool = manifest.runtime.is_on_tool();
     if !manifest.runtime.tools.is_empty() {
         bind_catalog(host)?;
@@ -229,6 +235,29 @@ pub fn bind_guest(host: &ScopedHostApi, guest: Arc<dyn GuestCallbacks>) -> Runti
         }
         let handler = guest.clone();
         let caller = host.clone();
+        // These platform hooks form a chain. A local target must fall through
+        // to the next provider instead of consuming the event with JSON null.
+        if manifest.delivery.is_some()
+            && matches!(
+                spec.topic.as_str(),
+                "agent.execution.dispatch" | "agent.execution.control"
+            )
+        {
+            host.events_handle_bail(
+                &spec.topic,
+                50,
+                Arc::new(move |env| {
+                    let handler = handler.clone();
+                    let check = caller.authorize_delegated_event(&env);
+                    Box::pin(async move {
+                        check?;
+                        let value = handler.event(GuestEventKind::Request, env).await?;
+                        Ok((!value.is_null()).then_some(value))
+                    })
+                }),
+            )?;
+            continue;
+        }
         host.events_handle(
             &spec.topic,
             Arc::new(move |env| {

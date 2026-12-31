@@ -6,6 +6,7 @@ mod desktop;
 mod desktop_helper;
 mod events;
 pub mod guest;
+pub(crate) mod resource_ops;
 mod sandbox;
 pub use sandbox::{sanitize_confined_workspace_path, MAX_CONFINED_WORKSPACE_PATH_LEN};
 pub mod service;
@@ -37,6 +38,7 @@ use crate::ws_routes::{auth_mode_is_at_least_as_strict, ScopedWsHandler, ScopedW
 /// [`crate::PermissionGrantTable`] and strict `(tenant_id, plugin_id)` isolation.
 #[derive(Clone)]
 pub struct ScopedHostApi {
+    pub(crate) resources: crate::host_api::resources::Resources,
     pub(crate) desktop_helper: Option<DesktopHelper>,
     pub(crate) service: Option<service::Service>,
     pub(crate) package_id: String,
@@ -205,7 +207,10 @@ impl ScopedHostApi {
                 && !retained()
         {
             "plugin instance is no longer active"
+        } else if principal.is_none() && self.resources.is_protected(capability) {
+            "capability is reserved for an instance-bound host resource"
         } else if self.private_candidate()
+            && !self.resources.preparing(capability)
             && !allow_candidate_probe
             && !self.preparation_read(capability)
             && ![
@@ -295,6 +300,11 @@ impl ScopedHostApi {
 
         let cap = format!("route:register:{relative_path}");
         self.require_capability(self.mount_tenant(), &cap)?;
+        if let Some(table) = self.private_operations()? {
+            return table
+                .routes()
+                .register(&self.plugin_id, spec, handler, &self.effects);
+        }
         let handler = self.bound_http_handler(cap, handler);
         self.kernel
             .routes()
@@ -501,7 +511,9 @@ impl ScopedHostApi {
     fn current_writer(&self) -> RuntimeResult<()> {
         if self.manifest.runtime.parallel
             && !self.is_current()
-            && (self.has_stream_policy() || self.private_candidate())
+            && (self.has_stream_policy()
+                || self.resources.port.is_some()
+                || self.private_candidate())
         {
             return Err(RuntimeError::Other("inactive writer".into()));
         }

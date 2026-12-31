@@ -119,6 +119,15 @@ impl PluginHttpRequest {
     }
 }
 
+/// Convenience helper for building a [`PluginRouteHandler`] from an async closure.
+pub fn route_handler<F, Fut>(f: F) -> PluginRouteHandler
+where
+    F: Fn(crate::routes::PluginHttpRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = crate::routes::PluginHttpResponse> + Send + 'static,
+{
+    Arc::new(move |req| Box::pin(f(req)) as BoxFuture<'static, crate::routes::PluginHttpResponse>)
+}
+
 /// Boxed byte-chunk stream returned by streaming plugin HTTP/SSE route handlers (`wasm32-clean`).
 pub type PluginBodyStream = BoxStream<'static, Result<Vec<u8>, String>>;
 

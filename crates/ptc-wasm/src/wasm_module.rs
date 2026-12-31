@@ -11,6 +11,7 @@ mod policy_abi_tests;
 mod portable;
 mod sandbox_fs;
 mod session;
+mod sse;
 #[cfg(test)]
 pub(crate) mod tests;
 mod worker;
@@ -168,7 +169,8 @@ impl WasmModuleHost {
         let spec = &expected.runtime.limits;
         let defaults = WasmModuleLimits::default();
         let max_wall_ms = spec.max_wall_ms.unwrap_or(defaults.max_wall_ms);
-        let uses_long_rpc = max_wall_ms >= 20_000
+        let uses_long_rpc = expected.requires_resource_rpc()
+            || max_wall_ms >= 20_000
             || expected.permissions.required.iter().any(|cap| {
                 matches!(
                     cap.as_str(),
@@ -289,7 +291,7 @@ impl WasmModuleHost {
         } else if expected
             .routes
             .iter()
-            .any(|r| r.method.eq_ignore_ascii_case("WS"))
+            .any(|r| r.method.eq_ignore_ascii_case("WS") && !expected.resource_socket(&r.path))
         {
             return Err(Error::msg("WebSocket requires a scoped duplex service"));
         }
@@ -375,7 +377,9 @@ impl Mount {
         pure_no_imports: bool,
     ) -> Result<R> {
         tokio::time::timeout(self.code.limits.outer_wall(), async {
-            let permit = if allow_isolation {
+            // A resource operation can synchronously ask the same guest for
+            // policy. Never queue that callback behind its own outer call.
+            let permit = if allow_isolation || pure_no_imports {
                 self.invoke_slots.try_acquire().ok()
             } else {
                 Some(
@@ -460,6 +464,9 @@ impl Mount {
 
 #[async_trait]
 impl ZeroPrivilegePlugin for WasmModuleHost {
+    fn package_artifact(&self) -> Option<&str> {
+        Some(self.artifact.as_deref().unwrap_or(&self.module_digest))
+    }
     fn manifest(&self) -> PluginManifestV2 {
         self.manifest.clone()
     }
@@ -531,21 +538,35 @@ impl ZeroPrivilegePlugin for WasmModuleHost {
         }
         for route in &self.manifest.routes {
             if route.method.eq_ignore_ascii_case("WS") {
+                if self.manifest.resource_socket(&route.path) {
+                    continue;
+                }
                 return Err(RuntimeError::Other("guest requires an HTTP route".into()));
             }
             let instance = mount.clone();
+            if route.response_mode == abi::RouteResponseMode::SseStream
+                && self.manifest.delivery.is_some()
+            {
+                let permission = route.permission.clone();
+                host.routes_register(
+                    &route.method,
+                    &route.path,
+                    route_handler(move |req| sse::open(instance.clone(), req, permission.clone())),
+                )?;
+                continue;
+            }
             host.routes_register(
                 &route.method,
                 &route.path,
                 route_handler(move |req| {
                     let instance = instance.clone();
                     async move {
-                        let request = abi::PluginHttpRequest::from(&req);
+                        let request = instance.host.guest_resource_request(&req);
                         if agistack_runtime::session_module(&instance.code.manifest) {
                             return instance.session_route(req.principal, &request).await;
                         }
-                        let journal_caller =
-                            instance.host.journal_caller_from_route(&req.principal);
+                        let journal_caller = instance.host.guest_caller_from_request(&req);
+                        let complete = instance.host.resource_response(&journal_caller);
                         match instance
                             .invoke::<_, abi::PluginHttpResponse>(
                                 req.principal,
@@ -555,7 +576,7 @@ impl ZeroPrivilegePlugin for WasmModuleHost {
                             )
                             .await
                         {
-                            Ok(response) => response.into(),
+                            Ok(response) => complete(response),
                             Err(err)
                                 if err
                                     .downcast_ref::<GuestCallError>()
@@ -719,7 +740,10 @@ impl GuestCallbacks for Mount {
         } else {
             self.host.journal_caller_from_event(&env)
         };
-        let abi_env = abi::EventEnvelope::from(env.clone());
+        let mut abi_env = abi::EventEnvelope::from(env.clone());
+        if self.code.manifest.requires_resource_rpc() && env.topic.starts_with("mcp.server.") {
+            abi_env.payload = Value::Null;
+        }
         let is_session_mod = agistack_runtime::session_module(&self.code.manifest);
         if !pure_no_imports && is_session_mod {
             let sid = env.payload["session_id"].as_str().or_else(|| {
