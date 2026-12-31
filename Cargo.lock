@@ -810,6 +810,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agistack-i18n"
+version = "0.2.0"
+dependencies = [
+ "chrono-tz 0.10.4",
+ "serde",
+]
+
+[[package]]
 name = "agistack-llm"
 version = "0.2.0"
 dependencies = [
