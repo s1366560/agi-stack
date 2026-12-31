@@ -430,6 +430,7 @@ async fn stale_seed_uninstall_does_not_revoke_a_successor_or_grant_a_market_inst
             None,
             None,
             None,
+            None,
         )
         .unwrap();
     let result = pm.tasks().wait_for(&task.id, 15_000).await.unwrap();

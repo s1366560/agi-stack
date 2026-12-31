@@ -1,5 +1,8 @@
 import React, { createRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Cloud, Laptop } from 'lucide-react';
+import { usePackageBindings } from '@/plugins/packages/composition';
+import { sessionExecution, type WorkspaceExecutionTarget } from './sessionExecution';
+export type { WorkspaceExecutionTarget } from './sessionExecution';
+import { CircleHelp, Cloud, Laptop, Server } from 'lucide-react';
 import { leaseCoordinator, subscribeCoordinatorState } from '@/host/leaseCoordinator';
 import type { NotificationStore } from './notifications/store';
 import { localeRuntime, useI18n } from '@/i18n/localeRuntime';
@@ -10,6 +13,9 @@ import {
 import type { EventStreamFrameDto } from '@/generated/EventStreamFrameDto';
 
 export type WorkspaceConnectionStatus = 'live' | 'reconnecting' | 'offline' | 'auth_expired';
+
+const noTarget = () => undefined;
+const noSubscription = () => noTarget;
 
 export const WORKSPACE_STATUS_TOPICS = [
   'approval.requested',
@@ -158,6 +164,21 @@ export function WorkspaceStatusBar({
           ? t('status.connection.authExpired')
           : t('status.connection.offline');
 
+  const {chat, cloudEdgeSdk} = usePackageBindings();
+  const session = chat?.activeSession;
+  const hasSelector = cloudEdgeSdk?.commands?.available('execution.target.status');
+  const report = session && sessionExecution(session);
+  const selected = useSyncExternalStore(report?.subscribe ?? noSubscription, report?.read ?? noTarget, noTarget);
+  // A Docker sandbox can run locally. Only the session selector can say
+  // where the current turn executes.
+  const sessionId = useSyncExternalStore(session?.subscribe ?? noSubscription, () => session?.getSnapshot().sessionId, noTarget);
+  const resolvedTarget: WorkspaceExecutionTarget = selected ?? {mode:'unknown'};
+  const executionTargetLabel = resolvedTarget.mode === 'unknown' ? t('status.execution.unknown') : resolvedTarget.label
+    ? t('status.execution.target', { name: resolvedTarget.label })
+    : resolvedTarget.mode === 'cloud'
+      ? t('status.execution.cloudRemote')
+      : t('status.execution.localDesktop');
+
   const isCloud = profile === 'cloud';
   const knownHost = hasHealth && (isCloud || profile === 'desktop' || profile === 'local');
 
@@ -173,6 +194,22 @@ export function WorkspaceStatusBar({
         <span>{connectionLabel}</span>
       </span>
 
+      {sessionId && (selected || hasSelector) && <span
+        className="pill workspace-status-pill"
+        data-testid="workspace-execution-target"
+        data-target-mode={resolvedTarget.mode}
+      >
+        {resolvedTarget.mode === 'unknown' ? (
+          <CircleHelp size={11} aria-hidden="true" />
+        ) : resolvedTarget.mode === 'cloud' ? (
+          <Cloud size={11} aria-hidden="true" />
+        ) : resolvedTarget.mode === 'remote' ? (
+          <Server size={11} aria-hidden="true" />
+        ) : (
+          <Laptop size={11} aria-hidden="true" />
+        )}
+        <span>{executionTargetLabel}</span>
+      </span>}
       {knownHost && (
         <span className="pill workspace-status-pill" data-testid="workspace-host" data-profile={profile}>
           {isCloud ? <Cloud size={11} aria-hidden="true" /> : <Laptop size={11} aria-hidden="true" />}

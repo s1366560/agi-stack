@@ -44,7 +44,7 @@ fn tool_schema() -> Value {
     json!({
         "plugin_id": DELIVERABLES_PLUGIN_ID,
         "name": PRESENT_DELIVERABLE_TOOL,
-        "description": "Present a structured deliverable card (code diff, report, table, artifact) to the user. In remote cloud workspaces, supply path with omitted content (or read_from_workspace=true) to read from /workspace.",
+        "description": "Present a completed result to the user. Include the exact workspace path for each final file, plus a useful summary in content. Use one call per result. In remote cloud workspaces, omit content or set read_from_workspace=true to read text from /workspace.",
         "input_schema": {
             "type": "object",
             "required": ["title", "kind"],
@@ -208,8 +208,6 @@ impl AgiStackPlugin for DeliverablesGuest {
                 .and_then(Value::as_str)
                 .ok_or_else(|| PluginError::new("invalid_args", "missing kind"))?
                 .to_string();
-            let content =
-                crate::remote_fs::resolve_deliverable_content_guest(host, sid, &args).await?;
             let path = args.get("path").and_then(Value::as_str).map(str::to_string);
             let now_ms = host.clock_now_ms().await?;
 
@@ -217,6 +215,33 @@ impl AgiStackPlugin for DeliverablesGuest {
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| PluginError::new("invalid_args", "missing tool call_id"))?;
+            // Only the Agent's guarded file read can attach metadata. Tool arguments
+            // never supply attachment IDs or grant access to arbitrary bytes.
+            let attachment: Option<agistack_deliverables_contracts::DeliverableAttachment> = env
+                .payload
+                .get("attachment")
+                .filter(|file| {
+                    env.source_plugin == AGENT_RUNTIME_PLUGIN_ID
+                        && env.caller_auth_method == "session_tool"
+                        && env.user_id.strip_prefix("session:") == Some(sid)
+                        && file["session_id"].as_str() == Some(sid)
+                        && path.is_some()
+                })
+                .and_then(|file| serde_json::from_value(file.clone()).ok());
+            // A binary original is already available. Do not turn a PDF or
+            // compressed Office file into lossy text in the model transcript.
+            let binary = attachment.as_ref().is_some_and(|file| {
+                file.mime_type == "application/pdf"
+                    || file.mime_type.starts_with("image/")
+                    || file
+                        .mime_type
+                        .starts_with("application/vnd.openxmlformats-officedocument.")
+            });
+            let content = if binary && args["read_from_workspace"] != true {
+                args["content"].as_str().unwrap_or_default().to_owned()
+            } else {
+                crate::remote_fs::resolve_deliverable_content_guest(host, sid, &args).await?
+            };
             let item = DeliverableDto {
                 id: format!("call-{id}"),
                 session_id: sid.to_string(),
@@ -224,10 +249,11 @@ impl AgiStackPlugin for DeliverablesGuest {
                 kind,
                 content,
                 path,
+                attachment,
                 created_at_ms: now_ms,
             };
             let item = records::append(host, item).await?;
-            let out = serde_json::to_string(&item).unwrap_or_default();
+            let out = crate::receipt(&item);
             return Ok(json!({ "output": out }));
         }
 

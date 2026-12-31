@@ -451,6 +451,7 @@ impl HarnessRuntime {
             workspace_binding: workspace_binding_arc,
             can_spawn_subagents: preset.can_spawn && depth < effective_max_spawn_depth,
             allowed_patterns,
+            attachments: self.attachments.clone(),
             concurrency_safe_tools: self.config.concurrency_safe_tools.clone(),
             event_bus: self.event_bus.clone(),
             persistence: Arc::clone(&self.persistence),

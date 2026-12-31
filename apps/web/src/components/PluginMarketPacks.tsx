@@ -31,6 +31,7 @@ export function PluginMarketPacks({
   } | null>(null);
 
   if (packs.length === 0) return null;
+  const inline = packs.length === 1 && packs[0].category === 'bundle';
   const previewPack = preview && packs.some(pack => pack.id === preview.pack.id &&
     pack.installed_count === preview.pack.installed_count && pack.total_count === preview.pack.total_count)
     ? preview : null;
@@ -68,8 +69,8 @@ export function PluginMarketPacks({
   };
 
   return (
-    <div data-testid="market-starter-packs">
-      <div
+    <div data-testid={inline ? 'market-bundle' : 'market-starter-packs'}>
+      {!inline && <div
         style={{
           display: 'flex',
           alignItems: 'center',
@@ -81,7 +82,7 @@ export function PluginMarketPacks({
       >
         <Layers size={15} />
         <span>{t('plugin.packHeading')}</span>
-      </div>
+      </div>}
 
       <div
         style={{
@@ -140,10 +141,12 @@ export function PluginMarketPacks({
                     type="button"
                     className="btn sm primary"
                     disabled={writesPaused || busyPackId !== null}
-                    onClick={() => void handlePreview(pack)}
+                    data-list-control
+                    aria-expanded={previewPack?.pack.id === pack.id}
+                    onClick={() => inline && previewPack?.pack.id === pack.id ? setPreviewPack(null) : void handlePreview(pack)}
                   >
                     {busy ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
-                    <span>{t('plugin.packInstall')}</span>
+                    <span>{t(inline ? 'plugin.catalog.bundle.review' : 'plugin.packInstall')}</span>
                   </button>
                 )}
               </div>
@@ -169,6 +172,7 @@ export function PluginMarketPacks({
           <ol style={{ paddingLeft: 20, marginBottom: 10, overflowWrap: 'anywhere' }}>
             {previewPack.plan.steps.map(step => (
               <li key={step.plugin_id}>
+                {step.name && <div>{step.official ? catalogDefault(t, `builtin.${step.plugin_id}.name`, step.name) : step.name}</div>}
                 <code>{step.plugin_id}@{step.version}</code> · {pluginKindLabel(t, step.runtime_kind)}
                 {step.already_installed && <span className="badge">{t('plugin.installed')}</span>}
                 {!step.official && !step.already_installed && <span className="badge">{t('plugin.packOther')}</span>}

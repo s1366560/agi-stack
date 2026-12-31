@@ -25,6 +25,7 @@ import { useReconnect } from './notifications/useReconnect';
 import { useFeedback } from './notifications/useFeedback';
 import { useSkillsPage } from './frame/skillsPage';
 import { useHostPluginSdk } from './useHostPluginSdk';
+import { DeliveryPreview } from './preview/DeliveryPreview';
 import { useShellRoutes } from './layout/useRouteSession';
 import { useRecentSessions } from './useRecentSessions';
 import { usePaletteActions } from './usePaletteActions';
@@ -376,8 +377,19 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     ],
   );
 
+  const { bindings, embedded, retained } = composition;
+  const {waitingSession, applyHostRoute, preview, routeResult, resultId, closePreview} = useShellRoutes({
+    chat:bindings.chat, activeViewId, grants, activeScopeKey, workflowSlot,
+    chatUnavailable:composition.unavailable.some(row =>
+      row.id === 'agistack.agent-runtime' && (row.denied || !!row.loaded?.error)),
+    showNotice, showSettingsRoute:settings.show, canvasViews, setPluginTab, setActiveViewId,
+    closePalette:useCallback(()=>setPaletteOpen(false),[]),
+  });
+
+  const sources = useMemo(()=>({...composition.sources,preview:bindings.deliverables ? preview : undefined}),
+    [composition.sources,bindings.deliverables,preview]);
   const makeSdk = useHostPluginSdk(assembly.active_plugins, principal, setActiveViewId, showNotice,
-    refreshAssembly, assembly.plugin_generations, composition.sources, read, composition.pages,
+    refreshAssembly, assembly.plugin_generations, sources, read, composition.pages,
     composition.bindings.messages, notices, composition.bindings.viewPages, [
       ...canvasViews.filter(view => view.full_view_id === 'agistack.cloud-edge:cloud-edge-devices' ||
         ['agistack.memory-graph:memory','agistack.observability:observability'].includes(view.full_view_id) ||
@@ -399,7 +411,6 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     return [pluginId, runtime] as const;
   })), [activeProviders, assembly.views, composition.visible, onReconnect, register, isViewActive, setActiveViewId, makeSdk]);
 
-  const { bindings, embedded, retained } = composition;
   const skillsSection = composition.sections.find(s => s.plugin_id === 'agistack.skills-rules' && s.settings_view?.id === 'skills');
   const browserSection = assembly.host_access?.can_manage_plugins &&
     composition.sections.find(s => s.plugin_id === 'agistack.browser' && s.schema);
@@ -419,18 +430,10 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     [activeViewId, assembly.views],
   );
 
-  const {waitingSession, applyHostRoute} = useShellRoutes({
-    chat:bindings.chat, activeViewId, grants, activeScopeKey, workflowSlot,
-    chatUnavailable:composition.unavailable.some(row =>
-      row.id === 'agistack.agent-runtime' && (row.denied || !!row.loaded?.error)),
-    showNotice, showSettingsRoute:settings.show, canvasViews, setPluginTab, setActiveViewId,
-    closePalette:useCallback(()=>setPaletteOpen(false),[]),
-  });
-
   useHostUrlRouter({
     activeViewId, scheduleTab,
     activePluginView,
-    activeSessionId: waitingSession ?? activeScopeKey,
+    activeSessionId: waitingSession ?? activeScopeKey, resultId:routeResult,
     canvasViews,
     pluginTab,
     settingsOpen,
@@ -669,7 +672,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
           onOpen={selectPluginTab} onRefresh={refreshAssembly}
         >
           {bindings.chat && <ChatSurface key={makeSdk('agistack.agent-runtime').execution?.id}
-            modelSettingsView={modelSettings && targetOf(modelSettings)}
+            modelSettingsView={modelSettings && targetOf(modelSettings)} preview={resultId} onPreview={sources.preview}
             chat={bindings.chat} session={activeScopeKey} sdk={makeSdk('agistack.agent-runtime')} host={hostContext}
             active={activeViewId === 'agistack.agent-runtime:chat'} covered={!!overlay || settingsOpen}/>}
           {waitingSession && activeViewId === changesView && <div role="status">{t('common.loading')}</div>}
@@ -697,6 +700,10 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
             onRefreshAssembly={refreshAssembly}
           />}
         </FirstBootSetup>
+        {activeScopeKey && resultId && bindings.deliverables && !settingsOpen && !overlay && !rightIsFullscreen && <DeliveryPreview
+          key={JSON.stringify([grants,activeScopeKey,resultId,makeSdk('agistack.deliverables').execution?.id,makeSdk('agistack.agent-runtime').execution?.id])}
+          session={activeScopeKey} id={resultId} close={closePreview}
+          sdk={makeSdk('agistack.deliverables')} agent={makeSdk('agistack.agent-runtime')} />}
         <StorageWarning legacy />
         {!overlay && !settingsOpen && feedback}
         <div className="shell-bottom-track" style={{ height: rightIsFullscreen ? 0 : rightbarDock.bottomHeight }}>

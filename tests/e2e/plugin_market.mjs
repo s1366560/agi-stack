@@ -68,12 +68,23 @@ test('6. signed offline market, DSH previews and full package restart', async t 
   assert.deepEqual(parsed.items.map(p=>p.id).sort(),ids.sort());
   assert.ok(parsed.items.every(p=>p.install_spec===p.id && p.versions[0].signer_key_id));
 
-  // Exercise every published pack and include any independent packages.
+  // Keep the original signed releases for older hosts. Run the whole new
+  // install through the physical distribution, including bundled members.
+  const distribution = join(stage, 'distribution');
+  cli('bundle', packages, '--out-dir', distribution, '--key', join(stage, 'publisher.key'));
+  const outputs = readdirSync(distribution);
+  assert.equal(outputs.length, ids.length - 4);
+  const bundles = outputs.filter(file => file.endsWith('.agibundle'));
+  assert.equal(bundles.length, 3);
+  for (const file of bundles) {
+    cli('verify', join(distribution, file), '--trusted-keys', join(stage, 'trusted.json'));
+  }
   kit.trust(kit.options.dataDir,kit.options.profile);
-  host = await startHost({...kit.options,skipDefaultPlugins:true,extraArgs:['--seed-plugins-dir',packages]});
+  host = await startHost({...kit.options,skipDefaultPlugins:true,extraArgs:['--seed-plugins-dir',distribution]});
   const packs = () => host.json('GET','/api/v1/plugins/market/packs');
   const initial = await packs();
-  assert.equal(initial.length,4);
+  assert.equal(initial.filter(p=>p.category!=='bundle').length,4);
+  assert.deepEqual(initial.filter(p=>p.category==='bundle').map(p=>p.id+'.agibundle').sort(),bundles.sort());
   assert.ok(initial.every(p=>p.installed_count===0));
   assert.ok(initial.find(p=>p.id==='developer-workstation')?.plugin_ids.includes('agistack.rightbar'));
   const grouped = new Set(initial.flatMap(p=>p.plugin_ids));

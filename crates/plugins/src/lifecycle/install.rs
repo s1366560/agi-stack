@@ -6,6 +6,7 @@ mod batch_group;
 mod intent;
 mod missing;
 pub(super) mod parallel;
+pub(super) mod product;
 mod session_approval;
 mod skipped;
 mod updates;
@@ -43,6 +44,7 @@ struct UpdateExecutionOptions {
     only_missing: bool,
     bootstrap: bool,
     pinned_remote: Option<crate::ResolvedRemotePackage>,
+    bundle_member: Option<String>,
     preferred_index_id: Option<String>,
     allow_downgrade: bool,
     force: bool,
@@ -96,6 +98,7 @@ impl PluginManager {
         };
         let target_label = local_id
             .clone()
+            .or_else(|| options.bundle_member.clone())
             .unwrap_or_else(|| guess_plugin_id_from_spec(&spec));
         let mgr = Arc::clone(self);
         let spec_for_task = spec.clone();
@@ -184,12 +187,24 @@ impl PluginManager {
 
         let mut download = None;
         let local_market = spec.starts_with(LOCAL_SPEC_PREFIX);
-        let local_src = if options.pinned_remote.is_some() || local_market {
-            None
-        } else {
-            resolve_local_source(spec)?
-        };
-        let source_label = if local_market {
+        let local_src =
+            if options.pinned_remote.is_some() || local_market || options.bundle_member.is_some() {
+                None
+            } else {
+                resolve_local_source(spec)?
+            };
+        let source_label = if let Some(id) = options.bundle_member.clone() {
+            let path = Path::new(spec).to_owned();
+            let profile = self.profile_dir.clone();
+            let dest = staging_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let bytes = agipkg::bundle::read_member(&path, &profile, &id)?;
+                agipkg::extract(&bytes, &dest, true)
+            })
+            .await
+            .map_err(|_| "failed to stage bundled module")??;
+            format!("local:{spec}")
+        } else if local_market {
             ctx.report(
                 18,
                 "extracting",
@@ -526,22 +541,8 @@ impl PluginManager {
 
         // The archive, publisher and compatibility have been checked. Claim
         // before any publication locks, never from a lease read transaction.
-        let seed_installation = if options.bootstrap && self.profile_name == "cloud" {
-            self.ui_leases
-                .backend()?
-                .map(|backend| {
-                    if !trust.portable || !trust.trusted || trust.signer_key_id.is_none() {
-                        return Err("shared bootstrap requires a trusted signed package".into());
-                    }
-                    backend.claim_seed_installation(&manifest.id, &sha256)
-                })
-                .transpose()?
-        } else {
-            None
-        };
-
         let seed_installation =
-            seed_installation.map(|id| crate::log_store::SeedInstallation { id, revision: 0 });
+            self.bootstrap_seed(options.bootstrap, &manifest.id, &trust, &sha256)?;
         if manifest.runtime.parallel {
             let pending = parallel::Candidate {
                 seed_installation,

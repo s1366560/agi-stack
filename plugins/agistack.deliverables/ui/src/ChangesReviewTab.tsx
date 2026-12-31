@@ -98,7 +98,7 @@ export function ChangesReviewTab({sdk,host,params,tab,revision,fullPage}:Changes
   const canOpen = sdk.commands.available('workspace.openFile');
   const { failure, copy, changes, busyKey, load, inspection, revert, deliverables, deliveryPhase, isMultiFolder,
     canRevert, versioned, writable, copyFile, clipboard, resultMsg, selectedKey, setSelectedKey, sharedVersion,
-    sessionId, refreshDeliverables, loadHistory, scope } = useChanges(sdk,revision,tab);
+    sessionId, refreshDeliverables, loadOlder, loadingOlder, scope } = useChanges(sdk,revision,tab);
   const locale = sdk.scope.getSnapshot().locale;
   const tr = (key: DeliverablesMessageKey, vars?: Record<string, string | number>) => {
     const val = t(key, vars);
@@ -138,7 +138,7 @@ export function ChangesReviewTab({sdk,host,params,tab,revision,fullPage}:Changes
   const feedback = message?.scope === scope ? message.text : clipboard ? copy[clipboard] : resultMsg;
   const error = message?.scope === scope ? message.error : clipboard === 'copy';
   const failed = deliveryPhase === 'failed' || deliveryPhase === 'historyFailed';
-  const latest = deliveryPhase === 'latest' || deliveryPhase === 'history' || deliveryPhase === 'historyFailed';
+  const latest = deliverables.length === 1;
 
   async function openFile(path:string,folderRoot?:string) {
     setMessage(undefined);
@@ -164,7 +164,7 @@ export function ChangesReviewTab({sdk,host,params,tab,revision,fullPage}:Changes
       {fullPage && <h3 className="card-title"><PackageCheck size={15}/>{tr('deliverables.sectionTitle')}</h3>}
       {failed && <div role="alert" className="pill warn">{copy.artifacts}
         <Button type="button" className="btn sm" onClick={() => void (deliveryPhase === 'historyFailed'
-          ? loadHistory(sessionId) : refreshDeliverables(sessionId))}>{tr('deliverables.retryArtifacts')}</Button>
+          ? loadOlder?.() : refreshDeliverables(sessionId))}>{tr('deliverables.retryArtifacts')}</Button>
       </div>}
       {deliveryPhase === 'loading' && <span role="status">{tr('deliverables.loadingLatest')}</span>}
       {fullPage && deliveryPhase === 'complete' && !deliverables.length &&
@@ -177,20 +177,29 @@ export function ChangesReviewTab({sdk,host,params,tab,revision,fullPage}:Changes
       {(fullPage || expanded) && deliverables.length > 0 && <>
         <div className={fullPage ? 'panel-grid-2' : 'deliverables-strip-list'}>
           {deliverables.map(d=>{
-            const label = <><span className="mono" title={d.path ?? d.title}>{d.path ?? d.title}</span>
-              <span className="pill">{d.kind}</span></>;
-            const preview = <div className="deliverable-preview"><MarkdownBody text={d.content || d.path || d.title}
-              onOpenFile={canOpen ? path=>void openFile(path) : undefined}/></div>;
-            const fileLink = d.path && canOpen && <Button type="button" key={d.id} className="deliverable-chip"
-              onClick={()=>void openFile(d.path!)}>{label}</Button>;
+            const label = <><span className="mono" title={d.path ?? d.title}>{d.title}</span>
+              <span className="pill">{d.attachment?.filename ?? d.kind}</span></>;
+            const preview = <div className="deliverable-preview">
+              {d.kind === 'markdown' ? <MarkdownBody text={d.content} allowImages={false}/>
+                : <pre>{d.content || d.path || d.title}</pre>}
+            </div>;
+            if (sdk.commands.available('delivery.preview')) {
+              return <article key={d.id} className={fullPage ? 'sub-card' : undefined}>
+                <Button type="button" className="deliverable-chip" aria-label={tr('deliverables.view',{title:d.title})}
+                  onClick={()=>void sdk.commands.execute('delivery.preview',{session:sessionId,id:d.id})
+                    .catch(()=>setMessage({scope,text:copy.artifacts,error:true}))}>{label}</Button>
+                {fullPage && preview}
+                {!fullPage && d.content && <small>{d.content.slice(0,120)}</small>}
+              </article>;
+            }
             return fullPage ? <article key={d.id} className="sub-card">
-              <strong>{d.title}</strong>{fileLink || (d.path && <div className="mono">{d.path}</div>)}{preview}
-            </article> : fileLink || <details key={d.id}><summary className="deliverable-chip">{label}</summary>{preview}</details>;
+              <strong>{d.title}</strong>{d.path && <div className="mono">{d.path}</div>}{preview}
+            </article> : <details key={d.id}><summary className="deliverable-chip">{label}</summary>{preview}</details>;
           })}
         </div>
         {deliveryPhase === 'latest' && <Button type="button" className="btn ghost sm"
-          onClick={()=>void loadHistory(sessionId)}>{tr('deliverables.history')}</Button>}
-        {deliveryPhase === 'history' && <span role="status">{tr('deliverables.loadingHistory')}</span>}
+          onClick={()=>void loadOlder?.()}>{tr(latest ? 'deliverables.history' : 'deliverables.older')}</Button>}
+        {loadingOlder && <span role="status">{tr('deliverables.loadingHistory')}</span>}
       </>}
     </section>
   );

@@ -78,8 +78,8 @@ describe('Phase 2 & 3 Local Dev Workbench Panels', () => {
           },
         ]);
       }
-      if (url === '/api/v1/p/agistack.deliverables/sessions/s-dev/deliverables?latest=true' && method === 'GET') {
-        return jsonRes([
+      if (url === '/api/v1/p/agistack.deliverables/sessions/s-dev/deliverables?newest=true&limit=1' && method === 'GET') {
+        return jsonRes({ newest:true, next_cursor:null, items:[
           {
             id: 'deliv-1',
             session_id: 's-dev',
@@ -89,7 +89,7 @@ describe('Phase 2 & 3 Local Dev Workbench Panels', () => {
             path: null,
             created_at_ms: 1700000000000,
           },
-        ]);
+        ] });
       }
       if (url === '/api/v1/p/agistack.deliverables/revert?session_id=s-dev' && method === 'POST') {
         revertBodies.push(JSON.parse(String(init?.body ?? '{}')));

@@ -109,6 +109,7 @@ pub struct BatchInstallResult {
     pub unresolved: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
 struct PackDefinition {
     id: &'static str,
     name: &'static str,
@@ -173,7 +174,8 @@ const OFFICIAL_PACKS: &[PackDefinition] = &[
 ];
 
 impl PluginManager {
-    /// Return official Starter Packs annotated with current installation progress.
+    /// Distribution bundles use the same membership as the signed archives.
+    /// The category lets newer clients offer a single review in the results list.
     pub async fn list_market_packs(&self) -> Vec<MarketPackSummary> {
         let installed: BTreeSet<String> = self
             .list_plugins()
@@ -182,8 +184,34 @@ impl PluginManager {
             .map(|p| p.id)
             .collect();
 
+        let bundles = crate::agipkg::bundle::GROUPS.iter().map(|&plugins| {
+            let (name, description) = match plugins[0] {
+                "agistack.agent-runtime" => (
+                    "Agent conversations and files",
+                    "Chat with the agent, view its files and connect bot conversations.",
+                ),
+                "agistack.plan-todo" => (
+                    "Plans and teamwork",
+                    "Track a plan and delegate tasks to a team of agents.",
+                ),
+                crate::agipkg::automations::ID => (
+                    "Schedules and workflows",
+                    "Run reusable workflows on a schedule and review pending steps.",
+                ),
+                id => (id, ""),
+            };
+            PackDefinition {
+                id: plugins[0],
+                name,
+                description,
+                category: "bundle",
+                plugins,
+            }
+        });
         OFFICIAL_PACKS
             .iter()
+            .copied()
+            .chain(bundles)
             .map(|pack| {
                 let plugin_ids: Vec<String> =
                     pack.plugins.iter().map(|s| (*s).to_string()).collect();
@@ -317,6 +345,7 @@ impl PluginManager {
                     .push(self.enqueue_missing_with_notifications(
                         req,
                         source.remote,
+                        source.bundle_member,
                         binding,
                         grants.contains(&step.plugin_id).then_some(true),
                     )?);

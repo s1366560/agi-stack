@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261225-cloud-edge-session-status",
+  "summary": "Share the verified execution target with the workspace status bar",
+  "changes": [
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Mount the named composer selector and report only a session-specific target or an explicit unconfirmed state."
+    }
+  ]
+}

@@ -5,6 +5,7 @@ import { sidecarRenderer, type SidecarOptions } from './PluginSidecar';
 import { FirstBootSetup, SetupDetails } from '@/components/FirstBootSetupOverlay';
 import { isClusterWritesPaused, PluginClusterSyncBanner } from '@/components/PluginClusterSyncBanner';
 import { PluginInstallReview } from '@/components/PluginInstallReview';
+import { installedBundles, installedCount, useBundleCatalog } from './PluginInstalledBundles';
 import { PluginInstalledTab, type PluginEditorOptions, type InstalledLocation } from '@/components/PluginInstalledTab';
 import { matchesBatchSelection, needsApproval, PluginBatchUpdateReview, validReview } from './PluginUpdateReview';
 import { PluginPanelHeader, type PluginSubTab } from './PluginPanelHeader';
@@ -28,7 +29,6 @@ import { useSlotRegistry } from '@/slots/SlotRegistry';
 import type { CompatibilityExemptionDto } from '@/generated/CompatibilityExemptionDto';
 import type { InstallPlanDto } from '@/generated/InstallPlanDto';
 import type { MarketIndexConfigDto } from '@/generated/MarketIndexConfigDto';
-import type { MarketPackSummaryDto } from '@/generated/MarketPackSummaryDto';
 import type { MarketSearchResponseDto } from '@/generated/MarketSearchResponseDto';
 import type { PluginDiagnosticsDto } from '@/generated/PluginDiagnosticsDto';
 import type { PluginInspectDto } from '@/generated/PluginInspectDto';
@@ -84,7 +84,6 @@ export function PluginsPanel({
   const activeTasksCount = tasks.filter(inProgress).length;
   const hasRunningTask = activeTasksCount > 0;
   const deferOverview = selectedTab === 'tasks' && (hasRunningTask || taskRequest > 0);
-  const [packs, setPacks] = useState<MarketPackSummaryDto[]>([]);
   const [market, setMarket] = useState<MarketSearchResponseDto | null>(null);
   const [searching, setSearching] = useState(false);
   const [marketRevision, setMarketRevision] = useState(0);
@@ -115,7 +114,13 @@ export function PluginsPanel({
   const location = usePluginListNavigation(selectedTab, selectedTab === 'market' ? !!market : !!overview, setSubTab);
   const openTasks = (id?: string) => location.choose('tasks', id);
   const progress = manage ? taskRenderer(tasks, receipt?.tasks, openTasks) : undefined;
+  const plugins = overview?.plugins ?? [];
   const panel = usePanel(`plugins:${selectedTab}`);
+  const packs = useBundleCatalog(
+    plugins, selectedTab === 'installed' && !!access.can_inspect_plugins,
+    selectedTab === 'market' && marketReady && !localMarket, indexes, panel,
+  );
+  const bundles = installedBundles(plugins, packs, updates, progress);
   const tracking = usePluginTasks();
   const setError = (error: PanelMessage | null) => {
     if (error) panel.report('action',error.key,error.detail);
@@ -153,6 +158,8 @@ export function PluginsPanel({
         kind: kind === 'all' ? undefined : kind,
         index_id: indexId || undefined,
         updates_only: updatesOnly || undefined,
+        // Keep complete official bundles on one page in the default catalog.
+        page_size: !indexId && !query.trim() && category === 'all' && kind === 'all' && !updatesOnly ? 48 : undefined,
         page,
         sort,
       });
@@ -259,20 +266,6 @@ export function PluginsPanel({
     }
     return () => { marketRequest.current++; };
   }, [loadMarket, marketReady, marketRevision, selectedTab]);
-
-  useEffect(() => {
-    if (!marketReady || localMarket || selectedTab !== 'market') {
-      setPacks([]);
-      return;
-    }
-    let current = true;
-    void hostApiClient.listMarketPacks().then(next => {
-      if (current) { setPacks(next); panel.resolve('packs'); }
-    }).catch(() => {
-      if (current) { setPacks([]); panel.report('packs','notice.pluginsRead'); }
-    });
-    return () => { current = false; };
-  }, [localMarket, marketReady, selectedTab, indexes, panel]);
 
   const changeIndex = (id: string) => {
     if (id === indexId) return;
@@ -607,7 +600,7 @@ export function PluginsPanel({
       <PluginPanelHeader
         selectedTab={selectedTab} feedback={notice ? t(notice.key, notice.params) : undefined}
         manage={manage} showDiagnostics={developerMode || hasPluginIssues} loading={loading}
-        installedCount={overview?.plugins.length ?? 0} activeTasksCount={activeTasksCount} taskCount={tasks.length}
+        installedCount={installedCount(plugins, bundles)} activeTasksCount={activeTasksCount} taskCount={tasks.length}
         onSelect={(id) => { setNotice(null); location.choose(id); }}
         onRefresh={() => selectedTab === 'tasks' ? refreshTasks() : void loadAll()}
       />
@@ -633,7 +626,7 @@ export function PluginsPanel({
 
       {navigation && <SetupDetails />}
       {!navigation && access.can_inspect_plugins && (
-        <FirstBootSetup activePluginCount={overview?.plugins.length} manage={manage && !writesPaused} onOpen={setSubTab} onRefresh={onAssemblyChanged ?? loadAll} />
+        <FirstBootSetup activePluginCount={overview ? installedCount(plugins, bundles) : undefined} manage={manage && !writesPaused} onOpen={setSubTab} onRefresh={onAssemblyChanged ?? loadAll} />
       )}
 
       {selectedTab === 'market' && marketReady && (
@@ -699,7 +692,7 @@ export function PluginsPanel({
             </div>
           )}
           <PluginInstalledTab
-            renderSidecar={renderSidecar} location={installedLocation} progress={progress} plugins={overview?.plugins ?? []} updates={updates}
+            renderSidecar={renderSidecar} location={installedLocation} progress={progress} plugins={plugins} bundles={bundles} updates={updates}
             checkingUpdates={checkingUpdates} batchState={batch?.phase} refreshing={loading}
             patchRevision={overview?.patchRevision} access={writeAccess} sections={sections}
             onConfigure={onConfigure} onToggle={handleToggle} onUpdatePermissions={handleUpdatePermissions}

@@ -31,6 +31,8 @@ import { isProgram, summarizeProcess } from './executionSummary';
 import { SkillContextRow, summarizeSkillProcessGroup, UserInvokedSkillChips } from './SkillTimelineViews';
 import { DisclosureRow, SpecializedToolRow } from './ToolViews';
 import { RetryChoices } from './RetryChoices';
+import { TurnDeliveries } from './TurnDeliveries';
+import type { AgentPorts } from '../ports';
 import { TurnErrorNotice } from './TurnErrorNotice';
 
 import type { LlmNetworkErrorDto } from '@agistack/plugin-contracts/generated/LlmNetworkErrorDto';
@@ -48,6 +50,8 @@ import type {
 
 export interface TimelineTurnViewProps {
   turn: TimelineTurn;
+  session?: string | null;
+  preview?: AgentPorts['preview'];
   progress?: React.ReactNode;
   isLatestTurn: boolean;
   attachmentMetaById?: ReadonlyMap<string, AttachmentMetaDto>;
@@ -432,7 +436,7 @@ function ProcessGroupRow({
 }
 
 function TimelineTurnViewImpl({
-  turn,
+  turn, session, preview,
   progress,
   isLatestTurn,
   attachmentMetaById,
@@ -756,6 +760,7 @@ function TimelineTurnViewImpl({
         </div>
       )}
 
+      <TurnDeliveries turn={turn} session={session} preview={preview} />
       {(turn.modifiedFiles.length > 0 || showAssistantActions) && (
         <div className="turn-tail-bar">
           {turn.modifiedFiles.length > 0 && (
@@ -768,7 +773,10 @@ function TimelineTurnViewImpl({
                 <FileDiff size={13} style={{ color: 'var(--success-text)' }} />
                 <span>{t('timeline.modifiedFiles', { count: turn.modifiedFiles.length })}</span>
                 <span style={{ color: 'var(--text-muted)' }}>· {t('timeline.reviewInSidebar')}</span>
-              </button> : <span>{t('timeline.modifiedFiles', { count: turn.modifiedFiles.length })}</span>}
+              </button> : <details>
+                <summary className="turn-deliverable-chip">{t('timeline.modifiedFiles', { count:turn.modifiedFiles.length })}</summary>
+                {turn.modifiedFiles.map(f => <div key={f.path}><code>{f.path}</code> +{f.addedLines} −{f.removedLines}</div>)}
+              </details>}
               <SlotHost name="conversation.chat.turnTail" props={{ turn }} />
             </div>
           )}

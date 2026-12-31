@@ -7,17 +7,52 @@ import type { DeliverablePage } from '@agistack/deliverables-contracts/generated
 type Deliveries = {
   id: string | null;
   items: DeliverableDto[];
+  cursor: number | null;
   phase: 'idle' | 'loading' | 'latest' | 'history' | 'complete' | 'failed' | 'historyFailed';
 };
-const empty: Deliveries = {id:null, items:[], phase:'idle'};
+const empty: Deliveries = {id:null, items:[], cursor:null, phase:'idle'};
 const Context = createContext({
   ...empty,
   active: false,
   report: (_issue:PageIssue|undefined) => {},
   refreshDeliverables: async (_id: string) => {},
-  loadHistory: async (_id:string) => {},
+  loadOlder: undefined as (() => Promise<void>) | undefined,
 });
 export const useDeliverables = () => useContext(Context);
+
+async function readHistory(sdk: PluginUiSdk, id: string, cursor: number | null, signal: AbortSignal) {
+  const path = '/sessions/' + encodeURIComponent(id) + '/deliverables';
+  const read = (query: string) => sdk.routes.fetch<DeliverablePage | DeliverableDto[]>(path + query, {signal});
+  const first = await read('?newest=true&limit=' + (cursor === null ? '1' : '12&cursor=' + cursor));
+  if (!Array.isArray(first) && first.newest === true) {
+    const next = first.next_cursor;
+    if (next !== null && (!Number.isSafeInteger(next) || next < 1 ||
+        !first.items.length || (cursor !== null && next >= cursor))) {
+      throw new Error('Invalid deliverables cursor');
+    }
+    return {items: first.items, cursor: next};
+  }
+  // Older releases either return the whole array or ignore "newest" and
+  // start at the oldest card. Their cursors count forward from zero.
+  if (cursor !== null) throw new Error('Deliverables pagination changed');
+  const items: DeliverableDto[] = [];
+  let page = first;
+  let start = 0;
+  while (!signal.aborted) {
+    if (Array.isArray(page)) {
+      items.push(...page);
+      break;
+    }
+    items.push(...page.items);
+    if (page.next_cursor === null) break;
+    if (!Number.isSafeInteger(page.next_cursor) || page.next_cursor <= start || !page.items.length) {
+      throw new Error('Invalid deliverables cursor');
+    }
+    start = page.next_cursor;
+    page = await read('?limit=32&cursor=' + start);
+  }
+  return {items: items.reverse(), cursor: null};
+}
 
 export function DeliverablesProvider({ sdk, children }: { sdk: PluginUiSdk; children: ReactNode }) {
   const report = usePageIssue(sdk);
@@ -25,51 +60,50 @@ export function DeliverablesProvider({ sdk, children }: { sdk: PluginUiSdk; chil
   const [stored, setState] = useState<Deliveries & {owner?: PluginUiSdk; access?: number}>(empty);
   const state = stored.owner === sdk && stored.access === capabilityGeneration && stored.id === sessionId
     ? stored : empty;
-  const generation = useRef(0);
+  const request = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
     setState(empty);
-    return () => { ++generation.current; };
+    return () => {
+      request.current?.abort();
+      request.current = null;
+    };
   }, [sdk,sessionId,capabilityGeneration]);
 
-  const read = useCallback(async (id: string, history: boolean) => {
+  const read = useCallback(async (id: string, cursor: number | null) => {
     const allowed = () => {
       const scope = sdk.scope.getSnapshot();
       return scope.sessionId === id && scope.capabilityGeneration === capabilityGeneration;
     };
-    if (!allowed()) return;
-    const seq = ++generation.current;
-    const current = () => seq === generation.current && allowed();
-    const path = '/sessions/' + encodeURIComponent(id) + '/deliverables';
+    const history = cursor !== null;
+    if (!allowed() || (history && request.current)) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const current = () => !controller.signal.aborted && allowed();
     const owner = {id, owner:sdk, access:capabilityGeneration};
-    const items: DeliverableDto[] = [];
-    setState(previous => ({...owner, items: previous.id === id ? previous.items : [],
-      phase: history ? 'history' : 'loading'}));
+    setState(old => ({...old, ...owner, phase:history ? 'history' : 'loading'}));
     try {
-      let cursor = 0;
-      do {
-        const query = history ? '?limit=32' + (cursor ? '&cursor=' + cursor : '') : '?latest=true';
-        const page = await sdk.routes.fetch<DeliverablePage | DeliverableDto[]>(path + query);
-        if (!current()) return;
-        const batch = Array.isArray(page) ? page : page.items;
-        if (!Array.isArray(batch) || batch.some(item => item.session_id && item.session_id !== id)) throw Error();
-        items.push(...batch);
-        if (!history || Array.isArray(page) || page.next_cursor === null) break;
-        if (!Number.isSafeInteger(page.next_cursor) || page.next_cursor <= cursor || !batch.length) throw Error();
-        cursor = page.next_cursor;
-      } while (current());
-      if (current()) setState({...owner, items: items.reverse(),
-        phase: history || items.length !== 1 ? 'complete' : 'latest'});
+      const page = await readHistory(sdk,id,cursor,controller.signal);
+      if (!current()) return;
+      if (page.items.some(item => item.session_id !== undefined && item.session_id !== id)) {
+        throw Object.assign(new Error('Invalid deliverable session'), {status:403});
+      }
+      setState(old => ({...owner, items:history ? [...old.items,...page.items] : page.items,
+        cursor:page.cursor, phase:page.cursor === null ? 'complete' : 'latest'}));
     } catch (error) {
       if (!current()) return;
       const denied = error && typeof error === 'object' && 'status' in error &&
         (error.status === 401 || error.status === 403 || error.status === 404);
-      setState(previous => history && !denied && previous.id === id
-        ? {...previous, phase:'historyFailed'} : {...owner, items:[], phase:'failed'});
+      setState(old => history && !denied && old.id === id
+        ? {...old, phase:'historyFailed'} : {...empty, ...owner, phase:'failed'});
+    } finally {
+      if (request.current === controller) request.current = null;
     }
   }, [sdk,capabilityGeneration]);
-  const refreshDeliverables = useCallback((id:string) => read(id,false),[read]);
-  const loadHistory = useCallback((id:string) => read(id,true),[read]);
-  return <Context.Provider value={{...state, active:true, report, refreshDeliverables, loadHistory}}>
+  const refreshDeliverables = useCallback((id:string) => read(id,null),[read]);
+  const {id,cursor} = state;
+  const loadOlder = id && cursor !== null ? () => read(id,cursor) : undefined;
+  return <Context.Provider value={{...state, active:true, report, refreshDeliverables, loadOlder}}>
     {children}
   </Context.Provider>;
 }

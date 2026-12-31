@@ -1,4 +1,5 @@
 export const chatEn = {
+  'settings.timeline.collapseTiming': 'When to collapse',
   'askUser.answerLabel': 'Your reply',
   'askUser.answerPlaceholder': 'Type your reply...',
   'askUser.awaitingReply': 'Awaiting your reply',
@@ -111,6 +112,7 @@ export const chatEn = {
 } as const;
 
 export const chatZhCN: Record<keyof typeof chatEn, string> = {
+  'settings.timeline.collapseTiming': '折叠时机',
   'askUser.answerLabel': '你的回复',
   'askUser.answerPlaceholder': '输入你的回复...',
   'askUser.awaitingReply': '等待你的回复',

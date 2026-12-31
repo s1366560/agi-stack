@@ -52,7 +52,7 @@ function mediaPath(path:unknown):path is string {
   return !!match && id(decodeURIComponent(match[1] ?? match[2]));
 }
 
-function save(file:Blob,name:string) {
+export function save(file:Blob,name:string) {
   // Never open an untrusted media type inside the privileged document.
   const url=URL.createObjectURL(file.slice(0,file.size,'application/octet-stream'));
   try {

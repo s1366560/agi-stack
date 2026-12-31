@@ -153,7 +153,7 @@ impl ZeroPrivilegePlugin for DeliverablesPlugin {
                                         "session '{sid}' deleted or not owned by caller tenant"
                                     ),
                                 })?;
-                            serde_json::to_string(&item).unwrap_or_default()
+                            crate::receipt(&item)
                         } else {
                             if host.sandbox_uses_remote_fs(Some(sid)) {
                                 let resolved = crate::remote_fs::resolve_deliverable_content(
@@ -218,10 +218,39 @@ impl ZeroPrivilegePlugin for DeliverablesPlugin {
                             return resp;
                         }
                         let cards = d.list(sid);
-                        if req.query_param("latest") == Some("true")
-                            && req.query_param("limit").is_none()
-                            && req.query_param("cursor").is_none()
-                        {
+                        if let Some(id) = req.query_param("id") {
+                            return match cards
+                                .iter()
+                                .find(|row| row.session_id == sid && row.id == id)
+                            {
+                                Some(item) => PluginHttpResponse::ok_json(item),
+                                None => PluginHttpResponse::error(404, "deliverable not found"),
+                            };
+                        }
+                        let newest = req.query_param("newest") == Some("true");
+                        let limit = req.query_param("limit");
+                        let cursor = req.query_param("cursor");
+                        if newest || limit.is_some() || cursor.is_some() {
+                            let Some(mut page) =
+                                crate::page::Page::new(cards.len(), cursor, limit, newest)
+                            else {
+                                return PluginHttpResponse::error(400, "invalid cursor or limit");
+                            };
+                            while let Some(i) = page.index() {
+                                if !page.push(cards[i].clone()) {
+                                    break;
+                                }
+                            }
+                            let page = page.finish();
+                            if page.items.is_empty() && page.next_cursor.is_some() {
+                                return PluginHttpResponse::error(
+                                    413,
+                                    "deliverable exceeds page budget",
+                                );
+                            }
+                            return PluginHttpResponse::ok_json(&page);
+                        }
+                        if req.query_param("latest") == Some("true") {
                             return PluginHttpResponse::ok_json(&cards.last().as_slice());
                         }
                         PluginHttpResponse::ok_json(&cards)

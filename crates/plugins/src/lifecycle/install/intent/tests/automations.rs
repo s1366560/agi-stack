@@ -425,3 +425,77 @@ fn standalone_wasm_automation_components_verify_without_legacy_service_contracts
     let verified = agipkg::verify(&fs::read(&pkg.spec).unwrap(), None).unwrap();
     assert_eq!(verified.manifest.id, automations::ID);
 }
+
+#[tokio::test]
+async fn signed_distribution_keeps_the_automation_envelope_and_rejects_divergent_children() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pm = manager(tmp.path());
+    let key = publisher(tmp.path(), &pm);
+    let input = tmp.path().join("signed");
+    fs::create_dir(&input).unwrap();
+    let [schedule, workflow] = COMPONENTS.map(|id| build(&input, &key, id, "1.0.0"));
+    let root = release(&input, &key, "1.0.0", [&schedule, &workflow]);
+    let archive = fs::read(&root.spec).unwrap();
+    let mut others = (0..18)
+        .map(|i| format!("acme.other{i}"))
+        .collect::<Vec<_>>();
+    for &members in agipkg::bundle::GROUPS {
+        if members[0] != automations::ID {
+            others.extend(members.iter().map(|id| id.to_string()));
+        }
+    }
+    for id in others {
+        let manifest = PluginManifestV2::new(&id, &id, "1.0.0", PluginRuntimeKind::Declarative);
+        let src = tempfile::tempdir().unwrap();
+        fs::write(
+            src.path().join("agistack-plugin.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let file = input.join(format!("{id}.agipkg"));
+        agipkg::pack(src.path(), &file).unwrap();
+        agipkg::sign(&file, &key).unwrap();
+    }
+    assert_eq!(fs::read_dir(&input).unwrap().count(), 26);
+    let path = tmp.path().join("distribution");
+    assert_eq!(agipkg::bundle::distribute(&input, &path, &key).unwrap(), 21);
+    let expected = path.join("agistack.automations-1.0.0.agipkg");
+    assert_eq!(fs::read(&expected).unwrap(), archive);
+    let files = fs::read_dir(&path)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 21);
+    assert_eq!(
+        files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|ext| ext == "agibundle"))
+            .count(),
+        2
+    );
+    pm.provision_missing(&files).await.unwrap();
+    assert_eq!(pm.list_plugins().await.len(), 26);
+    assert_eq!(pm.packages.read().unwrap().len(), 21);
+    let current: serde_json::Value =
+        serde_json::from_slice(&fs::read(&pm.ledger_path).unwrap()).unwrap();
+    assert_eq!(current["packages"].as_object().unwrap().len(), 21);
+    let components = &current["packages"][automations::ID]["components"];
+    assert_eq!(components.as_object().unwrap().len(), 3);
+    for id in COMPONENTS {
+        assert_eq!(components[id]["plugin_id"], id);
+        assert_eq!(components[id]["source"], automations::SOURCE);
+        assert!(!pm.runtime().plugin_registry().is_active(id));
+    }
+    let single = tmp.path().join("single");
+    fs::create_dir(&single).unwrap();
+    fs::copy(root.spec, single.join("root.agipkg")).unwrap();
+    let only = tmp.path().join("only");
+    assert_eq!(agipkg::bundle::distribute(&single, &only, &key).unwrap(), 1);
+    let different = build(tmp.path(), &key, COMPONENTS[0], "2.0.0");
+    fs::copy(different, schedule).unwrap();
+    let conflict = tmp.path().join("conflict");
+    assert!(agipkg::bundle::distribute(&input, &conflict, &key)
+        .unwrap_err()
+        .contains("different signed bytes"));
+    assert!(!conflict.exists());
+}

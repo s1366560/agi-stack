@@ -119,7 +119,9 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
         if (disconnect) signal.addEventListener('abort', disconnect, {once:true});
         const stop = sdk.scope.subscribe(() => update.current());
         signal.addEventListener('abort',stop,{once:true});
-        const commands = () => [...recordCommands,'plan.open','file.review','workspace.openFile','capabilities.status','memory.distill',
+        const commands = () => [
+          ...(surface === 'slot' && slot === 'composer.toolbar' && name === 'ExecutionTargetSelector' ? ['execution.target.status'] : []),
+          ...recordCommands,'delivery.preview','plan.open','file.review','workspace.openFile','capabilities.status','memory.distill',
           'memory.review','memory.audit','memory.model','memory.submit','memory.checked'].filter(sdk.commands.available);
         update.current = () => send({type:'scope',scope:sdk.scope.getSnapshot(),theme:currentTheme.current,commands:commands()});
         const boot:FrameBoot = {

@@ -175,6 +175,54 @@ async fn repairing_an_unreadable_install_does_not_inherit_new_default_grants() {
 }
 
 #[tokio::test]
+async fn signed_legacy_components_keep_separate_grants_across_migration_and_downgrade() {
+    const OWNER: &str = "agistack.plan-todo";
+    const CHILD: &str = "agistack.subagent-team";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (pm, mut manifest) = trusted_installation(root).await;
+    for id in [CHILD, OWNER] {
+        manifest.id = id.into();
+        let done = install(&pm, &publish(root, &manifest), false).await;
+        assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
+    }
+    pm.toggle_plugin(CHILD, false, false).await.unwrap();
+    pm.update_plugin_permissions(CHILD, vec![]).await.unwrap();
+    pm.kernel().dispose().await;
+    drop(pm);
+
+    let profile = root.join("profiles/cloud");
+    let patch = profile.join("profile.patch.yaml");
+    let before = fs::read(&patch).unwrap();
+    let path = profile.join("installed-versions.json");
+    let read = || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+    let grouped = read();
+    let flat = agistack_plugins::InstalledVersionsLedger::migrate_offline(&profile, true).unwrap();
+    assert!(flat.is_some());
+    let legacy = read();
+    for id in [OWNER, CHILD] {
+        assert_eq!(
+            legacy["packages"][id],
+            grouped["packages"][OWNER]["components"][id]
+        );
+        assert_eq!(legacy["packages"][id]["package_trust"]["trusted"], true);
+    }
+
+    let restarted = manager(root, "cloud");
+    restarted.enforce_package_trust();
+    restarted.bootstrap_all(&[]).await;
+    assert_eq!(read(), grouped);
+    assert_eq!(fs::read(&patch).unwrap(), before);
+    assert!(restarted.runtime().plugin_registry().is_active(OWNER));
+    assert!(!restarted.runtime().plugin_registry().is_active(CHILD));
+    restarted.toggle_plugin(CHILD, true, false).await.unwrap();
+    let grants = restarted.kernel().permissions();
+    assert!(grants.plugin_grants(CHILD).is_empty());
+    assert_eq!(grants.plugin_grants(OWNER), manifest.permissions.required);
+    restarted.kernel().dispose().await;
+}
+
+#[tokio::test]
 async fn replacement_preserves_disabled_row_and_revocations_even_via_install() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -10,6 +10,7 @@ import { errorText, inChat, isActive, type BotClient } from './client';
 import { ComposerMenus, insertMentionAtSelection, type SlashCommandId } from './ComposerMenus';
 import { Exchange, type ExchangeTarget } from './Exchange';
 import { useBotI18n } from './i18n';
+import { DeliveredMaterial } from './Materials';
 import { PrivateMemory } from './PrivateMemory';
 import { RecoveryActions } from './RecoveryActions';
 import { Avatar } from './shared';
@@ -55,6 +56,7 @@ interface Props {
   onGoalCommand?: (args?: string) => boolean | void | Promise<boolean | void>;
   onSideCommand?: (args?: string) => void;
   onRoutineCommand?: (args?: string) => void;
+  sdk?: import('@agistack/plugin-ui-sdk').PluginUiSdk;
   onNewPartCommand?: (args?: string) => void | Promise<unknown>;
 }
 
@@ -62,7 +64,7 @@ export function Conversation({
   data, conversation, bot, tasks, messages, authorized, mentions, client, input,
   outbox, foreground, exchangeTarget, exchange, inspect, reply, room, edit, connections, library,
   select, settings, jump, bookmarks, workspace, workspaceOnce, clearOnce,
-  onGoalCommand, onSideCommand, onRoutineCommand, onNewPartCommand,
+  onGoalCommand, onSideCommand, onRoutineCommand, onNewPartCommand, sdk,
 }: Props) {
   const { bt, t, locale } = useBotI18n();
   const { draft, setDraft } = outbox;
@@ -232,6 +234,11 @@ export function Conversation({
   function send() {
     const text = draft.text.trim();
     if (disabled || !text || privateMention || scopeConflict || reselect || outbox.requiresAcp) return;
+    const routineMatch = /^\/routine(?:\s+([\s\S]*))?$/i.exec(text);
+    if (routineMatch && onRoutineCommand) {
+      onRoutineCommand(routineMatch[1]?.trim());
+      return;
+    }
     const sideMatch = /^\/side(?:\s+([\s\S]*))?$/i.exec(text);
     if (sideMatch) {
       if (room) {
@@ -299,16 +306,9 @@ export function Conversation({
     area?.focus();
   }
 
-  function planRoutine(fromSlash = false) {
+  function planRoutine() {
     setMenu(false);
-    if ((!fromSlash && draft.text) || draft.reply || draft.nonce || workspaceOnce) {
-      client.setError(bt('bot.conversation.draftSafeRoutine'));
-    } else {
-      const next = bt('bot.conversation.planRoutinePrompt');
-      setDraft({ text: next });
-      setCaret(next.length);
-    }
-    input.current?.focus();
+    onRoutineCommand?.();
   }
 
   function handleSlashCommand(command: SlashCommandId) {
@@ -321,8 +321,7 @@ export function Conversation({
       if (room) setCommandHint(bt('bot.side.roomRejected'));
       else onSideCommand?.('');
     } else if (command === 'routine') {
-      if (onRoutineCommand) onRoutineCommand();
-      else planRoutine(true);
+      planRoutine();
     } else if (command === 'new-part') {
       void runNewPart(undefined, false);
     }
@@ -379,6 +378,9 @@ export function Conversation({
                     controls={showRecovery && <RecoveryActions compact task={task} tasks={tasks} control={client.control} inspect={inspect}
                       checkpointRevision={event.type === 'task.input_required' ? event.requirements_revision : undefined}
                       settings={settings} bots={data.bots} reply={reply} />} />}
+              {!room && sdk && event.type === 'task.result' && !event.parent_task_id &&
+                event.conversation_id === conversation && event.payload.artifact &&
+                <DeliveredMaterial sdk={sdk} item={event.payload.artifact} conversation={conversation} taskId={event.task_id} />}
               {!room && bot && task?.memory_receipt && lastResponse.get(event.task_id) === event.seq &&
                 <PrivateMemory client={client} bot={bot.id} receipt={task.memory_receipt} />}
             </div>;
@@ -440,9 +442,9 @@ export function Conversation({
         {!room && <button className="bot-entry bot-row" onClick={() => { setMenu(false); workspace(); }}>
           <Plus size={14} />{bot?.autonomous ? bt('bot.editor.sectionPermissions') : bt('bot.conversation.chooseWorkspace')}
         </button>}
-        <button className="bot-entry bot-row" onClick={() => planRoutine(false)}>
+        {onRoutineCommand && <button className="bot-entry bot-row" onClick={planRoutine}>
           <Plus size={14} />{bt('bot.conversation.planRoutine')}
-        </button>
+        </button>}
         {!room && <button className="bot-entry bot-row" onClick={() => { setMenu(false); library(); }}>
           <Plus size={14} />{bt('bot.conversation.addFileOrLink')}
         </button>}

@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { cargoMetadata } from '../../../scripts/plugin-workspace.mjs';
+import { cargoMetadata } from '../../../scripts/lib/cargo-metadata.mjs';
 import {
   escapeRegExp,
   extractRustTsExportsFromSource,

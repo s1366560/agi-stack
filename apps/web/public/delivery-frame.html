@@ -1,0 +1,56 @@
+<!doctype html>
+<html><head>
+<meta charset="utf-8">
+<meta name="agistack-delivery-frame" content="1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src blob:; img-src data: blob:; base-uri 'none'; form-action 'none'">
+<style>body,iframe{margin:0;border:0;width:100vw;height:100vh;display:block;overflow:hidden}</style>
+</head><body>
+<script>
+// The outer, opaque document owns the navigation policy. A blob inside it
+// cannot navigate its frame to the application or to an external site.
+const child = document.createElement('iframe');
+child.sandbox = 'allow-scripts';
+child.title = 'HTML';
+child.referrerPolicy = 'no-referrer';
+function client() {
+  window.fetch = async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
+    if (method !== 'GET' || init?.body != null) throw new TypeError('Only HTTPS GET is supported');
+    const signal = init?.signal ?? input?.signal;
+    signal?.throwIfAborted();
+    return new Promise((resolve,reject) => {
+      const {port1, port2} = new MessageChannel();
+      const done = () => { port1.close(); signal?.removeEventListener('abort',cancel); };
+      function cancel() { done(); reject(signal.reason); }
+      signal?.addEventListener('abort',cancel,{once:true});
+      port1.onmessage = ({data}) => {
+        done();
+        if (data.error) reject(new TypeError('Network access unavailable'));
+        else resolve(new Response(data.body,{status:data.status,headers:{'Content-Type':data.type}}));
+      };
+      parent.postMessage({url},'*',[port2]);
+    });
+  };
+  addEventListener('keydown', e => {
+    if (!e.defaultPrevented && !e.isComposing && e.key === 'Escape') parent.postMessage('dismiss','*');
+  });
+}
+let loaded = false;
+addEventListener('message', e => {
+  if (parent !== window && e.source === parent && !loaded && typeof e.data?.html === 'string') {
+    loaded = true;
+    const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; frame-src 'none'; base-uri 'none'; form-action 'none'";
+    const prefix = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+policy+'"><meta name="referrer" content="no-referrer"><script>('+client.toString()+')()<\/script>';
+    const url = URL.createObjectURL(new Blob([prefix,e.data.html],{type:'text/html'}));
+    child.src = url;
+    document.body.append(child);
+    addEventListener('pagehide',()=>URL.revokeObjectURL(url),{once:true});
+  } else if (loaded && e.source === child.contentWindow) {
+    if (e.data === 'dismiss') parent.postMessage('dismiss','*');
+    else if (e.ports.length===1 && typeof e.data?.url==='string')
+      parent.postMessage({url:e.data.url},'*',[e.ports[0]]);
+  }
+});
+</script></body></html>

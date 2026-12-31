@@ -261,7 +261,7 @@ Headless Mode:
 
 Advanced & Testing:
   --metrics-bind <ADDR>   Isolated Prometheus /metrics listen address (env: AGISTACK_METRICS_BIND)
-  --plugin-package <PATH> Additional .agipkg package to provision (repeatable)
+  --plugin-package <PATH> Provision a signed .agipkg or .agibundle (repeatable)
   --disable-external-plugins
                           Safe mode: disable external disk-installed plugins
   --seed-plugins-dir <DIR>

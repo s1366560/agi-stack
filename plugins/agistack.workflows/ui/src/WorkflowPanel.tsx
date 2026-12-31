@@ -54,11 +54,13 @@ function statusLabel(status: string, tr: WorkflowsTranslator) {
 }
 
 function GateOutput({
-  step,
+  sdk, session, step,
   busy,
   decide,
   tr,
 }: {
+  sdk:PluginUiSdk;
+  session:string;
   step: WorkflowRunDto['steps'][number];
   busy: boolean;
   decide?: (call: string, approve: boolean) => void;
@@ -67,7 +69,20 @@ function GateOutput({
   if (!['completed', 'approved', 'awaiting_approval', 'rejected'].includes(step.status)) {
     return <>{tr('workflows.checkStepRecord')}</>;
   }
-  if (step.kind !== 'approval_gate') return <>{step.output}</>;
+  if (step.kind !== 'approval_gate') {
+    if (step.status==='completed' && step.output.trimStart().startsWith('{') && sdk.commands?.available('delivery.preview')) {
+      try {
+        const item=JSON.parse(step.output);
+        if (item?.session_id===session && typeof item.title==='string' && typeof item.kind==='string' &&
+            typeof item.content==='string' && typeof item.id==='string' && /^[\w-]{1,128}$/.test(item.id)) {
+          const zh=sdk.scope.getSnapshot().locale.startsWith('zh');
+          return <button className="btn sm" type="button" onClick={()=>void sdk.commands.execute('delivery.preview',{session,id:item.id})
+            .catch(()=>sdk.ui.notify(zh?'成果暂不可用':'Result unavailable'))}>{zh?'查看':'View'} · {item.title}</button>;
+        }
+      } catch { /* A step may return ordinary, unstructured output. */ }
+    }
+    return <>{step.output}</>;
+  }
   try {
     const data = JSON.parse(step.output);
     const id = data?.approval_call_id;
@@ -704,7 +719,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                       : steps[idx].code || steps[idx].status} · {tr('workflows.laterSteps')}
                   </span>
                 ) : (
-                  <GateOutput
+                  <GateOutput sdk={sdk} session={lastRun.session_id}
                     step={st}
                     busy={deciding}
                     tr={tr}

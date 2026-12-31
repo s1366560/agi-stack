@@ -103,7 +103,7 @@ async fn pending_upgrade_allows_ui_reader_to_finish() {
             .ledger
             .try_read()
             .expect("release blocked by upgrade");
-        assert_eq!(packages[ID].manifest.version, "1.0.0");
+        assert_eq!(packages.get(ID).unwrap().manifest.version, "1.0.0");
         assert_eq!(ledger.packages[ID].version, "1.0.0");
         assert_eq!(ledger.parallel[ID].revision, patch.revision);
     });

@@ -179,3 +179,64 @@ async fn cluster_parallel_upgrade_keeps_live_panel_until_revoked_and_blocks_evic
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn disabling_a_cluster_component_revokes_only_its_grants_even_when_staging_fails() {
+    use crate::cluster_backend::ClusterRowSource;
+    let tmp = tempfile::tempdir().unwrap();
+    let state = MockStateStore::new("proj-test", "cloud");
+    let writer = make_cluster_manager(
+        tmp.path(),
+        "writer",
+        state.clone(),
+        Arc::new(MockBlobStore::default()),
+        MockSyncBroker::new(),
+        Arc::new(InMemKvAndSecrets::default()),
+    );
+    let key = tmp.path().join("publisher.key");
+    agipkg::keygen(&key).unwrap();
+    let publisher = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    writer
+        .add_trusted_publisher_cluster(&publisher, None)
+        .await
+        .unwrap();
+    let owner = "agistack.plan-todo";
+    let child = "agistack.subagent-team";
+    for id in [owner, child] {
+        let manifest: PluginManifestV2 = serde_json::from_value(json!({
+            "schema_version":"2.1", "id":id, "name":id, "version":"1.0.0",
+            "runtime":{"kind":"declarative","parallel":true},
+            "permissions":{"required":["storage:kv:self"]},
+            "assets":{"ui_dir":"ui"}
+        }))
+        .unwrap();
+        let pkg = sign_test_manifest(tmp.path(), &manifest, id, &key);
+        let task = writer
+            .enqueue_install_cluster(
+                install_req(pkg.display().to_string()),
+                crate::ClusterInstallOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(writer.run_cluster_task_once().await.unwrap());
+        let done = writer.get_task_cluster(&task.id).await.unwrap().unwrap();
+        assert_eq!(done.status, PluginTaskStatus::Done, "{:?}", done.error);
+    }
+    writer.reconcile_from_cluster_once().await.unwrap();
+    let kernel = writer.kernel();
+    assert_eq!(kernel.active_plugin_owners(), [owner]);
+    assert_eq!(
+        kernel.permissions().plugin_grants(child),
+        ["storage:kv:self"]
+    );
+    state.insert_unreachable_package("test.s3_broken");
+    state.set_row_enabled(child, child, ClusterRowSource::Installed, false);
+    assert!(writer.reconcile_from_cluster_once().await.is_err());
+    assert!(kernel.active_manifest(child).is_none());
+    assert!(kernel.permissions().plugin_grants(child).is_empty());
+    assert!(kernel.active_manifest(owner).is_some());
+    assert_eq!(
+        kernel.permissions().plugin_grants(owner),
+        ["storage:kv:self"]
+    );
+}

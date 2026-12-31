@@ -2,6 +2,7 @@
 //! data-only operations. No guest execution or compiler runs here.
 pub mod automations;
 mod binding;
+pub mod bundle;
 pub(crate) use binding::{process_module, InstallBinding};
 mod codec;
 mod policy;

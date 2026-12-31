@@ -14,7 +14,7 @@ export function splitScheduleTarget(target?: string): {canvas?: string; schedule
 }
 
 export type HostParsedRoute =
-  | { kind: 'view'; group: NavGroupId; tab?: string; sessionId?: string; scheduleTab?: ScheduleTab }
+  | { kind: 'view'; group: NavGroupId; tab?: string; sessionId?: string; resultId?: string; scheduleTab?: ScheduleTab }
   | { kind: 'plugins'; tab?: PluginNavigation['tab'] }
   | { kind: 'settings'; category: string; viewId?: string };
 
@@ -44,7 +44,9 @@ export function parseHostRoute(raw: string): HostParsedRoute | null {
   if (segments.length === 0) return null;
   const [head, second] = segments;
   if (head === 'chat') {
-    return { kind: 'view', group: 'work', tab: 'chat', sessionId: second || undefined };
+    const result = segments.length === 4 && segments[2] === 'results' && /^[\w-]{1,128}$/.test(segments[3]);
+    return { kind: 'view', group: 'work', tab: 'chat', sessionId: second || undefined,
+      ...(result ? { resultId: segments[3] } : {}) };
   }
   if (head === 'automations' && second === 'schedules' && segments.length > 2) {
     const scheduleTab = segments[2];
@@ -119,6 +121,7 @@ export interface HostRouteFormatInput {
   scheduleTab?: ScheduleTab;
   activePluginView?: UiAssemblyViewDto;
   activeSessionId?: string | null;
+  resultId?: string;
   pluginTab: PluginNavigation['tab'];
   settingsOpen: boolean;
   settingsCategory: string;
@@ -129,7 +132,7 @@ export function formatHostRoute({
   activeViewId,
   scheduleTab,
   activePluginView,
-  activeSessionId,
+  activeSessionId, resultId,
   pluginTab,
   settingsOpen,
   settingsCategory,
@@ -150,7 +153,8 @@ export function formatHostRoute({
     const group = resolveNavGroup(activePluginView);
     const prefix = NAV_GROUP_META[group].routePrefix;
     if (group === 'work' && activePluginView.view.id === 'chat') {
-      return activeSessionId ? `/chat/${encodeURIComponent(activeSessionId)}` : '/chat';
+      const suffix = resultId ? '/results/' + encodeURIComponent(resultId) : '';
+      return activeSessionId ? `/chat/${encodeURIComponent(activeSessionId)}` + suffix : '/chat';
     }
     const session = group === 'work' && activeSessionId ? '/' + encodeURIComponent(activeSessionId) : '';
     return `${prefix}/${encodeURIComponent(activePluginView.view.id)}${session}`;

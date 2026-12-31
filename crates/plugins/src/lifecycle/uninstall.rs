@@ -24,6 +24,14 @@ impl PluginManager {
 
         let serial = self.lock_profile().await?;
         self.check_component_owner(plugin_id)?;
+        // Safe Mode skips automatic migration, but an explicit removal must
+        // still preserve the complete pre-change ledger before publication.
+        if self.external_plugins_disabled() {
+            self.ledger
+                .write()
+                .map_err(|_| crate::config::commit::RECOVERY_PENDING)?
+                .migrate_locked(&self.ledger_path)?;
+        }
         let mut tx = self.begin_patch(None)?;
         if self.has_instances(plugin_id) {
             return Err("plugin_manager/row_conflict".into());
@@ -429,6 +437,10 @@ pub(crate) struct TempDirCleanup(Option<PathBuf>);
 impl TempDirCleanup {
     pub(crate) fn new(path: PathBuf) -> Self {
         Self(Some(path))
+    }
+
+    pub(crate) fn keep(mut self) {
+        self.0 = None;
     }
 
     pub(crate) fn cleanup_now(&mut self) {

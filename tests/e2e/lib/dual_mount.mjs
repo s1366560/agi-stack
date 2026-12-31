@@ -1,7 +1,7 @@
 // Shared runtime assertions for Electron Desktop and authenticated Chrome Cloud.
 import assert from 'node:assert/strict';
+import { installedVersions } from './installed_versions.mjs';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { liveTurn, duringUpdate } from './desktop_dual_electron.mjs';
 import { waitUntil } from './env.mjs';
@@ -13,7 +13,7 @@ const agent = '/api/v1/p/agistack.agent-runtime/sessions/';
 
 async function installed(ctx, pkg) {
   if (ctx.online) return ctx.api.installed(pkg);
-  const record = JSON.parse(readFileSync(ctx.ledger,'utf8')).packages[pkg.id];
+  const record = installedVersions(ctx.ledger)[pkg.id];
   assert.equal(record.version,pkg.version);
   assert.equal(record.package_trust.signer_key_id,pkg.signer);
   assert.ok(record.package_trust.trusted && !record.package_trust.risk_accepted);

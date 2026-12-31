@@ -267,3 +267,20 @@
     padding-inline: 8px;
   }
 }
+
+.market-bundle {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.market-bundle summary {
+  width: fit-content;
+  cursor: pointer;
+  padding: 8px 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.market-bundle details .card + .card {
+  margin-top: 8px;
+}

@@ -1,0 +1,51 @@
+import { useEffect, useRef, useState } from 'react';
+import { csvRows, readWorkbook, type Sheet } from './sheets';
+
+function column(index:number):string {
+  return (index>=26 ? column(Math.floor(index/26)-1) : '') + String.fromCharCode(65 + index%26);
+}
+
+export default function Spreadsheet({data,zh,fail}:{data:Blob|string;zh:boolean;fail:()=>void}) {
+  const [book,setBook]=useState<Sheet[]>([]);
+  const [index,select]=useState(0);
+  const [start,go]=useState(0);
+  const area=useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    let live=true;
+    async function load() {
+      const result=typeof data==='string' ? [{name:'CSV',rows:csvRows(data)}] : readWorkbook(new Uint8Array(await data.arrayBuffer()));
+      if (live) setBook(result);
+    }
+    void load().catch(()=>{if (live) fail();});
+    return ()=>{live=false;};
+  },[data,fail]);
+  useEffect(()=>{if (area.current) area.current.scrollTop=area.current.scrollLeft=0;},[index,start]);
+  if (!book.length) return <p role="status">{zh?'正在读取表格…':'Reading sheets…'}</p>;
+  const {rows}=book[index];
+  const count=rows.reduce((max,row)=>Math.max(max,row.length),0);
+  const size=Math.max(25,Math.min(200,Math.floor(12000/(count||1))));
+  const end=Math.min(rows.length,start+size);
+  return <div className="result-view">
+    <div className="result-controls">
+      {book.length>1 && <select aria-label={zh?'工作表':'Worksheet'} value={index}
+        onChange={e=>{select(Number(e.target.value));go(0);}}>
+        {book.map((s,i)=><option key={i} value={i}>{s.name}</option>)}
+      </select>}
+      {rows.length>size && <>
+        <button className="btn ghost sm" disabled={!start} onClick={()=>go(start-size)}>{zh?'上一页':'Previous'}</button>
+        <span>{start+1}–{end} / {rows.length}</span>
+        <button className="btn ghost sm" disabled={end===rows.length} onClick={()=>go(end)}>{zh?'下一页':'Next'}</button>
+      </>}
+      {typeof data!=='string' && <small>{zh?'仅显示保存的值，公式不会重新计算':'Saved values only. Formulas are not recalculated.'}</small>}
+    </div>
+    {!rows.length ? <p>{zh?'空白工作表':'Empty sheet'}</p> : <div ref={area} className="result-scroll" tabIndex={0}>
+      <table aria-label={book[index].name}>
+        <thead><tr><th/>{Array.from({length:count},(_,i)=><th key={i} scope="col">{column(i)}</th>)}</tr></thead>
+        <tbody>{Array.from({length:end-start},(_,i)=><tr key={start+i}>
+          <th scope="row">{start+i+1}</th>
+          {Array.from({length:count},(_,c)=><td key={c}>{rows[start+i]?.[c]}</td>)}
+        </tr>)}</tbody>
+      </table>
+    </div>}
+  </div>;
+}

@@ -92,6 +92,9 @@ export function useReadCursor(
       pending.current = seq;
       void control({ task_id: '', action: 'read', text: conversation, through_seq: seq }).then(ok => {
         if (ok) seen.current = Math.max(seen.current, seq);
+      }).catch(() => {
+        // A failed background receipt must not interrupt the foreground action.
+      }).finally(() => {
         if (pending.current === seq) pending.current = 0;
       });
     };

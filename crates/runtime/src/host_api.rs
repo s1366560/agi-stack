@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 mod adapter;
 mod desktop;
 mod lifecycle;
+mod owners;
 mod policy_runs;
 use crate::registry::Registry;
 use adapter::ZeroPrivilegeFiberAdapter;
@@ -69,7 +70,7 @@ pub struct HostKernel {
     routes: HostRouteRegistry,
     ws_routes: HostWsRouteRegistry,
     permissions: PermissionGrantTable,
-    active_manifests: Arc<Registry<BTreeMap<String, ActiveManifestEntry>>>,
+    active_manifests: Arc<Registry<crate::families::OwnerTable<ActiveManifestEntry>>>,
     next_manifest_id: Arc<AtomicU64>,
     next_generation: Arc<AtomicU64>,
     secrets: Arc<RwLock<Option<Arc<dyn ScopedSecretPort>>>>,
@@ -482,20 +483,6 @@ impl HostKernel {
                 *guard = None;
             }
         }
-    }
-
-    pub fn active_manifests(&self) -> Vec<PluginManifestV2> {
-        self.active_manifests
-            .read()
-            .map(|g| g.values().map(|e| e.manifest.clone()).collect())
-            .unwrap_or_default()
-    }
-
-    pub fn active_manifest(&self, plugin_id: &str) -> Option<PluginManifestV2> {
-        self.active_manifests
-            .read()
-            .ok()
-            .and_then(|g| g.get(plugin_id).map(|e| e.manifest.clone()))
     }
 
     /// Return the capability-based plugin provider resolution registry.
