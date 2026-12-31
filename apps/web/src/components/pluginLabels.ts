@@ -33,7 +33,8 @@ export function marketIndexName(t: PluginTranslate, index: MarketIndexConfigDto)
     return t('plugin.diag.curated');
   }
   if (index.id === 'agistack-github'
-    && (index.url === 'https://s1366560.github.io/agi-stack/v2/index.json'
+    && (index.url === 'https://s1366560.github.io/agi-stack/v3/index.json'
+      || index.url === 'https://s1366560.github.io/agi-stack/v2/index.json'
       || index.url === 'https://s1366560.github.io/agi-stack/index.json')
     && index.name === 'AGI Stack GitHub Market') {
     return t('plugin.diag.github');

@@ -416,6 +416,16 @@ async fn cloud_superadmin_plugin_rbac_and_desktop_local_ipc_regression() {
                 Some(reviewed_update.clone()),
             ),
             ("DELETE", "/api/v1/plugins/agistack-plugin-json-tools", None),
+            ("GET", "/api/v1/plugins/retirements", None),
+            ("POST", "/api/v1/plugins/demo/retirement/stale/retry", None),
+            (
+                "DELETE",
+                "/api/v1/plugins/demo/data",
+                Some(json!({
+                    "confirm_plugin_id":"demo", "generation":"stale",
+                    "expected_tenants":1, "expected_keys":1,
+                })),
+            ),
             ("POST", "/api/v1/plugins/tasks/t-1/cancel", None),
             ("PUT", "/api/v1/plugins/market/indexes", Some(json!([]))),
             (
@@ -572,6 +582,7 @@ async fn cloud_superadmin_plugin_rbac_and_desktop_local_ipc_regression() {
         "/api/v1/plugins/diagnostics",
         "/api/v1/plugins/logs",
         "/api/v1/plugins/tasks",
+        "/api/v1/plugins/retirements",
         "/api/v1/plugins/exemptions",
     ] {
         let (status, _, _) = send_req("GET", uri, None, Some(sa_api_key.clone()), None).await;

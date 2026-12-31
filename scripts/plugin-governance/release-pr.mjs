@@ -2,15 +2,15 @@
 // idempotent re-runs on identical plan_sha256, stale PR superseding, and
 // post-transaction self-validation prior to push.
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { loadChangesets } from './changesets.mjs';
+import { loadChangesets, selectReleaseScope } from './changesets.mjs';
 import { detectChanges } from './change-detector.mjs';
 import { resolvePluginGraph } from './dependency-graph.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { verifyReleasePlan } from './plan-validator.mjs';
 import { applyReleasePlanTransaction } from './tx-sync.mjs';
-import { buildReleasePlan, formatPlanMarkdown } from './version-planner.mjs';
+import { buildReleasePlan, computePlanSha256, formatPlanMarkdown } from './version-planner.mjs';
 
 const RELEASE_BRANCH_RE = /release\/plugins\/[0-9a-zA-Z._-]+-(\d+)$/;
 
@@ -74,23 +74,57 @@ function readPlanFromRef(cwd, refName) {
   }
 }
 
-function branchMatchesPlanSha(cwd, branchName, expectedPlanSha, remote = null) {
-  if (!isGitRepo(cwd)) return true;
+function readBranchPlan(cwd, branchName, remote) {
+  if (!isGitRepo(cwd)) return null;
   const direct = readPlanFromRef(cwd, branchName);
-  if (direct) return direct.plan_sha256 === expectedPlanSha;
+  if (direct) return direct;
   if (remote) {
     const trackingRef = `${remote}/${branchName}`;
     const tracked = readPlanFromRef(cwd, trackingRef);
-    if (tracked) return tracked.plan_sha256 === expectedPlanSha;
+    if (tracked) return tracked;
     try {
       runGit(cwd, ['fetch', '--no-tags', remote, `refs/heads/${branchName}:refs/remotes/${remote}/${branchName}`]);
-      const fetched = readPlanFromRef(cwd, trackingRef);
-      if (fetched) return fetched.plan_sha256 === expectedPlanSha;
+      return readPlanFromRef(cwd, trackingRef);
     } catch {
-      return false;
+      return null;
     }
   }
-  return false;
+  return null;
+}
+
+// A scoped refresh owns only the exact selection in the existing branch's
+// plan. Treat an unavailable branch or a changed group as another release.
+function ownsPendingPr(pr, baseBranch, scope, pending) {
+  if (!scope) return !pending?.scope;
+  if (pr.base !== baseBranch) return false;
+  if (pending?.status !== 'READY' || pending.schema_version !== 1
+    || pending.plan_sha256 !== pr.plan_sha256
+    || JSON.stringify(pending.scope) !== JSON.stringify(scope)) return false;
+  try {
+    return computePlanSha256(pending) === pr.plan_sha256
+      && pending.items.every(item => scope.plugin_ids.includes(item.plugin_id)
+        !== (item.action === 'deferred_not_selected'));
+  } catch {
+    return false;
+  }
+}
+
+// A merge removes the PR from the open list before publication completes.
+// Keep its plan available for recovery until all targets appear in the
+// trusted baseline. A ledger refresh may leave a fulfilled plan on disk.
+function hasPendingPlan(root, scope, baseline) {
+  const file = path.join(root, 'market/release-plan.json');
+  if (!existsSync(file)) return false;
+  const prior = JSON.parse(readFileSync(file, 'utf8'));
+  if (!scope && !prior.scope) return false;
+  if (prior.status !== 'READY' || computePlanSha256(prior) !== prior.plan_sha256) return true;
+  return prior.items.some(item => {
+    if (item.action !== 'publish') return false;
+    const entry = baseline.packages[item.plugin_id];
+    return !entry || ![
+      entry.latest_stable_version, entry.latest_prerelease_version, ...(entry.exported_versions ?? []),
+    ].includes(item.to_version);
+  });
 }
 
 function formatReleasePrTitle(plan) {
@@ -107,6 +141,8 @@ export function orchestrateReleasePr({
   prClient,
   dryRun = false,
   forceVerifyUnchanged = false,
+  pluginId,
+  releaseGroup,
 }) {
   const root = path.resolve(repoRoot);
   const gitAvailable = isGitRepo(root);
@@ -129,7 +165,10 @@ export function orchestrateReleasePr({
   const inventory = loadWorkspaceInventory(root);
   const graph = resolvePluginGraph(root, inventory);
   const changesets = loadChangesets(root, { knownPluginIds: new Set(inventory.byId.keys()) });
+  const scope = selectReleaseScope(inventory, changesets, pluginId, releaseGroup);
   const detections = detectChanges({
+    scope,
+    requirePayload: Boolean(scope),
     inventory,
     graph,
     baseline: liveBaseline,
@@ -139,6 +178,7 @@ export function orchestrateReleasePr({
     mode: 'plan',
   });
   const plan = buildReleasePlan({
+    scope,
     inventory,
     graph,
     baseline: liveBaseline,
@@ -152,12 +192,31 @@ export function orchestrateReleasePr({
     return { action: 'BLOCKED', plan, closed_prs: [] };
   }
 
+  if (hasPendingPlan(root, scope, liveBaseline)) {
+    return { action: 'BLOCKED', reason: 'BLOCK_RELEASE_PLAN_PENDING', plan, closed_prs: [] };
+  }
   const openPrs = prClient?.listOpenReleasePrs?.() ?? [];
+  const pending = new Map(openPrs.map(pr => [
+    pr.number, RELEASE_BRANCH_RE.exec(pr.branch)?.index === 0 ? readBranchPlan(root, pr.branch, remote) : null,
+  ]));
+  const conflicts = openPrs.filter(pr => !ownsPendingPr(pr, baseBranch, scope, pending.get(pr.number)));
+  if (conflicts.length) {
+    if (plan.status === 'NO_CHANGES') return { action: 'NO_CHANGES', plan, closed_prs: [] };
+    return {
+      action: 'BLOCKED',
+      reason: 'BLOCK_RELEASE_PR_PENDING',
+      blocking_prs: conflicts.map(pr => pr.number),
+      plan,
+      closed_prs: [],
+    };
+  }
   if (plan.status === 'NO_CHANGES') {
     const closedPrs = [];
     if (!dryRun && prClient) {
       for (const oldPr of openPrs) {
-        prClient.closePr(oldPr.number, 'Closed: main has no remaining releasable plugin changes.');
+        prClient.closePr(oldPr.number, scope
+          ? 'Closed: no remaining changes in this release scope.'
+          : 'Closed: main has no remaining releasable plugin changes.');
         closedPrs.push(oldPr.number);
       }
     }
@@ -166,7 +225,8 @@ export function orchestrateReleasePr({
 
   // Idempotency: reuse open Release PR with identical content-addressed plan_sha256
   const matchingPr = openPrs.find(
-    (pr) => pr.plan_sha256 === plan.plan_sha256 && branchMatchesPlanSha(root, pr.branch, plan.plan_sha256, remote),
+    (pr) => pr.plan_sha256 === plan.plan_sha256
+      && (!gitAvailable || pending.get(pr.number)?.plan_sha256 === plan.plan_sha256),
   );
   if (matchingPr) {
     const closedPrs = [];
@@ -229,7 +289,7 @@ export function orchestrateReleasePr({
     });
 
     const verified = verifyReleasePlan({ repoRoot: root, liveBaseline });
-    if (!verified.valid) {
+    if (!verified.valid || verified.plan_sha256 !== plan.plan_sha256) {
       throw new Error(
         `Post-transaction verifyReleasePlan failed (${verified.status}): ${verified.issues.map((i) => i.message).join('; ')}`,
       );

@@ -293,6 +293,37 @@ fn busy() -> PluginError {
     PluginError::new("busy", "reentrant guest call")
 }
 
+#[doc(hidden)]
+pub fn script_dispatch(
+    kind: u32,
+    ptr: u32,
+    len: u32,
+    prepare: fn(crate::script::ScriptInput) -> Result<crate::script::ScriptPlan, PluginError>,
+    finish: fn(Value) -> Result<Value, PluginError>,
+) -> u64 {
+    match kind {
+        crate::script::PREPARE => memory::encode(&memory::decode(ptr, len).and_then(prepare)),
+        crate::script::FINISH => memory::encode(&memory::decode(ptr, len).and_then(finish)),
+        _ => memory::encode(&Err::<(), _>(PluginError::new(
+            "invalid_kind",
+            "unknown script operation",
+        ))),
+    }
+}
+
+/// Export the optional script protocol. Both calls are pure, may use distinct
+/// instances and run without host imports. The host owns the intervening I/O.
+#[macro_export]
+macro_rules! export_script_tool {
+    ($prepare:path, $finish:path) => {
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn __agistack_script_v1(kind: u32, ptr: u32, len: u32) -> u64 {
+            $crate::guest::script_dispatch(kind, ptr, len, $prepare, $finish)
+        }
+    };
+}
+
 /// Each standalone module contains exactly one plugin. Its state is isolated
 /// per WebAssembly instance, including its guest buffer allocation table.
 #[macro_export]

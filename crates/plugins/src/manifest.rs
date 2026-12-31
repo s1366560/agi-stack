@@ -26,7 +26,7 @@ const MAX_PLUGIN_ASSET_BYTES: u64 = 2 * 1024 * 1024;
 const PLUGIN_MANIFEST_FILENAME: &str = "agistack-plugin.json";
 
 mod transport;
-pub use transport::check_package_transport;
+pub use transport::{check_package_transport, check_script_contract};
 
 /// Parse a plugin package directory into canonical Schema v2 [`PluginManifestV2`].
 pub fn load_package_manifest(package_dir: &Path) -> Result<PluginManifestV2, String> {
@@ -282,6 +282,7 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
 
     let manifest = PluginManifestV2 {
         schema_version: PLUGIN_SCHEMA_VERSION_V2.to_string(),
+        delivery: None,
         multi_instance: false,
         id,
         name: v1.name,

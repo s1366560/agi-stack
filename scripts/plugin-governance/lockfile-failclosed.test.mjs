@@ -368,7 +368,8 @@ test('pnpm-lock.yaml missing, unparseable, headerless, or truncated on HEAD, bas
     ALL_UI_PLUGINS,
   );
   const missingPnpmPlan = captureCli(['plan', '--root', dir, '--base-ref', baseSha]);
-  assert.equal(missingPnpmPlan.json.summary.publish, 2);
+  assert.equal(missingPnpmPlan.json.summary.pending_matrix_verify, 2);
+  assert.equal(missingPnpmPlan.json.status, 'BLOCKED');
 
   // 2) HEAD pnpm-lock.yaml missing lockfileVersion header -> ALL UI plugins flagged
   writeFileSync(path.join(dir, 'pnpm-lock.yaml'), VALID_PNPM_LOCK.replace("lockfileVersion: '9.0'\n", ''));

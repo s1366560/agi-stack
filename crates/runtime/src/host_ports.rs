@@ -46,7 +46,14 @@ pub trait ScopedSecretPort: Send + Sync {
 
     /// Purge all persisted secrets across all tenants owned by `plugin_id` (called on uninstall).
     async fn purge_plugin(&self, _plugin_id: &str) -> RuntimeResult<u64> {
-        Ok(0)
+        Err(RuntimeError::Other(
+            "plugin credential cleanup unavailable".into(),
+        ))
+    }
+
+    /// A single local profile must not revoke credentials used by another replica.
+    fn requires_cluster_retirement(&self) -> bool {
+        false
     }
 }
 
@@ -92,9 +99,29 @@ pub trait ScopedStoragePort: Send + Sync {
         prefix: &str,
     ) -> RuntimeResult<Vec<String>>;
 
-    /// Purge all persisted KV entries across all tenants owned by `plugin_id` (called on uninstall).
+    /// A single local profile cannot authorize deleting a cluster-wide namespace.
+    fn requires_cluster_retirement(&self) -> bool {
+        false
+    }
+
+    /// An absent vault on a persistent host may mean startup could not open
+    /// existing credentials. Keep retirement pending until it is available.
+    fn requires_persistent_vault(&self) -> bool {
+        false
+    }
+
+    /// Number of (tenants, keys) in the namespace. Never expose keys or values.
+    async fn plugin_data_counts(&self, _plugin_id: &str) -> RuntimeResult<(u64, u64)> {
+        Err(RuntimeError::Other(
+            "plugin data preview unavailable".into(),
+        ))
+    }
+
+    /// Explicit administrator-confirmed deletion of the plugin's KV namespace.
     async fn purge_plugin(&self, _plugin_id: &str) -> RuntimeResult<u64> {
-        Ok(0)
+        Err(RuntimeError::Other(
+            "plugin data deletion unavailable".into(),
+        ))
     }
 }
 
@@ -575,6 +602,22 @@ impl ScopedStoragePort for InMemoryScopedStorage {
             .collect())
     }
 
+    async fn plugin_data_counts(&self, plugin_id: &str) -> RuntimeResult<(u64, u64)> {
+        let data = self
+            .data
+            .read()
+            .map_err(|_| RuntimeError::Other("kv store lock poisoned".into()))?;
+        let mut tenants = std::collections::BTreeSet::new();
+        let mut keys = 0;
+        for (tenant, plugin, _) in data.keys() {
+            if plugin == plugin_id {
+                tenants.insert(tenant);
+                keys += 1;
+            }
+        }
+        Ok((tenants.len() as u64, keys))
+    }
+
     async fn purge_plugin(&self, plugin_id: &str) -> RuntimeResult<u64> {
         let mut guard = self
             .data
@@ -688,6 +731,12 @@ pub trait PreparedJsPlugin: Send + Sync {
 /// and `agistack-api` from concrete Wasmtime / `agistack-core` PTC dependencies.
 #[async_trait]
 pub trait WasmJsExecutorPort: Send + Sync {
+    /// Optional guest protocols supported by this executor. A generic kernel
+    /// must not claim them based on the presence of a legacy service adapter.
+    fn guest_capabilities(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Optional optimization. Executors returning None retain one-shot source execution.
     fn prepare_js_plugin(
         &self,

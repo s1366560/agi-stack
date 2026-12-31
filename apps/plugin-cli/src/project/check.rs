@@ -69,7 +69,8 @@ pub(super) fn source_with_contracts(
         return Err("standalone UI builds require assets.ui_dir = ui".into());
     }
     agistack_plugins::manifest::check_package_transport(&manifest)?;
-    permissions(&manifest, strict)?;
+    let script = agistack_plugins::manifest::check_script_contract(&manifest, &contracts)?;
+    permissions(&manifest, strict, script)?;
     if enforce_version_parity {
         check_version_parity(dir, &manifest.version)?;
     }
@@ -110,7 +111,7 @@ fn check_version_parity(dir: &Path, manifest_version: &str) -> Result<(), String
     Ok(())
 }
 
-fn permissions(m: &PluginManifestV2, strict: bool) -> Result<(), String> {
+fn permissions(m: &PluginManifestV2, strict: bool, script: bool) -> Result<(), String> {
     let mut needed = BTreeSet::new();
     let mut routes = BTreeSet::new();
     for route in &m.routes {
@@ -152,11 +153,17 @@ fn permissions(m: &PluginManifestV2, strict: bool) -> Result<(), String> {
     }
     // The program executor calls a fresh, single-invocation topic supplied by
     // the tool pipeline. It never needs a wildcard over tools.invoke.
-    if needed.contains("event:handle:tools.invoke.run_code")
+    let legacy_ptc = needed.contains("event:handle:tools.invoke.run_code")
         && m.permissions
             .required
             .iter()
-            .any(|g| g == "event:request:host.service.ptc-wasm")
+            .any(|g| g == "event:request:host.service.ptc-wasm");
+    if legacy_ptc
+        || (script
+            && m.permissions
+                .required
+                .iter()
+                .any(|g| g == "event:request:ptc.callback.*"))
     {
         needed.insert("event:request:ptc.callback.*".into());
     }

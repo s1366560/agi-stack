@@ -66,16 +66,17 @@ pub use journal::{ScopedIdentityPort, ScopedJournalPort};
 pub use manifest::{
     collect_secret_field_names, is_valid_plugin_id, DeclaredPermission, EventHandleSpec,
     EventInterceptSpec, EventPublishSpec, EventSubscribeSpec, PluginActivation, PluginAssetsSpec,
-    PluginCompatibilitySpec, PluginDependencySpec, PluginEventsSpec, PluginExecution,
-    PluginManifestV2, PluginPermissionsSpec, PluginProjectionSpec, PluginRouteSpec,
-    PluginRuntimeKind, PluginRuntimeLimits, PluginRuntimeSpec, PluginSettingsSpec, PluginToolSpec,
-    PluginUiCommandSpec, PluginUiRenderer, PluginUiSlotSpec, PluginUiSpec, PluginUiViewChrome,
-    PluginUiViewSpec, RouteAuthMode, RouteResponseMode, SettingsScope, PLUGIN_SCHEMA_VERSION_V2,
-    PLUGIN_SCHEMA_VERSION_V2_1, PLUGIN_SCHEMA_VERSION_V2_2,
+    PluginCompatibilitySpec, PluginDeliverySpec, PluginDependencySpec, PluginEventsSpec,
+    PluginExecution, PluginManifestV2, PluginPermissionsSpec, PluginProjectionSpec,
+    PluginRouteSpec, PluginRuntimeKind, PluginRuntimeLimits, PluginRuntimeSpec, PluginSettingsSpec,
+    PluginToolSpec, PluginUiCommandSpec, PluginUiRenderer, PluginUiSlotSpec, PluginUiSpec,
+    PluginUiViewChrome, PluginUiViewSpec, RouteAuthMode, RouteResponseMode, SettingsScope,
+    PLUGIN_SCHEMA_VERSION_V2, PLUGIN_SCHEMA_VERSION_V2_1, PLUGIN_SCHEMA_VERSION_V2_2,
+    PLUGIN_SCHEMA_VERSION_V3,
 };
 pub use plugin::{
-    dependency_version_satisfies, CapabilityRegistry, FiberInfo, FiberState, PluginMetadata,
-    PluginRegistry,
+    dependency_version_matches, dependency_version_satisfies, CapabilityRegistry, FiberInfo,
+    FiberState, PluginMetadata, PluginRegistry,
 };
 pub use routes::{
     format_sse_frame, HostRouteRegistry, MatchedRoute, PluginBodyStream, PluginHttpBody,

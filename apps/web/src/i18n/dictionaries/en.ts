@@ -413,7 +413,7 @@ export const EN_DICTIONARY = {
   'plugin.confirm.cascadeTitle': 'Cascade disable {name}?',
   'plugin.confirm.cascadeDesc': 'Disabling {id} will also disable {count} dependent plugin(s): {deps}.',
   'plugin.confirm.uninstallTitle': 'Uninstall {name}?',
-  'plugin.confirm.uninstallDesc': 'Uninstalling {id} removes the package and purges its scoped plugin storage.',
+  'plugin.confirm.uninstallDesc': 'Uninstalling {id} removes the package and settings, revokes access, and clears credentials. Stored plugin data is kept until you delete it separately.',
   'plugin.confirm.rollbackTitle': 'Roll back {name}?',
   'plugin.confirm.rollbackDesc': 'Roll back {id} to previous artifact {digest}?',
   'plugin.hub.updateQueueProgress': 'Reviewing update {current} of {total}',

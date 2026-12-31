@@ -126,6 +126,9 @@ impl ScopedHostApi {
             Arc::new(move |env| {
                 let (api, cap, handler) = (api.clone(), cap.clone(), handler.clone());
                 Box::pin(async move {
+                    let Ok(_invocation) = api.effects.admissions.enter() else {
+                        return;
+                    };
                     if api
                         .check_operation(&env.to_principal(), &cap)
                         .await
@@ -158,6 +161,7 @@ impl ScopedHostApi {
                 let (api, cap, handler) = (api.clone(), cap.clone(), handler.clone());
                 Box::pin(async move {
                     let principal = env.to_principal();
+                    let _invocation = api.effects.admissions.enter()?;
                     api.check_operation(&principal, &cap).await?;
                     env.bind_native_service(api.service.is_some());
                     let result = handler(env).await;
@@ -189,6 +193,7 @@ impl ScopedHostApi {
                 let (api, cap, handler) = (api.clone(), cap.clone(), handler.clone());
                 Box::pin(async move {
                     let principal = env.to_principal();
+                    let _invocation = api.effects.admissions.enter()?;
                     api.check_operation(&principal, &cap).await?;
                     let result = handler(env).await;
                     if api.manifest.runtime.parallel {
@@ -342,14 +347,14 @@ impl ScopedHostApi {
             scope => bus.request_snapshot_in(scope, principal),
         };
         let (owner, registration) = snapshot
-            .provider_registration(self.scope(), topic, dependency)
+            .provider_registration(self.scope(), topic, dependency, &self.manifest)
             .ok_or_else(denied)?;
         let response = self
             .stamped_request(principal, &owner, topic, payload, Some(registration))
             .await?;
         self.require_capability(&principal.tenant_id, &grant)?;
         if snapshot
-            .provider_registration(self.scope(), topic, dependency)
+            .provider_registration(self.scope(), topic, dependency, &self.manifest)
             .is_none_or(|(current, _)| current != owner)
         {
             return Err(denied());
@@ -442,6 +447,13 @@ impl ScopedHostApi {
                         return next(env).await;
                     }
                     let principal = env.to_principal();
+                    let _invocation = match api.effects.admissions.enter() {
+                        Ok(invocation) => invocation,
+                        // Draining a tool removes it from discovery without
+                        // interrupting other providers or nested calls.
+                        Err(_) if cap == "event:intercept:tools.catalog" => return next(env).await,
+                        Err(error) => return Err(error),
+                    };
                     api.check_operation(&principal, &cap).await?;
                     let result = handler(env, next).await;
                     if api.manifest.runtime.parallel {

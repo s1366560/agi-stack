@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { publishedOfficialPlugins } from '../check-market-publication.mjs';
 import { VERDICT } from './change-detector.mjs';
 import { resolvePluginGraph } from './dependency-graph.mjs';
-import { createSyntheticWorkspace } from './fixtures.mjs';
+import { archiveFixtureArgs, createSyntheticWorkspace } from './fixtures.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { evaluatePrGovernanceGate } from './pr-gate.mjs';
 import { DISPATCH_MODE, evaluatePublishDispatch } from './publish-dispatch.mjs';
@@ -132,7 +132,9 @@ test('Stage 4B L1: digestless bootstrap ledger blocks plan without impact eviden
   );
 
   // 3) Same workspace WITH --base-ref <baseSha>: detects BOTH Bot (PLAN_BUMP) and Agent Runtime (PLAN_TRANSITIVE_PATCH)
-  const planDoc = runCliJson(['plan', '--root', fx.root, '--base-ref', baseSha, '--format', 'json']);
+  assert.throws(() => runCliJson(['plan', '--root', fx.root, '--base-ref', baseSha]),
+    (err) => JSON.parse(err.stdout).blockers.some((b) => b.code === VERDICT.PENDING_MATRIX_VERIFY));
+  const planDoc = runCliJson(['plan', ...archiveFixtureArgs(fx, initState), '--root', fx.root, '--base-ref', baseSha, '--format', 'json']);
   assert.equal(planDoc.status, 'READY', JSON.stringify(planDoc.blockers));
   const byId = new Map(planDoc.items.map((i) => [i.plugin_id, i]));
   assert.equal(byId.get('agistack.bot').action, 'publish');
@@ -170,7 +172,7 @@ test('Stage 4B L2: post-publication ledger refresh preserves unpublished post-re
     summary: 'Fix bot runtime',
     changes: [{ plugin_id: 'agistack.bot', bump: 'patch' }],
   });
-  const plan1 = runCliJson(['plan', '--root', fx.root, '--base-ref', baseSha, '--source-sha', baseSha, '--format', 'json']);
+  const plan1 = runCliJson(['plan', ...archiveFixtureArgs(fx, initState), '--root', fx.root, '--base-ref', baseSha, '--source-sha', baseSha, '--format', 'json']);
   assert.equal(plan1.status, 'READY');
   applyReleasePlanTransaction({ repoRoot: fx.root, plan: plan1, inventory: loadWorkspaceInventory(fx.root) });
   git('add', '-A');
@@ -231,6 +233,9 @@ test('Stage 4B L2: post-publication ledger refresh preserves unpublished post-re
   const postDevGraph = resolvePluginGraph(fx.root, loadWorkspaceInventory(fx.root));
   assert.equal(refreshedState.baseline_mode, 'stage4b_hybrid');
   assert.equal(refreshedState.packages['agistack.bot'].latest_stable_version, '0.4.1');
+  assert.deepEqual(refreshedState.packages['agistack.bot'].version_digests, {
+    '0.4.1': newBotSha, '0.4.0': initState.packages['agistack.bot'].archive_sha256,
+  });
   assert.equal(refreshedState.packages['agistack.bot'].archive_sha256, newBotSha);
   // Crucially: bot's recorded content_digest is the PUBLISHED 0.4.1 digest, NOT postDevMainSha's unpublished digest!
   assert.equal(refreshedState.packages['agistack.bot'].content_digest, botPublishedContentDigest);
@@ -329,7 +334,7 @@ test('Stage 4B L2: post-publication ledger refresh preserves unpublished post-re
   //    (zero silent REUSE_PUBLISHED, zero false BLOCK_EMPTY_BUMP)!
   git('add', '-A');
   git('commit', '-q', '-m', 'chore(market): refresh published release-state after bot 0.4.1');
-  const nextPlan = runCliJson(['plan', '--root', fx.root, '--base-ref', releasedMainSha, '--format', 'json']);
+  const nextPlan = runCliJson(['plan', ...archiveFixtureArgs(fx, refreshedState), '--root', fx.root, '--base-ref', releasedMainSha, '--format', 'json']);
   assert.equal(nextPlan.status, 'READY', JSON.stringify(nextPlan.blockers));
   const nextById = new Map(nextPlan.items.map((i) => [i.plugin_id, i]));
   assert.equal(nextById.get('agistack.bot').action, 'publish');
@@ -423,7 +428,7 @@ test('Stage 4B L3: official stable + newer prerelease binds archive receipts to 
     changes: [{ plugin_id: 'agistack.agent-runtime', bump: 'patch' }],
   });
   const agentPlan = runCliJson([
-    'plan', '--root', fx.root,
+    'plan', ...archiveFixtureArgs(fx, state), '--root', fx.root,
     '--changed-files', 'plugins/agistack.agent-runtime/backend/src/lib.rs,.changesets/agent-patch.json',
     '--format', 'json',
   ]);
@@ -472,7 +477,7 @@ test('Stage 4B L4: post-publication ledger refresh skips brand-new unpublished p
     changes: [{ plugin_id: 'agistack.bot', bump: 'patch' }],
   });
   const plan = runCliJson([
-    'plan', '--root', fx.root,
+    'plan', ...archiveFixtureArgs(fx, prevState), '--root', fx.root,
     '--changed-files', 'plugins/agistack.bot/backend/src/lib.rs,.changesets/bot-only.json',
     '--format', 'json',
   ]);
@@ -554,4 +559,102 @@ test('Stage 4B L4: post-publication ledger refresh skips brand-new unpublished p
     }),
     /agistack\.lsp.*absent from live v2 index/,
   );
+});
+
+test('curated patch survives signed refresh with both prior immutable exports intact', (t) => {
+  const fx = createSyntheticWorkspace(t);
+  const kp = makeSigner();
+  fx.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));
+  const refresh = (index, extra = {}) => {
+    const bytes = Buffer.from(JSON.stringify(index));
+    return buildReleaseStateFromLiveIndex({ repoRoot: fx.root, v2Bytes: bytes, v2SigBytes: kp.signBytes(bytes), ...extra });
+  };
+  const prevState = refresh(makeLiveV2(fx, kp.keyId));
+  fx.write('market/release-state.json', JSON.stringify(prevState));
+  const id = 'agistack-plugin-json-tools';
+  const catalog = 'crates/plugins/src/builtin_catalog.rs';
+  fx.writeChangeset('curated.json', {
+    schema_version: 1, id: 'curated', summary: 'Patch a curated package', changes: [{ plugin_id: id, bump: 'patch' }],
+  });
+  assert.equal(prevState.packages[id].schema_version, '2.1');
+  const plan = runCliJson(['plan', '--root', fx.root, '--changed-files', catalog, ...archiveFixtureArgs(fx, prevState)]);
+  assert.equal(plan.items.find((item) => item.plugin_id === id).to_version, '2.0.2');
+  applyReleasePlanTransaction({ repoRoot: fx.root, plan });
+  const current = makeLiveV2(fx, kp.keyId, {
+    [id]: { versions: ['2.0.2', '2.0.1', '2.0.0'], sha256ByVer: {
+      '2.0.2': 'c'.repeat(64), ...prevState.packages[id].version_digests,
+    } },
+  });
+  const next = refresh(current, { prevState, fulfilledPlan: plan });
+  assert.deepEqual(next.packages[id].exported_versions, ['2.0.2', '2.0.1', '2.0.0']);
+  fx.write('market/release-state.json', JSON.stringify(next));
+  rmSync(path.join(fx.root, 'market/release-plan.json'));
+  const gate = evaluatePrGovernanceGate({
+    repoRoot: fx.root, changedFiles: ['market/release-plan.json', 'market/release-state.json'],
+    baseReleaseState: prevState, baseReleasePlan: plan,
+  });
+  assert.equal(gate.status, 'LEDGER_REFRESH_PR_OK', JSON.stringify(gate.blockers));
+  const old = current.packages.find((p) => p.id === id).versions;
+  old[2].sha256 = 'd'.repeat(64);
+  assert.throws(() => refresh(current, { prevState, fulfilledPlan: plan }), /immutable historical digest/);
+  old.pop();
+  assert.throws(() => refresh(current, { prevState, fulfilledPlan: plan }), /not published/);
+});
+
+test('CLI compares same-version archives, reuses identical content and requires full native coverage', (t) => {
+  const fx = createSyntheticWorkspace(t);
+  const kp = makeSigner();
+  fx.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));
+  const bytes = Buffer.from(JSON.stringify(makeLiveV2(fx, kp.keyId)));
+  const state = buildReleaseStateFromLiveIndex({ repoRoot: fx.root, v2Bytes: bytes, v2SigBytes: kp.signBytes(bytes) });
+  fx.write('market/release-state.json', JSON.stringify(state));
+  const id = 'agistack.lsp';
+  fx.writeChangeset('lsp.json', { schema_version: 1, id: 'lsp', summary: 'Check native inputs', changes: [{ plugin_id: id, bump: 'patch' }] });
+  const args = ['plan', '--root', fx.root, '--changed-files=',
+    ...archiveFixtureArgs(fx, state, { unchanged: [id] })];
+  const plan = runCliJson(args);
+  assert.equal(plan.items.find((i) => i.plugin_id === id).verdict, 'REUSE_NOOP_DIFF');
+  assert.equal(plan.summary.publish, 0);
+  assert.equal(plan.consumed_changesets.length, 1);
+  const rel = 'target/candidates/agistack.lsp-0.3.6.agipkg';
+  const partial = JSON.parse(readFileSync(path.join(fx.root, rel)));
+  partial.program_variants['agistack-lsp-mcp'].pop();
+  partial.checksums_sha256 = 'd'.repeat(64);
+  fx.write(rel, JSON.stringify(partial));
+  assert.throws(() => runCliJson(args), (error) => JSON.parse(error.stdout).blockers
+    .some((issue) => issue.code === 'PENDING_MATRIX_VERIFY' && issue.plugin_id === id));
+  partial.version = '0.3.7';
+  fx.write(rel, JSON.stringify(partial));
+  assert.throws(() => runCliJson(args), (error) => JSON.parse(error.stdout).blockers
+    .some((issue) => issue.code === 'BLOCK_CORRUPTED_BASELINE' && issue.plugin_id === id));
+});
+
+test('signed v3 retirement preserves immutable ledger history and never schedules index repair for a hidden asset', (t) => {
+  const fx = createSyntheticWorkspace(t);
+  const kp = makeSigner();
+  fx.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));
+  const index = makeLiveV2(fx, kp.keyId);
+  const signed = () => {
+    const v2Bytes = Buffer.from(JSON.stringify(index));
+    return { repoRoot: fx.root, v2Bytes, v2SigBytes: kp.signBytes(v2Bytes) };
+  };
+  const prevState = buildReleaseStateFromLiveIndex(signed());
+  fx.write('market/release-state.json', JSON.stringify(prevState));
+  const id = 'agistack.bot';
+  const pkg = prevState.packages[id];
+  const entry = { plugin_id: id, version: pkg.latest_stable_version, state: 'retired', archive_sha256: pkg.archive_sha256, reason: 'Replaced' };
+  index.version = 3;
+  index.schema_version = 3;
+  index.release_policy = { schema_version: 1, releases: [entry] };
+  index.packages = index.packages.filter(p => p.id !== id);
+  fx.write('plugins/market-policy.json', JSON.stringify(index.release_policy));
+  const refreshed = buildReleaseStateFromLiveIndex({ ...signed(), prevState });
+  assert.deepEqual(refreshed.packages[id], prevState.packages[id]);
+  const result = evaluatePublishDispatch({ ...signed(), requireV2Signature: true });
+  assert.equal(result.status, 'READY', JSON.stringify(result.blockers));
+  assert.ok(!result.reuse_targets.some(item => item.plugin_id === id));
+  assert.deepEqual(result.index_repair_targets, []);
+  entry.archive_sha256 = 'e'.repeat(64);
+  assert.throws(() => buildReleaseStateFromLiveIndex({ ...signed(), prevState }), /digest mismatch/);
+  assert.equal(evaluatePublishDispatch({ ...signed(), requireV2Signature: true }).status, 'BLOCKED');
 });

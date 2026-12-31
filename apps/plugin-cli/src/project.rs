@@ -1,5 +1,6 @@
 //! Source projects are compiled only by the developer CLI. The installer sees artifacts.
 mod check;
+#[cfg(any(feature = "dev", test))]
 mod dev;
 mod init;
 mod toolchain;
@@ -22,6 +23,7 @@ pub(super) fn init(dir: &Path, template: &str) -> Result<(), String> {
     init::scaffold(dir, template)
 }
 
+#[cfg(any(feature = "dev", test))]
 pub(super) async fn dev(
     dir: &Path,
     host: &str,
@@ -141,6 +143,16 @@ pub(super) fn build_checked(
     strict: bool,
     enforce_version_parity: bool,
 ) -> Result<PluginManifestV2, String> {
+    build_options(dir, stage, strict, enforce_version_parity, false)
+}
+
+pub(super) fn build_options(
+    dir: &Path,
+    stage: &Path,
+    strict: bool,
+    enforce_version_parity: bool,
+    locked: bool,
+) -> Result<PluginManifestV2, String> {
     let dir = dir.canonicalize().map_err(io)?;
     let stage = stage.canonicalize().map_err(io)?;
     if fs::read_dir(&stage).map_err(io)?.next().is_some() {
@@ -159,7 +171,7 @@ pub(super) fn build_checked(
     match manifest.runtime.kind {
         PluginRuntimeKind::WasmModule => {
             let wasm = if dir.join("backend/Cargo.toml").is_file() {
-                toolchain::rust(&dir)?
+                toolchain::rust(&dir, locked)?
             } else {
                 read(&dir.join("backend/plugin.wasm"))?
             };

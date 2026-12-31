@@ -81,91 +81,7 @@ impl PartialOrd for SemVer {
     }
 }
 
-/// Evaluate npm/Cargo-style SemVer ranges (`^`, `~`, `>=`, `<=`, `>`, `<`, `=`, `*`,
-/// space/comma AND clauses, `||` OR clauses).
-pub fn semver_matches_range(version: &str, range: &str) -> Result<bool, String> {
-    let ver = SemVer::parse(version)?;
-    let trimmed = range.trim();
-    if trimmed.is_empty() || trimmed == "*" || trimmed.eq_ignore_ascii_case("latest") {
-        return Ok(true);
-    }
-    for or_clause in trimmed.split("||") {
-        let clause = or_clause.trim();
-        if clause.is_empty() {
-            continue;
-        }
-        let mut all_ok = true;
-        for token in clause
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter(|t| !t.is_empty())
-        {
-            if !matches_single_comparator(&ver, token)? {
-                all_ok = false;
-                break;
-            }
-        }
-        if all_ok {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn matches_single_comparator(ver: &SemVer, comp: &str) -> Result<bool, String> {
-    if comp == "*" || comp == "x" || comp == "X" {
-        return Ok(true);
-    }
-    if let Some(rest) = comp.strip_prefix(">=") {
-        return Ok(ver >= &SemVer::parse(rest)?);
-    }
-    if let Some(rest) = comp.strip_prefix("<=") {
-        return Ok(ver <= &SemVer::parse(rest)?);
-    }
-    if let Some(rest) = comp.strip_prefix('>') {
-        return Ok(ver > &SemVer::parse(rest)?);
-    }
-    if let Some(rest) = comp.strip_prefix('<') {
-        return Ok(ver < &SemVer::parse(rest)?);
-    }
-    if let Some(rest) = comp.strip_prefix('^') {
-        let base = SemVer::parse(rest)?;
-        let upper = if base.major > 0 {
-            SemVer {
-                major: base.major + 1,
-                minor: 0,
-                patch: 0,
-                pre: None,
-            }
-        } else if base.minor > 0 {
-            SemVer {
-                major: 0,
-                minor: base.minor + 1,
-                patch: 0,
-                pre: None,
-            }
-        } else {
-            SemVer {
-                major: 0,
-                minor: 0,
-                patch: base.patch + 1,
-                pre: None,
-            }
-        };
-        return Ok(ver >= &base && ver < &upper);
-    }
-    if let Some(rest) = comp.strip_prefix('~') {
-        let base = SemVer::parse(rest)?;
-        let upper = SemVer {
-            major: base.major,
-            minor: base.minor + 1,
-            patch: 0,
-            pre: None,
-        };
-        return Ok(ver >= &base && ver < &upper);
-    }
-    let rest = comp.strip_prefix('=').unwrap_or(comp);
-    Ok(ver == &SemVer::parse(rest)?)
-}
+pub use agistack_runtime::dependency_version_matches as semver_matches_range;
 
 /// Compatibility evaluation status for a plugin version against the running host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +244,28 @@ pub fn current_host_platform() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_constraints_match_mount_and_contract_checks() {
+        for (version, range, expected) in [
+            ("1.2.3-beta.1", ">=1.2.3", false),
+            ("1.2.3-beta.1", "*", false),
+            ("1.2.3-beta.1", ">=1.2.3-beta.0 <1.2.3", true),
+            ("0.2.0", "^0", true),
+            ("0.3.0", "^0.2", false),
+        ] {
+            assert_eq!(semver_matches_range(version, range).unwrap(), expected);
+            assert_eq!(
+                agistack_runtime::dependency_version_satisfies(version, range),
+                expected
+            );
+            assert_eq!(
+                agistack_runtime::contract_version_satisfies(version, range).unwrap(),
+                expected
+            );
+        }
+        assert!(semver_matches_range("1.0.0", "* || invalid").is_err());
+    }
 
     #[test]
     fn prerelease_order_matches_the_local_catalog() {

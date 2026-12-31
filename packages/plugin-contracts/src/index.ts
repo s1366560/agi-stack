@@ -63,6 +63,8 @@ export type { PluginBatchToggleRequest } from './generated/PluginBatchToggleRequ
 export type { PluginCompatibilitySpec } from './generated/PluginCompatibilitySpec';
 export type { PluginConfigUpdateRequest } from './generated/PluginConfigUpdateRequest';
 export type { PluginConfigUpdateResponse } from './generated/PluginConfigUpdateResponse';
+export type { PluginDataDeletionRequest } from './generated/PluginDataDeletionRequest';
+export type { PluginDeliverySpec } from './generated/PluginDeliverySpec';
 export type { PluginDependencySpec } from './generated/PluginDependencySpec';
 export type { PluginDiagnosticsDto } from './generated/PluginDiagnosticsDto';
 export type { PluginError } from './generated/PluginError';
@@ -79,6 +81,7 @@ export type { PluginPatchRevision } from './generated/PluginPatchRevision';
 export type { PluginPermissionsSpec } from './generated/PluginPermissionsSpec';
 export type { PluginProfilePatchRequest } from './generated/PluginProfilePatchRequest';
 export type { PluginProjectionSpec } from './generated/PluginProjectionSpec';
+export type { PluginRetirementDto } from './generated/PluginRetirementDto';
 export type { PluginRouteSpec } from './generated/PluginRouteSpec';
 export type { PluginRouteSpecDto } from './generated/PluginRouteSpecDto';
 export type { PluginRowInsertRequest } from './generated/PluginRowInsertRequest';

@@ -14,11 +14,13 @@ in-host = [
     "agistack-plugin-sdk/in-host",
     "dep:async-trait",
     "dep:uuid",
+    "dep:agistack-agent-runtime-contracts",
+    "dep:agistack-core",
 ]
 
 [dependencies]
-agistack-agent-runtime-contracts = { version = "0.2.0", path = "../../agistack.agent-runtime/contracts" }
-agistack-core = { version = "0.2.0", path = "../../../crates/core" }
+agistack-agent-runtime-contracts = { optional = true, version = "0.2.0", path = "../../agistack.agent-runtime/contracts" }
+agistack-core = { optional = true, version = "0.2.0", path = "../../../crates/core" }
 agistack-plugin-sdk = { version = "0.2.0", path = "../../../crates/plugin-sdk" }
 agistack-ptc-wasm-contracts = { version = "0.2.0", path = "../contracts" }
 async-trait = { version = "0.1", optional = true }

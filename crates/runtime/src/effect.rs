@@ -117,6 +117,7 @@ impl EffectHandle {
 /// Thread-safe, reversible LIFO disposal stack.
 #[derive(Clone, Default)]
 pub struct EffectStack {
+    pub(crate) admissions: crate::upgrade::Admissions,
     pub(crate) owner: Option<Arc<str>>,
     inner: Arc<Mutex<EffectStackInner>>,
 }

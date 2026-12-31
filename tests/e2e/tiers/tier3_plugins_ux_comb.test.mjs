@@ -145,7 +145,7 @@ test('T3-PCOMB-07: CapabilityRegistry routing + WasmModuleHost pooled concurrenc
   assert.match(policyImpl, /ScopePath|run_intercept_in_scope|ExecutionBinding|for_session/);
 });
 
-test('T3-PCOMB-08: SemVer version_range + multi-provider toggle + persisted cascade across restart + platforms + plugin check --strict + GuestHostApi + Cloud purge', async (t) => {
+test('T3-PCOMB-08: SemVer version_range + multi-provider toggle + persisted cascade across restart + platforms + plugin check --strict + GuestHostApi + Cloud retention', async (t) => {
   const cleanup = registerCleanup(t);
   const dirs = await createEphemeralDirs('agistack-pcomb08-');
   cleanup.add(() => dirs.cleanup());
@@ -218,13 +218,13 @@ test('T3-PCOMB-08: SemVer version_range + multi-provider toggle + persisted casc
   const consAfter = ((await restarted.json('GET', '/api/v1/plugins', { auth: postAuth })).plugins || []).find((p) => p.id === cons.id);
   assert.ok(consAfter && consAfter.enabled === false);
 
-  // 4. Cloud uninstall KV + secret purge + re-enable prov2 before reinstall + GuestHostApi parity
+  // 4. Cloud uninstall KV retention + secret purge + re-enable prov2 before reinstall + GuestHostApi parity
   const delTk = await restarted.json('DELETE', `/api/v1/plugins/${cons.id}`, { auth: postAuth });
   assert.equal((await restarted.pollPluginTask(delTk.id, { auth: postAuth })).status, 'done');
   assert.equal((await restarted.json('POST', `/api/v1/plugins/${prov2.id}/toggle`, { auth: postAuth, json: { enabled: true, cascade: false } })).enabled, true);
   assert.equal((await sharedKit.installCustom(restarted, cons.id, cons.dir, postAuth)).status, 'done');
   assert.equal((await restarted.json('POST', `/api/v1/p/${cons.id}/echo`, { auth: postAuth, json: { probe: 'post' } })).has_secret, false);
-  assert.equal((await restarted.json('POST', `/api/v1/p/${cons.id}/echo`, { auth: postAuth, json: { op: 'storage_get', key: 'k_c8' } })).value ?? null, null);
+  assert.equal((await restarted.json('POST', `/api/v1/p/${cons.id}/echo`, { auth: postAuth, json: { op: 'storage_get', key: 'k_c8' } })).value, 'v_c8');
   assert.match(readRustNonTestFile(path.join(REPO_ROOT, 'crates/plugin-sdk/src/native.rs')), /\bstorage_delete_many\b/);
   assert.match(readRustNonTestFile(path.join(REPO_ROOT, 'crates/runtime/src/host_ports.rs')), /\bpurge_plugin\b/);
   assert.deepEqual(auditPhase4ManifestAndRouting(REPO_ROOT).failures.filter((f) => f.includes('F4.3d')), []);

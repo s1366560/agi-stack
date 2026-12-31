@@ -89,6 +89,7 @@ members = [
     "apps/lsp-mcp",
     "apps/host",
     "apps/plugin-host",
+    "apps/plugin-cli",
     "apps/guest-adapters",
     "apps/operator",
     "tests/snapshots",

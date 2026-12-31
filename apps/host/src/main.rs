@@ -25,7 +25,6 @@ mod identity_adapter;
 mod logging;
 #[cfg(test)]
 use agistack_llm::echo as mock_model;
-mod plugin_cli;
 mod plugins;
 mod profile_lock;
 mod sandbox_wiring;

@@ -179,6 +179,7 @@ pub fn pack(stage: &Path, output: &Path) -> Result<(), String> {
         manifest.schema_version = PLUGIN_SCHEMA_VERSION_V2_1.into();
     }
     validate_manifest(&manifest, &files)?;
+    crate::manifest::check_script_contract(&manifest, &contracts)?;
     crate::manifest::check_package_transport(&manifest)?;
     crate::verify_package_entries(stage, &manifest)?;
     let source_root = format!("agistack-plugin://{}@{}/", manifest.id, manifest.version);
@@ -189,7 +190,11 @@ pub fn pack(stage: &Path, output: &Path) -> Result<(), String> {
     }
     let mut envelope = serde_json::to_value(manifest).map_err(err)?;
     contracts.merge_into_manifest_value(&mut envelope);
-    envelope["sdk_api_version"] = Value::String(crate::AGISTACK_PLUGIN_API_VERSION.into());
+    envelope["sdk_api_version"] = if envelope["schema_version"] == "3.0" {
+        Value::String("3.0.0".into())
+    } else {
+        Value::String(crate::AGISTACK_PLUGIN_API_VERSION.into())
+    };
     envelope["artifact_hashes"] = payload_hashes(&files);
     files.insert(MANIFEST.into(), canonical(&envelope)?);
     files.insert(CHECKSUMS.into(), checksums(&files));
@@ -245,7 +250,9 @@ fn verify_envelope(files: Files, trusted_keys: Option<&Path>) -> Result<Verified
     )
     .map_err(err)?;
     let host_ver = semver::Version::parse(crate::AGISTACK_PLUGIN_API_VERSION).map_err(err)?;
-    let compatible_sdk = if host_ver.major > 0 {
+    let compatible_sdk = if document["schema_version"] == "3.0" {
+        sdk_ver == semver::Version::new(3, 0, 0)
+    } else if host_ver.major > 0 {
         sdk_ver.major == host_ver.major && sdk_ver.minor <= host_ver.minor
     } else {
         sdk_ver.major == 0 && sdk_ver.minor == host_ver.minor
@@ -258,6 +265,7 @@ fn verify_envelope(files: Files, trusted_keys: Option<&Path>) -> Result<Verified
     let contracts = agistack_runtime::CompatibilityContracts::from_manifest_value(&document)?;
     let manifest: PluginManifestV2 = serde_json::from_value(document).map_err(err)?;
     validate_manifest(&manifest, &files)?;
+    crate::manifest::check_script_contract(&manifest, &contracts)?;
     let (signer_key_id, trusted) = signature::check(&files, trusted_keys)?;
     Ok(VerifiedPackage {
         manifest,

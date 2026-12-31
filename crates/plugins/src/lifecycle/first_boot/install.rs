@@ -1,4 +1,4 @@
-use super::{find_seed_archive, Arc, Path, PluginManager};
+use super::{Arc, Path, PluginManager};
 use crate::{PluginInstallRequest, PluginTaskStatus};
 impl PluginManager {
     pub(super) async fn install_default(
@@ -28,7 +28,7 @@ impl PluginManager {
             allow_incompatible: false,
             risk_reason: None,
         };
-        let task = if let Some(path) = seed.and_then(|dir| find_seed_archive(dir, id)) {
+        let task = if let Some(path) = self.select_seed(seed, id).await? {
             let spec = path
                 .canonicalize()
                 .map_err(|e| e.to_string())?
@@ -49,7 +49,11 @@ impl PluginManager {
             self.enqueue_missing_at_digest(req(spec), Some(digest))?
         } else {
             if catalog.is_none() {
-                *catalog = Some(self.market.default_catalog().await);
+                *catalog = Some(
+                    self.market
+                        .default_catalog(&self.host_capabilities_snapshot())
+                        .await,
+                );
             }
             let items = catalog
                 .as_ref()

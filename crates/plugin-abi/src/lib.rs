@@ -3,6 +3,7 @@
 pub mod management;
 pub mod manifest;
 mod scope;
+pub mod script;
 mod transport;
 
 pub use manifest::*;

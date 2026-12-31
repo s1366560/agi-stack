@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 
 use crate::DispatchMode;
 
+mod delivery;
+pub use delivery::*;
 mod execution;
 pub use execution::{PluginActivation, PluginExecution, PluginRuntimeSpec};
 mod extensions;
@@ -475,6 +477,9 @@ pub struct PluginAssetsSpec {
 pub struct PluginManifestV2 {
     #[serde(default = "default_schema_version")]
     pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub delivery: Option<PluginDeliverySpec>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub multi_instance: bool,
@@ -542,6 +547,7 @@ impl PluginManifestV2 {
     ) -> Self {
         Self {
             schema_version: PLUGIN_SCHEMA_VERSION_V2.to_string(),
+            delivery: None,
             multi_instance: false,
             id: id.into(),
             name: name.into(),
@@ -607,10 +613,11 @@ impl PluginManifestV2 {
         let portable = self.supports_portable_runtime();
         if self.schema_version != PLUGIN_SCHEMA_VERSION_V2 && !portable {
             return Err(format!(
-                "unsupported schema_version '{}', expected 2.0, 2.1 or 2.2",
+                "unsupported schema_version '{}', expected 2.0, 2.1, 2.2 or 3.0",
                 self.schema_version
             ));
         }
+        self.validate_delivery()?;
         self.validate_execution()?;
         if let Some(path) = &self.runtime.bytecode_entry {
             if !portable

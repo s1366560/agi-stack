@@ -44,7 +44,7 @@ and follow the printed commands for isolated development profiles.
 `--plugin-package` arguments install only the requested missing packages.
 Existing disabled packages stay disabled. See the
 [installation guide](docs/plugin-cli.md) and
-[implementation notes](docs/plugin-architecture-implementation.md).
+[implementation notes](docs/plugin-architecture-implementation.md). See [independent plugin delivery and retirement](docs/plugin-independent-delivery.md) for the standalone CLI, schema 3.0 and rollout constraints.
 
 ```bash
 # Install frontend workspace dependencies

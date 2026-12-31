@@ -51,10 +51,10 @@ const PACKAGER_FILES = [
   'crates/plugins/src/manifest.rs',
   'crates/plugin-abi/src/manifest.rs',
   'crates/plugin-abi/src/scope.rs',
-  'apps/host/src/plugin_cli.rs',
-  'apps/host/src/plugin_cli/project.rs',
-  'apps/host/src/plugin_cli/project/check.rs',
-  'apps/host/src/plugin_cli/project/toolchain.rs',
+  'apps/plugin-cli/src/lib.rs',
+  'apps/plugin-cli/src/project.rs',
+  'apps/plugin-cli/src/project/check.rs',
+  'apps/plugin-cli/src/project/toolchain.rs',
 ];
 const PACKAGER_DIRS = [
   'crates/plugin-abi/src/manifest',
@@ -519,7 +519,7 @@ export function resolvePluginGraph(repoRoot, inventory) {
     const usesUiBundler = plugin.origin === 'official' && plugin.hasUi;
     const uiContractDirs = usesUiBundler ? resolveUiContractDirs(root, plugin, inventory.officialPlugins) : [];
     const uiBundlerDirs = usesUiBundler
-      ? ['packages/plugin-bundler', 'apps/host/src/plugin_cli/project/build.mjs']
+      ? ['packages/plugin-bundler', 'apps/plugin-cli/src/project/build.mjs']
       : [];
     if (usesUiBundler) watchedExactFiles.push('.node-version');
     // The SDK root is supplied by the host. Only the pure formatter subpath
@@ -614,7 +614,7 @@ export function resolvePluginGraph(repoRoot, inventory) {
       toolchain: components.toolchain,
     }));
 
-    const targetVariants = plugin.kind === 'mcp' && plugin.mcpPrograms.length > 0
+    const targetVariants = plugin.kind === 'native_module' || plugin.mcpPrograms.length > 0
       ? [...MULTI_PLATFORM_TARGETS]
       : ['portable'];
 

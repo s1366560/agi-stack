@@ -154,10 +154,14 @@ impl PluginManager {
                 let Some(owner) = owners.get(&dependency.target) else {
                     continue;
                 };
-                if dependency.version_range.as_ref().is_some_and(|range| {
-                    !crate::semver_matches_range(&selected[owner].manifest.version, range)
-                        .unwrap_or(false)
-                }) {
+                if !candidate
+                    .manifest
+                    .accepts_protocol(&dependency.target, &selected[owner].manifest)
+                    || dependency.version_range.as_ref().is_some_and(|range| {
+                        !crate::semver_matches_range(&selected[owner].manifest.version, range)
+                            .unwrap_or(false)
+                    })
+                {
                     unresolved.insert(dependency.target.clone());
                 }
                 required_by

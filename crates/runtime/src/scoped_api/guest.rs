@@ -5,6 +5,56 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// A private reply address pinned to the current execution and registration.
+/// The guest cannot choose the principal, provider or callback destination.
+pub struct ExecutionCallback {
+    host: ScopedHostApi,
+    principal: PrincipalContext,
+    topic: String,
+    registration: crate::event_bus::Registration,
+}
+
+impl ScopedHostApi {
+    pub fn bind_execution_callback(
+        &self,
+        env: &EventEnvelope,
+        topic: &str,
+    ) -> RuntimeResult<ExecutionCallback> {
+        self.require_capability(&env.tenant_id, &format!("event:request:{topic}"))?;
+        let registration = self
+            .kernel
+            .events()
+            .callback_registration(&env.source_plugin, topic)
+            .ok_or_else(|| {
+                crate::RuntimeError::Other("private execution callback unavailable".into())
+            })?;
+        Ok(ExecutionCallback {
+            host: self.clone(),
+            principal: env.to_principal(),
+            topic: topic.to_owned(),
+            registration,
+        })
+    }
+}
+
+impl ExecutionCallback {
+    pub async fn request(&self, payload: Value) -> RuntimeResult<Value> {
+        let grant = format!("event:request:{}", self.topic);
+        self.host
+            .require_capability(&self.principal.tenant_id, &grant)?;
+        let env = EventEnvelope::new(&self.topic, self.host.plugin_id(), &self.principal, payload);
+        let result = self
+            .host
+            .kernel
+            .events()
+            .request_bound(self.host.scope(), env, self.registration.clone())
+            .await;
+        self.host
+            .require_capability(&self.principal.tenant_id, &grant)?;
+        result
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum GuestEventKind {
     Subscribe,

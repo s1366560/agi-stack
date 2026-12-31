@@ -397,12 +397,15 @@ pub(super) fn check_manifest(
     Ok(())
 }
 
+type Invoke = TypedFunc<(u32, u32, u32), u64>;
+
 pub(super) struct Guest {
     store: Store<State>,
     memory: Memory,
     alloc: TypedFunc<u32, u32>,
     free: TypedFunc<(u32, u32), ()>,
-    invoke: TypedFunc<(u32, u32, u32), u64>,
+    invoke: Invoke,
+    script: Option<Invoke>,
     dispose: TypedFunc<(), ()>,
     limits: WasmModuleLimits,
     config: Value,
@@ -459,6 +462,9 @@ impl Guest {
             alloc: instance.get_typed_func(&mut store, "__agistack_alloc")?,
             free: instance.get_typed_func(&mut store, "__agistack_dealloc")?,
             invoke: instance.get_typed_func(&mut store, "__agistack_invoke")?,
+            script: script::enabled(&code.manifest)
+                .then(|| instance.get_typed_func(&mut store, abi::script::EXPORT))
+                .transpose()?,
             dispose: instance.get_typed_func(&mut store, "__agistack_dispose")?,
             store,
             limits: code.limits,
@@ -493,7 +499,7 @@ impl Guest {
         // its linear memory carry dialog content between distinct admissions.
         self.previous.as_ref().is_none_or(|last| {
             last == principal
-                && (!host.has_stream_policy()
+                && (!(host.has_stream_policy() || self.script.is_some())
                     || self
                         .execution
                         .as_ref()
@@ -571,12 +577,13 @@ impl Guest {
         request: &T,
     ) -> Result<R> {
         self.previous = Some(principal.clone());
-        if host.has_stream_policy() {
+        if host.has_stream_policy() || self.script.is_some() {
             self.execution = host.execution_identity();
         }
         // Policy calls operate only on adapter-supplied data. No service
         // guest receives a host import, even if it exports a normal event ABI.
         let caller = (kind != 5
+            && self.script.is_none()
             && !agistack_runtime::scoped_api::service::stream_service(host.manifest()))
         .then(|| ImportTarget::Local(Box::new((host.clone(), principal))));
         self.invoke_with(caller, kind, request).await
@@ -600,11 +607,15 @@ impl Guest {
         let _epoch_guard = crate::ptc::ActiveEpochGuard::acquire();
         reset(&mut self.store, self.limits)?;
         let (ptr, len) = self.write(encode(request)?).await?;
+        let invoke = if matches!(kind, abi::script::PREPARE | abi::script::FINISH) {
+            self.script
+                .as_ref()
+                .ok_or_else(|| Error::msg("missing script protocol"))?
+        } else {
+            &self.invoke
+        };
         self.store.data_mut().caller = caller;
-        let result = self
-            .invoke
-            .call_async(&mut self.store, (kind, ptr, len))
-            .await;
+        let result = invoke.call_async(&mut self.store, (kind, ptr, len)).await;
         self.store.data_mut().caller = None;
         self.read::<std::result::Result<R, abi::PluginError>>(result?, Some((ptr, len)))
             .await?

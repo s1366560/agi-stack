@@ -59,6 +59,7 @@ fn templates_have_valid_source_manifests_and_refuse_overwrites() {
     let workspace = tempdir().unwrap();
     for (template, kind) in [
         ("rust-wasm", "wasm_module"),
+        ("rust-wasm-v3", "wasm_module"),
         ("rust-process", "wasm_module"),
         ("ts-fullstack", "wasm_js"),
         ("ui-only", "declarative"),
@@ -85,6 +86,10 @@ fn templates_have_valid_source_manifests_and_refuse_overwrites() {
                 cargo["dependencies"]["agistack-plugin-sdk"]["default-features"],
                 false
             );
+        } else if template == "rust-wasm-v3" {
+            assert_eq!(source.schema_version, "3.0");
+            assert_eq!(source.delivery.as_ref().unwrap().abi_major, 3);
+            assert_eq!(super::check::source(&root, true, true).unwrap(), source);
         } else {
             assert_eq!(source.schema_version, "2.1");
             assert!(!source.runtime.is_process());
@@ -93,7 +98,7 @@ fn templates_have_valid_source_manifests_and_refuse_overwrites() {
             source.ui.sandboxed(),
             matches!(
                 template,
-                "rust-wasm" | "rust-process" | "ts-fullstack" | "ui-only"
+                "rust-wasm" | "rust-wasm-v3" | "rust-process" | "ts-fullstack" | "ui-only"
             )
         );
         assert!(source.ui.notifications.is_none());
@@ -202,18 +207,28 @@ fn independent_sdk_examples_build_real_repeatable_artifacts() {
         ("ui-only", "ui/client.mjs"),
         ("ts-fullstack", "backend/entry.mjs"),
         ("rust-wasm", "backend/plugin.wasm"),
+        ("rust-wasm-v3", "backend/plugin.wasm"),
         ("rust-process", "backend/plugin.wasm"),
     ] {
         let workspace = tempdir().unwrap();
         let root = workspace.path().join("acme.demo");
         init(&root, template).unwrap();
+        if template.starts_with("rust-") {
+            // Use the same resolved SDK dependencies as the checkout. Cargo
+            // prunes unrelated packages when it creates the standalone lock.
+            fs::copy(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+                root.join("backend/Cargo.lock"),
+            )
+            .unwrap();
+        }
         let a = tempdir().unwrap();
         let b = tempdir().unwrap();
         build(&root, a.path(), true).unwrap();
         build(&root, b.path(), true).unwrap();
         let artifact = fs::read(a.path().join(path)).unwrap();
         assert_eq!(artifact, fs::read(b.path().join(path)).unwrap());
-        if matches!(template, "rust-wasm" | "rust-process") {
+        if template.starts_with("rust-") {
             assert!(artifact.starts_with(b"\0asm"));
         } else {
             let entry = fs::read_to_string(a.path().join("ui/client.mjs")).unwrap();
@@ -432,4 +447,36 @@ fn concurrent_pack_has_one_winner_and_one_preserved_conflict() {
             .count(),
         1
     );
+}
+
+#[test]
+fn payload_probe_distinguishes_signed_bytes_from_checksums() {
+    use agistack_plugins::agipkg;
+    let root = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    fs::write(stage.path().join("agistack-plugin.json"),r#"{"id":"example.probe","name":"Probe","version":"1.0.0","schema_version":"2.1","runtime":{"kind":"declarative"}}"#).unwrap();
+    let archive = root.path().join("example.agipkg");
+    let key = root.path().join("publisher.key");
+    agipkg::pack(stage.path(), &archive).unwrap();
+    let before = super::super::payload_digest(&archive, None).unwrap();
+    assert!(before["signer_key_id"].is_null());
+    agipkg::keygen(&key).unwrap();
+    let publisher = agipkg::sign(&archive, &key).unwrap();
+    let signed = super::super::payload_digest(&archive, None).unwrap();
+    assert_eq!(signed["plugin_id"], "example.probe");
+    assert_eq!(signed["signer_key_id"], publisher);
+    assert_eq!(before["checksums_sha256"], signed["checksums_sha256"]);
+    assert_ne!(before["archive_sha256"], signed["archive_sha256"]);
+    assert!(!signed["trusted"].as_bool().unwrap());
+    let store = agistack_plugins::TrustedPublisherStore::for_profile(root.path());
+    store
+        .add(
+            &fs::read_to_string(key.with_extension("pub")).unwrap(),
+            None,
+        )
+        .unwrap();
+    let trusted =
+        super::super::payload_digest(&archive, Some(&root.path().join("trusted_publishers.json")))
+            .unwrap();
+    assert_eq!(trusted["trusted"], true);
 }

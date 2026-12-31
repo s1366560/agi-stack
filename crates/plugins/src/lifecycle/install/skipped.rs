@@ -62,7 +62,8 @@ impl PluginManager {
     ) -> Result<(), String> {
         if !next.runtime.parallel
             || session_module(next)
-            || service_name(old).ok() != service_name(next).ok()
+            || (service_name(old).ok() != service_name(next).ok()
+                && !parallel::adapter_transition(old, next, false))
             || self.has_instances(&next.id)
         {
             return Err("incompatible service repair".into());

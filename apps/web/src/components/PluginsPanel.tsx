@@ -720,6 +720,7 @@ export function PluginsPanel({
             onRollback={(id, ...args) => handleUpdate(id, undefined, args)}
             onCheckUpdates={handleCheckUpdates}
             onUpdateAll={handleUpdateAll}
+            onRetirementChanged={loadAll}
             onUninstall={handleUninstall}
           />
         </>

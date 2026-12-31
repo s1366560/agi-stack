@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agistack.dev/schemas/agistack-plugin.schema.json",
-  "title": "AGI Stack Zero-Privilege Plugin Manifest v2",
+  "title": "AGI Stack Zero-Privilege Plugin Manifest v2 and v3",
   "description": "Complete self-describing manifest for every AGI Stack plugin (native_module, wasm_js, wasm_module, mcp, or declarative). There are no privileged or built-in plugins: every plugin declares its permissions, event contracts, isolated routes, settings schema, and self-contained UI.",
   "type": "object",
   "required": ["schema_version", "id", "name", "version", "runtime"],
@@ -49,6 +49,14 @@
   },
   "allOf": [
     {
+      "if": { "properties": { "schema_version": { "const": "3.0" } } },
+      "then": {
+        "required": ["delivery"],
+        "properties": { "runtime": { "required": ["parallel"], "properties": { "parallel": { "const": true } } } }
+      },
+      "else": { "not": { "required": ["delivery"] } }
+    },
+    {
       "if": { "required": ["ui"], "properties": { "ui": { "required": ["notifications"] } } },
       "then": {
         "required": ["permissions"],
@@ -71,7 +79,7 @@
       "then": {
         "required": ["routes", "permissions"],
         "properties": {
-          "schema_version": { "const": "2.2" },
+          "schema_version": { "enum": ["2.2", "3.0"] },
           "runtime": {
             "required": ["parallel", "execution", "activation"],
             "properties": {
@@ -135,7 +143,7 @@
       "then": {
         "required": ["provides", "events", "permissions"],
         "properties": {
-          "schema_version": { "const": "2.2" },
+          "schema_version": { "enum": ["2.2", "3.0"] },
           "runtime": {
             "required": ["parallel", "tools"],
             "properties": {
@@ -226,9 +234,22 @@
       "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
     },
     "multi_instance": { "type": "boolean", "default": false },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["abi_major", "data_read_min", "data_read_max", "data_write"],
+      "properties": {
+        "abi_major": { "const": 3 },
+        "data_read_min": { "type": "integer", "minimum": 1 },
+        "data_read_max": { "type": "integer", "minimum": 1 },
+        "data_write": { "type": "integer", "minimum": 1 },
+        "provides": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } },
+        "requires": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } }
+      }
+    },
     "schema_version": {
       "type": "string",
-      "enum": ["2.0", "2.1", "2.2"],
+      "enum": ["2.0", "2.1", "2.2", "3.0"],
       "description": "Manifest schema version."
     },
     "id": {

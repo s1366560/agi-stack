@@ -7,6 +7,21 @@ import { BUMP_LEVELS, PRERELEASE_TAGS } from './semver.mjs';
 const VALID_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const TARGET_LEVELS = new Set(['patch', 'minor', 'major']);
 
+function releaseGroup(value, file) {
+  if (value == null) return null;
+  if (typeof value !== 'string' || !VALID_ID_RE.test(value)) {
+    throw new Error(`${file}: invalid release_group '${String(value)}'`);
+  }
+  return value;
+}
+
+// Keep the original author fields and order, including future optional fields.
+// Called both by planning and by the transaction before replacing a mixed file.
+export function remainingChangeset(doc, deferredIds) {
+  const changes = doc.changes.filter((c) => deferredIds.has(c.plugin_id));
+  return `${JSON.stringify({ ...doc, changes }, null, 2)}\n`;
+}
+
 function validateEntry(entry, file, knownPluginIds) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     throw new Error(`${file}: each change entry must be a JSON object`);
@@ -84,7 +99,15 @@ export function loadChangesets(repoRoot, { changesetsDir = '.changesets', knownP
       throw new Error(`${rel}: changeset must declare at least one change entry`);
     }
 
-    const changes = doc.changes.map((c) => validateEntry(c, rel, knownPluginIds));
+    const group = releaseGroup(doc.release_group, rel);
+    const changes = doc.changes.map((c) => {
+      const change = validateEntry(c, rel, knownPluginIds);
+      const individual = releaseGroup(c.release_group, rel);
+      if (group && individual && group !== individual) {
+        throw new Error(`${rel}: release_group '${individual}' conflicts with file group '${group}'`);
+      }
+      return { ...change, release_group: individual ?? group };
+    });
     const sha256 = createHash('sha256').update(raw).digest('hex');
     const record = {
       file: rel,
@@ -92,6 +115,7 @@ export function loadChangesets(repoRoot, { changesetsDir = '.changesets', knownP
       summary: doc.summary.trim(),
       sha256,
       changes,
+      document: doc,
     };
     files.push(record);
 
@@ -107,4 +131,30 @@ export function loadChangesets(repoRoot, { changesetsDir = '.changesets', knownP
   }
 
   return { files, byPlugin, errors: [] };
+}
+
+export function isDeferred(item) {
+  return item?.action === 'deferred_waiting_for_client' || item?.action === 'deferred_not_selected';
+}
+
+// One plugin is the smallest unit of version assignment. If any of its
+// entries declares atomic publication, the whole group must be selected.
+export function selectReleaseScope(inventory, changesets, pluginId, group) {
+  if (pluginId === undefined && group === undefined) return null;
+  if (pluginId !== undefined && group !== undefined) {
+    throw new Error('--plugin and --release-group are mutually exclusive');
+  }
+  const entries = changesets.files.flatMap(file => file.changes)
+    .filter(change => change.bump !== 'none' && change.release_group);
+  if (pluginId !== undefined) {
+    if (!inventory.byId.has(pluginId)) throw new Error(`Unknown --plugin '${pluginId}'`);
+    const member = entries.find(change => change.plugin_id === pluginId);
+    if (member) throw new Error(`${pluginId} must be released with --release-group ${member.release_group}`);
+    return { plugin_ids: [pluginId] };
+  }
+  const members = new Set(entries.filter(change => change.release_group === group).map(change => change.plugin_id));
+  if (!members.size) throw new Error(`Unknown or empty --release-group '${group}'`);
+  const overlap = entries.find(change => members.has(change.plugin_id) && change.release_group !== group);
+  if (overlap) throw new Error(`Cannot split overlapping release groups ${group} and ${overlap.release_group}`);
+  return { release_group: group, plugin_ids: [...members].sort() };
 }

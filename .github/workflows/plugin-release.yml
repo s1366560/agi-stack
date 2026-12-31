@@ -45,6 +45,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Enforce single-owner official release governance (block official bypass)
         run: |
@@ -54,7 +56,8 @@ jobs:
           if [ -f "$PLUGIN_DIR/agistack-plugin.toml" ]; then
             manifest_id="$(sed -n 's/^id = "\([^"]*\)"/\1/p' "$PLUGIN_DIR/agistack-plugin.toml" | head -n 1)"
           fi
-          if [[ "$norm_dir" == plugins/agistack.* ]] || [[ "$manifest_id" == agistack.* ]] || [[ "$RELEASE_TAG" == agistack.* ]]; then
+          if [[ "$norm_dir" == plugins/agistack.* || "$manifest_id" == agistack.* || "$RELEASE_TAG" == agistack.* ||
+                "$manifest_id" == agistack-plugin-* || "$RELEASE_TAG" == agistack-plugin-* ]]; then
             echo "ERROR: Official first-party plugins (${manifest_id:-$norm_dir}) must not bypass main via plugin-release.yml." >&2
             echo "Declare changes in .changesets/<id>.json and publish exclusively via the serialized Unified Release PR -> Plugin Market Index on main." >&2
             exit 1
@@ -80,8 +83,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build agistack-host CLI
-        run: cargo build --locked -p agistack-host -p agistack-plugin-host
+      - name: Build standalone plugin CLI and plugin runner
+        run: cargo build --locked -p agistack-plugin-cli -p agistack-plugin-host
 
       - uses: actions/download-artifact@v8
         if: needs.programs.outputs.source == 'build'
@@ -90,29 +93,47 @@ jobs:
           path: ${{ runner.temp }}/mcp-artifacts
       - name: Assemble signed program inputs
         if: needs.programs.outputs.source == 'build'
-        run: node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts"
+        env:
+          SELECTED: ${{ needs.programs.outputs.selected }}
+        run: node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts" "$SELECTED"
 
-      - name: Pack, sign, and verify .agipkg
+      - name: Build and check the packaged identity before loading credentials
+        run: |
+          set -euo pipefail
+          DIST="$(mktemp -d "$RUNNER_TEMP/plugin-release.XXXXXXXX")"
+          ./target/debug/agistack-plugin plugin pack "$PLUGIN_DIR" --locked --out-dir "$DIST"
+          files=("$DIST"/*.agipkg)
+          test "${#files[@]}" = 1 && test -f "${files[0]}" || exit 1
+          PKG="${files[0]}"
+          # Check the actual parsed manifest as well as the early source guard.
+          digest="$(./target/debug/agistack-plugin plugin payload-digest "$PKG")"
+          id="$(jq -er '.plugin_id' <<< "$digest")"
+          version="$(jq -er '.version' <<< "$digest")"
+          if [[ "$id" == agistack.* || "$id" == agistack-plugin-* ]]; then
+            echo "Official packages require the unified release plan" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_TAG" == *@* && "$RELEASE_TAG" != "$id@$version" ]]; then
+            echo "Package tag must match the archived plugin ID and version" >&2
+            exit 1
+          fi
+          echo "PKG_PATH=$PKG" >> "$GITHUB_ENV"
+
+      - name: Sign and verify .agipkg
         env:
           PLUGIN_SIGNING_KEY_B64: ${{ secrets.PLUGIN_SIGNING_KEY_B64 }}
         run: |
           set -euo pipefail
-          HOST=./target/debug/agistack-host
+          HOST=./target/debug/agistack-plugin
           if [ -z "${PLUGIN_SIGNING_KEY_B64:-}" ]; then
             echo "Missing PLUGIN_SIGNING_KEY_B64 secret" >&2
             exit 1
           fi
+          umask 077
           printf '%s' "$PLUGIN_SIGNING_KEY_B64" | base64 -d > "$RUNNER_TEMP/publisher.key"
-          chmod 600 "$RUNNER_TEMP/publisher.key"
-
-          # pack already runs the strict source checks and builds the guest and UI.
-          "$HOST" plugin pack "$PLUGIN_DIR" --out-dir dist
-          files=(dist/*.agipkg)
-          test "${#files[@]}" = 1 && test -f "${files[0]}" || exit 1
-          PKG="${files[0]}"
-          "$HOST" plugin sign "$PKG" --key "$RUNNER_TEMP/publisher.key"
-          "$HOST" plugin verify "$PKG" --trusted-keys market/trusted-publishers.json
-          echo "PKG_PATH=$PKG" >> "$GITHUB_ENV"
+          unset PLUGIN_SIGNING_KEY_B64
+          "$HOST" plugin sign "$PKG_PATH" --key "$RUNNER_TEMP/publisher.key"
+          "$HOST" plugin verify "$PKG_PATH" --trusted-keys market/trusted-publishers.json
 
       - name: Upload signed .agipkg to GitHub Release
         env:
@@ -123,7 +144,7 @@ jobs:
             PKG_FILE="$(basename "$PKG_PATH")"
             if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fxq "$PKG_FILE"; then
               gh release download "$RELEASE_TAG" --pattern "$PKG_FILE" --dir "$RUNNER_TEMP"
-              ./target/debug/agistack-host plugin verify "$PKG_PATH" --trusted-keys market/trusted-publishers.json \
+              ./target/debug/agistack-plugin plugin verify "$PKG_PATH" --trusted-keys market/trusted-publishers.json \
                 --same-payload-as "$RUNNER_TEMP/$PKG_FILE"
             else
               gh release upload "$RELEASE_TAG" "$PKG_PATH"
@@ -141,7 +162,7 @@ jobs:
           printf '{"https://ghcr.io":{"bearer":"%s"}}' "$GITHUB_TOKEN" > "$RUNNER_TEMP/oci-auth.json"
           chmod 600 "$RUNNER_TEMP/oci-auth.json"
           AGISTACK_OCI_AUTH_FILE="$RUNNER_TEMP/oci-auth.json" \
-            ./target/debug/agistack-host plugin publish "$PKG_PATH" \
+            ./target/debug/agistack-plugin plugin publish "$PKG_PATH" \
             --key "$RUNNER_TEMP/publisher.key" \
             --target "$OCI_TARGET"
           rm -f "$RUNNER_TEMP/oci-auth.json"

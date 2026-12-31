@@ -4,6 +4,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compareSemver, isPrerelease, trySatisfiesRange } from './plugin-governance/semver.mjs';
+import { EMPTY_POLICY, fullyRetired, hiddenRelease, indexMarketPolicy, readMarketPolicy } from './plugin-governance/market-policy.mjs';
 import { parseToml } from './plugin-governance/toml.mjs';
 import {
   baselineSupportsRequirements,
@@ -44,17 +45,19 @@ export function officialPlugins(plugins) {
   });
 }
 
-export function publishedOfficialPlugins(plugins, releaseStatePath = null, releasePlanPath = null) {
+export function publishedOfficialPlugins(plugins, releaseStatePath = null, releasePlanPath = null, marketPolicy = EMPTY_POLICY) {
   if (releaseStatePath && existsSync(releaseStatePath)) {
     const state = JSON.parse(readFileSync(releaseStatePath, 'utf8'));
     if (!isPlainObject(state) || state.schema_version !== 1 || !isPlainObject(state.packages)) {
       throw new Error(`Invalid release state at ${releaseStatePath}: expected schema_version 1`);
     }
+    const distribution = indexMarketPolicy(marketPolicy, state);
     const workspaceById = new Map(officialPlugins(plugins).map(item => [item.id, item]));
     const byId = new Map();
     for (const id of Object.keys(state.packages).sort()) {
       const entry = state.packages[id];
       if (!isPlainObject(entry) || entry.kind !== 'official') continue;
+      if (fullyRetired(distribution, id, entry)) continue;
       if (!workspaceById.has(id)) {
         throw new Error(`Published plugin '${id}' in ${releaseStatePath} is missing from ${plugins}`);
       }
@@ -83,7 +86,7 @@ export function publishedOfficialPlugins(plugins, releaseStatePath = null, relea
     const published = [...byId.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([id, version]) => ({ id, version }));
-    if (!published.length) throw new Error(`No published official plugins found in ${releaseStatePath}`);
+    if (!published.length && !distribution.size) throw new Error(`No published official plugins found in ${releaseStatePath}`);
     return published;
   }
   return officialPlugins(plugins);
@@ -128,8 +131,8 @@ function validateVersionAsset(id, asset, label) {
   }
 }
 
-function indexPackagesById(doc, label) {
-  if (!Array.isArray(doc?.packages) || doc.packages.length === 0) {
+function indexPackagesById(doc, label, allowEmpty = false) {
+  if (!Array.isArray(doc?.packages) || (!allowEmpty && doc.packages.length === 0)) {
     throw new Error(`${label}: packages array is missing or empty`);
   }
   const byId = new Map();
@@ -451,10 +454,48 @@ function checkV2ContractContinuity(v2ById, policy) {
   }
 }
 
-export function checkDualIndexPublication({ v1, v2, policy, releases = null }) {
+function checkV3Publication(v3, v2, v2ById, policy, marketPolicy, distribution) {
+  if (v3.version !== 3 || v3.schema_version !== 3 || v3.generated_at !== v2.generated_at
+      || v3.title !== v2.title || canonicalJson(v3.host_releases) !== canonicalJson(v2.host_releases)
+      || canonicalJson(v3.release_policy) !== canonicalJson(marketPolicy)) {
+    throw new Error('Atomic v3 publication or release_policy mismatch');
+  }
+  const v3ById = indexPackagesById(v3, 'Policy-aware v3', distribution.size > 0);
+  for (const [id, { verMap }] of v2ById) {
+    for (const [version, asset] of verMap) {
+      if (canonicalJson(asset) !== canonicalJson(v3ById.get(id)?.verMap.get(version))) {
+        throw new Error(`Asset metadata mismatch between v2 and v3 for ${id}@${version}`);
+      }
+    }
+  }
+  for (const [id, { entry, verMap }] of v3ById) {
+    if (!verMap.has(entry.version)) throw new Error(`Missing v3 top-level release for ${id}`);
+    for (const [version, asset] of verMap) {
+      if (hiddenRelease(distribution, id, version)) throw new Error(`Hidden release in index: ${id}@${version}`);
+      const inV2 = v2ById.get(id)?.verMap.has(version) ?? false;
+      const v3Only = asset.contracts?.schema_version === '3.0' || asset.schema_version === '3.0';
+      if (inV2 === v3Only || (v3Only && asset.delivery?.abi_major !== 3)) {
+        throw new Error(`Schema projection mismatch for ${id}@${version} in v2/v3`);
+      }
+    }
+  }
+  for (const [tag, entry] of distribution) {
+    if (entry.state === 'deprecated'
+        && v3ById.get(entry.plugin_id)?.verMap.get(entry.version)?.sha256 !== entry.archive_sha256) {
+      throw new Error(`Missing or conflicting deprecated archive for ${tag}`);
+    }
+  }
+  checkV2ContractOverrides(v3ById, policy);
+  checkV2ContractContinuity(v3ById, policy);
+}
+
+export function checkDualIndexPublication({ v1, v2, v3 = null, policy, releases = null, marketPolicy = EMPTY_POLICY }) {
   checkAtomicDualParity(v1, v2, policy);
-  const v1ById = indexPackagesById(v1, 'Legacy v1');
-  const v2ById = indexPackagesById(v2, 'Contract-Aware v2');
+  const distribution = indexMarketPolicy(marketPolicy);
+  if (!v3 && distribution.size) throw new Error('Market policy requires v3');
+  const v1ById = indexPackagesById(v1, 'Legacy v1', Boolean(v3));
+  const v2ById = indexPackagesById(v2, 'Contract-Aware v2', Boolean(v3));
+  if (v3) checkV3Publication(v3, v2, v2ById, policy, marketPolicy, distribution);
 
   const v1Ids = [...v1ById.keys()].sort();
   const v2Ids = [...v2ById.keys()].sort();
@@ -482,6 +523,7 @@ export function checkDualIndexPublication({ v1, v2, policy, releases = null }) {
   );
 
   for (const [id, cap] of Object.entries(policy.legacy_v1_caps)) {
+    if (!v1ById.has(id) && !v2ById.has(id) && hiddenRelease(distribution, id, cap)) continue;
     if (!v1ById.has(id) || !v2ById.has(id)) {
       throw new Error(`Policy legacy_v1_caps references missing package ${id}`);
     }
@@ -535,10 +577,12 @@ export function checkDualIndexPublication({ v1, v2, policy, releases = null }) {
   }
 
   if (Array.isArray(releases)) {
-    // v2 MUST publish every workspace official plugin at its current stable version (including Bot 0.4.0).
-    checkVersions(v2, releases);
+    const visible = releases.filter(({ id, version }) => !hiddenRelease(distribution, id, version));
+    if (v3) checkVersions(v3, visible);
+    const legacy = v3 ? visible.filter(({ id, version }) => v2ById.get(id)?.verMap.has(version)) : visible;
+    checkVersions(v2, legacy);
     // v1 MUST publish every uncapped workspace official plugin at its current stable version.
-    const uncappedReleases = releases.filter(
+    const uncappedReleases = legacy.filter(
       ({ id }) => !Object.prototype.hasOwnProperty.call(policy.legacy_v1_caps, id),
     );
     checkVersions(v1, uncappedReleases);
@@ -562,6 +606,8 @@ export function verifyDualIndexPublication({
   host,
   index,
   v2Index,
+  v3Index = null,
+  marketPolicyPath = null,
   policy: policyPath,
   keys,
   plugins,
@@ -580,9 +626,12 @@ export function verifyDualIndexPublication({
   execFileSync(host, verifyArgs(index), { stdio: 'pipe' });
   execFileSync(host, verifyArgs(v2Index), { stdio: 'pipe' });
 
+  if (v3Index) execFileSync(host, verifyArgs(v3Index), { stdio: 'pipe' });
+
   if (requireSignatures) {
     const v1Sig = readDetachedSignature(index);
     const v2Sig = readDetachedSignature(v2Index);
+    if (v3Index && readDetachedSignature(v3Index).key_id !== v2Sig.key_id) throw new Error('v3 signer mismatch');
     if (v1Sig.key_id !== v2Sig.key_id) {
       throw new Error(`Dual-index signer mismatch: v1=${v1Sig.key_id} vs v2=${v2Sig.key_id}`);
     }
@@ -590,9 +639,12 @@ export function verifyDualIndexPublication({
 
   const v1 = JSON.parse(readFileSync(index, 'utf8'));
   const v2 = JSON.parse(readFileSync(v2Index, 'utf8'));
+  const v3 = v3Index ? JSON.parse(readFileSync(v3Index, 'utf8')) : null;
+  const marketPolicy = readMarketPolicy(marketPolicyPath);
   for (const [doc, baseDir, label] of [
     [v1, dirname(index), 'Legacy v1'],
     [v2, dirname(v2Index), 'Contract-Aware v2'],
+    ...(v3 ? [[v3, dirname(v3Index), 'Policy-aware v3']] : []),
   ]) {
     for (const pkg of doc.packages ?? []) {
       if (typeof pkg.icon === 'string' && pkg.icon.startsWith('icons/')) {
@@ -604,8 +656,8 @@ export function verifyDualIndexPublication({
     }
   }
   const policy = loadCompatibilityPolicy(policyPath);
-  const releases = requireWorkspaceReleases ? publishedOfficialPlugins(plugins, releaseState, releasePlan) : null;
-  checkDualIndexPublication({ v1, v2, policy, releases });
+  const releases = requireWorkspaceReleases ? publishedOfficialPlugins(plugins, releaseState, releasePlan, marketPolicy) : null;
+  checkDualIndexPublication({ v1, v2, v3, policy, releases, marketPolicy });
 }
 
 export function verifyPublication(options) {
@@ -639,9 +691,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       break;
     case 'verify':
       verifyPublication({
-        host: './target/debug/agistack-host',
+        host: './target/debug/agistack-plugin',
         index: 'site/index.json',
         v2Index: 'site/v2/index.json',
+        v3Index: 'site/v3/index.json',
+        marketPolicyPath: 'plugins/market-policy.json',
         policy: 'market/host-compatibility.json',
         keys: 'market/trusted-publishers.json',
         plugins: 'plugins',
@@ -651,9 +705,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       break;
     case 'verify-preview':
       verifyPreviewPublication({
-        host: './target/debug/agistack-host',
+        host: './target/debug/agistack-plugin',
         index: 'site/index.json',
         v2Index: 'site/v2/index.json',
+        v3Index: 'site/v3/index.json',
+        marketPolicyPath: 'plugins/market-policy.json',
         policy: 'market/host-compatibility.json',
         plugins: 'plugins',
       });

@@ -316,7 +316,17 @@ pub async fn dispatch_early_cli() -> Result<bool, Box<dyn std::error::Error>> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     match raw_args.first().map(String::as_str) {
         Some("plugin") => {
-            crate::plugin_cli::run(&raw_args[1..])
+            if matches!(&raw_args[1..], [flag] if matches!(flag.as_str(), "--version" | "-V")) {
+                println!(
+                    "{}",
+                    format_version_line(
+                        &crate::host_contracts_cli::host_release_version()?,
+                        agistack_plugins::AGISTACK_PLUGIN_API_VERSION
+                    )
+                );
+                return Ok(true);
+            }
+            agistack_plugin_cli::run(&raw_args[1..])
                 .await
                 .map_err(std::io::Error::other)?;
             Ok(true)

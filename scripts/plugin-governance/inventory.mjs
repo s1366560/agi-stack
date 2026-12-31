@@ -71,7 +71,8 @@ export function extractCuratedPlugins(repoRoot) {
       origin: 'curated',
       version,
       exportedVersions,
-      schemaVersion: '2.0',
+      // agipkg::pack upgrades a 2.0 source to a portable 2.1 envelope.
+      schemaVersion: packagedSchemaVersion(src, escapedId),
       kind: kindMap[kindRaw] ?? kindRaw.toLowerCase(),
       parallel: false,
       execution: null,
@@ -92,6 +93,11 @@ export function extractCuratedPlugins(repoRoot) {
   }
   entries.sort((a, b) => a.id.localeCompare(b.id));
   return entries;
+}
+
+function packagedSchemaVersion(source, escapedId) {
+  const schema = new RegExp(`"schema_version"\\s*:\\s*"([^"]+)"\\s*,\\s*"id"\\s*:\\s*"${escapedId}"`).exec(source)?.[1] ?? '2.0';
+  return schema === '2.0' ? '2.1' : schema;
 }
 
 function loadTrustedPublisherKeyIds(repoRoot) {

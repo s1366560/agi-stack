@@ -49,6 +49,11 @@ pub(crate) fn fixture_with_import(
     operation: &str,
     request: Value,
 ) -> Vec<u8> {
+    let export = if script::enabled(manifest) {
+        r#"(export "__agistack_script_v1")"#
+    } else {
+        ""
+    };
     let manifest = serde_json::to_string(manifest).unwrap();
     let request = request.to_string();
     let wat = format!(
@@ -73,7 +78,7 @@ pub(crate) fn fixture_with_import(
           i32.const 128 i32.const {op_len} i32.const 160 i32.const {length} call $host)
       (func (export "__agistack_activate") (param i32 i32) (result i64)
           {activation} i64.const {ok})
-      (func (export "__agistack_invoke") (param i32 i32 i32) (result i64)
+      (func (export "__agistack_invoke") {export} (param i32 i32 i32) (result i64)
           {invocation})
       (func (export "__agistack_dispose")))
     "#,
@@ -418,4 +423,139 @@ async fn projection_folds_use_abi_four_without_host_authority() {
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].fold(json!({}), &json!({"type":"add"})), expected);
     }
+}
+
+fn script_manifest() -> PluginManifestV2 {
+    let mut expected = manifest();
+    expected.schema_version = abi::PLUGIN_SCHEMA_VERSION_V3.into();
+    expected.delivery = Some(
+        serde_json::from_value(json!({
+            "abi_major":3,"data_read_min":1,"data_read_max":1,"data_write":1
+        }))
+        .unwrap(),
+    );
+    expected.runtime.parallel = true;
+    expected.permissions.required.extend([
+        abi::script::EXECUTE.into(),
+        "event:request:ptc.callback.*".into(),
+        "event:handle:tools.invoke.demo".into(),
+    ]);
+    expected.provides.push("tool:demo".into());
+    expected
+        .events
+        .handles
+        .push(serde_json::from_value(json!({"topic":"tools.invoke.demo"})).unwrap());
+    expected
+}
+
+async fn script_kernel(tools: &[&str]) -> HostKernel {
+    let expected = script_manifest();
+    let plan = json!({"Ok":{"input":{"path":"guest"},"tools":tools}});
+    let invocation = format!(
+        r#"
+        local.get 0 i32.const 6 i32.eq if i64.const {} return end
+        local.get 0 i32.const 7 i32.ne if unreachable end
+        i64.const {}"#,
+        packed(160, plan.to_string().len()),
+        packed(64, 8)
+    );
+    let bytes = fixture_for(&expected, "", &invocation, plan);
+    let module = WasmModuleHost::compile(&bytes, expected).unwrap();
+    let kernel = HostKernel::new("test");
+    kernel
+        .mount_plugin(Arc::new(module), None, None)
+        .await
+        .unwrap();
+    kernel
+}
+
+#[tokio::test]
+async fn script_binds_only_the_current_private_callback_and_preserves_records() {
+    let kernel = script_kernel(&["read"]).await;
+    let principal = PrincipalContext::anonymous("tenant");
+    let bus = kernel.events();
+    let binding = bus
+        .bind_execution(&agistack_runtime::ScopePath::Global, &principal)
+        .unwrap();
+    let topic = "ptc.callback.00112233445566778899aabbccddeeff";
+    let guard = binding.register_callback("caller", topic, Arc::new(|env| {
+        Box::pin(async move {
+            assert_eq!(env.source_plugin,"test.module");
+            assert_eq!(env.tenant_id,"tenant");
+            assert_eq!(env.payload["tool"],"read");
+            assert_eq!(env.payload["arguments"]["path"],"guest");
+            Ok(json!({
+                "call_id":env.payload["call_id"],"tool":"read","arguments":env.payload["arguments"],
+                "output":42,"is_error":false,"result_preview":"42"
+            }))
+        })
+    })).unwrap();
+    let request = |owner: &str, tools: Value| {
+        EventEnvelope::new(
+            "tools.invoke.demo",
+            owner,
+            &principal,
+            json!({
+                "arguments":{"source":"return await tools.read(input);","allowed_tools":tools},
+                "callback_topic":topic,"host_allowed_tools":["read","demo"],"max_tool_calls":1,
+            }),
+        )
+    };
+    // Even an ordinary handler with the correct owner cannot receive private data.
+    bus.handle(
+        "caller",
+        topic,
+        Arc::new(|_| panic!("forged callback reached a public handler")),
+        kernel.context().effects(),
+    )
+    .unwrap();
+    assert!(bus.request(request("caller", Value::Null)).await.is_err());
+    binding
+        .run(async {
+            assert!(bus.request(request("stranger", Value::Null)).await.is_err());
+            for invalid in [json!([]), json!(true), json!(["demo"])] {
+                let error = bus.request(request("caller", invalid)).await.unwrap_err();
+                assert!(error.to_string().contains("allowlist"), "{error}");
+            }
+            let response = bus
+                .request(request("caller", json!(["read", "demo", "read"])))
+                .await
+                .unwrap();
+            assert_eq!(response["output"], 1);
+            assert_eq!(response["tool_calls_used"], 1);
+            assert_eq!(response["tool_records"][0]["output"], 42);
+            assert_eq!(response["ptc_records"], response["tool_records"]);
+            drop(guard);
+            assert!(bus.request(request("caller", Value::Null)).await.is_err());
+        })
+        .await;
+    kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn script_requires_export_declared_handler_and_live_grant() {
+    let mut expected = script_manifest();
+    assert!(
+        WasmModuleHost::compile(&fixture("", "unreachable", Value::Null), expected.clone())
+            .is_err()
+    );
+    expected.provides.clear();
+    let bytes = fixture_for(&expected, "", "unreachable", Value::Null);
+    assert!(WasmModuleHost::compile(&bytes, expected).is_err());
+    let kernel = script_kernel(&[]).await;
+    let request = || {
+        EventEnvelope::new(
+            "tools.invoke.demo",
+            "caller",
+            &PrincipalContext::anonymous("a"),
+            json!({"source":"return 42;"}),
+        )
+    };
+    assert_eq!(
+        kernel.events().request(request()).await.unwrap()["output"],
+        1
+    );
+    kernel.permissions().revoke_plugin_grants("test.module");
+    assert!(kernel.events().request(request()).await.is_err());
+    kernel.dispose().await;
 }

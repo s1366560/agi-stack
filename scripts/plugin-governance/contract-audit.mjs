@@ -293,6 +293,31 @@ function makeBlockedAudit(code, message, summary, extras = {}) {
   };
 }
 
+// Mirror crates/plugin-abi/src/manifest/delivery.rs before assigning a version.
+function deliveryError(manifest) {
+  const spec = manifest.delivery;
+  if (manifest.schema_version !== '3.0') return spec ? 'delivery requires schema 3.0' : null;
+  if (!isPlainObject(spec) || spec.abi_major !== 3 || manifest.runtime?.parallel !== true
+      || manifest.runtime?.kind === 'native_module') return 'expected a parallel guest with delivery ABI 3';
+  const uint = n => Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff;
+  if (![spec.data_read_min, spec.data_read_max, spec.data_write].every(uint)
+      || spec.data_read_min > spec.data_write || spec.data_write > spec.data_read_max) {
+    return 'delivery must read its own data version';
+  }
+  const grants = [...(manifest.permissions?.required ?? []), ...(manifest.permissions?.optional ?? [])];
+  if (grants.some(grant => grant.startsWith(HOST_SERVICE_GRANT_PREFIX))) return 'v3 cannot request a host service adapter';
+  for (const [field, names] of [
+    ['provides', manifest.provides ?? []],
+    ['requires', (manifest.dependencies ?? []).map(dep => dep.target ?? dep)],
+  ]) {
+    const protocols = spec[field] ?? {};
+    const keys = new Set(names.filter(name => typeof name === 'string' && name.startsWith('capability:')));
+    if (!isPlainObject(protocols) || Object.keys(protocols).length !== keys.size
+        || [...keys].some(key => !uint(protocols[key]))) return `invalid delivery.${field} capability versions`;
+  }
+  return null;
+}
+
 export function auditPluginContractChange({
   manifest,
   baselinePackage = null,
@@ -300,6 +325,8 @@ export function auditPluginContractChange({
   targetVersion = null,
 }) {
   const summary = extractManifestContractSummary(manifest);
+  const invalidDelivery = deliveryError(manifest);
+  if (invalidDelivery) return makeBlockedAudit('BLOCK_INVALID_DELIVERY', `${manifest.id}: ${invalidDelivery}`, summary);
   const candidateVersion = typeof targetVersion === 'string' && targetVersion.trim()
     ? targetVersion.trim()
     : (typeof manifest?.version === 'string' ? manifest.version.trim() : null);

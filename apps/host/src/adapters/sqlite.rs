@@ -16,13 +16,22 @@ impl SqliteScopedStorageAdapter {
         Self { state_store }
     }
 
-    fn key_ns(tenant_id: &str, plugin_id: &str, key: &str) -> String {
-        format!("kv:{tenant_id}:{plugin_id}:{key}")
+    fn key_ns(tenant_id: &str, plugin_id: &str, key: &str) -> RuntimeResult<String> {
+        if tenant_id.contains(':') || plugin_id.contains(':') {
+            return Err(RuntimeError::Other(
+                "invalid scoped storage namespace".into(),
+            ));
+        }
+        Ok(format!("kv:{tenant_id}:{plugin_id}:{key}"))
     }
 }
 
 #[async_trait]
 impl ScopedStoragePort for SqliteScopedStorageAdapter {
+    fn requires_persistent_vault(&self) -> bool {
+        true
+    }
+
     async fn append_once(
         &self,
         tenant: &str,
@@ -32,7 +41,7 @@ impl ScopedStoragePort for SqliteScopedStorageAdapter {
         value: Value,
         check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> RuntimeResult<Value> {
-        let key = Self::key_ns(tenant, plugin, prefix);
+        let key = Self::key_ns(tenant, plugin, prefix)?;
         let saved = self
             .state_store
             .append_setting_once(
@@ -54,7 +63,7 @@ impl ScopedStoragePort for SqliteScopedStorageAdapter {
         plugin_id: &str,
         key: &str,
     ) -> RuntimeResult<Option<Value>> {
-        let target = Self::key_ns(tenant_id, plugin_id, key);
+        let target = Self::key_ns(tenant_id, plugin_id, key)?;
         let row = self
             .state_store
             .get_setting_async(target)
@@ -74,7 +83,7 @@ impl ScopedStoragePort for SqliteScopedStorageAdapter {
         key: &str,
         value: Value,
     ) -> RuntimeResult<()> {
-        let target = Self::key_ns(tenant_id, plugin_id, key);
+        let target = Self::key_ns(tenant_id, plugin_id, key)?;
         self.state_store
             .save_setting_async(
                 target,
@@ -91,7 +100,7 @@ impl ScopedStoragePort for SqliteScopedStorageAdapter {
         plugin_id: &str,
         key: &str,
     ) -> RuntimeResult<bool> {
-        let target = Self::key_ns(tenant_id, plugin_id, key);
+        let target = Self::key_ns(tenant_id, plugin_id, key)?;
         self.state_store
             .delete_setting_async(target)
             .await
@@ -104,7 +113,7 @@ impl ScopedStoragePort for SqliteScopedStorageAdapter {
         plugin_id: &str,
         prefix: &str,
     ) -> RuntimeResult<Vec<String>> {
-        let base = format!("kv:{tenant_id}:{plugin_id}:");
+        let base = Self::key_ns(tenant_id, plugin_id, "")?;
         let ns_prefix = format!("{base}{prefix}");
         let rows = self
             .state_store
@@ -115,6 +124,28 @@ impl ScopedStoragePort for SqliteScopedStorageAdapter {
             .into_iter()
             .filter_map(|key| key.strip_prefix(&base).map(str::to_string))
             .collect())
+    }
+
+    async fn plugin_data_counts(&self, plugin_id: &str) -> RuntimeResult<(u64, u64)> {
+        let rows = self
+            .state_store
+            .list_setting_keys("kv:".into())
+            .await
+            .map_err(|e| RuntimeError::Other(e.to_string()))?;
+        let mut tenants = std::collections::BTreeSet::new();
+        let mut keys = 0;
+        for key in &rows {
+            let mut parts = key.splitn(4, ':');
+            if let (Some("kv"), Some(tenant), Some(plugin), Some(_)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if plugin == plugin_id {
+                    tenants.insert(tenant);
+                    keys += 1;
+                }
+            }
+        }
+        Ok((tenants.len() as u64, keys))
     }
 
     async fn purge_plugin(&self, plugin_id: &str) -> RuntimeResult<u64> {
@@ -130,6 +161,7 @@ impl ScopedStoragePort for SqliteScopedStorageAdapter {
             if parts.next() == Some("kv")
                 && parts.next().is_some()
                 && parts.next() == Some(plugin_id)
+                && parts.next().is_some()
                 && self
                     .state_store
                     .delete_setting_async(full_key)
@@ -222,6 +254,25 @@ mod scoped_storage_adapter_tests {
             .is_err());
         assert_eq!(v2.list_keys("t", "p", prefix).await.unwrap().len(), 3);
         assert!(v2.list_keys("other", "p", prefix).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retirement_counts_and_deletes_the_same_namespace() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let port = SqliteScopedStorageAdapter::new(store.state());
+        for (tenant, plugin) in [("one", "demo"), ("two", "demo"), ("one", "demo.other")] {
+            port.set_value(tenant, plugin, "nested:key", json!(tenant))
+                .await
+                .unwrap();
+        }
+        assert!(port
+            .set_value("one:demo", "other", "key", json!(true))
+            .await
+            .is_err());
+        assert_eq!(port.plugin_data_counts("demo").await.unwrap(), (2, 2));
+        assert_eq!(port.purge_plugin("demo").await.unwrap(), 2);
+        assert_eq!(port.plugin_data_counts("demo").await.unwrap(), (0, 0));
+        assert_eq!(port.plugin_data_counts("demo.other").await.unwrap(), (1, 1));
     }
 
     #[tokio::test]

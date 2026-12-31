@@ -127,6 +127,15 @@ fn ui(dir: &Path, id: &str, standalone: bool) -> Result<(), String> {
 pub(super) fn scaffold(dir: &Path, template: &str) -> Result<(), String> {
     let runtime = match template {
         "rust-wasm" => "kind = \"wasm_module\"\nentry = \"backend/plugin.wasm\"",
+        "rust-wasm-v3" => r#"kind = "wasm_module"
+entry = "backend/plugin.wasm"
+parallel = true
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1"#,
         "rust-process" => r#"kind = "wasm_module"
 entry = "backend/plugin.wasm"
 parallel = true
@@ -156,15 +165,24 @@ url = "https://example.org/mcp""#,
         }
     }
     let process = template == "rust-process";
-    let schema = if process { "2.2" } else { "2.1" };
+    let schema = if template == "rust-wasm-v3" {
+        "3.0"
+    } else if process {
+        "2.2"
+    } else {
+        "2.1"
+    };
     let mut manifest = format!(
         "schema_version = \"{schema}\"\nid = \"{id}\"\nname = \"{id}\"\nversion = \"0.1.0\"\n\n[runtime]\n{runtime}\n"
     );
-    let backend = matches!(template, "rust-wasm" | "rust-process" | "ts-fullstack");
+    let backend = matches!(
+        template,
+        "rust-wasm" | "rust-wasm-v3" | "rust-process" | "ts-fullstack"
+    );
     match template {
-        "rust-wasm" | "rust-process" => {
+        "rust-wasm" | "rust-wasm-v3" | "rust-process" => {
             let version = env!("CARGO_PKG_VERSION");
-            let sdk = if process {
+            let sdk = if process || template == "rust-wasm-v3" {
                 format!(r#"{{ version = "{version}", default-features = false }}"#)
             } else {
                 format!(r#""{version}""#)
@@ -255,7 +273,7 @@ renderer = "declarative"
             json!({"meta":{"title":id,"description":desc,"detail":"docs/DETAIL.md"},"ui":{}});
         write(dir, &format!("locale/{lang}.json"), data.to_string())?;
     }
-    let mut details = format!("# {id}\n\nRun `agistack-host plugin check . --strict` and `agistack-host plugin pack . --out-dir dist` from this directory.\n");
+    let mut details = format!("# {id}\n\nRun `agistack-plugin check . --strict` and `agistack-plugin pack . --locked --out-dir dist` from this directory. For a standalone Rust project, keep the generated backend/Cargo.lock with the source.\n");
     if template == "mcp-bundle" {
         details.push_str(
             "\nReplace the example URL with your MCP server before setting `enabled = true`.\n",

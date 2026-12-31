@@ -481,7 +481,7 @@ mod tests {
         assert_eq!(exported.host_version, "0.3.0-beta.1");
         assert_eq!(exported.cargo_pkg_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(exported.host_api, "0.2.0");
-        assert_eq!(exported.max_schema_version, "2.2");
+        assert_eq!(exported.max_schema_version, "3.0");
         assert_eq!(exported.profile, "desktop");
         assert_eq!(exported.os_arch, "macos-aarch64");
         assert!(exported
@@ -490,6 +490,12 @@ mod tests {
         assert!(exported
             .capabilities
             .contains(&"activation:on_tool".to_owned()));
+        assert!(exported
+            .capabilities
+            .iter()
+            .any(|c| c == "sandbox:script:execute"));
+        #[cfg(feature = "legacy-ptc")]
+        assert!(exported.service_contracts.contains_key("ptc-wasm"));
         assert_eq!(exported.host_binary_sha256.len(), 64);
         assert_eq!(exported.host_binary_size, 28);
         assert_eq!(

@@ -4,7 +4,7 @@ import {cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlin
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import test from 'node:test';
-import {assemblePrograms, checkSizes} from '../plugin-programs.mjs';
+import {assemblePrograms, checkSizes, programsForDispatch, programsForPr} from '../plugin-programs.mjs';
 
 const systems = ['linux', 'macos', 'windows'];
 const plugins = ['browser', 'lsp'];
@@ -62,7 +62,9 @@ test('all six variants reach signed MCP packages via the actual plugin CLI', t =
   const stage = fixture(t);
   const source = join(stage, 'plugins');
   assemblePrograms(join(stage, 'downloads'), source);
-  const host = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-host');
+  const debug = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug');
+  const standalone = join(debug, 'agistack-plugin');
+  const host = existsSync(standalone) ? standalone : join(debug, 'agistack-host');
   const cli = (...args) => execFileSync(host, ['plugin', ...args], {cwd:stage, stdio:'pipe'});
   cli('keygen', '--out', 'test.key');
   writeFileSync(join(stage, 'trust.json'), JSON.stringify([readFileSync(join(stage, 'test.pub'), 'utf8').trim()]));
@@ -74,6 +76,9 @@ test('all six variants reach signed MCP packages via the actual plugin CLI', t =
     cli('pack', dir, '--out-dir', 'dist');
     cli('sign', pkg, '--key', 'test.key');
     cli('verify', pkg, '--trusted-keys', 'trust.json');
+    const digest = JSON.parse(cli('payload-digest', pkg, '--trusted-keys', 'trust.json'));
+    assert.deepEqual(digest.program_variants[`agistack-${plugin}-mcp`],
+      systems.flatMap(os => [os + '-aarch64', os + '-x86_64']).sort());
     const manifest = JSON.parse(execFileSync('tar', ['-xOzf', pkg, 'agistack-plugin.json'], {cwd:stage}));
     assert.deepEqual(Object.keys(manifest.runtime.mcp_servers[0].program_variants).sort(),
       systems.flatMap(os => [os + '-aarch64', os + '-x86_64']).sort());
@@ -90,9 +95,75 @@ test('missing, mismatched and truncated variants cannot silently narrow the rele
   }
 });
 
+test('a standalone v3 MCP release binds the protocol and all six variants to one signature', t => {
+  const stage = fixture(t);
+  const source = join(stage, 'plugins');
+  const dir = join(source, 'agistack.lsp');
+  const file = join(dir, 'agistack-plugin.toml');
+  const manifest = readFileSync(file, 'utf8');
+  const version = /^version = "(.*?)"/m.exec(manifest)[1];
+  writeFileSync(file, manifest.replace(/^schema_version = "2.1"/m, 'schema_version = "3.0"') + `
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:lsp" = 1 }
+`);
+  assemblePrograms(join(stage, 'downloads'), source, ['lsp']);
+  const debug = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug');
+  const cli = (...args) => execFileSync(existsSync(join(debug, 'agistack-plugin'))
+    ? join(debug, 'agistack-plugin') : join(debug, 'agistack-host'), ['plugin', ...args], {cwd:stage});
+  cli('keygen', '--out', 'test.key');
+  writeFileSync(join(stage, 'trust.json'), JSON.stringify([readFileSync(join(stage, 'test.pub'), 'utf8').trim()]));
+  const pkg = 'dist/agistack.lsp-' + version + '.agipkg';
+  cli('pack', dir, '--locked', '--out-dir', 'dist');
+  cli('sign', pkg, '--key', 'test.key');
+  cli('verify', pkg, '--trusted-keys', 'trust.json');
+  const signed = JSON.parse(execFileSync('tar', ['-xOzf', pkg, 'agistack-plugin.json'], {cwd:stage}));
+  assert.equal(signed.sdk_api_version, '3.0.0');
+  assert.equal(signed.delivery.provides['capability:lsp'], 1);
+  assert.deepEqual(Object.keys(signed.runtime.mcp_servers[0].program_variants).sort(),
+    systems.flatMap(os => [os + '-aarch64', os + '-x86_64']).sort());
+  assert.equal(existsSync(join(source, 'agistack.browser/programs')), false);
+});
+
 test('both the per-program and total extracted package limits apply', () => {
   const unit = 1024 * 1024;
   assert.doesNotThrow(() => checkSizes([48 * unit, 2 * unit]));
   assert.throws(() => checkSizes([48 * unit + 1]), /48 MiB/);
   assert.throws(() => checkSizes([33 * unit, 32 * unit]), /64 MiB/);
+});
+
+test('selected native package still requires six targets without assembling unrelated programs', t => {
+  const stage = fixture(t);
+  const input = join(stage, 'downloads');
+  const out = join(stage, 'plugins');
+  const ready = {status: 'READY', needs_mcp_build: true,
+    publish_targets: [{is_mcp: true, plugin_id: 'agistack.lsp'}, {is_mcp: false, plugin_id: 'agistack.bot'}]};
+  const selection = programsForDispatch(ready);
+  assert.deepEqual(selection, ['lsp']);
+  rmSync(join(input, 'mcp-linux-x86_64/agistack-browser-mcp'));
+  assemblePrograms(input, out, selection);
+  assert.equal(existsSync(join(out, 'agistack.browser/programs')), false);
+  assert.equal(existsSync(join(out, 'agistack.lsp/programs/windows-aarch64/agistack-lsp-mcp.exe')), true);
+  assert.throws(() => assemblePrograms(input, out, ['browser']), /linux-x86_64/);
+  assert.throws(() => programsForDispatch({...ready, status: 'BLOCKED'}), /dispatch/);
+  assert.throws(() => programsForDispatch({...ready, needs_mcp_build: false}), /Inconsistent/);
+  assert.throws(() => programsForDispatch({...ready, publish_targets: [{is_mcp: true, plugin_id: 'agistack.other'}]}), /selection/);
+  assert.deepEqual(programsForDispatch({...ready, needs_mcp_build: false, publish_targets: []}), []);
+});
+
+test('native PR scope follows changed dependencies and retains both programs on shared inputs', () => {
+  const select = (...changedFiles) => programsForPr({repoRoot: resolve('.'), changedFiles});
+  assert.deepEqual(select('crates/lsp/src/lib.rs'), ['lsp']);
+  assert.deepEqual(select('plugins/agistack.browser/agistack-plugin.toml', '.changesets/browser.json'), ['browser']);
+  assert.deepEqual(select('crates/adapters-browser/src/lib.rs'), ['browser']);
+  assert.deepEqual(select('apps/lsp-mcp/src/main.rs', 'apps/browser-mcp/src/main.rs'), plugins);
+  assert.deepEqual(select('apps/lsp-mcp/src/main.rs', 'crates/core/src/lib.rs'), plugins);
+  assert.deepEqual(select('market/release-plan.json'), []);
+  assert.deepEqual(select('.changesets/browser.json'), []);
+  assert.deepEqual(programsForPr({repoRoot: resolve('.'), changedFiles: ['.changesets/browser.json'], labels: ['ci:full']}), plugins);
+  assert.deepEqual(select('plugins/agistack.cua/agistack-plugin.toml'), []);
+  assert.deepEqual(programsForPr({repoRoot: resolve('.'), changedFiles: [], diffOk: false}), plugins);
 });

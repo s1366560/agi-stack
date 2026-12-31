@@ -338,8 +338,10 @@ test('F3 & F5: exact override beats wildcard for service_contracts and manifest-
   );
 });
 
-test('Two-end parity: real Rust agistack-host index-gen, JS publisher-gate, and verifyDualIndexPublication agree on W1/W2/W3/W5 and immutable revert', (t) => {
-  const host = path.resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-host');
+test('Two-end parity: real Rust agistack-plugin index-gen, JS publisher-gate, and verifyDualIndexPublication agree on W1/W2/W3/W5 and immutable revert', (t) => {
+  const debug = path.resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug');
+  const standalone = path.join(debug, 'agistack-plugin');
+  const host = fs.existsSync(standalone) ? standalone : path.join(debug, 'agistack-host');
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'agistack-two-end-parity-'));
   t.after(() => fs.rmSync(stage, { recursive: true, force: true }));
   const cli = (...args) => execFileSync(host, ['plugin', ...args], { cwd: stage, stdio: 'pipe' });

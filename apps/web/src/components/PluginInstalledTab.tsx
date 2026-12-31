@@ -4,6 +4,7 @@ import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import type { RenderTask } from './PluginListNavigation';
 import { PluginRollback, type RollbackAction } from './PluginRollback';
+import { PluginRetirements } from './PluginRetirements';
 import { PluginGrantsEditor } from './PluginGrantsEditor';
 import { pluginKindLabel, type PluginTranslate } from './pluginLabels';
 import { useI18n } from '@/i18n/localeRuntime';
@@ -34,6 +35,7 @@ export interface PluginInstalledTabProps extends PluginEditorOptions {
   onRollback?: RollbackAction;
   onCheckUpdates?: () => Promise<void>;
   onUpdateAll?: (updates: PluginUpdateCandidateDto[]) => Promise<void>;
+  onRetirementChanged?: () => Promise<void>;
   onUninstall: (pluginId: string) => Promise<void>;
 }
 
@@ -70,6 +72,7 @@ export function PluginInstalledTab({
   onRollback,
   onCheckUpdates,
   onUpdateAll,
+  onRetirementChanged,
   onUninstall,
 }: PluginInstalledTabProps): React.JSX.Element {
   const [filter, setFilter] = useState<KindFilter>(() => location?.current.filter ?? 'all');
@@ -465,6 +468,9 @@ export function PluginInstalledTab({
           );
         })}
       </div>
+      {access.can_manage_plugins && access.can_manage_grants && !batchState && (
+        <PluginRetirements key={patchRevision} onChanged={onRetirementChanged} />
+      )}
       <ConfirmDialog
         open={!!pending}
         tone="danger"

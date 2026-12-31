@@ -425,6 +425,23 @@ test('#276 regression: manifest schema/runtime feature activation=on_tool under 
   });
   assert.equal(gateReady.status, 'READY');
   assert.equal(gateReady.blockers.length, 0);
+
+  // v3 is never projected into v1/v2, but still requires a signed v3-capable client.
+  fs.writeFileSync(manifestPath, fs.readFileSync(manifestPath, 'utf8')
+    .replace('schema_version = "2.2"', 'schema_version = "3.0"')
+    + '\n[delivery]\nabi_major = 3\ndata_read_min = 1\ndata_read_max = 1\ndata_write = 1\n');
+  const checkV3 = client => evaluatePublisherGate({
+    inventory: loadWorkspaceInventory(ws.root),
+    v2Index: v2Index0,
+    policy: DESKTOP_020_POLICY,
+    clientReleases: [client.release],
+    trustedClientKeys: client.trustedKeys,
+  });
+  assert.equal(checkV3(stableWithOnTool).status, 'BLOCKED');
+  const currentClient = makeSignedDesktopRelease({
+    version: '0.4.0', capabilities: ['execution:process', 'activation:on_tool'], maxSchemaVersion: '3.0',
+  });
+  assert.deepEqual(checkV3(currentClient).blockers, []);
 });
 
 test('publish state machine fails closed when crafted plan omits requires_client_first on a runtime-feature upgrade', (t) => {

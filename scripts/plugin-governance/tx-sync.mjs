@@ -3,12 +3,14 @@
 // Updates agistack-plugin.toml, backend/Cargo.toml, ui/package.json, Cargo.lock,
 // optional consumer dependency version_range overrides, removes consumed changesets,
 // and writes market/release-plan.json with full rollback on any I/O failure.
+import { checkReleaseDependencies } from './release-dependencies.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { resolvePluginGraph } from './dependency-graph.mjs';
+import { isDeferred, loadChangesets, remainingChangeset, selectReleaseScope } from './changesets.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
-import { isPrerelease, satisfiesRange } from './semver.mjs';
+import { isPrerelease } from './semver.mjs';
 import { computePlanSha256 } from './version-planner.mjs';
 
 function replaceTopLevelTomlVersion(content, nextVersion, relPath) {
@@ -143,6 +145,14 @@ function stageTransaction({ repoRoot, plan, inventory, planPath }) {
   const cargoLockUpdates = new Map();
   const plannedVersions = new Map(plan.items.map((item) => [item.plugin_id, item.to_version]));
   const activeInventory = freshInventory ?? inventory;
+  if (plan.scope) {
+    const scope = selectReleaseScope(activeInventory, loadChangesets(repoRoot),
+      plan.scope.release_group ? undefined : plan.scope.plugin_ids[0], plan.scope.release_group);
+    if (!scope || JSON.stringify(scope) !== JSON.stringify(plan.scope)
+      || plan.items.some(item => scope.plugin_ids.includes(item.plugin_id) === (item.action === 'deferred_not_selected'))) {
+      throw new Error('Stale or conflicting release scope');
+    }
+  }
 
   const readCurrent = (rel) => {
     if (writes.has(rel)) return writes.get(rel);
@@ -206,21 +216,12 @@ function stageTransaction({ repoRoot, plan, inventory, planPath }) {
 
   // Re-verify every cross-plugin dependency range against planned target versions before writing
   const deferredIds = new Set(
-    plan.items.filter((item) => item.action === 'deferred_waiting_for_client').map((item) => item.plugin_id),
+    plan.items.filter(isDeferred).map((item) => item.plugin_id),
   );
-  for (const plugin of activeInventory.officialPlugins) {
-    if (deferredIds.has(plugin.id)) continue;
-    for (const dep of plugin.dependencies) {
-      const range = dep.version_range;
-      if (!range) continue;
-      const targetVer = plannedVersions.get(dep.target);
-      if (targetVer && !satisfiesRange(targetVer, range)) {
-        throw new Error(
-          `Transaction rejected: ${plugin.id} requires ${dep.target} '${range}', incompatible with ${targetVer}`,
-        );
-      }
-    }
-  }
+  const statePath = path.join(repoRoot, 'market/release-state.json');
+  const retained = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
+  const [dependencyError] = checkReleaseDependencies(activeInventory, plannedVersions, deferredIds, retained);
+  if (dependencyError) throw new Error(`Transaction rejected: ${dependencyError.message}`);
 
   const lockRel = 'Cargo.lock';
   if (cargoLockUpdates.size > 0 && existsSync(path.join(repoRoot, lockRel))) {
@@ -250,7 +251,21 @@ function stageTransaction({ repoRoot, plan, inventory, planPath }) {
       );
     }
     expectedChangesetFiles.add(cs.file);
-    deletes.add(cs.file);
+    const doc = JSON.parse(readCurrent(cs.file));
+    if (!cs.plugin_ids && doc.changes.some(c => deferredIds.has(c.plugin_id))) {
+      throw new Error(`Cannot consume deferred entries from ${cs.file}`);
+    }
+    if (cs.plugin_ids) {
+      const consume = doc.changes.filter((c) => !deferredIds.has(c.plugin_id));
+      const ids = [...new Set(consume.map((c) => c.plugin_id))].sort();
+      if (!ids.length || consume.length === doc.changes.length || JSON.stringify(ids) !== JSON.stringify(cs.plugin_ids)
+        || !plan.deferred_changesets?.some((c) => c.file === cs.file)) {
+        throw new Error(`Invalid partial changeset consumption for ${cs.file}`);
+      }
+      writes.set(cs.file, remainingChangeset(doc, deferredIds));
+    } else {
+      deletes.add(cs.file);
+    }
   }
 
   const deferredChangesetFiles = new Set();
@@ -266,7 +281,7 @@ function stageTransaction({ repoRoot, plan, inventory, planPath }) {
     if (!existsSync(abs)) {
       throw new Error(`Stale plan: deferred changeset '${cs.file}' is missing from workspace`);
     }
-    const actualSha = createHash('sha256').update(readFileSync(abs, 'utf8')).digest('hex');
+    const actualSha = createHash('sha256').update(readCurrent(cs.file)).digest('hex');
     if (actualSha !== cs.sha256) {
       throw new Error(
         `Stale plan: deferred changeset '${cs.file}' was modified since plan generation (sha256 mismatch)`,
@@ -290,6 +305,7 @@ function stageTransaction({ repoRoot, plan, inventory, planPath }) {
   const planDoc = {
     schema_version: 1,
     mode: 'plan',
+    ...(plan.scope ? { scope: plan.scope } : {}),
     status: 'READY',
     plan_id: plan.plan_id,
     plan_sha256: plan.plan_sha256,
@@ -410,8 +426,8 @@ export function buildUpdatedReleaseState({
   graph,
   publishedMap,
 }) {
-  const packages = {};
   const prevPackages = prevState?.packages ?? {};
+  const packages = structuredClone(prevPackages);
   const planItemsById = new Map((plan?.items ?? []).map((item) => [item.plugin_id, item]));
   const trustedSigner = inventory.trustedPublisherKeyIds[0] ?? prevState?.trusted_publisher_key_id ?? null;
 
@@ -425,12 +441,12 @@ export function buildUpdatedReleaseState({
       const pre = isPrerelease(pub.version);
       const prevExported = Array.isArray(prev?.exported_versions) ? prev.exported_versions : [];
       const exported = [...new Set([...prevExported, pub.version])];
-      const nextVersionDigests = plugin.origin === 'curated'
-        ? {
-          ...(prev?.version_digests && typeof prev.version_digests === 'object' ? prev.version_digests : {}),
-          ...(pub.archive_sha256 ? { [pub.version]: pub.archive_sha256 } : {}),
-        }
-        : null;
+      const previousVersion = prev?.release_tag?.split('@').at(-1);
+      const nextVersionDigests = {
+        ...(previousVersion && prev.archive_sha256 ? { [previousVersion]: prev.archive_sha256 } : {}),
+        ...(prev?.version_digests ?? {}),
+        ...(pub.archive_sha256 ? { [pub.version]: pub.archive_sha256 } : {}),
+      };
       packages[plugin.id] = {
         kind: plugin.origin,
         latest_stable_version: pre ? (prev?.latest_stable_version ?? null) : pub.version,
@@ -459,7 +475,7 @@ export function buildUpdatedReleaseState({
           ? { required_capabilities: [...plugin.requiredCapabilities] }
           : {}),
       };
-    } else if (prev && planItem?.action === 'deferred_waiting_for_client') {
+    } else if (prev && isDeferred(planItem)) {
       // Preserve the previously published baseline verbatim for deferred plugins so
       // their unpublished workspace changes are never recorded as published.
       packages[plugin.id] = structuredClone(prev);

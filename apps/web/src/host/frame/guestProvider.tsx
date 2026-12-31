@@ -4,11 +4,19 @@ import type { ClientUiContributions, HostRuntimeBridgeApi, PluginUiSdk } from '@
 
 /** Bind only the provider selected by the host. All provider state and
  * callbacks remain inside this document for the lifetime of the frame. */
-export function guestProvider(ui:ClientUiContributions | undefined, name:string | undefined, sdk:PluginUiSdk, canOpen = false, page?:ReturnType<typeof guestPage>) {
+export function guestProvider(ui:ClientUiContributions | undefined, name:string | undefined, sdk:PluginUiSdk, canOpen = false, page?:ReturnType<typeof guestPage>, viewId?:string) {
   const listeners = new Set<()=>void>();
   const reconnect = () => listeners.forEach(listener=>listener());
   const bindings = ui?.ports?.version === 1 && ui.ports.bindings;
-  if (ui?.provider || !name || !bindings || !Object.hasOwn(bindings,name)) {
+  // Resolve only local exports from the same pinned module. A package cannot
+  // select a host-side adapter, a privileged page bridge or a sibling view.
+  const providers = ui?.ports?.viewProviders;
+  const local = !name && viewId && providers && ui.views &&
+    Object.hasOwn(ui.views, viewId) && Object.hasOwn(providers, viewId)
+    ? providers[viewId] : undefined;
+  const binding = name ?? local;
+  if (ui?.provider || !binding || typeof binding !== 'string' || !bindings ||
+      !Object.hasOwn(bindings,binding) || (!name && typeof bindings[binding] !== 'function')) {
     return {Provider:ui?.provider ?? Fragment,reconnect};
   }
   const hostRuntime: Pick<HostRuntimeBridgeApi,'notify'|'navigate'|'onReconnect'|'isViewAvailable'> = {
@@ -19,9 +27,9 @@ export function guestProvider(ui:ClientUiContributions | undefined, name:string 
       return () => { listeners.delete(listener); };
     },
   };
-  const Binding = bindings[name] as ComponentType<PropsWithChildren<{sdk:PluginUiSdk;hostRuntime:typeof hostRuntime;page?:typeof page}>>;
+  const Binding = bindings[binding] as ComponentType<PropsWithChildren<{sdk:PluginUiSdk;hostRuntime:typeof hostRuntime;page?:typeof page}>>;
   function Provider({children}:PropsWithChildren) {
-    return <Binding sdk={sdk} hostRuntime={hostRuntime} page={page}>{children}</Binding>;
+    return <Binding sdk={sdk} hostRuntime={hostRuntime} page={name ? page : undefined}>{children}</Binding>;
   }
   return {Provider,reconnect};
 }

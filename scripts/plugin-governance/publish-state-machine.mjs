@@ -4,6 +4,7 @@
 //        (with terminal FAILED_BLOCKED and resumable FAILED_RETRYABLE states).
 // Never overwrites existing releases, never skips --same-payload-as, and never
 // weakens signature or trust-policy verification.
+import { isDeferred } from './changesets.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { findReadyClientRelease } from './client-readiness.mjs';
@@ -11,6 +12,7 @@ import { auditPluginContractChange } from './contract-audit.mjs';
 import { resolvePluginGraph } from './dependency-graph.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { verifyReleasePlan } from './plan-validator.mjs';
+import { commitRelease, verifyExistingReleaseForIdempotentReuse } from './release-commit.mjs';
 import { buildUpdatedReleaseState } from './tx-sync.mjs';
 
 export const PUBLISH_STATE = Object.freeze({
@@ -26,57 +28,6 @@ export const PUBLISH_STATE = Object.freeze({
   FAILED_BLOCKED: 'FAILED_BLOCKED',
   FAILED_RETRYABLE: 'FAILED_RETRYABLE',
 });
-
-function verifyExistingReleaseForIdempotentReuse(existing, built, trustedKeyIds) {
-  if (existing.draft === true) {
-    return {
-      ok: false,
-      code: 'BLOCK_INCOMPLETE_RELEASE',
-      message: `Existing release '${built.tag}' is an unpublished draft; refusing to treat as published or advance market index`,
-    };
-  }
-  if (Array.isArray(existing.missing_assets) && existing.missing_assets.length > 0) {
-    return {
-      ok: false,
-      code: 'BLOCK_INCOMPLETE_RELEASE',
-      message: `Existing release '${built.tag}' is missing required assets: ${existing.missing_assets.join(', ')}`,
-    };
-  }
-  if (Array.isArray(built.variants) && built.variants.length > 0 && existing.variant_digests) {
-    const missingVariants = built.variants.filter((v) => !existing.variant_digests[v]);
-    if (missingVariants.length > 0) {
-      return {
-        ok: false,
-        code: 'BLOCK_INCOMPLETE_RELEASE',
-        message: `Existing release '${built.tag}' is missing platform variant(s): ${missingVariants.join(', ')}`,
-      };
-    }
-  }
-  if (existing.corrupted) {
-    return {
-      ok: false,
-      code: 'BLOCK_CORRUPTED_BASELINE',
-      message: `Existing release '${built.tag}' is corrupted or failed integrity checks`,
-    };
-  }
-  if (!existing.signer_key_id || !trustedKeyIds.has(existing.signer_key_id)) {
-    return {
-      ok: false,
-      code: 'BLOCK_SIGNER_MISMATCH',
-      message: `Existing release '${built.tag}' signer '${String(existing.signer_key_id)}' is untrusted`,
-    };
-  }
-  const samePayload = existing.payload_digest === built.payload_digest
-    && existing.checksums_sha256 === built.checksums_sha256;
-  if (!samePayload) {
-    return {
-      ok: false,
-      code: 'BLOCK_IMMUTABILITY_VIOLATION',
-      message: `Existing release '${built.tag}' has different payload than candidate build (--same-payload-as rejected)`,
-    };
-  }
-  return { ok: true };
-}
 
 export function runPublishStateMachine({
   repoRoot,
@@ -168,7 +119,7 @@ export function runPublishStateMachine({
     .filter((item) => item.action === 'publish')
     .sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));
   const reuseItems = plan.items
-    .filter((item) => item.action === 'reuse' || (item.action === 'deferred_waiting_for_client' && item.from_version !== null))
+    .filter((item) => item.action === 'reuse' || (isDeferred(item) && item.from_version !== null))
     .sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));
 
   // 1.5) Authoritative contract & runtime-feature audit + CHECK_CLIENT_READINESS
@@ -264,7 +215,7 @@ export function runPublishStateMachine({
     const node = graph.nodes.get(item.plugin_id);
     try {
       const built = adapter.buildAndSign(item, node.targetVariants);
-      builtEntries.push({ item, built, alreadyPublishedIdempotent: false });
+      builtEntries.push({ item, built });
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
       if (err?.retryable || err?.cancelled) {
@@ -304,7 +255,6 @@ export function runPublishStateMachine({
     if (existing) {
       const check = verifyExistingReleaseForIdempotentReuse(existing, entry.built, trustedKeyIds);
       if (check.ok) {
-        entry.alreadyPublishedIdempotent = true;
         entry.existingRelease = existing;
       } else {
         blockers.push({
@@ -351,100 +301,32 @@ export function runPublishStateMachine({
 
   for (const entry of builtEntries) {
     const { built } = entry;
-    if (entry.alreadyPublishedIdempotent) {
-      const actual = entry.existingRelease;
+    let existing;
+    try {
+      existing = entry.existingRelease ?? commitRelease(adapter, built, trustedKeyIds, maxTransientRetries);
+    } catch (err) {
+      return handleAdapterError(err, built.plugin_id, 'BLOCK_PUBLISH_FAILED');
+    }
+    const actual = existing ?? built;
+    const identity = { plugin_id: built.plugin_id, version: built.version, tag: built.tag };
+    if (existing) {
       skippedIdempotent.push({
-        plugin_id: built.plugin_id,
-        version: built.version,
-        tag: built.tag,
-        signer_key_id: actual?.signer_key_id ?? built.signer_key_id,
-        status: 'IDEMPOTENT_ALREADY_PUBLISHED',
+        ...identity,
+        signer_key_id: existing.signer_key_id,
+        status: entry.existingRelease ? 'IDEMPOTENT_ALREADY_PUBLISHED' : 'IDEMPOTENT_READBACK_AFTER_LOST_RECEIPT',
       });
-      publishedMap.set(built.plugin_id, {
-        version: built.version,
-        signer_key_id: actual?.signer_key_id ?? built.signer_key_id,
-        checksums_sha256: actual?.checksums_sha256 ?? built.checksums_sha256,
-        variant_digests: actual?.variant_digests ?? built.variant_digests,
+    } else {
+      published.push({
+        ...identity, prerelease: built.prerelease,
+        checksums_sha256: built.checksums_sha256, variants: built.variants,
       });
-      continue;
     }
-
-    let attempt = 0;
-    let done = false;
-    while (!done) {
-      if (attempt > 0) {
-        // Idempotent read-back before retrying in case previous write committed remotely before losing receipt
-        let readBack;
-        try {
-          readBack = adapter.getExistingRelease(built.tag);
-        } catch (err) {
-          return handleAdapterError(err, built.plugin_id, 'BLOCK_VERIFY_FAILED');
-        }
-        if (readBack) {
-          const check = verifyExistingReleaseForIdempotentReuse(readBack, built, trustedKeyIds);
-          if (check.ok) {
-            skippedIdempotent.push({
-              plugin_id: built.plugin_id,
-              version: built.version,
-              tag: built.tag,
-              signer_key_id: readBack.signer_key_id ?? built.signer_key_id,
-              status: 'IDEMPOTENT_READBACK_AFTER_LOST_RECEIPT',
-            });
-            publishedMap.set(built.plugin_id, {
-              version: built.version,
-              signer_key_id: readBack.signer_key_id ?? built.signer_key_id,
-              checksums_sha256: readBack.checksums_sha256 ?? built.checksums_sha256,
-              variant_digests: readBack.variant_digests ?? built.variant_digests,
-            });
-            done = true;
-            break;
-          }
-          blockers.push({
-            code: check.code,
-            plugin_id: built.plugin_id,
-            message: check.message,
-          });
-          transition(PUBLISH_STATE.FAILED_BLOCKED);
-          return makeReceipt();
-        }
-      }
-      try {
-        adapter.publishRelease(built);
-        published.push({
-          plugin_id: built.plugin_id,
-          version: built.version,
-          tag: built.tag,
-          prerelease: built.prerelease,
-          checksums_sha256: built.checksums_sha256,
-          variants: built.variants,
-        });
-        publishedMap.set(built.plugin_id, {
-          version: built.version,
-          signer_key_id: built.signer_key_id,
-          checksums_sha256: built.checksums_sha256,
-          variant_digests: built.variant_digests,
-        });
-        done = true;
-      } catch (err) {
-        const retryable = err?.retryable === true && err?.cancelled !== true;
-        if (retryable && attempt < maxTransientRetries) {
-          attempt += 1;
-          continue;
-        }
-        errorMessage = err instanceof Error ? err.message : String(err);
-        if (err?.retryable || err?.cancelled) {
-          transition(PUBLISH_STATE.FAILED_RETRYABLE);
-        } else {
-          blockers.push({
-            code: err?.code ?? 'BLOCK_PUBLISH_FAILED',
-            plugin_id: built.plugin_id,
-            message: errorMessage,
-          });
-          transition(PUBLISH_STATE.FAILED_BLOCKED);
-        }
-        return makeReceipt();
-      }
-    }
+    publishedMap.set(built.plugin_id, {
+      version: built.version,
+      signer_key_id: actual.signer_key_id,
+      checksums_sha256: actual.checksums_sha256,
+      variant_digests: actual.variant_digests ?? built.variant_digests,
+    });
   }
 
   // 5) INDEX_AND_VERIFY

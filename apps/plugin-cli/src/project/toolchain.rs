@@ -94,7 +94,7 @@ fn rust_build_spec(
     }
 }
 
-pub(super) fn rust(dir: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn rust(dir: &Path, locked: bool) -> Result<Vec<u8>, String> {
     let backend = dir.join("backend");
     // Read opt-in shared target dir before compiler() strips AGISTACK_* env vars.
     let shared_target = shared_wasm_target_dir()?;
@@ -113,6 +113,9 @@ pub(super) fn rust(dir: &Path) -> Result<Vec<u8>, String> {
             "--target-dir",
         ])
         .arg(&spec.target_dir);
+    if locked {
+        cargo.arg("--locked");
+    }
     if let Some(sdk) = sdk {
         // The generated crate is a separate Cargo workspace and needs no source edits
         // to switch between an installed SDK and the local, pre-publication version.

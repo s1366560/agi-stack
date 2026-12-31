@@ -11,14 +11,15 @@ name = "agistack-host"
 path = "src/main.rs"
 
 [features]
-default = ["native-ports", "legacy-plans"]
+default = ["native-ports", "legacy-plans", "legacy-ptc"]
 native-ports = ["agistack-guest-adapters/current"]
 legacy-plans = ["agistack-guest-adapters/legacy-plans"]
+legacy-ptc = ["agistack-guest-adapters/legacy-ptc"]
 
 [dependencies]
+agistack-plugin-cli = { path = "../plugin-cli", features = ["dev"] }
 agistack-guest-adapters = { path = "../guest-adapters" }
 agistack-llm-router-contracts = { path = "../../plugins/agistack.llm-router/contracts", features = ["in-host"] }
-agistack-mcp = { path = "../../crates/mcp" }
 agistack-memory-graph-contracts = { path = "../../plugins/agistack.memory-graph/contracts", features = ["core-conversions"] }
 agistack-workspace-policy = { path = "../../crates/workspace-policy" }
 agistack-deliverables-contracts = { path = "../../plugins/agistack.deliverables/contracts" }
@@ -71,10 +72,11 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+agistack-mcp = { path = "../../crates/mcp" }
 agistack-cua-plugin = { path = "../../plugins/agistack.cua/backend", features = ["in-host"] }
 # Native integration fixtures exercise every distribution port even when the
 # binary under test is built with no default features.
-agistack-guest-adapters = { path = "../guest-adapters", features = ["current", "legacy-plans"] }
+agistack-guest-adapters = { path = "../guest-adapters", features = ["current", "legacy-plans", "legacy-ptc"] }
 agistack-bot-protocol = { path = "../../crates/bot-protocol" }
 agistack-bot-contracts = { path = "../../plugins/agistack.bot/contracts", features = ["in-host"] }
 agistack-browser-plugin = { path = "../../plugins/agistack.browser/backend", features = ["in-host"] }

@@ -685,6 +685,7 @@ dependencies = [
  "agistack-orchestration-plugin",
  "agistack-plan-todo",
  "agistack-plan-todo-contracts",
+ "agistack-plugin-cli",
  "agistack-plugins",
  "agistack-ptc-wasm",
  "agistack-ptc-wasm-plugin",
@@ -1051,6 +1052,27 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
+]
+
+[[package]]
+name = "agistack-plugin-cli"
+version = "0.2.0"
+dependencies = [
+ "agistack-api",
+ "agistack-net-guard",
+ "agistack-plugins",
+ "agistack-ptc-wasm",
+ "agistack-runtime",
+ "axum",
+ "jsonschema",
+ "rustls 0.23.48",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "uuid",
 ]
 
 [[package]]

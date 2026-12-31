@@ -245,6 +245,9 @@ export interface ClientUiContributions {
   readonly ports?: {
     readonly version: 1;
     readonly bindings: Readonly<Record<string, unknown>>;
+    /** Local view ID to provider export in this entry. A view-local provider
+     * receives the scoped SDK and reconnect events inside its sandbox. */
+    readonly viewProviders?: Readonly<Record<string, string>>;
   };
   readonly translations?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly views?: Readonly<Record<string, ClientPluginViewComponent>>;

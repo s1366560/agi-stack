@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { checkReleaseDependencies } from './release-dependencies.mjs';
+import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
+
+function fixture() {
+  const plugins = [
+    { id: 'provider', manifest: { provides: ['capability:tools'], events: { handles: [{ topic: 'search' }] } }, dependencies: [] },
+    { id: 'consumer', dependencies: [{ target: 'capability:tools', version_range: '^2.0.0' }] },
+    { id: 'event-client', dependencies: [{ target: 'event:search' }] },
+    { id: 'optional', dependencies: [{ target: 'capability:tools', optional: true, version_range: '^2.0.0' }] },
+  ];
+  const inventory = { allPlugins: plugins, officialPlugins: plugins, byId: new Map(plugins.map((p) => [p.id, p])) };
+  const versions = new Map(plugins.map((p) => [p.id, '1.0.0']));
+  const items = plugins.map((p) => ({
+    plugin_id: p.id, action: 'publish', requires_client_first: p.id === 'provider',
+    from_version: '1.0.0', to_version: '2.0.0',
+  }));
+  return { inventory, versions, items };
+}
+
+test('required capabilities and event handlers are resolved at shipping versions, optional constraints degrade', () => {
+  const { inventory, versions, items } = fixture();
+  const check = () => checkReleaseDependencies(inventory, versions, new Set()).map((i) => i.plugin_id);
+  assert.deepEqual(check(), ['consumer']);
+  versions.set('provider', '2.0.0');
+  assert.deepEqual(check(), []);
+  versions.delete('provider');
+  assert.deepEqual(check(), ['consumer', 'event-client']);
+  const { deferredPluginIds } = evaluatePluginsClientReadiness({ inventory, items, clientReleases: [] });
+  assert.deepEqual([...deferredPluginIds], ['provider', 'consumer']);
+});
+
+test('explicit release groups cross file boundaries without coupling unrelated entries', () => {
+  const { inventory, items } = fixture();
+  const noop = items.find(item => item.plugin_id === 'event-client');
+  Object.assign(noop, { action: 'reuse', verdict: 'REUSE_NOOP_DIFF', to_version: noop.from_version });
+  const changesets = { files: [
+    { changes: [{ plugin_id: 'provider', release_group: 'runtime' }, { plugin_id: 'optional' }] },
+    { changes: [{ plugin_id: 'event-client', release_group: 'runtime' }] },
+  ] };
+  const { deferredPluginIds } = evaluatePluginsClientReadiness({ inventory, items, changesets, clientReleases: [] });
+  assert.deepEqual([...deferredPluginIds], ['provider', 'consumer', 'event-client']);
+});
+
+test('capability protocol major is independent from package SemVer and cannot be borrowed from a deferred build', () => {
+  const { inventory, items, versions } = fixture();
+  inventory.byId.get('provider').manifest.delivery = { provides: { 'capability:tools': 2 } };
+  inventory.byId.get('consumer').manifest = { delivery: { requires: { 'capability:tools': 1 } } };
+  inventory.byId.get('consumer').dependencies[0].version_range = '>=1.0.0';
+  assert.deepEqual(checkReleaseDependencies(inventory, versions, new Set()).map(i => i.plugin_id), ['consumer']);
+  inventory.byId.get('consumer').manifest.delivery.requires['capability:tools'] = 2;
+  assert.deepEqual(checkReleaseDependencies(inventory, versions, new Set()), []);
+  const evaluate = baseline => [...evaluatePluginsClientReadiness({
+    inventory, items: structuredClone(items), baseline, clientReleases: [],
+  }).deferredPluginIds];
+  assert.deepEqual(evaluate(null), ['provider', 'consumer']);
+  const provider = { release_tag: 'provider@1.0.0', delivery: { provides: { 'capability:tools': 2 } } };
+  assert.deepEqual(evaluate({ packages: { provider } }), ['provider']);
+});

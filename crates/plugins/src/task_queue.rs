@@ -88,6 +88,23 @@ impl TaskContext {
         }
     }
 
+    /// Serialize the last cancellation check with cancel(). The publication
+    /// itself can fail, but its result can no longer be hidden by a late cancel.
+    pub(crate) fn begin_commit(&self) -> Result<(), String> {
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .map_err(|_| "task queue lock poisoned")?;
+        let entry = state
+            .active_tasks
+            .get_mut(&self.task_id)
+            .ok_or("task no longer active")?;
+        self.check_cancelled()?;
+        entry.committing = true;
+        Ok(())
+    }
+
     /// Advance monotonic progress (`0..=100`), stage label, and append an optional log line.
     pub fn report(&self, progress: u8, stage: impl Into<String>, line: Option<String>) {
         let stage = stage.into();
@@ -159,6 +176,7 @@ impl PreparedTask {
 }
 
 struct TaskEntry {
+    committing: bool,
     seq: u64,
     snapshot: PluginTaskSnapshot,
     cancelled: Arc<AtomicBool>,
@@ -282,6 +300,7 @@ impl PluginTaskQueue {
                 guard.active_tasks.insert(
                     snapshot.id.clone(),
                     TaskEntry {
+                        committing: false,
                         seq,
                         snapshot: snapshot.clone(),
                         cancelled: Arc::new(AtomicBool::new(false)),
@@ -373,6 +392,9 @@ impl PluginTaskQueue {
                         .active_tasks
                         .get_mut(task_id)
                         .expect("active task verified present");
+                    if entry.committing {
+                        return Err("plugin_manager/commit_in_progress".into());
+                    }
                     entry.cancelled.store(true, Ordering::Release);
                     entry.snapshot.lines.push(
                         "Cancellation requested; rolling back at next checkpoint".to_string(),

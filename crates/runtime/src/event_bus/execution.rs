@@ -192,6 +192,13 @@ impl HostEventBus {
         current().filter(|lease| lease.0.bus.ptr_eq(&Arc::downgrade(&self.executions.0)))
     }
 
+    pub(crate) fn callback_registration(&self, owner: &str, topic: &str) -> Option<Registration> {
+        self.current_binding()?
+            .callback(topic)
+            .filter(|entry| entry.owner_plugin == owner)
+            .map(|entry| entry.id)
+    }
+
     /// Storage may recheck authorization from a blocking thread. Borrow the
     /// admission for that synchronous check only, never for a queued callback.
     pub(crate) fn execution_check(

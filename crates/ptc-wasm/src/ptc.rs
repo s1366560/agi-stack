@@ -607,6 +607,10 @@ impl PtcToolInvoker for RuntimeToolInvokerAdapter<'_> {
 
 #[async_trait]
 impl agistack_runtime::WasmJsExecutorPort for WasmtimePtcRuntime {
+    fn guest_capabilities(&self) -> &'static [&'static str] {
+        &[agistack_plugin_abi::script::EXECUTE]
+    }
+
     fn compile_session_module(
         &self,
         selected: agistack_runtime::SessionModule,

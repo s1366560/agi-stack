@@ -2,6 +2,8 @@
 // Distinct from version allocation: validates an already-applied Release PR tree
 // against market/release-plan.json and live trusted published baselines without
 // proposing or allocating another version bump.
+import { isDeferred } from './changesets.mjs';
+import { checkReleaseDependencies } from './release-dependencies.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -150,6 +152,10 @@ export function verifyReleasePlan({
       message: `Release plan SHA mismatch (recorded=${plan.plan_sha256}, computed=${recomputedSha})`,
     });
   }
+  if (plan.items.some(item => (item.action === 'deferred_not_selected')
+    !== Boolean(plan.scope && !plan.scope.plugin_ids?.includes(item.plugin_id)))) {
+    issues.push({ code: 'PLAN_TAMPERED', plugin_id: '*', message: 'Release scope conflicts with planned actions' });
+  }
   if (plan.status !== 'READY') {
     issues.push({
       code: 'PLAN_TAMPERED',
@@ -243,7 +249,7 @@ export function verifyReleasePlan({
     targetVersions.set(plugin.id, item.to_version);
 
     // 4) Version parity across agistack-plugin.toml, backend/Cargo.toml, ui/package.json, Cargo.lock
-    const isDeferredUnpublishedInitial = item.action === 'deferred_waiting_for_client' && item.from_version === null;
+    const isDeferredUnpublishedInitial = isDeferred(item) && item.from_version === null;
     for (const err of plugin.versionParityErrors) {
       issues.push({ code: 'BLOCK_VERSION_PARITY_SKEW', plugin_id: plugin.id, message: err });
     }
@@ -368,7 +374,7 @@ export function verifyReleasePlan({
       }
       continue;
     }
-    if (item.action === 'reuse' || item.action === 'deferred_waiting_for_client') {
+    if (item.action === 'reuse' || isDeferred(item)) {
       if (!livePkg) {
         issues.push({
           code: 'PUBLISHED_VERSION_DRIFT_REPLAN_REQUIRED',
@@ -406,6 +412,11 @@ export function verifyReleasePlan({
         });
       }
     } else if (item.action === 'publish') {
+      if (item.from_version && isPrerelease(item.from_version) && !isPrerelease(item.to_version)
+        && (item.bump_source !== 'graduate' || item.from_version.split('-')[0] !== item.to_version)) {
+        issues.push({ code: 'BLOCK_IMPLICIT_GRADUATION', plugin_id: plugin.id,
+          message: `Promoting ${item.from_version} to stable requires explicit graduate` });
+      }
       if (!livePkg && item.bump_source !== 'initial' && item.from_version) {
         issues.push({
           code: 'PUBLISHED_VERSION_DRIFT_REPLAN_REQUIRED',
@@ -464,30 +475,9 @@ export function verifyReleasePlan({
 
   // 8) Cross-plugin dependencies[*].version_range validation
   const deferredIds = new Set(
-    plan.items.filter((item) => item.action === 'deferred_waiting_for_client').map((item) => item.plugin_id),
+    plan.items.filter(isDeferred).map((item) => item.plugin_id),
   );
-  for (const plugin of inventory.officialPlugins) {
-    if (deferredIds.has(plugin.id)) continue;
-    for (const dep of plugin.dependencies) {
-      if (!dep.version_range) continue;
-      const depVer = targetVersions.get(dep.target);
-      if (!depVer) continue;
-      const depCheck = trySatisfiesRange(depVer, dep.version_range);
-      if (!depCheck.ok) {
-        issues.push({
-          code: 'BLOCK_INVALID_SEMVER_RANGE',
-          plugin_id: plugin.id,
-          message: `${plugin.id} declares invalid dependency range '${dep.version_range}' for ${dep.target}: ${depCheck.error}`,
-        });
-      } else if (!depCheck.matched) {
-        issues.push({
-          code: 'BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE',
-          plugin_id: plugin.id,
-          message: `${plugin.id} requires ${dep.target} '${dep.version_range}', incompatible with ${dep.target}@${depVer}`,
-        });
-      }
-    }
-  }
+  issues.push(...checkReleaseDependencies(inventory, targetVersions, deferredIds, liveBaseline));
 
   const status = classifyIssuesStatus(issues);
   return {

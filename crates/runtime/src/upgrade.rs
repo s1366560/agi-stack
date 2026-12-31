@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex};
 use crate::{HostEventBus, RuntimeError, RuntimeResult};
 use futures::channel::oneshot;
 
+mod drain;
+pub(crate) use drain::Admissions;
+pub use drain::PluginDrain;
+
 #[cfg(test)]
 mod tests;
 

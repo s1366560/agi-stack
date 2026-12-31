@@ -165,16 +165,21 @@ impl PluginMarketService {
                     })
                 })?
         } else {
-            let target_ver = found
-                .resolution
-                .as_ref()
-                .and_then(|r| r.latest_installable_version.as_deref())
-                .unwrap_or(&found.version);
+            let target_ver = match &found.resolution {
+                Some(resolution) => resolution
+                    .latest_installable_version
+                    .as_deref()
+                    .ok_or_else(|| {
+                        resolution.reason.clone().unwrap_or_else(|| {
+                            format!("no compatible release of '{plugin_id}' for this host")
+                        })
+                    })?,
+                None => &found.version,
+            };
             let Some(latest) = found
                 .versions
                 .iter()
                 .find(|entry| entry.version == target_ver)
-                .or_else(|| found.versions.first())
             else {
                 return warning.map_or(Ok(None), Err);
             };

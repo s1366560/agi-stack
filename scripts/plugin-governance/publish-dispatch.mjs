@@ -3,9 +3,13 @@
 // and determines whether main should execute an unfulfilled Unified Release PR plan
 // (building/signing/publishing strictly unfulfilled action=publish targets) or reuse all
 // verified published packages without re-packing unpublished dev-PR workspace changes.
+import { isDeferred } from './changesets.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { normalizeBaselineDocument } from './baseline.mjs';
+import { EMPTY_POLICY, hiddenRelease, indexMarketPolicy, readMarketPolicy } from './market-policy.mjs';
+import { checkComparisons } from './payload-probe.mjs';
+import { resolvePluginGraph } from './dependency-graph.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { verifyReleasePlan } from './plan-validator.mjs';
 import {
@@ -15,7 +19,7 @@ import {
   validateReleaseStateIntegrity,
   verifyDetachedEd25519Signature,
 } from './release-state.mjs';
-import { compareSemver } from './semver.mjs';
+import { compareSemver, isPrerelease, maxSemver } from './semver.mjs';
 import { computePlanSha256 } from './version-planner.mjs';
 
 export const DISPATCH_MODE = Object.freeze({
@@ -25,7 +29,25 @@ export const DISPATCH_MODE = Object.freeze({
   BLOCKED: 'BLOCKED',
 });
 
-const MCP_PLUGIN_IDS = new Set(['agistack.browser', 'agistack.lsp']);
+// Keep withdrawn versions in version allocation without ever listing them as reusable downloads.
+function allocationBaseline(live, state, distribution) {
+  const packages = { ...live.packages };
+  for (const [id, previous] of Object.entries(state.packages)) {
+    const hidden = (previous.exported_versions ?? []).filter(version =>
+      hiddenRelease(distribution, id, version)?.archive_sha256 === expectedStateArchiveSha(state, id, version)
+      && expectedStateArchiveSha(state, id, version));
+    if (!hidden.length) continue;
+    const visible = packages[id];
+    const versions = [...new Set([...(visible?.exported_versions ?? []), ...hidden])];
+    packages[id] = {
+      ...(visible ?? previous),
+      exported_versions: versions,
+      latest_stable_version: maxSemver(versions.filter(v => !isPrerelease(v))),
+      latest_prerelease_version: maxSemver(versions.filter(v => isPrerelease(v))),
+    };
+  }
+  return { ...live, packages };
+}
 
 function buildPublishedAssetIndex(githubReleases) {
   if (!Array.isArray(githubReleases)) return null;
@@ -75,7 +97,7 @@ function buildReuseTargetsFromState(releaseState, extraTargets = []) {
     const receiptVer = receiptVersionForStateEntry(id, pkg);
     const versions = pkg.kind === 'curated'
       ? [...new Set(pkg.exported_versions ?? [])].sort((a, b) => compareSemver(b, a))
-      : [...new Set([pkg.latest_stable_version, pkg.latest_prerelease_version, receiptVer].filter(Boolean))]
+      : [...new Set([...(pkg.exported_versions ?? []), pkg.latest_stable_version, pkg.latest_prerelease_version, receiptVer].filter(Boolean))]
         .sort((a, b) => compareSemver(b, a));
     for (const version of versions) {
       const tag = `${id}@${version}`;
@@ -199,6 +221,7 @@ export function evaluatePublishDispatch({
   planPath = 'market/release-plan.json',
   policyPath = 'market/host-compatibility.json',
   githubReleases = null,
+  requirePayload = false,
 }) {
   const root = path.resolve(repoRoot);
   const absStatePath = path.resolve(root, releaseStatePath);
@@ -229,7 +252,8 @@ export function evaluatePublishDispatch({
 
   let parsedV2;
   try {
-    parsedV2 = liveV2Index ?? JSON.parse(v2Bytes.toString('utf8'));
+    parsedV2 = v2Bytes ? JSON.parse(v2Bytes.toString('utf8')) : liveV2Index;
+    if (![2, 3].includes(parsedV2?.version) || !Array.isArray(parsedV2.packages)) throw new Error('Expected v2 or v3 market index');
   } catch (err) {
     return {
       status: 'BLOCKED',
@@ -272,6 +296,26 @@ export function evaluatePublishDispatch({
   }
 
   const stateIssues = validateReleaseStateIntegrity({ releaseState, inventory });
+  let distribution;
+  let desired;
+  try {
+    distribution = indexMarketPolicy(parsedV2.version === 3 ? parsedV2.release_policy : EMPTY_POLICY, releaseState);
+    desired = indexMarketPolicy(readMarketPolicy(path.join(root, 'plugins/market-policy.json')), releaseState);
+    for (const [tag, entry] of distribution) {
+      if ((entry.state !== 'deprecated' && liveShaByTag.has(tag))
+        || (entry.state === 'deprecated' && liveShaByTag.get(tag) !== entry.archive_sha256)) {
+        throw new Error(`Conflicting signed v3 policy for ${tag}`);
+      }
+    }
+    for (const [tag, entry] of desired) {
+      if (liveShaByTag.has(tag) && liveShaByTag.get(tag) !== entry.archive_sha256) {
+        throw new Error(`Market policy digest mismatch for ${tag}`);
+      }
+    }
+  } catch (error) {
+    stateIssues.push({ code: 'BLOCK_INVALID_MARKET_POLICY', plugin_id: '*', message: error.message });
+  }
+  const visibleTarget = t => !hiddenRelease(desired, t.plugin_id, t.version);
   if (stateIssues.length > 0) {
     return {
       status: 'BLOCKED',
@@ -286,7 +330,7 @@ export function evaluatePublishDispatch({
   }
 
   if (!existsSync(absPlanPath)) {
-    const reuseTargets = buildReuseTargetsFromState(releaseState);
+    const reuseTargets = buildReuseTargetsFromState(releaseState).filter(visibleTarget);
     const { blockers: missingReuse, indexRepairTargets } = verifyReuseTargetsLive(
       reuseTargets,
       liveBaseline,
@@ -353,6 +397,18 @@ export function evaluatePublishDispatch({
     .filter((item) => item.action === 'publish')
     .sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));
 
+  const hiddenTarget = plannedPublishItems.find(item => hiddenRelease(desired, item.plugin_id, item.to_version)
+    || hiddenRelease(distribution, item.plugin_id, item.to_version));
+  const comparisonIssues = requirePayload ? checkComparisons(plan, releaseState, resolvePluginGraph(root, inventory)) : [];
+  if (hiddenTarget || comparisonIssues.length) {
+    if (hiddenTarget) comparisonIssues.push({ code: 'BLOCK_HIDDEN_RELEASE', plugin_id: hiddenTarget.plugin_id,
+      message: `Cannot publish hidden version ${hiddenTarget.to_version}` });
+    return {
+      status: 'BLOCKED', mode: DISPATCH_MODE.BLOCKED, plan_id: plan.plan_id, plan_sha256: plan.plan_sha256,
+      needs_mcp_build: false, publish_targets: [], reuse_targets: [], blockers: comparisonIssues,
+    };
+  }
+
   const unfulfilledPublishItems = plannedPublishItems.filter(
     (item) => !isReleasePublishedInLive(item.plugin_id, item.to_version, liveBaseline, publishedAssetsByTag, trustedKeyIds),
   );
@@ -371,7 +427,7 @@ export function evaluatePublishDispatch({
       pkg_file: `${item.plugin_id}-${item.to_version}.agipkg`,
       fulfilled_from_plan: true,
     }));
-    const reuseTargets = buildReuseTargetsFromState(releaseState, fulfilledExtras);
+    const reuseTargets = buildReuseTargetsFromState(releaseState, fulfilledExtras).filter(visibleTarget);
     const { blockers: missingReuse, indexRepairTargets } = verifyReuseTargetsLive(
       reuseTargets,
       liveBaseline,
@@ -409,7 +465,7 @@ export function evaluatePublishDispatch({
   const verify = verifyReleasePlan({
     repoRoot: root,
     planPath,
-    liveBaseline,
+    liveBaseline: allocationBaseline(liveBaseline, releaseState, distribution),
     allowAlreadyPublishedSameVersion: true,
     hostCompatibilityPolicy,
   });
@@ -440,7 +496,7 @@ export function evaluatePublishDispatch({
       pkg_file: `${item.plugin_id}-${item.to_version}.agipkg`,
       dir: plugin?.dir ?? null,
       prerelease: item.prerelease === true,
-      is_mcp: MCP_PLUGIN_IDS.has(item.plugin_id),
+      is_mcp: Boolean(plugin?.mcpPrograms?.length),
       already_in_live_v2: false,
       ...(inGh !== null ? { already_in_github_releases: inGh } : {}),
     };
@@ -476,10 +532,10 @@ export function evaluatePublishDispatch({
       }
       continue;
     }
-    if (item.action === 'reuse' || (item.action === 'deferred_waiting_for_client' && item.from_version !== null)) {
+    if (item.action === 'reuse' || (isDeferred(item) && item.from_version !== null)) {
       const versions = item.origin === 'curated' && Array.isArray(statePkg?.exported_versions)
         ? [...new Set(statePkg.exported_versions)].sort((a, b) => compareSemver(b, a))
-        : [item.action === 'deferred_waiting_for_client' ? item.from_version : item.to_version];
+        : [isDeferred(item) ? item.from_version : item.to_version];
       for (const ver of versions) {
         const tag = `${item.plugin_id}@${ver}`;
         reuseByTag.set(tag, {
@@ -492,7 +548,7 @@ export function evaluatePublishDispatch({
       }
     }
   }
-  const reuseTargets = [...reuseByTag.values()].sort(
+  const reuseTargets = [...reuseByTag.values()].filter(visibleTarget).sort(
     (a, b) => a.plugin_id.localeCompare(b.plugin_id) || compareSemver(b.version, a.version),
   );
 

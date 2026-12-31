@@ -277,7 +277,7 @@ test('T2-PEDGE-09: F4.3a SemVer dependency.version_range rejection, multi-provid
   assert.ok(goodAfter && goodAfter.enabled === false, `F4.3a: e2e.good-semver must remain disabled after restart: ${JSON.stringify(goodAfter)}`);
 });
 
-test('T2-PEDGE-10: F4.3b-F4.3c profile-aware compatibility.platforms, plugin check --strict version skew, and Cloud uninstall KV+secret purge', async (t) => {
+test('T2-PEDGE-10: F4.3b-F4.3c profile-aware compatibility.platforms, plugin check --strict version skew, and Cloud uninstall retention and explicit deletion', async (t) => {
   const cleanup = registerCleanup(t);
   const dirs = await createEphemeralDirs('agistack-compat-t2-');
   cleanup.add(() => dirs.cleanup());
@@ -327,7 +327,7 @@ test('T2-PEDGE-10: F4.3b-F4.3c profile-aware compatibility.platforms, plugin che
     `F4.3b: expected version-skew diagnostic, got:\n${skewCheck.stdout}\n${skewCheck.stderr}`,
   );
 
-  // 3. Uninstall purges BOTH KV storage and Vault secrets on Cloud (F4.3c)
+  // 3. Uninstall preserves KV and clears Vault secrets on Cloud (F4.3c)
   const purgeFix = await createWasmPluginPackage(dirs.rootDir, { id: 'e2e.cloud-purge', toolName: 'cloud_purge' });
   const origEntry = await fsp.readFile(purgeFix.entryPath, 'utf8');
   await fsp.writeFile(
@@ -344,7 +344,7 @@ test('T2-PEDGE-10: F4.3b-F4.3c profile-aware compatibility.platforms, plugin che
   });
   await host.json('POST', `/api/v1/p/${purgeFix.id}/echo`, {
     auth: adminAuth,
-    json: { op: 'storage_roundtrip', key: 'persist_k', value: 'should_vanish' },
+    json: { op: 'storage_roundtrip', key: 'persist_k', value: 'retained_value' },
   });
   const delTask = await host.json('DELETE', `/api/v1/plugins/${purgeFix.id}`, { auth: adminAuth });
   assert.equal((await host.pollPluginTask(delTask.id, { auth: adminAuth })).status, 'done');
@@ -356,7 +356,31 @@ test('T2-PEDGE-10: F4.3b-F4.3c profile-aware compatibility.platforms, plugin che
     auth: adminAuth,
     json: { op: 'storage_get', key: 'persist_k' },
   });
-  assert.equal(afterKv.value ?? null, null, 'F4.3c: Scoped KV storage must be purged on uninstall');
+  assert.equal(afterKv.value, 'retained_value', 'F4.3c: Scoped KV must survive uninstall');
+  const retire = await host.json('DELETE', `/api/v1/plugins/${purgeFix.id}`, { auth: adminAuth });
+  assert.equal((await host.pollPluginTask(retire.id, { auth: adminAuth })).status, 'done');
+  const preview = (await host.json('GET', '/api/v1/plugins/retirements', { auth: adminAuth }))
+    .find(row => row.plugin_id === purgeFix.id);
+  assert.equal(preview.state, 'retained');
+  assert.equal(preview.data_scope, 'plugin_kv_all_local_tenants');
+  assert.ok(preview.keys >= 1 && preview.tenants >= 1);
+  const confirmation = {
+    confirm_plugin_id: purgeFix.id, generation: preview.generation,
+    expected_tenants: preview.tenants, expected_keys: preview.keys,
+  };
+  const dataPath = `/api/v1/plugins/${purgeFix.id}/data`;
+  assert.equal((await host.request('DELETE', dataPath, {
+    auth: adminAuth, json: { ...confirmation, confirm_plugin_id: 'another.plugin' },
+  })).status, 400);
+  assert.equal((await host.request('DELETE', dataPath, {
+    auth: adminAuth, json: { ...confirmation, expected_keys: 0 },
+  })).status, 409);
+  assert.equal(await host.json('DELETE', dataPath, { auth: adminAuth, json: confirmation }), true);
+  assert.equal((await sharedKit.installCustom(host, purgeFix.id, purgeFix.dir, adminAuth)).status, 'done');
+  const afterDeletion = await host.json('POST', `/api/v1/p/${purgeFix.id}/echo`, {
+    auth: adminAuth, json: { op: 'storage_get', key: 'persist_k' },
+  });
+  assert.equal(afterDeletion.value ?? null, null);
 });
 
 test('T2-PEDGE-11: F5.4c adversarial temp-repo checkCssHygiene catches TSX raw color and undef var while allowing HTML entities', async (t) => {

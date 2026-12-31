@@ -210,6 +210,10 @@ async fn boot_never_substitutes_old_code_if_the_selected_artifact_is_damaged() {
     let restarted = manager(root, "cloud");
     restarted.bootstrap_all(&[]).await;
     assert!(restarted.kernel().active_manifest(ID).is_none());
+    let quarantine = restarted.plugin_retirements().await.unwrap();
+    assert_eq!(quarantine[0].state, "quarantined");
+    assert_eq!(quarantine[0].generation, None);
+    assert_eq!(quarantine[0].counts, None);
 }
 
 #[tokio::test]
@@ -379,4 +383,84 @@ async fn untrusted_parallel_declaration_cannot_bypass_the_installer_on_boot() {
     pm.bootstrap_all(&[]).await;
     assert!(pm.kernel().active_manifest(ID).is_none());
     assert!(pm.parallel_entry(ID).is_none());
+}
+
+#[tokio::test]
+async fn retirement_fences_another_trusted_publisher_and_a_stale_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (pm, mut next) = transition(root).await;
+    let first = pm.parallel_entry(ID).unwrap().0;
+    next.version = "1.2.0".into();
+    assert_eq!(
+        install(&pm, &publish(root, &next), false).await.status,
+        PluginTaskStatus::Done
+    );
+    let current = pm.parallel_entry(ID).unwrap().0;
+    let task = pm.enqueue_uninstall(ID).unwrap();
+    let result = pm.tasks().wait_for(&task.id, 10_000).await.unwrap();
+    assert_eq!(result.status, PluginTaskStatus::Done, "{result:?}");
+    for digest in [first, current] {
+        assert!(!root.join("profiles/cloud/artifacts").join(digest).exists());
+    }
+    let generation = pm.plugin_retirements().await.unwrap()[0]
+        .generation
+        .clone()
+        .unwrap();
+    let other = tempfile::tempdir().unwrap();
+    keygen(&other.path().join("publisher.key")).unwrap();
+    let keys: Vec<_> = [root, other.path()]
+        .into_iter()
+        .map(|path| {
+            fs::read_to_string(path.join("publisher.pub"))
+                .unwrap()
+                .trim()
+                .to_owned()
+        })
+        .collect();
+    fs::write(
+        root.join("profiles/cloud/trusted_publishers.json"),
+        json!(keys).to_string(),
+    )
+    .unwrap();
+    pm.reload_trust_store();
+    let blocked = install(&pm, &publish(other.path(), &next), false).await;
+    assert_eq!(blocked.status, PluginTaskStatus::Failed, "{blocked:?}");
+    assert!(blocked
+        .error
+        .unwrap()
+        .contains("retained_data_owner_mismatch"));
+    let old = next.clone();
+    next.version = "1.3.0".into();
+    next.schema_version = "3.0".into();
+    next.delivery = Some(
+        serde_json::from_value(json!({
+            "abi_major":3, "data_read_min":2, "data_read_max":2, "data_write":2,
+        }))
+        .unwrap(),
+    );
+    let blocked = install(&pm, &publish(root, &next), false).await;
+    assert_eq!(blocked.status, PluginTaskStatus::Failed, "{blocked:?}");
+    assert!(blocked
+        .error
+        .unwrap()
+        .contains("retained_data_incompatible"));
+    next.delivery.as_mut().unwrap().data_read_min = 1;
+    let result = install(&pm, &publish(root, &next), false).await;
+    assert_eq!(result.status, PluginTaskStatus::Done, "{result:?}");
+    let task = pm.enqueue_uninstall(ID).unwrap();
+    let result = pm.tasks().wait_for(&task.id, 10_000).await.unwrap();
+    assert_eq!(result.status, PluginTaskStatus::Done, "{result:?}");
+    assert!(pm
+        .delete_retained_data(ID, &generation, 0, 0)
+        .await
+        .is_err());
+    assert!(pm.retry_retirement(ID, &generation).await.is_err());
+    assert_eq!(ledger(root)["retired"][ID]["data_write"], 2);
+    let blocked = install(&pm, &publish(root, &old), false).await;
+    assert_eq!(blocked.status, PluginTaskStatus::Failed, "{blocked:?}");
+    assert!(blocked
+        .error
+        .unwrap()
+        .contains("retained_data_incompatible"));
 }

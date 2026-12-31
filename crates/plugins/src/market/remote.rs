@@ -1,12 +1,14 @@
-//! Remote signed market index fetching with fail-closed official v1 fallback
-//! strictly on HTTP 404/410 for the pinned official v2 index.
+//! Remote signed market index fetching with fail-closed official v2 fallback
+//! strictly on HTTP 404/410 for the pinned official v3 index.
 use super::*;
 
+const OFFICIAL_V2_FALLBACK_URL: &str = "https://s1366560.github.io/agi-stack/v2/index.json";
 pub(super) const OFFICIAL_V1_FALLBACK_URL: &str = "https://s1366560.github.io/agi-stack/index.json";
 
 pub(super) const LEGACY_GITHUB_MARKET_INDEX_URLS: &[&str] = &[
     "https://s1366560.github.io/agi-demos/index.json",
     OFFICIAL_V1_FALLBACK_URL,
+    OFFICIAL_V2_FALLBACK_URL,
 ];
 
 enum FetchBytesError {
@@ -22,9 +24,9 @@ impl FetchBytesError {
     }
 }
 
-/// Only the exact verified official v2 market source is eligible for signed
-/// official v1 fallback when `/v2/index.json` responds with HTTP 404 or 410.
-pub(super) fn official_v1_fallback_url(idx: &MarketIndexConfig) -> Option<&'static str> {
+/// Only the exact verified official v3 market source is eligible for signed
+/// official v2 fallback when `/v3/index.json` responds with HTTP 404 or 410.
+pub(super) fn official_fallback_url(idx: &MarketIndexConfig) -> Option<&'static str> {
     let official = default_github_index();
     if idx.id == official.id
         && idx.kind == official.kind
@@ -32,7 +34,7 @@ pub(super) fn official_v1_fallback_url(idx: &MarketIndexConfig) -> Option<&'stat
         && idx.public_key.is_some()
         && idx.public_key == official.public_key
     {
-        Some(OFFICIAL_V1_FALLBACK_URL)
+        Some(OFFICIAL_V2_FALLBACK_URL)
     } else {
         None
     }
@@ -65,7 +67,7 @@ impl PluginMarketService {
         ),
         String,
     > {
-        self.fetch_remote_index_with_fallback(idx, policy, official_v1_fallback_url(idx))
+        self.fetch_remote_index_with_fallback(idx, policy, official_fallback_url(idx))
             .await
     }
 
@@ -73,7 +75,7 @@ impl PluginMarketService {
         &self,
         idx: &MarketIndexConfig,
         policy: NetGuardPolicy,
-        v1_fallback_url: Option<&str>,
+        fallback_url: Option<&str>,
     ) -> Result<
         (
             Vec<MarketPluginSummary>,
@@ -89,7 +91,7 @@ impl PluginMarketService {
                     status: 404 | 410,
                     message,
                 }) => {
-                    if let Some(fallback_url) = v1_fallback_url {
+                    if let Some(fallback_url) = fallback_url {
                         let bytes = fetch_index_bytes(&guard, fallback_url, MARKET_MAX_INDEX_BYTES)
                             .await
                             .map_err(FetchBytesError::into_message)?;
@@ -101,6 +103,7 @@ impl PluginMarketService {
                 Err(err) => return Err(err.into_message()),
             };
 
+        let mut signature = None;
         if let Some(expected_pk) = idx.public_key.as_deref() {
             let sig_url = format!("{effective_url}.sig");
             let sig_bytes = fetch_index_bytes(&guard, &sig_url, 4096)
@@ -113,6 +116,7 @@ impl PluginMarketService {
                 Some(expected_pk),
             )
             .map_err(|e| format!("index signature verification failed: {e}"))?;
+            signature = Some(sig_bytes);
             if !trusted {
                 return Err("index signature key does not match configured public_key".into());
             }
@@ -123,7 +127,33 @@ impl PluginMarketService {
 
         match idx.kind {
             MarketIndexKind::DshV1 => {
-                crate::market_index::v2::parse_market_index_any(&payload, &idx.id, effective_url)
+                let items = crate::market_index::v2::parse_market_index_any(
+                    &payload,
+                    &idx.id,
+                    effective_url,
+                )?;
+                if payload["schema_version"] == 3 && signature.is_none() {
+                    return Err("v3 market requires a pinned index signature".into());
+                }
+                if official_fallback_url(idx).is_some() {
+                    if effective_url == idx.url {
+                        if payload["schema_version"] != 3 {
+                            return Err(
+                                "$.schema_version: expected signed official v3 catalog".into()
+                            );
+                        }
+                        self.official_policy.store(
+                            &raw_bytes,
+                            signature.as_deref().ok_or("missing signature")?,
+                            &payload,
+                        )?;
+                    } else if self.official_policy.observed() {
+                        return Err("market policy: refusing downgrade after signed v3".into());
+                    } else if payload["version"] != 2 || payload["schema_version"] != 2 {
+                        return Err("$.schema_version: expected signed official v2 fallback".into());
+                    }
+                }
+                Ok(items)
             }
             MarketIndexKind::DshHubApi => {
                 Ok((parse_dsh_hub_catalog(&payload, &idx.id)?, Vec::new()))

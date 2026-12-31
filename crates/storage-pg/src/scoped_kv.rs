@@ -20,7 +20,7 @@ impl PgScopedStorage {
         Self { pool }
     }
 
-    /// Delete every KV entry owned by `plugin_id` across all tenants on uninstall.
+    /// Used only after the caller has obtained authority for this entire namespace.
     pub async fn purge_plugin(&self, plugin_id: &str) -> RuntimeResult<u64> {
         let res = sqlx::query("DELETE FROM plugin_scoped_kv WHERE plugin_id = $1")
             .bind(plugin_id)
@@ -33,6 +33,25 @@ impl PgScopedStorage {
 
 #[async_trait]
 impl ScopedStoragePort for PgScopedStorage {
+    fn requires_cluster_retirement(&self) -> bool {
+        true
+    }
+
+    async fn plugin_data_counts(&self, plugin_id: &str) -> RuntimeResult<(u64, u64)> {
+        let (tenants, keys): (i64, i64) = sqlx::query_as(
+            "SELECT count(DISTINCT tenant_id), count(*) FROM plugin_scoped_kv WHERE plugin_id = $1",
+        )
+        .bind(plugin_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| RuntimeError::Other(format!("pg scoped kv counts: {e}")))?;
+        Ok((tenants as u64, keys as u64))
+    }
+
+    async fn purge_plugin(&self, plugin_id: &str) -> RuntimeResult<u64> {
+        PgScopedStorage::purge_plugin(self, plugin_id).await
+    }
+
     async fn append_once(
         &self,
         tenant: &str,

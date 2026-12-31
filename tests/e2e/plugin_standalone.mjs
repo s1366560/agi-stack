@@ -11,7 +11,10 @@ test('standalone Host runs signed Wasm and rejects missing ports without publish
   t.after(async () => { await host?.stop(); kit.cleanup(); });
   host = await startHost({...kit.options, skipDefaultPlugins: true});
   const pid = host.child.pid;
-  await kit.install(host, ['plugin-tools']);
+  await kit.install(host, ['plugin-tools', 'ptc-wasm']);
+  const ptc = await host.json('GET', '/api/v1/p/agistack.ptc-wasm/status');
+  assert.equal(ptc.ready, true);
+  assert.equal(ptc.engine, 'wasmtime+quickjs-ng');
   const programs = async () => (await host.json('GET', '/api/v1/plugins')).plugins;
   const checkTools = rows => {
     const tools = rows.find(row => row.id === 'agistack.plugin-tools');
@@ -19,12 +22,12 @@ test('standalone Host runs signed Wasm and rejects missing ports without publish
     assert.equal(tools.enabled, true);
   };
   checkTools(await programs());
-  const job = await installLocalPluginAndWait(host, kit.pack('ptc-wasm'), {acceptRisk: false});
+  const job = await installLocalPluginAndWait(host, kit.pack('llm-router'), {acceptRisk: false});
   assert.equal(job.status, 'failed');
-  assert.match(job.error, /unavailable guest service: ptc-wasm/);
+  assert.match(job.error, /unavailable guest service: llm-router/);
   const active = await programs();
-  assert.ok(!active.some(row => row.id === 'agistack.ptc-wasm'));
-  const missing = await host.request('GET', '/api/v1/p/agistack.ptc-wasm/status');
+  assert.ok(!active.some(row => row.id === 'agistack.llm-router'));
+  const missing = await host.request('GET', '/api/v1/p/agistack.llm-router/status');
   assert.equal(missing.status, 503);
   assert.equal(missing.json.error, 'plugin_disabled');
   checkTools(active);

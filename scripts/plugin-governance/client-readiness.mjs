@@ -3,6 +3,7 @@
 // manifests + Ed25519 signatures, SHA256SUMS.txt, and signed host-contracts.json).
 // Never treats PR CI green, draft releases, partial platform sets, or beta
 // releases (for stable plugins) as release readiness.
+import { compatibleProviders, indexProviders } from './release-dependencies.mjs';
 import {
   UNIFIED_MANIFEST_NAMES,
   parseManifestYaml,
@@ -533,6 +534,7 @@ export function evaluatePluginsClientReadiness({
   inventory,
   changesets = null,
   reusableVersionByPlugin = null,
+  baseline = null,
   clientReleases = [],
   trustedKeys = {},
 }) {
@@ -579,59 +581,41 @@ export function evaluatePluginsClientReadiness({
     );
   }
 
-  // Pass 2: fixed-point propagation for (a) plugins depending on a deferred plugin's
-  // new version and (b) sibling plugins co-declared in the same multi-plugin changeset
-  // file so every changeset is consumed atomically without leaving stale bump entries.
-  const csFiles = Array.isArray(changesets?.files) ? changesets.files : [];
+  // Group membership is explicit and can span files. A consumer waits only
+  // when no shipping provider can satisfy its required dependency.
+  const providers = indexProviders(inventory);
+  const groups = new Map();
+  for (const file of changesets?.files ?? []) {
+    for (const change of file.changes) {
+      if (!change.release_group || change.bump === 'none') continue;
+      if (!groups.has(change.release_group)) groups.set(change.release_group, new Set());
+      groups.get(change.release_group).add(change.plugin_id);
+    }
+  }
   let changed = true;
   while (changed) {
     changed = false;
     for (const item of items) {
-      if (item.action !== 'publish') continue;
+      // Retain a no-op entry as well when its atomic group cannot ship yet.
+      const noOp = item.action === 'reuse' && item.verdict === 'REUSE_NOOP_DIFF';
+      if (item.action !== 'publish' && !noOp) continue;
       const plugin = inventory.byId.get(item.plugin_id);
       if (!plugin) continue;
-      let deferredByDep = null;
-      for (const dep of plugin.dependencies ?? []) {
-        if (!deferredPluginIds.has(dep.target)) continue;
-        const depItem = byId.get(dep.target);
-        const currentDepVer = depItem?.to_version ?? null;
-        if (dep.optional) {
-          if (!dep.version_range || !currentDepVer || trySatisfiesRange(currentDepVer, dep.version_range).matched) {
-            continue;
-          }
-          deferredByDep = dep.target;
-          break;
-        }
-        const satisfiedByCurrent = currentDepVer
-          && (!dep.version_range || trySatisfiesRange(currentDepVer, dep.version_range).matched);
-        if (!satisfiedByCurrent) {
-          deferredByDep = dep.target;
-          break;
-        }
-      }
-      if (deferredByDep) {
-        deferItem(
-          item,
-          { blocked_by_dependency: deferredByDep },
-          `waiting_for_deferred_dependency:${deferredByDep}`,
-        );
+      const dep = !noOp && plugin.dependencies?.find((d) => !d.optional
+        && [...(providers.ids.get(d.target) ?? [])].some((id) => deferredPluginIds.has(id))
+        && !compatibleProviders(providers, d, (id) => byId.get(id)?.to_version, plugin.id, deferredPluginIds, baseline).length);
+      if (dep) {
+        deferItem(item, { blocked_by_dependency: dep.target }, `waiting_for_deferred_dependency:${dep.target}`);
         changed = true;
         continue;
       }
-
-      const sharedCs = csFiles.find((cs) => Array.isArray(cs.changes)
-        && cs.changes.some((c) => c.plugin_id === item.plugin_id && c.bump !== 'none')
-        && cs.changes.some((c) => deferredPluginIds.has(c.plugin_id)));
-      if (sharedCs) {
-        deferItem(
-          item,
-          { blocked_by_shared_changeset: sharedCs.id },
-          `waiting_for_shared_changeset:${sharedCs.id}`,
-        );
+      for (const [name, members] of groups) {
+        if (!members.has(plugin.id) || ![...members].some((id) => deferredPluginIds.has(id))) continue;
+        deferItem(item, { blocked_by_release_group: name }, `waiting_for_release_group:${name}`);
         changed = true;
+        break;
       }
     }
   }
-
   return { deferredPluginIds };
 }

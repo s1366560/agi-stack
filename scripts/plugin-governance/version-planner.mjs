@@ -1,6 +1,8 @@
 // Deterministic, content-addressed Release Planner and Markdown summary formatter.
+import { checkReleaseDependencies } from './release-dependencies.mjs';
 import { createHash } from 'node:crypto';
 import { VERDICT } from './change-detector.mjs';
+import { remainingChangeset } from './changesets.mjs';
 import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
 import { auditPluginContractChange } from './contract-audit.mjs';
 import { validatePolicyPackageOverrides } from './contract-continuity.mjs';
@@ -29,18 +31,21 @@ function sha256(str) {
 }
 
 export function computePlanSha256({
+  scope = null,
   consumed_changesets = [],
   deferred_changesets = [],
   items = [],
   blockers = [],
 }) {
   const canonicalPayload = {
+    ...(scope ? { scope } : {}),
     schema_version: 1,
     consumed_changesets: [...consumed_changesets].map((c) => ({
       file: c.file,
       id: c.id,
       sha256: c.sha256,
       summary: c.summary,
+      ...(c.plugin_ids ? { plugin_ids: c.plugin_ids } : {}),
     })),
     ...(deferred_changesets.length > 0
       ? {
@@ -64,6 +69,7 @@ export function computePlanSha256({
         bump_source: item.bump_source,
         prerelease: item.prerelease,
         content_digest: item.content_digest,
+        ...(item.payload_comparison ? { payload_comparison: item.payload_comparison } : {}),
         missing_variants: item.missing_variants ?? [],
         ...(item.requires_client_first === true
           ? {
@@ -101,9 +107,9 @@ function resolveAggregatedBump(pluginChanges) {
     return { error: 'Conflicting changesets: cannot combine graduate with stable patch/minor/major bump in the same batch' };
   }
   if (graduates.length > 0) {
-    return { level: 'graduate', prereleaseTag: null, targetLevel: 'patch', bumpSource: 'changeset' };
+    return { level: 'graduate', prereleaseTag: null, targetLevel: 'patch', bumpSource: 'graduate' };
   }
-  if (stables.length > 0) {
+  if (stables.length > 0 && prereleases.length === 0) {
     return {
       level: maxBumpLevel(stables.map((c) => c.bump)),
       prereleaseTag: null,
@@ -116,7 +122,9 @@ function resolveAggregatedBump(pluginChanges) {
       if (!best) return c.prerelease_tag;
       return PRERELEASE_TAGS.indexOf(c.prerelease_tag) > PRERELEASE_TAGS.indexOf(best) ? c.prerelease_tag : best;
     }, null);
-    const highestTarget = maxBumpLevel(prereleases.map((c) => c.target_level ?? 'patch'));
+    const highestTarget = maxBumpLevel([
+      ...prereleases.map((c) => c.target_level ?? 'patch'), ...stables.map((c) => c.bump),
+    ]);
     return {
       level: 'prerelease',
       prereleaseTag: highestTag,
@@ -128,6 +136,7 @@ function resolveAggregatedBump(pluginChanges) {
 }
 
 export function buildReleasePlan({
+  scope = null,
   inventory,
   graph,
   baseline,
@@ -232,6 +241,19 @@ export function buildReleasePlan({
         trigger_reasons: det.reasons,
       });
       plannedVersions.set(plugin.id, fromVersion);
+      continue;
+    }
+
+    if (scope && !scope.plugin_ids.includes(plugin.id)) {
+      const retained = basePkg ? reusableVersion : null;
+      items.push({
+        plugin_id: plugin.id, origin: plugin.origin, action: 'deferred_not_selected',
+        verdict: 'NOT_SELECTED', from_version: retained, to_version: retained, bump_source: 'none',
+        prerelease: Boolean(retained && isPrerelease(retained)), input_digest: node.inputDigest,
+        content_digest: node.contentDigest, expected_checksums_sha256: basePkg?.checksums_sha256 ?? null,
+        missing_variants: [], trigger_reasons: ['outside_release_scope'],
+      });
+      plannedVersions.set(plugin.id, retained);
       continue;
     }
 
@@ -466,6 +488,10 @@ export function buildReleasePlan({
     plannedVersions.set(plugin.id, toVersion);
   }
 
+  for (const item of items) {
+    const comparison = detections.get(item.plugin_id)?.comparison;
+    if (comparison) item.payload_comparison = comparison;
+  }
   let deferredPluginIds = new Set();
   if (Array.isArray(clientReleases)) {
     const readiness = evaluatePluginsClientReadiness({
@@ -473,6 +499,7 @@ export function buildReleasePlan({
       inventory,
       changesets,
       reusableVersionByPlugin,
+      baseline,
       clientReleases,
       trustedKeys: trustedClientKeys ?? {},
     });
@@ -484,31 +511,9 @@ export function buildReleasePlan({
     }
   }
 
-  // Cross-plugin dependencies[*].version_range compatibility check
-  // Deferred plugins hold their prior published version; only active plugins must satisfy
-  // dependencies against the versions actually shipping in this release batch.
-  for (const plugin of inventory.officialPlugins) {
-    if (deferredPluginIds.has(plugin.id)) continue;
-    for (const dep of plugin.dependencies) {
-      if (!dep.version_range) continue;
-      const targetVer = plannedVersions.get(dep.target);
-      if (!targetVer) continue;
-      const depCheck = trySatisfiesRange(targetVer, dep.version_range);
-      if (!depCheck.ok) {
-        blockers.push({
-          code: 'BLOCK_INVALID_SEMVER_RANGE',
-          plugin_id: plugin.id,
-          message: `${plugin.id} declares invalid dependency range '${dep.version_range}' for ${dep.target}: ${depCheck.error}`,
-        });
-      } else if (!depCheck.matched) {
-        blockers.push({
-          code: 'BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE',
-          plugin_id: plugin.id,
-          message: `${plugin.id} requires ${dep.target} '${dep.version_range}', incompatible with planned ${dep.target}@${targetVer}`,
-        });
-      }
-    }
-  }
+  const unselected = items.filter(item => item.action === 'deferred_not_selected');
+  for (const item of unselected) deferredPluginIds.add(item.plugin_id);
+  blockers.push(...checkReleaseDependencies(inventory, plannedVersions, deferredPluginIds, baseline));
 
   items.sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));
   const consumedChangesets = [];
@@ -520,14 +525,19 @@ export function buildReleasePlan({
       sha256: f.sha256,
       summary: f.summary,
     };
-    const touchesDeferred = Array.isArray(f.changes)
-      && f.changes.some((c) => deferredPluginIds.has(c.plugin_id));
-    if (touchesDeferred) deferredChangesets.push(entry);
-    else consumedChangesets.push(entry);
+    const deferred = f.changes.filter((c) => deferredPluginIds.has(c.plugin_id));
+    const consumed = f.changes.filter((c) => !deferredPluginIds.has(c.plugin_id));
+    if (!deferred.length) consumedChangesets.push(entry);
+    else if (!consumed.length) deferredChangesets.push(entry);
+    else {
+      consumedChangesets.push({ ...entry, plugin_ids: [...new Set(consumed.map((c) => c.plugin_id))].sort() });
+      deferredChangesets.push({ ...entry, sha256: sha256(remainingChangeset(f.document, deferredPluginIds)) });
+    }
   }
 
   // Content-addressed hash excludes sourceSha and timestamps (AGENTS.md L12 compliant)
   const planSha256 = computePlanSha256({
+    scope,
     consumed_changesets: consumedChangesets,
     deferred_changesets: deferredChangesets,
     items,
@@ -541,6 +551,7 @@ export function buildReleasePlan({
   let status;
   if (blockers.length > 0) status = 'BLOCKED';
   else if (mode === 'pr-precheck') status = 'PR_PRECHECK_OK';
+  else if (!publishCount && consumedChangesets.length && items.some((item) => item.verdict === VERDICT.REUSE_NOOP_DIFF)) status = 'READY';
   else if (publishCount === 0 && deferredCount > 0) status = 'DEFERRED_WAITING_FOR_CLIENT';
   else if (publishCount === 0) status = 'NO_CHANGES';
   else status = 'READY';
@@ -548,6 +559,7 @@ export function buildReleasePlan({
   return {
     schema_version: 1,
     mode,
+    ...(scope ? { scope } : {}),
     status,
     plan_id: `plan-${planSha256.slice(0, 12)}`,
     plan_sha256: planSha256,
@@ -558,6 +570,7 @@ export function buildReleasePlan({
       total: items.length,
       publish: publishCount,
       reuse: reuseCount,
+      ...(unselected.length ? { deferred_not_selected: unselected.length } : {}),
       ...(deferredCount > 0 ? { deferred_waiting_for_client: deferredCount } : {}),
       pending_matrix_verify: pendingCount,
       blocked: blockers.length,

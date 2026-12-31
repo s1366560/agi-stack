@@ -625,13 +625,18 @@ impl PluginManager {
 
     pub fn revoke_exemption(&self, plugin_id: &str) -> Result<bool, String> {
         let removed = if let Ok(mut guard) = self.compatibility.write() {
-            let existed = guard.exemptions.remove(plugin_id).is_some();
-            if existed {
-                guard.save(&self.compat_path)?;
+            let removed = guard.exemptions.remove(plugin_id);
+            if let Some(exemption) = removed {
+                if let Err(error) = guard.save(&self.compat_path) {
+                    guard.exemptions.insert(plugin_id.to_owned(), exemption);
+                    return Err(error);
+                }
+                true
+            } else {
+                false
             }
-            existed
         } else {
-            false
+            return Err("compatibility store unavailable".into());
         };
         if removed {
             self.logs.record(

@@ -22,6 +22,7 @@ export const SAFE_ITEM_MACROS = new Set([
   'agistack_plugin_sdk::delegate_service',
   'agistack_plugin_sdk::export_guest',
   'agistack_plugin_sdk::export_native',
+  'agistack_plugin_sdk::export_script_tool',
 ]);
 
 export const SAFE_STD_EXPR_MACROS = new Set([
@@ -82,7 +83,7 @@ export const PROTECTED_BARE_SYMBOLS = new Set([
   ...collectBare(SAFE_DERIVES),
   ...collectBare(SAFE_EXPR_MACROS),
   ...SAFE_UNSAFE_INNER_ATTRS,
-  'delegate_service', 'export_guest', 'export_native',
+  'delegate_service', 'export_guest', 'export_native', 'export_script_tool',
   'include', 'include_bytes', 'include_str',
   'plugin_manifest', 'service_adapter', 'stream_service',
 ]);

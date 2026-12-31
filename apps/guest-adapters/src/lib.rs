@@ -93,8 +93,12 @@ pub struct Resources {
 impl Resources {
     /// Bind declarations only. Each loader captures just the ports it needs.
     pub fn bind(self, kernel: &HostKernel) -> RuntimeResult<()> {
-        // A distribution with no native continuations supports standalone guests.
-        let _ = kernel;
+        // The offline contract snapshot uses the same executor as startup.
+        for &capability in
+            agistack_runtime::WasmJsExecutorPort::guest_capabilities(self.ptc_runtime.as_ref())
+        {
+            kernel.register_host_capability(capability);
+        }
         // Contract discovery must never open a device or inspect its latches.
         // The first loaded adapter restores them before either can send input.
         #[cfg(any(feature = "cua", feature = "mcp"))]
@@ -286,8 +290,8 @@ impl Resources {
                 None => factory,
             })
         })?;
-        #[cfg(feature = "ptc-wasm")]
-        kernel.register_guest_adapter(agistack_ptc_wasm_plugin::manifest(), move || {
+        #[cfg(feature = "legacy-ptc")]
+        kernel.register_guest_adapter(agistack_ptc_wasm_plugin::legacy_manifest(), move || {
             Arc::new(agistack_ptc_wasm_plugin::PtcWasmFactory::new(
                 self.ptc_runtime,
             ))

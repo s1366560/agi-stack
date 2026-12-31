@@ -1,8 +1,9 @@
 //! Shared plugin surface. Only the in-host adapter links the host kernel.
 pub use agistack_plugin_abi::{
-    CallContext, EventEnvelope, PluginActivation, PluginError, PluginExecution, PluginHttpRequest,
-    PluginHttpResponse, PluginManifestV2, PluginRuntimeSpec,
+    script, CallContext, EventEnvelope, PluginActivation, PluginError, PluginExecution,
+    PluginHttpRequest, PluginHttpResponse, PluginManifestV2, PluginRuntimeSpec,
 };
+pub use agistack_plugin_abi::{PluginDeliverySpec, PLUGIN_DELIVERY_ABI, PLUGIN_SCHEMA_VERSION_V3};
 pub use agistack_plugin_sdk_macros::{agistack_plugin, plugin_manifest};
 pub use async_trait::async_trait;
 use serde_json::Value;

@@ -1,6 +1,6 @@
 // Reusable synthetic workspace fixtures for offline governance TDD & acceptance tests.
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadWorkspaceInventory } from './inventory.mjs';
@@ -253,4 +253,43 @@ export function createSyntheticWorkspace(t, opts = {}) {
   }
 
   return { root, write, buildBaseline, writeChangeset, MULTI_PLATFORM_TARGETS };
+}
+
+// Offline subprocess double for the Rust payload-digest command. The caller
+// chooses the archive receipts, including missing and malformed payload cases.
+export function archiveFixtureArgs(fx, state, { unchanged = [], missing = [] } = {}) {
+  const published = 'target/published';
+  const candidates = 'target/candidates';
+  const cli = 'target/mock-plugin';
+  fx.write(cli, `#!/usr/bin/env node
+const fs = require('node:fs');
+const [command, subcommand, archive, flag, keys] = process.argv.slice(2);
+if (command !== 'plugin' || subcommand !== 'payload-digest') process.exit(1);
+if (archive.includes('published') && (flag !== '--trusted-keys' || !fs.existsSync(keys))) process.exit(1);
+process.stdout.write(fs.readFileSync(archive));
+`);
+  chmodSync(path.join(fx.root, cli), 0o755);
+  const inventory = loadWorkspaceInventory(fx.root);
+  for (const [id, entry] of Object.entries(state.packages)) {
+    const version = entry.release_tag?.split('@').at(-1) ?? entry.latest_stable_version;
+    const name = `${id}-${version}.agipkg`;
+    const program_variants = Object.fromEntries(
+      inventory.byId.get(id).mcpPrograms.map((program) => [program, MULTI_PLATFORM_TARGETS]),
+    );
+    const prior = {
+      plugin_id: id, version, checksums_sha256: 'a'.repeat(64),
+      archive_sha256: entry.archive_sha256, signer_key_id: entry.signer_key_id,
+      trusted: true, program_variants,
+    };
+    fx.write(`${published}/${name}`, JSON.stringify(prior));
+    if (missing.includes(id)) continue;
+    fx.write(`${candidates}/${name}`, JSON.stringify({
+      ...prior,
+      trusted: false,
+      signer_key_id: null,
+      archive_sha256: 'b'.repeat(64),
+      checksums_sha256: (unchanged.includes(id) ? 'a' : 'b').repeat(64),
+    }));
+  }
+  return ['--published-dir', published, '--candidate-dir', candidates, '--plugin-cli', cli];
 }

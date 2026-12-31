@@ -132,3 +132,33 @@ fn callback_consumes_its_own_response_exactly_once() {
         Err(error)
     );
 }
+
+#[test]
+fn script_steps_use_typed_frames_and_reject_authority_fields() {
+    use crate::script::{ScriptPlan, FINISH, PREPARE};
+    let invoke = |kind, value| {
+        send(value, |ptr, len| {
+            script_dispatch(
+                kind,
+                ptr,
+                len,
+                |input| {
+                    Ok(ScriptPlan {
+                        input: input.arguments,
+                        tools: input.available_tools,
+                    })
+                },
+                |output| Ok(json!({"presented":output})),
+            )
+        })
+    };
+    let mut request = json!({"tool":"demo","arguments":{"key":42},"available_tools":["read"]});
+    assert_eq!(
+        invoke(PREPARE, request.clone()).unwrap(),
+        json!({"input":{"key":42},"tools":["read"]})
+    );
+    request["callback_topic"] = json!("private");
+    assert_eq!(invoke(PREPARE, request).unwrap_err().code, "invalid_input");
+    assert_eq!(invoke(FINISH, json!(12)).unwrap(), json!({"presented":12}));
+    assert_eq!(invoke(3, Value::Null).unwrap_err().code, "invalid_kind");
+}

@@ -56,6 +56,8 @@ import type { PluginInspectRequest } from '@/generated/PluginInspectRequest';
 import type { PluginInstallRequestDto } from '@/generated/PluginInstallRequestDto';
 import type { PluginLogEntryDto } from '@/generated/PluginLogEntryDto';
 import type { PluginOverviewDto } from '@/generated/PluginOverviewDto';
+import type { PluginRetirementDto } from '@/generated/PluginRetirementDto';
+import type { PluginDataDeletionRequest } from '@/generated/PluginDataDeletionRequest';
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import type { PluginToggleRequest } from '@/generated/PluginToggleRequest';
 import type { PluginToggleResponse } from '@/generated/PluginToggleResponse';
@@ -335,6 +337,20 @@ export const hostApiClient = {
       `${API_BASE}/plugins/publishers/${encodeURIComponent(keyId)}`,
       { method: 'DELETE' },
     ),
+
+  pluginRetirements: (signal?: AbortSignal): Promise<PluginRetirementDto[]> =>
+    requestJson<PluginRetirementDto[]>(`${API_BASE}/plugins/retirements`, { cache: 'no-store', signal }),
+
+  retryPluginRetirement: (id: string, generation: string): Promise<boolean> =>
+    requestJson<boolean>(
+      `${API_BASE}/plugins/${encodeURIComponent(id)}/retirement/${encodeURIComponent(generation)}/retry`,
+      { method: 'POST' },
+    ),
+
+  deletePluginData: (id: string, confirmation: PluginDataDeletionRequest): Promise<boolean> =>
+    requestJson<boolean>(`${API_BASE}/plugins/${encodeURIComponent(id)}/data`, {
+      method: 'DELETE', body: JSON.stringify(confirmation),
+    }),
 
   uninstallPlugin: (pluginId: string): Promise<PluginTaskDto> =>
     requestJson<PluginTaskDto>(`${API_BASE}/plugins/${encodeURIComponent(pluginId)}`, {

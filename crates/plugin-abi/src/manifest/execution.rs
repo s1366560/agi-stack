@@ -99,7 +99,7 @@ impl PluginManifestV2 {
     pub fn supports_portable_runtime(&self) -> bool {
         matches!(
             self.schema_version.as_str(),
-            PLUGIN_SCHEMA_VERSION_V2_1 | PLUGIN_SCHEMA_VERSION_V2_2
+            PLUGIN_SCHEMA_VERSION_V2_1 | PLUGIN_SCHEMA_VERSION_V2_2 | PLUGIN_SCHEMA_VERSION_V3
         )
     }
 
@@ -109,8 +109,10 @@ impl PluginManifestV2 {
             return Ok(());
         }
         // Portable package installation and recovery verify the publisher for parallel releases.
-        if self.schema_version != PLUGIN_SCHEMA_VERSION_V2_2
-            || runtime.kind != PluginRuntimeKind::WasmModule
+        if !matches!(
+            self.schema_version.as_str(),
+            PLUGIN_SCHEMA_VERSION_V2_2 | PLUGIN_SCHEMA_VERSION_V3
+        ) || runtime.kind != PluginRuntimeKind::WasmModule
             || !runtime.parallel
         {
             return Err("activation policies require a Schema 2.2 parallel wasm_module".into());

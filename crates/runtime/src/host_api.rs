@@ -579,7 +579,22 @@ impl HostKernel {
             if dep.optional {
                 continue;
             }
-            if !self.is_dependency_spec_satisfied(&dep.target, dep.version_range.as_deref()) {
+            let protocol_matches = if manifest
+                .delivery
+                .as_ref()
+                .is_some_and(|spec| spec.requires.contains_key(&dep.target))
+            {
+                let providers = self.providers_for_capability(&dep.target);
+                matches!(providers.as_slice(), [id] if self.active_manifest(id).is_some_and(|p| {
+                    manifest.accepts_protocol(&dep.target,&p) && dep.version_range.as_deref()
+                        .is_none_or(|range| crate::dependency_version_satisfies(&p.version,range))
+                }))
+            } else {
+                true
+            };
+            if !protocol_matches
+                || !self.is_dependency_spec_satisfied(&dep.target, dep.version_range.as_deref())
+            {
                 let dependency = match dep
                     .version_range
                     .as_deref()

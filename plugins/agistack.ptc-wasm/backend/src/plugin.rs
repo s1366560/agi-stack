@@ -25,6 +25,29 @@ use serde_json::{json, Value};
 
 pub const PTC_PLUGIN_ID: &str = "agistack.ptc-wasm";
 
+/// Exact pre-migration adapter surface. A standalone package must never match
+/// this service, even in a distribution that ships both implementations.
+pub fn legacy_manifest() -> PluginManifestV2 {
+    // Pin the last adapter contract independently of changes to the package.
+    serde_json::from_value(json!({
+        "schema_version":"2.1", "id":PTC_PLUGIN_ID,
+        "name":"QuickJS-NG WASM PTC Runtime", "version":"0.3.6",
+        "runtime":{"kind":"wasm_module","parallel":true,"entry":"backend/plugin.wasm"},
+        "provides":["capability:ptc-wasm","tool:run_code"],
+        "permissions":{"required":[
+            "route:register:/status","event:intercept:tools.catalog",
+            "event:handle:tools.invoke.run_code","event:request:host.service.ptc-wasm",
+            "event:request:ptc.callback.*"
+        ]},
+        "events":{
+            "handles":[{"topic":"tools.invoke.run_code","description":"Execute ES2023 async JavaScript inside Wasmtime QuickJS-NG"}],
+            "intercepts":[{"topic":"tools.catalog","priority":25,"description":"Advertise run_code WASM programmatic tool calling tool"}]
+        },
+        "routes":[{"method":"GET","path":"/status","auth":"required","response_mode":"unary","description":"Inspect WASM PTC runtime readiness"}],
+        "settings":{"scope":"tenant"}
+    })).expect("frozen legacy PTC service contract")
+}
+
 struct EventBusPtcCallbackInvoker {
     host: ScopedHostApi,
     principal: PrincipalContext,
@@ -106,7 +129,7 @@ impl PtcWasmPlugin {
     }
 
     pub fn build_manifest() -> PluginManifestV2 {
-        let mut manifest = crate::manifest();
+        let mut manifest = legacy_manifest();
         manifest.runtime.parallel = false;
         manifest
     }
@@ -283,7 +306,7 @@ impl PtcWasmFactory {
 
 impl PluginFactory for PtcWasmFactory {
     fn guest_contract(&self) -> PluginManifestV2 {
-        crate::manifest()
+        legacy_manifest()
     }
 
     fn manifest(&self) -> PluginManifestV2 {
@@ -341,6 +364,27 @@ fn resolve_effective_allowed_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_service_and_standalone_guest_share_only_the_public_surface() {
+        let old = legacy_manifest();
+        let guest = crate::manifest();
+        old.validate().unwrap();
+        guest.validate().unwrap();
+        assert_eq!(old.schema_version, "2.1");
+        assert!(old.delivery.is_none());
+        assert!(!agistack_plugin_sdk::script::enabled(&old));
+        assert!(agistack_plugin_sdk::script::enabled(&guest));
+        assert!(!guest
+            .permissions
+            .required
+            .iter()
+            .any(|cap| cap.starts_with("event:request:host.service.")));
+        assert_eq!(old.routes, guest.routes);
+        assert_eq!(old.events, guest.events);
+        assert_eq!(old.settings, guest.settings);
+        assert_eq!(old.provides, guest.provides);
+    }
 
     #[test]
     fn nested_callbacks_cannot_expand_the_outer_grant() {

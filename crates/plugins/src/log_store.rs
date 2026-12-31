@@ -327,20 +327,56 @@ pub struct ParallelRelease {
     pub unavailable_optional: Vec<String>,
 }
 
+/// The retirement and the removal of the active release share a single commit.
+/// The generation fences delayed confirmations and cleanup after a reinstall.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetiredInstallation {
+    pub generation: String,
+    pub version: String,
+    pub signer_key_id: Option<String>,
+    pub dir_sha256: String,
+    #[serde(default = "legacy_data_version")]
+    pub data_write: u32,
+    pub requires_vault: bool,
+    pub phase: RetirementPhase,
+    pub installed_dir_digest: Option<String>,
+    pub artifacts: Vec<String>,
+}
+
+fn legacy_data_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetirementPhase {
+    CleanupPending,
+    Retained,
+    DeletionPending,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InstalledVersionsLedger {
     #[serde(default)]
     pub packages: BTreeMap<String, InstalledVersionRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parallel: BTreeMap<String, ParallelRelease>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired: BTreeMap<String, RetiredInstallation>,
 }
 
 impl InstalledVersionsLedger {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        Self::try_load(path).unwrap_or_default()
+    }
+
+    pub(crate) fn try_load(path: &Path) -> std::io::Result<Self> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(serde_json::from_slice(&std::fs::read(path)?)?),
+            Ok(_) => Err(std::io::Error::other("invalid plugin ledger")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {

@@ -13,6 +13,7 @@ import { loadChangesets } from './changesets.mjs';
 import { detectChanges } from './change-detector.mjs';
 import { affectedPluginsForFiles, resolvePluginGraph } from './dependency-graph.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
+import { fullyRetired, indexMarketPolicy, readMarketPolicy } from './market-policy.mjs';
 import { verifyReleasePlan } from './plan-validator.mjs';
 import {
   loadReleaseState,
@@ -35,6 +36,7 @@ function validatePostPublicationLedgerRefresh({
   graph,
 }) {
   const issues = [...validateReleaseStateIntegrity({ releaseState: nextState, inventory })];
+  const distribution = indexMarketPolicy(readMarketPolicy(path.join(inventory.repoRoot, 'plugins/market-policy.json')), baseState);
   if (!SHA256_RE.test(String(nextState.live_index_sha256 ?? ''))) {
     issues.push({
       code: 'BLOCK_INVALID_LEDGER_REFRESH',
@@ -83,6 +85,8 @@ function validatePostPublicationLedgerRefresh({
   for (const [id, nextPkg] of Object.entries(nextState.packages ?? {})) {
     const wsPlugin = inventory.byId.get(id);
     if (!wsPlugin) {
+      if (fullyRetired(distribution, id, nextPkg) && !plannedPublishById.has(id)
+          && JSON.stringify(nextPkg) === JSON.stringify(baseState.packages?.[id])) continue;
       issues.push({
         code: 'BLOCK_INVALID_LEDGER_REFRESH',
         plugin_id: id,
@@ -154,14 +158,16 @@ function validatePostPublicationLedgerRefresh({
       // Preserve frozen historical exports and per-version digests when advancing a package.
       if (basePkg) {
         for (const oldVer of basePkg.exported_versions ?? []) {
-          if (nextPkg.kind === 'curated' && !exportsList.includes(oldVer)) {
+          if (!exportsList.includes(oldVer)) {
             issues.push({
               code: 'BLOCK_INVALID_LEDGER_REFRESH',
               plugin_id: id,
-              message: `Curated ledger refresh dropped historical version ${id}@${oldVer}`,
+              message: `Ledger refresh dropped historical version ${id}@${oldVer}`,
             });
           }
-          if (basePkg.version_digests?.[oldVer] && nextPkg.version_digests?.[oldVer] && nextPkg.version_digests[oldVer] !== basePkg.version_digests[oldVer]) {
+          const previous = basePkg.version_digests?.[oldVer] ?? (basePkg.release_tag === `${id}@${oldVer}` ? basePkg.archive_sha256 : null);
+          const current = nextPkg.version_digests?.[oldVer] ?? (nextPkg.release_tag === `${id}@${oldVer}` ? nextPkg.archive_sha256 : null);
+          if (previous && previous !== current) {
             issues.push({
               code: 'BLOCK_INVALID_LEDGER_REFRESH',
               plugin_id: id,
@@ -518,6 +524,16 @@ export function evaluatePrGovernanceGate({
 
   const effectiveState = baseStateRaw
     ?? (existsSync(absStatePath) ? loadReleaseState(absStatePath) : null);
+  try {
+    const distribution = indexMarketPolicy(readMarketPolicy(path.join(root, 'plugins/market-policy.json')), effectiveState);
+    for (const [id, pkg] of Object.entries(effectiveState?.packages ?? {})) {
+      if (!inventory.byId.has(id) && !fullyRetired(distribution, id, pkg)) {
+        blockers.push({ code: 'BLOCK_MISSING_PUBLISHED_SOURCE', plugin_id: id, message: `Missing source for ${id} without retirement of all versions` });
+      }
+    }
+  } catch (err) {
+    blockers.push({ code: 'BLOCK_INVALID_MARKET_POLICY', plugin_id: '*', message: err.message });
+  }
   const baseVersions = baseVersionsOverride
     ?? readBaseManifestVersions(root, effectiveBaseRef, inventory.officialPlugins);
 

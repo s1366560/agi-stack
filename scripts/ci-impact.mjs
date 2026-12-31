@@ -227,6 +227,13 @@ export function planCiImpact({
       classified = true;
     }
 
+    // The PR gate validates the changeset against the actual plugin changes.
+    // A release note has no build inputs of its own.
+    if (/^\.changesets\/[^/]+\.json$/.test(file)) {
+      runScriptTests = true;
+      classified = true;
+    }
+
     const pluginMatch = file.match(/^plugins\/(agistack\.[^/]+)\//);
     if (pluginMatch) {
       const pluginId = pluginMatch[1];
@@ -340,6 +347,7 @@ export function planCiImpact({
         file.startsWith('scripts/desktop-')
         || file === 'scripts/lib/rfc2253-dn.mjs'
         || file === 'scripts/plugin-governance/client-readiness.mjs'
+        || file === 'scripts/plugin-governance/release-dependencies.mjs'
         || file === 'scripts/plugin-governance/semver.mjs'
       ) {
         runDesktopFrontend = true;
@@ -373,7 +381,8 @@ export function planCiImpact({
     }
 
     if (
-      file === 'apps/host/src/plugin_cli.rs'
+      file.startsWith('apps/plugin-cli/')
+      || file === 'apps/host/src/plugin_cli.rs'
       || file.startsWith('apps/host/src/plugin_cli/')
       || file === 'crates/plugins/src/program.rs'
     ) {

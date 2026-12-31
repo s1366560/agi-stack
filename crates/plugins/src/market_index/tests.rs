@@ -659,7 +659,7 @@ async fn github_pagination_fails_closed_on_missing_or_invalid_next_page() {
 async fn github_pagination_rejects_an_unbounded_list() {
     let mut mock = Fixture::default();
     mock.0.insert(RELEASES.into(), full_release_page());
-    for page in 2..=10 {
+    for page in 2..=100 {
         mock.0
             .insert(format!("{RELEASES}&page={page}"), full_release_page());
     }
@@ -737,3 +737,5 @@ async fn github_source_enriches_signed_assets_from_later_pages() {
     assert_eq!(pkg_entry["repository"], "https://github.com/acme/starred");
     assert_eq!(pkg_entry["homepage"], "https://acme.example.test/starred");
 }
+
+mod delivery;

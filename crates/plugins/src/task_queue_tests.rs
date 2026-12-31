@@ -297,3 +297,46 @@ fn runtime_shutdown_with_in_flight_and_pending_jobs_never_wedges_worker() {
         assert_eq!(*order.lock().unwrap(), vec!["drop-2", "drop-3"]);
     });
 }
+
+#[tokio::test]
+async fn cancellation_and_the_commit_boundary_are_mutually_exclusive() {
+    for cancel_first in [false, true] {
+        let q = PluginTaskQueue::new();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let task = q
+            .enqueue(
+                PluginTaskKind::Update,
+                "demo",
+                "demo",
+                move |ctx| async move {
+                    if !cancel_first {
+                        ctx.begin_commit()?;
+                    }
+                    started.send(()).unwrap();
+                    wait.await.unwrap();
+                    if cancel_first {
+                        ctx.begin_commit()?;
+                    }
+                    Ok(TaskCompletion {
+                        needs_reload: true,
+                        ..Default::default()
+                    })
+                },
+            )
+            .unwrap();
+        ready.await.unwrap();
+        assert_eq!(q.cancel(&task.id).is_ok(), cancel_first);
+        finish.send(()).unwrap();
+        let done = q.wait_for(&task.id, 2000).await.unwrap();
+        assert_eq!(done.needs_reload, !cancel_first);
+        assert_eq!(
+            done.status,
+            if cancel_first {
+                PluginTaskStatus::Cancelled
+            } else {
+                PluginTaskStatus::Done
+            }
+        );
+    }
+}

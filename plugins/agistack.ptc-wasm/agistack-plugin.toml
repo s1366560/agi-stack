@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.ptc-wasm"
 name = "QuickJS-NG WASM PTC Runtime"
 version = "0.3.6"
@@ -13,9 +13,17 @@ provides = [
 ]
 projections = []
 
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:ptc-wasm" = 1 }
+
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+required_capabilities = ["sandbox:script:execute"]
 
 [runtime]
 parallel = true
@@ -32,7 +40,7 @@ required = [
     "route:register:/status",
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.run_code",
-    "event:request:host.service.ptc-wasm",
+    "sandbox:script:execute",
     "event:request:ptc.callback.*",
 ]
 optional = []

@@ -451,9 +451,8 @@ pub fn parse_market_index_v2(
     Ok((items, host_releases))
 }
 
-/// Parse either a Legacy v1 DSH index (`version == 1`) or a Contract-Aware v2
-/// index (`schema_version == 2` / `version == 2`). Rejects any unknown or
-/// non-integer `schema_version` fail-closed.
+/// Parse legacy v1, contract-aware v2, or the signed v3 delivery format.
+/// A v3 catalog must explicitly identify both its schema and its version.
 pub fn parse_market_index_any(
     payload: &Value,
     index_id: &str,
@@ -462,10 +461,18 @@ pub fn parse_market_index_any(
     if let Some(raw_schema) = payload.get("schema_version") {
         let Some(schema_ver) = raw_schema.as_u64() else {
             return Err(format!(
-                "$.schema_version: unsupported index schema_version {raw_schema}, expected integer 1 or 2"
+                "$.schema_version: unsupported index schema_version {raw_schema}, expected integer 1, 2 or 3"
             ));
         };
         return match schema_ver {
+            3 if payload["version"] == 3 => {
+                super::release_policy::Policy::check_index(payload)?;
+                let mut normalized = payload.clone();
+                normalized["schema_version"] = json!(2);
+                normalized["version"] = json!(2);
+                parse_market_index_v2(&normalized, index_id, base_url)
+            }
+            3 => Err("$.version: expected 3 for a v3 catalog".into()),
             2 => parse_market_index_v2(payload, index_id, base_url),
             1 => {
                 let host_releases = match payload.get("host_releases") {
@@ -479,7 +486,7 @@ pub fn parse_market_index_any(
                 Ok((items, host_releases))
             }
             other => Err(format!(
-                "$.schema_version: unsupported index schema_version {other}, expected 1 or 2"
+                "$.schema_version: unsupported index schema_version {other}, expected 1, 2 or 3"
             )),
         };
     }

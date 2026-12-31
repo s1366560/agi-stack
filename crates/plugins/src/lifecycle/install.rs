@@ -40,6 +40,7 @@ struct UpdateExecutionOptions {
     session_document_migration: Option<String>,
     ui_module_migration: Option<String>,
     only_missing: bool,
+    expected_id: Option<String>,
     pinned_remote: Option<crate::ResolvedRemotePackage>,
     preferred_index_id: Option<String>,
     allow_downgrade: bool,
@@ -76,6 +77,16 @@ impl PluginManager {
         expected_sha256: Option<String>,
         options: UpdateExecutionOptions,
     ) -> Result<PluginTaskSnapshot, String> {
+        self.tasks
+            .enqueue_prepared(self.prepare_install(req, expected_sha256, options)?)
+    }
+
+    fn prepare_install(
+        self: &Arc<Self>,
+        req: PluginInstallRequest,
+        expected_sha256: Option<String>,
+        options: UpdateExecutionOptions,
+    ) -> Result<crate::task_queue::PreparedTask, String> {
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
         }
@@ -91,13 +102,17 @@ impl PluginManager {
         } else {
             None
         };
+        if local_id.is_some() && options.expected_id.is_some() && local_id != options.expected_id {
+            return Err("install plan identity changed".into());
+        }
+        let local_id = local_id.or_else(|| options.expected_id.clone());
         let target_label = local_id
             .clone()
             .unwrap_or_else(|| guess_plugin_id_from_spec(&spec));
         let mgr = Arc::clone(self);
         let spec_for_task = spec.clone();
 
-        self.tasks.enqueue(
+        Ok(crate::task_queue::PreparedTask::new(
             PluginTaskKind::Install,
             target_label,
             spec,
@@ -116,7 +131,7 @@ impl PluginManager {
                 )
                 .await
             },
-        )
+        ))
     }
 
     pub fn enqueue_uninstall(
@@ -310,7 +325,7 @@ impl PluginManager {
         ctx.report(
             30,
             "validating",
-            Some("Validating Schema v2 manifest & declared package entries".into()),
+            Some("Validating manifest and declared package entries".into()),
         );
 
         let curated = download.is_none() && source_label == "market:agistack-official";
@@ -372,6 +387,15 @@ impl PluginManager {
             return Err("external plugins disabled".into());
         }
         if options.only_missing {
+            if self
+                .ledger
+                .read()
+                .map_err(|_| "package ledger unavailable")?
+                .retired
+                .contains_key(&manifest.id)
+            {
+                return Err(format!("{} requires explicit reinstall", manifest.id));
+            }
             if !self
                 .patch
                 .read()
@@ -398,6 +422,7 @@ impl PluginManager {
             }
         }
         self.prevent_downgrade(&manifest.id, &trust)?;
+        self.check_retained_owner(&manifest, &trust, &sha256)?;
 
         if let Some(revision) = options.notification_revision {
             if self.patch_revision()? != revision {
@@ -419,7 +444,9 @@ impl PluginManager {
         if compute_dir_sha256(staging_dir)? != sha256 {
             return Err("package changed while awaiting checkpoint".into());
         }
-        if binding.update_id.is_some() {
+        // A plain install of an existing identity is a replacement too.
+        // Check the record under the profile lock, irrespective of the source.
+        {
             let current_record = self
                 .ledger
                 .read()
@@ -620,6 +647,7 @@ impl PluginManager {
                     }
                     let mut publication = self.lock_install_publication()?;
                     let mut next = publication.ledger.clone();
+                    next.retired.remove(&manifest.id);
                     let now = Utc::now().timestamp_millis();
                     let previous_entry = next.packages.get(&manifest.id);
                     let installed_at_ms = previous_entry.map(|r| r.installed_at_ms).unwrap_or(now);
@@ -643,6 +671,7 @@ impl PluginManager {
                             package_trust: Some(trust),
                         },
                     );
+                    ctx.begin_commit()?;
                     if let Err(error) = publication.publish(tx, next) {
                         if error == crate::config::commit::RECOVERY_PENDING {
                             publication.ledger.save(&self.ledger_path)?;

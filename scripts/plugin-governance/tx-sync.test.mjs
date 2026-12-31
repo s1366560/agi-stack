@@ -542,3 +542,27 @@ test('P2 regression: verifyReleasePlan validates Client-First plan fields agains
   assert.equal(tamperedRes.valid, false);
   assert.equal(tamperedRes.status, 'PLAN_TAMPERED');
 });
+
+test('mixed changesets consume independent items and preserve pending entries and author fields', (t) => {
+  const fx = createSyntheticWorkspace(t, { includeCurated: false });
+  const base = fx.buildBaseline();
+  const manifest = 'plugins/agistack.agent-runtime/agistack-plugin.toml';
+  fx.write(manifest, readFileSync(path.join(fx.root, manifest), 'utf8').replace('"2.1"', '"2.2"'));
+  fx.write('plugins/agistack.bot/backend/src/lib.rs', 'pub fn run_bot() -> u32 { 8 }\n');
+  const pending = { plugin_id: 'agistack.agent-runtime', bump: 'minor', reason: 'Needs a newer client' };
+  const change = { schema_version: 1, id: 'mixed', summary: 'Different delivery dates', changes: [
+    pending, { plugin_id: 'agistack.bot', bump: 'patch' },
+  ] };
+  fx.writeChangeset('mixed.json', change);
+  const { inventory, plan } = planWorkspace(fx.root, base, { clientReleases: [], trustedClientKeys: {} });
+  assert.equal(plan.status, 'READY', JSON.stringify(plan.blockers));
+  assert.deepEqual(plan.consumed_changesets[0].plugin_ids, ['agistack.bot']);
+  assert.equal(plan.deferred_changesets.length, 1);
+  applyReleasePlanTransaction({ repoRoot: fx.root, inventory, plan });
+  const remaining = path.join(fx.root, '.changesets/mixed.json');
+  assert.deepEqual(JSON.parse(readFileSync(remaining, 'utf8')), { ...change, changes: [pending] });
+  assert.equal(verifyReleasePlan({ repoRoot: fx.root, liveBaseline: base }).valid, true);
+  fx.writeChangeset('mixed.json', change);
+  assert.ok(verifyReleasePlan({ repoRoot: fx.root, liveBaseline: base }).issues
+    .some((issue) => issue.code === 'STALE_DEFERRED_CHANGESETS'));
+});

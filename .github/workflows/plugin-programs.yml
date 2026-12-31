@@ -16,6 +16,9 @@ on:
       source:
         description: Build from native artifacts, use existing signed assets, or skip unrelated plugins
         value: ${{ jobs.select.outputs.source }}
+      selected:
+        description: Comma-separated list of native programs to assemble
+        value: ${{ jobs.select.outputs.selected }}
 
 permissions:
   contents: read
@@ -25,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       source: ${{ steps.choose.outputs.source }}
+      selected: ${{ steps.choose.outputs.selected }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,47 +50,45 @@ jobs:
           set -euo pipefail
           programs=(plugins/agistack.browser plugins/agistack.lsp)
           source=build
+          selected=browser,lsp
           if [[ -n "$PLUGIN_DIR" ]]; then
             source=skip
             for dir in "${programs[@]}"; do
               if [[ "$(realpath "$PLUGIN_DIR")" == "$(realpath "$dir")" ]]; then
                 source=build
+                selected="${dir##*.}"
               fi
             done
           elif [[ "$CHANGED_ONLY" == true ]]; then
             COMMIT_MSG="$(git log -1 --pretty=%B HEAD^2 2>/dev/null || git log -1 --pretty=%B HEAD 2>/dev/null || true)"
-            if [[ "$(node scripts/ci-impact.mjs --event="$GITHUB_EVENT_NAME" --pr-merge --labels="$PR_LABELS" --commit-message="$COMMIT_MSG" --market-programs)" == "skip" ]]; then
-              source=skip
-            else
-              source=build
-            fi
+            selected="$(COMMIT_MSG="$COMMIT_MSG" node scripts/plugin-programs.mjs --for-pr)"
+            if [[ -z "$selected" ]]; then source=skip; fi
           elif [[ "$REUSE" == true ]]; then
             # Reuse verified published MCP releases strictly via the signed Stage 4B dispatcher
-            # (cryptographically verifying v2/index.json + v2/index.json.sig against
+            # (cryptographically verifying the live v3 index (v2 during bootstrap) and its signature against
             # market/trusted-publishers.json and checking GitHub Releases). Any fetch, signature,
             # or dispatch failure fails closed to source=build.
             source=build
-            LIVE_V2_DIR="$RUNNER_TEMP/programs-live-v2"
+            LIVE_INDEX_DIR="$RUNNER_TEMP/programs-live-index"
             GH_RELEASES="$RUNNER_TEMP/programs-gh-releases.json"
             DISPATCH="$RUNNER_TEMP/programs-dispatch.json"
-            rm -rf "$LIVE_V2_DIR" "$GH_RELEASES" "$DISPATCH"
-            mkdir -p "$LIVE_V2_DIR"
-            if curl -fsSL --retry 3 "https://s1366560.github.io/agi-stack/v2/index.json" -o "$LIVE_V2_DIR/index.json" \
-              && curl -fsSL --retry 3 "https://s1366560.github.io/agi-stack/v2/index.json.sig" -o "$LIVE_V2_DIR/index.json.sig" \
+            rm -rf "$LIVE_INDEX_DIR" "$GH_RELEASES" "$DISPATCH"
+            mkdir -p "$LIVE_INDEX_DIR"
+            if node scripts/plugin-governance/fetch-live-index.mjs "$LIVE_INDEX_DIR" \
               && gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq 'add // []' > "$GH_RELEASES" \
               && node scripts/plugin-governance/cli.mjs publish-dispatch \
-                --v2-index "$LIVE_V2_DIR/index.json" \
-                --v2-sig "$LIVE_V2_DIR/index.json.sig" \
+                --v2-index "$LIVE_INDEX_DIR/index.json" \
+                --v2-sig "$LIVE_INDEX_DIR/index.json.sig" \
                 --require-v2-sig \
                 --policy market/host-compatibility.json \
                 --github-releases "$GH_RELEASES" \
                 --out "$DISPATCH"; then
-              if [[ "$(jq -r '.status' "$DISPATCH")" == "READY" && "$(jq -r '.needs_mcp_build' "$DISPATCH")" == "false" ]]; then
-                source=published
-              fi
+              selected="$(node scripts/plugin-programs.mjs --for-dispatch "$DISPATCH")"
+              if [[ -z "$selected" ]]; then source=published; fi
             fi
           fi
           echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "selected=$selected" >> "$GITHUB_OUTPUT"
 
   compile:
     needs: select
@@ -118,19 +120,27 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          SELECTED: ${{ needs.select.outputs.selected }}
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == Windows ]]; then
             export RUSTFLAGS="-C link-arg=/Brepro"
           fi
-          args=(--locked --release --bins --target "$TARGET" -p agistack-browser-mcp -p agistack-lsp-mcp)
+          args=(--locked --release --bins --target "$TARGET")
+          case "$SELECTED" in browser|lsp|browser,lsp) ;; *) exit 1 ;; esac
+          IFS=, read -ra selected <<< "$SELECTED"
+          for name in "${selected[@]}"; do args+=(-p "agistack-$name-mcp"); done
           cargo clippy "${args[@]}" -- -D warnings
           cargo build "${args[@]}"
+          mkdir -p target/ci-mcp
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=".exe"; fi
+          for name in "${selected[@]}"; do
+            cp "target/$TARGET/release/agistack-$name-mcp$suffix" target/ci-mcp/
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: mcp-${{ matrix.platform }}
-          path: |
-            target/${{ matrix.target }}/release/agistack-browser-mcp${{ runner.os == 'Windows' && '.exe' || '' }}
-            target/${{ matrix.target }}/release/agistack-lsp-mcp${{ runner.os == 'Windows' && '.exe' || '' }}
+          path: target/ci-mcp/*
           if-no-files-found: error
           retention-days: 3

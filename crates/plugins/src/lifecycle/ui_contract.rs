@@ -8,7 +8,14 @@ pub(super) fn same_ui_contract(before: &PluginUiSpec, after: &PluginUiSpec) -> b
     }
     let mut normalized = after.clone();
     for (view, old) in normalized.views.iter_mut().zip(&before.views) {
+        if (view.nav_group == "standalone") != (old.nav_group == "standalone") {
+            return false;
+        }
         view.nav_group.clone_from(&old.nav_group);
+        view.title.clone_from(&old.title);
+        view.icon.clone_from(&old.icon);
+        view.description.clone_from(&old.description);
+        view.order = old.order;
     }
     normalized.same_entries(before)
 }
@@ -34,6 +41,7 @@ mod tests {
         let before = chat();
         let mut after = before.clone();
         after.views[0].nav_group = "work".into();
+        after.views[0].title = "New title".into();
         assert!(same_ui_contract(&before, &after));
         assert!(same_ui_contract(&after, &before));
     }
@@ -45,6 +53,7 @@ mod tests {
         after.views[0].nav_group = "work".into();
         after.isolation = Some("sandbox".into());
         after.notifications = Some(serde_json::from_value(json!({"types":["notice"]})).unwrap());
+        after.views[0].title = "New title".into();
         assert!(same_ui_contract(&before, &after));
         assert!(same_ui_contract(&after, &before));
         after.views[0].entry = Some("ui/different.mjs".into());
@@ -64,6 +73,7 @@ mod tests {
             assert!(!same_ui_contract(&changed, &before));
         };
         reject(|ui| ui.views[0].entry = Some("ui/other.mjs".into()));
+        reject(|ui| ui.views[0].nav_group = "standalone".into());
         reject(|ui| ui.views[0].id = "other".into());
         reject(|ui| ui.views[0].renderer = agistack_runtime::PluginUiRenderer::SandboxIframe);
         reject(|ui| ui.views.clear());

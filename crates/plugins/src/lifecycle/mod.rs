@@ -23,7 +23,7 @@ mod session_modules;
 mod staged;
 mod toggle;
 mod ui_contract;
-mod uninstall;
+pub(crate) mod uninstall;
 
 /// Time out the activation callback *inside* the runtime's mount boundary.
 /// Cancelling the entire mount would skip the Fiber's effect-stack cleanup.

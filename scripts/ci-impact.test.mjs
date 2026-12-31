@@ -516,7 +516,7 @@ test('planCiImpact covers extra-Cargo include_str! deps, ignored integration tes
 
   // Finding #8: market-programs covers plugin_cli, program.rs, and plugin-market-index.yml.
   for (const file of [
-    'apps/host/src/plugin_cli/project.rs',
+    'apps/plugin-cli/src/project.rs',
     'crates/plugins/src/program.rs',
     'scripts/lib/plugin-programs.test.mjs',
     '.github/workflows/plugin-market-index.yml',
@@ -576,4 +576,18 @@ test('ci-impact CLI handles dash-prefixed commit messages and labels without par
   const parsed = JSON.parse(out);
   assert.equal(parsed.mode, 'full');
   assert.ok(parsed.reasons.some((r) => r.includes('ci:full')));
+});
+
+test('a release note keeps the plugin test scope and still runs governance checks', () => {
+  const note = '.changesets/plugin-script.json';
+  const changedFiles = ['plugins/agistack.bot-acp/backend/src/lib.rs', note];
+  const narrowed = planCiImpact({ repoRoot: REPO_ROOT, changedFiles });
+  assert.equal(narrowed.mode, 'incremental');
+  assert.equal(narrowed.run_script_tests, true);
+  assert.equal(narrowed.run_market_programs, false);
+  assert.equal(narrowed.run_signed_automation, true);
+  const mcp = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [note, 'plugins/agistack.lsp/agistack-plugin.toml'] });
+  assert.equal(mcp.run_market_programs, true);
+  const unknown = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['.changesets/publish.mjs'] });
+  assert.equal(unknown.mode, 'full');
 });

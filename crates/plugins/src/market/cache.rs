@@ -42,6 +42,8 @@ impl Requests {
 
 pub(super) fn allows_stale_fallback(err: &str) -> bool {
     !err.contains("signature")
+        && !err.contains("market policy")
+        && !err.contains("v3 index")
         && !err.contains("$.schema_version")
         && !err.contains("$.version")
         && !err.contains("unsupported index")

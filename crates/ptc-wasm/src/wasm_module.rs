@@ -2,6 +2,7 @@
 //! caller. Guest bytes can neither select a grant set nor invent a caller.
 mod instance;
 mod portable;
+mod script;
 mod session;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -166,6 +167,7 @@ impl WasmModuleHost {
         let module = Module::from_binary(engine, bytes)?;
         let service =
             agistack_runtime::scoped_api::service::service_name(&expected).map_err(Error::msg)?;
+        script::validate(&expected, &module)?;
         if let Some(name) = service {
             if expected.runtime.parallel
                 && !matches!(
@@ -504,9 +506,15 @@ impl GuestCallbacks for Mount {
 
     async fn event(
         &self,
-        _: GuestEventKind,
+        kind: GuestEventKind,
         env: agistack_runtime::EventEnvelope,
     ) -> RuntimeResult<Value> {
+        if matches!(kind, GuestEventKind::Request)
+            && env.topic.starts_with("tools.invoke.")
+            && script::enabled(&self.code.manifest)
+        {
+            return self.execute_script(env).await;
+        }
         let mut principal = agistack_runtime::scoped_api::guest::guest_principal(&self.host, &env);
         if self.code.artifact.is_some() {
             let session_tool = !env.caller_superadmin && env.caller_auth_method == "session_tool";

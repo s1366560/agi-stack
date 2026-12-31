@@ -96,12 +96,13 @@ impl RequestSnapshot {
         scope: &ScopePath,
         topic: &str,
         dependency: &crate::manifest::PluginDependencySpec,
+        consumer: &crate::PluginManifestV2,
     ) -> Option<(String, Registration)> {
         let (owner, layer) = self.authorized_provider(
             topic,
             &dependency.target,
             None,
-            dependency.version_range.as_deref(),
+            Some((consumer, dependency)),
         )?;
         if &layer != scope {
             return None;
@@ -144,7 +145,10 @@ impl RequestSnapshot {
         topic: &str,
         capability: &str,
         callback: Option<&str>,
-        version_range: Option<&str>,
+        requirements: Option<(
+            &crate::PluginManifestV2,
+            &crate::manifest::PluginDependencySpec,
+        )>,
     ) -> Option<(String, ScopePath)> {
         let layer = self
             .layers
@@ -163,9 +167,12 @@ impl RequestSnapshot {
             };
             let manifest = authority.manifest();
             if !manifest.provides.iter().any(|item| item == capability)
-                || version_range.is_some_and(|range| {
-                    !range.trim().is_empty()
-                        && !crate::dependency_version_satisfies(&manifest.version, range)
+                || requirements.is_some_and(|(consumer, dep)| {
+                    !consumer.accepts_protocol(capability, manifest)
+                        || dep.version_range.as_deref().is_some_and(|range| {
+                            !range.trim().is_empty()
+                                && !crate::dependency_version_satisfies(&manifest.version, range)
+                        })
                 })
                 || !manifest
                     .events

@@ -1,5 +1,5 @@
 //! Plugin configuration persistence, secret field vault storage, boot hydration,
-//! uninstall purge, and redacted `GET` config lookup for [`PluginManager`].
+//! and redacted `GET` config lookup for [`PluginManager`].
 
 use std::collections::BTreeSet;
 
@@ -444,29 +444,6 @@ impl PluginManager {
                         "failed to hydrate plugin config secret from vault"
                     );
                 }
-            }
-        }
-    }
-
-    /// Purge persisted plugin config secrets from `ScopedSecretPort` on uninstall.
-    pub(crate) async fn purge_config_secrets(&self, plugin_id: &str, manifest: &PluginManifestV2) {
-        if self.kernel.secret_port().is_none() {
-            return;
-        }
-        let Ok(resource) = self.resource_id(plugin_id) else {
-            return;
-        };
-        for key in self.config_secret_keys(manifest) {
-            if self
-                .kernel
-                .delete_plugin_secret(CONFIG_SECRET_TENANT, &resource, &key)
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    plugin = %plugin_id,
-                    "failed to purge uninstalled plugin config secret from vault"
-                );
             }
         }
     }

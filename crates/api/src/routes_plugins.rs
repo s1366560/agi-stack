@@ -20,16 +20,20 @@ use crate::contracts_host::{
 };
 use crate::contracts_plugins::{
     CompatibilityExemptionDto, PluginBatchToggleRequest, PluginConfigPatchRequest,
-    PluginConfigUpdateRequest, PluginConfigUpdateResponse, PluginDiagnosticsDto, PluginInspectDto,
-    PluginInspectRequest, PluginInstallRequestDto, PluginLogEntryDto, PluginOverviewDto,
-    PluginPatchRevision, PluginRowInsertRequest, PluginRowRemoveQuery, PluginTaskDto,
-    PluginToggleRequest, PluginToggleResponse, SetExemptionRequest,
+    PluginConfigUpdateRequest, PluginConfigUpdateResponse, PluginDataDeletionRequest,
+    PluginDiagnosticsDto, PluginInspectDto, PluginInspectRequest, PluginInstallRequestDto,
+    PluginLogEntryDto, PluginOverviewDto, PluginPatchRevision, PluginRetirementDto,
+    PluginRowInsertRequest, PluginRowRemoveQuery, PluginTaskDto, PluginToggleRequest,
+    PluginToggleResponse, SetExemptionRequest,
 };
 use crate::contracts_profile::PluginProfilePatchRequest;
 use crate::state::ApiState;
 
 #[path = "routes_plugins_market.rs"]
 mod market;
+
+#[path = "routes_plugins_retirement.rs"]
+mod retirement;
 
 pub(crate) const PATCH_REVISION_HEADER: &str = "x-agistack-patch-revision";
 const PATCH_CONFLICT: &str = "plugin_manager/revision_conflict";
@@ -90,6 +94,12 @@ pub fn plugin_api_routes() -> Router<ApiState> {
         .route("/plugins/exemptions/{id}", delete(revoke_exemption))
         .route("/plugins/logs", get(query_logs).delete(clear_logs))
         .route("/plugins/diagnostics", get(get_diagnostics))
+        .route("/plugins/retirements", get(retirement::plugin_retirements))
+        .route(
+            "/plugins/{id}/retirement/{generation}/retry",
+            post(retirement::retry_retirement),
+        )
+        .route("/plugins/{id}/data", delete(retirement::delete_plugin_data))
         .route("/plugins/batch/toggle", post(toggle_plugins))
         .route("/plugins/batch/patch", post(patch_profile))
         .route("/plugins/rows", post(insert_plugin_row))
@@ -333,7 +343,16 @@ struct PluginConfigQuery {
 
 fn lifecycle_error(message: String) -> (StatusCode, Json<Value>) {
     match message.as_str() {
-        "plugin_manager/row_conflict" => (StatusCode::CONFLICT, Json(json!({"error":message}))),
+        "plugin_manager/row_conflict"
+        | "plugin_manager/commit_in_progress"
+        | "plugin_manager/retirement_conflict"
+        | "plugin_manager/shared_storage_retirement_requires_coordination" => {
+            (StatusCode::CONFLICT, Json(json!({"error":message})))
+        }
+        "plugin_manager/cleanup_pending" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":message})),
+        ),
         PATCH_CONFLICT
         | "CONFIG_SAVE_FAILED"
         | "CONFIG_RECOVERY_PENDING"
@@ -649,7 +668,7 @@ async fn cancel_plugin_task(
         .plugin_manager
         .tasks()
         .cancel(&id)
-        .map_err(bad_request)?;
+        .map_err(lifecycle_error)?;
     Ok(Json(task.into()))
 }
 

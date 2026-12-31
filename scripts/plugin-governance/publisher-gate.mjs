@@ -7,6 +7,7 @@ import { auditPluginContractChange, baselineSupportsRequirements } from './contr
 import { validatePolicyPackageOverrides } from './contract-continuity.mjs';
 import { validateReleaseStateIntegrity } from './release-state.mjs';
 import { compareSemver, isPrerelease, trySatisfiesRange } from './semver.mjs';
+import { EMPTY_POLICY, hiddenRelease, indexMarketPolicy } from './market-policy.mjs';
 import { computePlanSha256 } from './version-planner.mjs';
 
 export const DEFAULT_DESKTOP_RELEASE_REPO = 's1366560/agi-stack-releases';
@@ -208,7 +209,7 @@ function checkPublishedSelfImmutability({ plugin, selfAsset, audit, policy }) {
   return null;
 }
 
-function validatePolicyReceiptsAgainstPublishedIndex(policy, v2ById) {
+function validatePolicyReceiptsAgainstPublishedIndex(policy, v2ById, distribution) {
   const blockers = [];
   const overrides = policy?.package_overrides && typeof policy.package_overrides === 'object'
     ? policy.package_overrides
@@ -231,6 +232,7 @@ function validatePolicyReceiptsAgainstPublishedIndex(policy, v2ById) {
     const v2Asset = Array.isArray(v2Pkg?.versions)
       ? v2Pkg.versions.find((v) => v.version === ver) ?? null
       : null;
+    if (!v2Asset && expectedSha && hiddenRelease(distribution, pluginId, ver)?.archive_sha256 === expectedSha) continue;
     if (!v2Asset) {
       blockers.push({
         code: 'BLOCK_UNPUBLISHED_VERIFICATION_RECEIPT',
@@ -313,7 +315,8 @@ export function evaluatePublisherGate({
   const v2ById = new Map(
     (Array.isArray(v2Index?.packages) ? v2Index.packages : []).map((pkg) => [pkg.id, pkg]),
   );
-  blockers.push(...validatePolicyReceiptsAgainstPublishedIndex(policy, v2ById));
+  const distribution = indexMarketPolicy(v2Index?.version === 3 ? v2Index.release_policy : EMPTY_POLICY, releaseState);
+  blockers.push(...validatePolicyReceiptsAgainstPublishedIndex(policy, v2ById, distribution));
   const legacyBaseline = (policy?.host_releases ?? []).find((r) => r.id === 'desktop-0.2.0')
     ?? (policy?.host_releases ?? [])[0]
     ?? null;
@@ -324,6 +327,9 @@ export function evaluatePublisherGate({
     const selfAsset = Array.isArray(v2Pkg?.versions)
       ? v2Pkg.versions.find((v) => v.version === plugin.version) ?? null
       : null;
+    if (!selfAsset && hiddenRelease(distribution, plugin.id, plugin.version)
+        && releaseState?.packages?.[plugin.id]?.exported_versions?.includes(plugin.version)
+        && !plannedPublishIds.has(plugin.id)) continue;
     const alreadyPublished = selfAsset !== null;
     const baselinePackage = alreadyPublished
       ? findPrecedingPublishedBaseline(v2Pkg, plugin.version)
@@ -391,7 +397,8 @@ export function evaluatePublisherGate({
       })
       : true;
 
-    if (!legacySupported && !Object.prototype.hasOwnProperty.call(legacyCaps, plugin.id)) {
+    // Schema 3.0 releases are projected exclusively into v3. Still require a compatible signed client below.
+    if (!legacySupported && audit.schemaVersion !== '3.0' && !Object.prototype.hasOwnProperty.call(legacyCaps, plugin.id)) {
       blockers.push({
         code: 'BLOCK_LEGACY_V1_UNPROTECTED',
         plugin_id: plugin.id,

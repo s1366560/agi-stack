@@ -5,7 +5,7 @@ pub fn manifest() -> agistack_plugin_sdk::PluginManifestV2 {
 
 #[cfg(feature = "in-host")]
 mod plugin;
-#[cfg(any(feature = "in-host", target_arch = "wasm32"))]
+#[cfg(any(test, feature = "in-host", target_arch = "wasm32"))]
 mod policy;
 #[cfg(feature = "in-host")]
 pub use plugin::*;

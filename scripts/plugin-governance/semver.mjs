@@ -226,15 +226,6 @@ function nextCoreFromStable(v, level) {
   throw new Error(`Unsupported stable bump level: '${level}'`);
 }
 
-function bumpStableAbove(base, level) {
-  if (base.prerelease.length === 0) return nextCoreFromStable(base, level);
-  const core = `${base.major}.${base.minor}.${base.patch}`;
-  if (level === 'patch') return core;
-  if (level === 'minor') return base.patch === 0 ? core : `${base.major}.${base.minor + 1}.0`;
-  if (level === 'major') return base.minor === 0 && base.patch === 0 ? core : `${base.major + 1}.0.0`;
-  throw new Error(`Unsupported stable bump level: '${level}'`);
-}
-
 export function bumpVersion({
   current,
   publishedFloor = null,
@@ -260,7 +251,15 @@ export function bumpVersion({
   const effectiveBase = floor && compareSemver(floor, cur) > 0 ? floor : cur;
 
   if (level === 'patch' || level === 'minor' || level === 'major') {
-    return bumpStableAbove(effectiveBase, level);
+    if (effectiveBase.prerelease.length === 0) return nextCoreFromStable(effectiveBase, level);
+    // Stable bump intent changes the size of a preview, never its channel.
+    // Only an explicit graduate changes the publication channel to stable.
+    return bumpVersion({
+      current: effectiveBase.raw,
+      level: 'prerelease',
+      prereleaseTag: effectiveBase.prerelease[0],
+      targetLevel: level,
+    });
   }
 
   if (level === 'prerelease') {

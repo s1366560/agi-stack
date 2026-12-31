@@ -787,3 +787,6 @@ async fn asset_tickets_and_ui_leases_roundtrip_and_revoke() {
 
     teardown_schema(&replica_a, &schema).await;
 }
+
+#[path = "multi_replica_state/retirement.rs"]
+mod retirement;

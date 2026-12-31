@@ -1,5 +1,7 @@
 # AGI Stack 插件版本治理与自动化 Release PR 设计文档
 
+> 新版独立 CLI、Schema 3.0、签名市场和卸载保留规则见[插件独立发布与退役](plugin-independent-delivery.md)。
+
 - **状态**: Stage 1 设计提案（仅文档，待评审与协调确认）
 - **审计基线**: `origin/main` @ `53cf498ea`（`#256` 合并提交）；失败运行 [Plugin Market Index #51275718691](https://github.com/s1366560/agi-stack/actions/runs/51275718691)
 - **适用范围**: `s1366560/agi-stack` 全部 24 个第一方插件（`plugins/agistack.*`）、4 个内置精选插件（`crates/plugins/src/builtin_catalog.rs`，导出 7 个历史/演示归档）、共享 SDK/契约/工具链与 GitHub Releases / GitHub Pages 静态市场发布链路

@@ -1,5 +1,7 @@
 # 在仓库外构建和签名插件
 
+> 新版独立 CLI、Schema 3.0、签名市场和卸载保留规则见[插件独立发布与退役](plugin-independent-delivery.md)。
+
 开发机用 `agistack-host plugin` 创建和构建项目。生产宿主直接安装预构建的 `.agipkg`，无需 Cargo、Node 或 pnpm。安装包只包含声明的入口和发布资源。签名不授予路由、存储、工具或事件权限。
 
 ## 创建项目

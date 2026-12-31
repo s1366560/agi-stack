@@ -1,0 +1,169 @@
+//! Signed delivery contract. Capability protocol majors are independent of
+//! package SemVer. Existing v2 packages keep their original serialized shape.
+use super::*;
+
+pub const PLUGIN_SCHEMA_VERSION_V3: &str = "3.0";
+pub const PLUGIN_DELIVERY_ABI: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(
+    test,
+    ts(
+        export,
+        export_to = "../../../packages/plugin-contracts/src/generated/"
+    )
+)]
+pub struct PluginDeliverySpec {
+    pub abi_major: u32,
+    pub data_read_min: u32,
+    pub data_read_max: u32,
+    pub data_write: u32,
+    #[serde(default)]
+    pub provides: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub requires: BTreeMap<String, u32>,
+}
+
+impl PluginDeliverySpec {
+    pub fn reads(&self, version: u32) -> bool {
+        (self.data_read_min..=self.data_read_max).contains(&version)
+    }
+
+    /// Both generations can write while requests drain. Neither direction
+    /// is optional, even when the requested operation is a rollback.
+    pub fn can_coexist(&self, other: &Self) -> bool {
+        self.reads(other.data_write) && other.reads(self.data_write)
+    }
+}
+
+impl PluginManifestV2 {
+    pub(super) fn validate_delivery(&self) -> Result<(), String> {
+        let spec = match (&self.delivery, self.schema_version.as_str()) {
+            (None, PLUGIN_SCHEMA_VERSION_V3) => return Err("Schema 3.0 requires delivery".into()),
+            (None, _) => return Ok(()),
+            (Some(spec), PLUGIN_SCHEMA_VERSION_V3) => spec,
+            (Some(_), _) => return Err("delivery requires Schema 3.0".into()),
+        };
+        if !self.runtime.parallel
+            || self.runtime.kind == PluginRuntimeKind::NativeModule
+            || spec.abi_major != PLUGIN_DELIVERY_ABI
+        {
+            return Err("unsupported delivery ABI or non-parallel guest".into());
+        }
+        if self
+            .permissions
+            .required
+            .iter()
+            .chain(&self.permissions.optional)
+            .any(|p| p.starts_with("event:request:host.service."))
+        {
+            return Err("v3 guests cannot rely on a compiled business adapter".into());
+        }
+        if spec.data_read_min == 0 || !spec.reads(spec.data_write) {
+            return Err("delivery must read its own data version".into());
+        }
+        let check = |declared: &BTreeMap<String, u32>, names: Vec<&str>| {
+            let capabilities = names
+                .into_iter()
+                .filter(|name| name.starts_with("capability:"))
+                .collect::<BTreeSet<_>>();
+            if capabilities.len() != declared.len()
+                || declared
+                    .iter()
+                    .any(|(name, major)| *major == 0 || !capabilities.contains(name.as_str()))
+            {
+                return Err("delivery must version exactly the declared capabilities".to_owned());
+            }
+            Ok(())
+        };
+        check(
+            &spec.provides,
+            self.provides.iter().map(String::as_str).collect(),
+        )?;
+        check(
+            &spec.requires,
+            self.dependencies
+                .iter()
+                .map(|d| d.target.as_str())
+                .collect(),
+        )
+    }
+
+    pub fn accepts_protocol(&self, target: &str, provider: &Self) -> bool {
+        self.delivery
+            .as_ref()
+            .and_then(|s| s.requires.get(target))
+            .is_none_or(|required| {
+                provider
+                    .delivery
+                    .as_ref()
+                    .and_then(|s| s.provides.get(target))
+                    == Some(required)
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn guest() -> PluginManifestV2 {
+        let mut m = PluginManifestV2::new(
+            "example.v3",
+            "Demo",
+            "1.0.0",
+            PluginRuntimeKind::Declarative,
+        );
+        m.schema_version = PLUGIN_SCHEMA_VERSION_V3.into();
+        m.runtime.parallel = true;
+        m.delivery = Some(PluginDeliverySpec {
+            abi_major: 3,
+            data_read_min: 1,
+            data_read_max: 2,
+            data_write: 1,
+            provides: BTreeMap::new(),
+            requires: BTreeMap::new(),
+        });
+        m
+    }
+
+    #[test]
+    fn signed_contract_requires_exact_capability_coverage() {
+        let mut m = guest();
+        m.validate().unwrap();
+        let cap = "capability:notes";
+        m.provides.push(cap.into());
+        assert!(m.validate().is_err());
+        m.delivery.as_mut().unwrap().provides.insert(cap.into(), 1);
+        m.validate().unwrap();
+        let mut consumer = guest();
+        consumer
+            .delivery
+            .as_mut()
+            .unwrap()
+            .requires
+            .insert(cap.into(), 2);
+        assert!(!consumer.accepts_protocol(cap, &m));
+        m.delivery.as_mut().unwrap().provides.insert(cap.into(), 2);
+        assert!(consumer.accepts_protocol(cap, &m));
+        m.schema_version = "2.2".into();
+        assert!(m.validate().is_err());
+        m.delivery = None;
+        assert!(serde_json::to_value(&m).unwrap().get("delivery").is_none());
+    }
+
+    #[test]
+    fn coexistence_checks_old_and_new_writers() {
+        let old = guest().delivery.unwrap();
+        let mut new = old.clone();
+        new.data_write = 2;
+        assert!(old.can_coexist(&new));
+        new.data_read_min = 2;
+        assert!(!old.can_coexist(&new));
+        new.data_read_min = 1;
+        new.data_write = 3;
+        new.data_read_max = 3;
+        assert!(!old.can_coexist(&new));
+    }
+}

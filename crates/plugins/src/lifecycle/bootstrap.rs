@@ -64,6 +64,9 @@ impl PluginManager {
                 .record("error", "lifecycle", None, None, error, json!({}));
             return;
         }
+        if !options.disable_external_plugins {
+            self.resume_retirements_locked().await;
+        }
 
         // Collect all candidate manifests that should be enabled.
         // Tuple: (plugin_id, manifest, use_native_only).
@@ -238,11 +241,16 @@ impl PluginManager {
                 .collect()
         };
         let managed = self.scan_parallel_packages(&reserved);
+        let retired = self
+            .ledger
+            .read()
+            .map(|g| g.retired.keys().cloned().collect::<BTreeSet<_>>())
+            .unwrap_or_default();
         for dir in dirs {
             if dir
                 .file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(|id| managed.contains(id))
+                .is_some_and(|id| managed.contains(id) || retired.contains(id))
             {
                 continue;
             }
@@ -263,7 +271,10 @@ impl PluginManager {
                     continue;
                 }
             };
-            if reserved.contains(&manifest.id) || managed.contains(&manifest.id) {
+            if reserved.contains(&manifest.id)
+                || managed.contains(&manifest.id)
+                || self.check_unclaimed_namespace(&manifest.id).is_err()
+            {
                 self.logs.record(
                     "warn",
                     "lifecycle",
@@ -350,6 +361,8 @@ impl PluginManager {
         plugin_id: &str,
         grants: Option<Vec<String>>,
     ) -> Result<(), String> {
+        // A packaged fallback must never inherit a retired guest's namespace.
+        self.check_unclaimed_namespace(plugin_id)?;
         let package = self.instance_package(plugin_id);
         let factory = self
             .native_factories

@@ -480,7 +480,7 @@ async fn late_disk_failure_or_activation_timeout_undo_cascade_registrations() {
 }
 
 #[tokio::test]
-async fn package_tasks_preserve_an_active_version_on_failure_and_advance_the_profile_once() {
+async fn package_tasks_preserve_an_active_version_on_failure_and_publish_cleanup_separately() {
     let profile = Profile::new();
     let pm = profile.manager();
     let observed = observe_changes(&pm);
@@ -548,7 +548,8 @@ async fn package_tasks_preserve_an_active_version_on_failure_and_advance_the_pro
     );
     assert!(pm.kernel().active_manifest(A).is_none());
     assert_eq!(*observed.lock().unwrap(), [1, 2]);
-    assert_eq!(pm.patch_revision().unwrap(), 2);
+    // Cleanup acknowledgement advances CAS without a second activation event.
+    assert_eq!(pm.patch_revision().unwrap(), 3);
     pm.kernel().dispose().await;
 }
 
@@ -722,3 +723,5 @@ rows:
     }
     pm.kernel().dispose().await;
 }
+
+mod retirement;

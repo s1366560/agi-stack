@@ -405,3 +405,62 @@ test('evaluateMarketDrift verifies curated 4-source multi-version and prerelease
   assert.equal(parityErr.needsPublish, true);
   assert.match(parityErr.reason, /manifest_json mismatch/);
 });
+
+test('signed v3 governs exact archives, retains deprecated packages and accepts a fully retired catalog', () => {
+  const kp = makeSigner();
+  const fx = makeFixture(kp);
+  const v1 = JSON.parse(fx.v1Bytes);
+  const v2 = JSON.parse(fx.v2Bytes);
+  const entry = { plugin_id: 'agistack.demo', version: '1.0.0', archive_sha256: SHA_A, state: 'deprecated', reason: 'End of support' };
+  const marketPolicy = { schema_version: 1, releases: [entry] };
+  const v3 = { ...v2, version: 3, schema_version: 3, release_policy: marketPolicy };
+  const evaluate = (opts = {}) => {
+    const input = { ...fx, marketPolicy };
+    for (const [name, doc] of Object.entries({ v1, v2, v3 })) {
+      const data = Buffer.from(JSON.stringify(doc));
+      input[`${name}Bytes`] = data;
+      input[`${name}SigBytes`] = kp.sign(data);
+    }
+    return evaluateMarketDrift({ ...input, ...opts });
+  };
+  assert.equal(evaluate().needsPublish, false);
+  assert.equal(evaluate({ v3SigBytes: null }).needsPublish, true);
+  assert.throws(() => evaluate({ marketPolicy: { schema_version: 1, releases: [] } }), /release_policy mismatch/);
+  entry.archive_sha256 = 'b'.repeat(64);
+  assert.throws(() => evaluate(), /deprecated archive/);
+  entry.archive_sha256 = SHA_A;
+  entry.state = 'withdrawn';
+  assert.throws(() => evaluate(), /Hidden release/);
+  v1.packages = [];
+  v2.packages = [];
+  v3.packages = [];
+  for (entry.state of ['withdrawn', 'revoked', 'retired']) {
+    assert.equal(evaluate().needsPublish, false);
+  }
+  marketPolicy.releases.push({ ...entry });
+  assert.throws(() => evaluate(), /duplicate market policy/);
+});
+
+test('schema 3.0 stays in v3, with identical generation and signer across indexes', () => {
+  const kp = makeSigner();
+  const fx = makeFixture(kp);
+  const v2 = JSON.parse(fx.v2Bytes);
+  const v3 = { ...v2, version: 3, schema_version: 3, release_policy: { schema_version: 1, releases: [] } };
+  const asset = v3.packages[0].versions[0];
+  asset.contracts = { schema_version: '3.0' };
+  asset.schema_version = '3.0';
+  asset.delivery = { abi_major: 3 };
+  const update = (name, doc) => {
+    const data = Buffer.from(JSON.stringify(doc));
+    fx[`${name}Bytes`] = data;
+    fx[`${name}SigBytes`] = kp.sign(data);
+  };
+  update('v3', v3);
+  update('v2', v2);
+  assert.throws(() => evaluateMarketDrift(fx), /Schema projection mismatch/);
+  update('v1', { ...JSON.parse(fx.v1Bytes), packages: [] });
+  update('v2', { ...v2, packages: [] });
+  assert.equal(evaluateMarketDrift(fx).needsPublish, false);
+  update('v3', { ...v3, generated_at: '2026-01-01T01:00:00Z' });
+  assert.throws(() => evaluateMarketDrift(fx), /Atomic v3/);
+});

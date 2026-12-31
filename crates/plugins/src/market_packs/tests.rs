@@ -625,3 +625,103 @@ async fn plan_does_not_misreport_policy_denial_as_a_missing_dependency() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn direct_install_cannot_silently_downgrade_a_signed_plugin() {
+    let fixture = Fixture::new();
+    let mut m = PluginManifestV2::new(
+        "test.downgrade",
+        "Test",
+        "1.2.0",
+        PluginRuntimeKind::Declarative,
+    );
+    for version in ["1.2.0", "1.0.0"] {
+        m.version = version.into();
+        let task = fixture
+            .manager
+            .enqueue_install(PluginInstallRequest {
+                spec: fixture.write(&m).display().to_string(),
+                allow_incompatible: false,
+                accept_risk: false,
+                risk_reason: None,
+            })
+            .unwrap();
+        let done = fixture
+            .manager
+            .tasks
+            .wait_for(&task.id, 10000)
+            .await
+            .unwrap();
+        if version == "1.2.0" {
+            assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
+        } else {
+            assert_eq!(done.status, PluginTaskStatus::Failed, "{done:?}");
+            assert!(done.error.unwrap().contains("downgrade rejected"));
+        }
+    }
+    assert_eq!(
+        fixture.manager.manifest_for(&m.id).unwrap().version,
+        "1.2.0"
+    );
+}
+
+#[test]
+fn first_boot_and_packs_select_the_latest_installable_signed_release() {
+    let versions = ["3.0.0", "1.0.0"].map(|version| {
+        json!({
+            "version":version, "download_url":format!("https://example.org/{version}.agipkg"),
+            "sha256":"a".repeat(64),"signer_key_id":official_key_id().unwrap()
+        })
+    });
+    let raw = json!({"version":1,"packages":[{"id":"acme.test","name":"Test",
+        "install_spec":"acme.test","versions":versions}]});
+    let mut item = crate::parse_dsh_v1_index(&raw, "agistack-github", "https://example.org")
+        .unwrap()
+        .remove(0);
+    let host = agistack_runtime::HostCapabilitiesSnapshot::new(
+        "0.2.0",
+        "0.2.0",
+        "desktop",
+        "linux-x86_64",
+        vec![],
+        BTreeMap::new(),
+    );
+    for i in 0..2 {
+        item.versions[i].contracts = Some(crate::compat_resolver::MarketVersionContracts {
+            required_capabilities: vec!["future:extension".to_owned()],
+            ..Default::default()
+        });
+        item.resolution =
+            Some(crate::compat_resolver::resolve_market_item(&item, &host, &[], "stable").0);
+        if i == 0 {
+            assert_eq!(
+                official_remote(&item).unwrap().expected_version.as_deref(),
+                Some("1.0.0")
+            );
+        } else {
+            assert!(official_remote(&item).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn versioned_seeds_skip_incompatible_newest_release() {
+    let f = Fixture::new();
+    let mut m = PluginManifestV2::new("test.seed", "Test", "1.0.0", PluginRuntimeKind::Declarative);
+    for version in ["1.0.0", "2.0.0"] {
+        m.version = version.into();
+        if version == "2.0.0" {
+            m.compatibility.host_api = Some("^99.0.0".to_owned());
+        }
+        fs::rename(
+            f.write(&m),
+            f.seed.join(format!("test.seed-{version}.agipkg")),
+        )
+        .unwrap();
+    }
+    let plan = f.manager.resolve_install_plan(&[m.id]).await.unwrap();
+    assert!(plan.unresolved.is_empty(), "{plan:?}");
+    assert_eq!(plan.steps[0].version, "1.0.0");
+}
+
+mod delivery;

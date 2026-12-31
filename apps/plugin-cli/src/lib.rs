@@ -8,17 +8,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "Usage: agistack-host plugin <command>
-  init <dir> --template rust-wasm|rust-process|ts-fullstack|ui-only|mcp-bundle|declarative
+const HELP: &str = "Usage: agistack-plugin <command>
+Usage: agistack-host plugin <command>
+  init <dir> --template rust-wasm-v3|rust-wasm|rust-process|ts-fullstack|ui-only|mcp-bundle|declarative
   check <dir> [--strict]
   preview <index.json|package.json> [--base-url <https://...>]
-  dev <dir> [--host http://127.0.0.1:8000] [--once] [--accept-risk]
-  pack <dir> [--prebuilt] [--out-dir ./dist] [--overwrite]
+  dev <dir> (host CLI only) [--host http://127.0.0.1:8000] [--once] [--accept-risk]
+  pack <dir> [--locked] [--prebuilt] [--out-dir ./dist] [--overwrite]
   keygen --out <publisher.key>
   sign <package.agipkg> --key <publisher.key>
+  payload-digest <package.agipkg> [--trusted-keys <keys.json>]
   verify <package.agipkg> [--trusted-keys <keys.json>] [--same-payload-as <file>]
-  publish <dir-or-agipkg> --key <publisher.key> --target <oci://...|dir://...> [--base-url <https://...>] [--index-out <index.json>] [--title <title>] [--sign-index] [--include-prerelease] [--prebuilt] [--dry-run]
-  index-gen --input <sources.yaml> --output <index.json> [--v2-output <v2/index.json>] [--compat-policy <host-compatibility.json>] [--title <title>] [--sign-key <publisher.key>] [--include-prerelease]
+  publish <dir-or-agipkg> --key <publisher.key> --target <oci://...|dir://...> [--base-url <https://...>] [--index-out <index.json> --v3-output <v3/index.json> --policy <market-policy.json>] [--locked] [--title <title>] [--sign-index] [--include-prerelease] [--prebuilt] [--dry-run]
+  index-gen --input <sources.yaml> --output <index.json> [--v2-output <v2/index.json>] [--v3-output <v3/index.json>] [--policy <market-policy.json>] [--compat-policy <host-compatibility.json>] [--title <title>] [--sign-key <publisher.key>] [--include-prerelease]
   index-verify <index.json> [--trusted-keys <keys.json>]";
 
 struct Args {
@@ -34,18 +36,32 @@ impl Args {
             "dev" => (true, &["--host"], &["--once", "--accept-risk"]),
             "preview" => (true, &["--base-url"], &[]),
             "check" => (true, &[], &["--strict"]),
-            "pack" => (true, &["--out-dir"], &["--prebuilt", "--overwrite"]),
+            "pack" => (
+                true,
+                &["--out-dir"],
+                &["--prebuilt", "--overwrite", "--locked"],
+            ),
             "keygen" => (false, &["--out"], &[]),
             "sign" => (true, &["--key"], &[]),
+            "payload-digest" => (true, &["--trusted-keys"], &[]),
             "verify" => (true, &["--trusted-keys", "--same-payload-as"], &[]),
             "publish" => (
                 true,
-                &["--key", "--target", "--base-url", "--index-out", "--title"],
+                &[
+                    "--key",
+                    "--target",
+                    "--base-url",
+                    "--index-out",
+                    "--title",
+                    "--v3-output",
+                    "--policy",
+                ],
                 &[
                     "--sign-index",
                     "--include-prerelease",
                     "--prebuilt",
                     "--dry-run",
+                    "--locked",
                 ],
             ),
             "index-gen" => (
@@ -54,6 +70,8 @@ impl Args {
                     "--input",
                     "--output",
                     "--v2-output",
+                    "--v3-output",
+                    "--policy",
                     "--compat-policy",
                     "--title",
                     "--sign-key",
@@ -111,7 +129,7 @@ impl Args {
     }
 }
 
-pub(crate) async fn run(args: &[String]) -> Result<(), String> {
+pub async fn run(args: &[String]) -> Result<(), String> {
     let Some((command, tail)) = args.split_first() else {
         return Err(HELP.into());
     };
@@ -122,13 +140,10 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if matches!(command.as_str(), "--version" | "-V") && tail.is_empty() {
-        let version = crate::host_contracts_cli::host_release_version()?;
         println!(
-            "{}",
-            crate::cli::format_version_line(
-                &version,
-                agistack_plugins::AGISTACK_PLUGIN_API_VERSION
-            )
+            "agistack-plugin {} (host_api {})",
+            env!("CARGO_PKG_VERSION"),
+            agistack_plugins::AGISTACK_PLUGIN_API_VERSION
         );
         return Ok(());
     }
@@ -160,11 +175,12 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
             let manifest = if args.flags.contains("--prebuilt") {
                 agipkg::stage_prebuilt(args.path(), stage.path())?
             } else {
-                project::build_checked(
+                project::build_options(
                     args.path(),
                     stage.path(),
                     packing || strict_flag,
-                    !packing && strict_flag,
+                    (!packing && strict_flag) || args.flags.contains("--locked"),
+                    args.flags.contains("--locked"),
                 )?
             };
             prepare_bytecode(stage.path(), &manifest)?;
@@ -185,6 +201,9 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
                 println!("Checked {}@{}", manifest.id, manifest.version);
             }
         }
+        #[cfg(not(any(feature = "dev", test)))]
+        "dev" => return Err("use agistack-host plugin dev to deploy a local preview".into()),
+        #[cfg(any(feature = "dev", test))]
         "dev" => {
             project::dev(
                 args.path(),
@@ -204,6 +223,10 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
         "sign" => {
             let id = agipkg::sign(args.path(), Path::new(args.require("--key")?))?;
             println!("Signed {} with publisher {id}", args.path().display());
+        }
+        "payload-digest" => {
+            let keys = args.opts.get("--trusted-keys").map(Path::new);
+            println!("{}", payload_digest(args.path(), keys)?);
         }
         "verify" => {
             let trusted = args.opts.get("--trusted-keys").map(Path::new);
@@ -253,9 +276,14 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
                 compatibility_policy: args.opts.get("--compat-policy").map(PathBuf::from),
                 v2_output: args.opts.get("--v2-output").map(PathBuf::from),
             };
-            let count =
-                agistack_plugins::generate_market_index_with_options(input, output, &options)
-                    .await?;
+            let count = agistack_plugins::generate_market_catalogs(
+                input,
+                output,
+                &options,
+                args.opts.get("--v3-output").map(Path::new),
+                args.opts.get("--policy").map(Path::new),
+            )
+            .await?;
             let signed_note = if options.sign_key.is_some() {
                 " (signed)"
             } else {
@@ -287,6 +315,34 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Compare verified file contents without tying equality to signing time.
+fn payload_digest(path: &Path, keys: Option<&Path>) -> Result<serde_json::Value, String> {
+    let bytes = agipkg::read_archive(path)?;
+    let verified = agipkg::verify(&bytes, keys)?;
+    if keys.is_some() && (!verified.trusted || verified.signer_key_id.is_none()) {
+        return Err("publisher is not trusted".into());
+    }
+    let mut programs = BTreeMap::new();
+    for raw in &verified.manifest.runtime.mcp_servers {
+        if let (Some(name), Some(variants)) =
+            (raw["program"].as_str(), raw["program_variants"].as_object())
+        {
+            let mut targets = variants.keys().collect::<Vec<_>>();
+            targets.sort();
+            programs.insert(name, targets);
+        }
+    }
+    Ok(serde_json::json!({
+        "plugin_id": verified.manifest.id,
+        "archive_sha256": format!("{:x}", Sha256::digest(&bytes)),
+        "version": verified.manifest.version,
+        "checksums_sha256": format!("{:x}", Sha256::digest(&verified.files["CHECKSUMS.sha256"])),
+        "signer_key_id": verified.signer_key_id,
+        "trusted": verified.trusted,
+        "program_variants": programs,
+    }))
+}
+
 async fn publish_package(args: &Args) -> Result<(), String> {
     let source = args.path();
     let key = Path::new(args.require("--key")?);
@@ -298,6 +354,8 @@ async fn publish_package(args: &Args) -> Result<(), String> {
         let stage = tempfile::tempdir().map_err(|e| e.to_string())?;
         let manifest = if args.flags.contains("--prebuilt") {
             agipkg::stage_prebuilt(source, stage.path())?
+        } else if args.flags.contains("--locked") {
+            project::build_options(source, stage.path(), true, true, true)?
         } else {
             project::build(source, stage.path(), true)?
         };
@@ -351,12 +409,25 @@ async fn publish_package(args: &Args) -> Result<(), String> {
     let Some(dir_target) = target.strip_prefix("dir://") else {
         return Err("unsupported publish target (expected oci://... or dir://...)".into());
     };
+    if args.opts.contains_key("--index-out") {
+        args.require("--base-url")?;
+        if verified.manifest.delivery.is_some() || args.opts.contains_key("--v3-output") {
+            args.require("--v3-output")?;
+            if !args.flags.contains("--sign-index") {
+                return Err("v3 distribution requires --sign-index".into());
+            }
+        }
+    } else if args.opts.contains_key("--v3-output") || args.opts.contains_key("--policy") {
+        return Err("--v3-output and --policy require --index-out".into());
+    }
     let dest_dir = Path::new(dir_target);
     fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let dest_file = dest_dir.join(&filename);
     let tmp = dest_dir.join(format!(".publish-{}.tmp", uuid::Uuid::new_v4()));
     fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &dest_file).map_err(|e| e.to_string())?;
+    let result = save_package_file(&tmp, &dest_file, &bytes, false);
+    let _ = fs::remove_file(&tmp);
+    result?;
     println!(
         "Published {}@{} to {} publisher={signer_id} sha256={digest}",
         verified.manifest.id,
@@ -389,10 +460,12 @@ async fn publish_package(args: &Args) -> Result<(), String> {
             include_prerelease: args.flags.contains("--include-prerelease"),
             ..Default::default()
         };
-        let count = agistack_plugins::generate_market_index_with_options(
+        let count = agistack_plugins::generate_market_catalogs(
             &sources_file,
             Path::new(index_out),
             &options,
+            args.opts.get("--v3-output").map(Path::new),
+            args.opts.get("--policy").map(Path::new),
         )
         .await?;
         println!("Updated market index {index_out} ({count} packages)");

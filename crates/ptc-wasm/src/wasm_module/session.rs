@@ -10,6 +10,9 @@ impl WasmModuleHost {
         previous: Option<SessionModule>,
     ) -> Result<Self> {
         fn compile(input: SessionModule) -> Result<WasmModuleHost> {
+            if script::enabled(&input.manifest) {
+                return Err(Error::msg("script tools cannot hold session state"));
+            }
             let mut module = WasmModuleHost::compile(&input.bytes, input.manifest)?;
             module.artifact = Some(input.artifact);
             Ok(module)

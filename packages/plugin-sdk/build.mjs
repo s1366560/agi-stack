@@ -66,6 +66,9 @@ function compare(group, declared, callbacks) {
 
 export function checkSignatures(source, manifest) {
   const { runtime, permissions, routes = [], events = {} } = manifest;
+  if (manifest.schema_version === '3.0' && runtime?.kind === 'wasm_js') {
+    throw new Error('Schema 3.0 requires parallel delivery. QuickJS wasm_js supports Schema 2.x only.');
+  }
   if (!['2.0', '2.1', '2.2'].includes(manifest.schema_version) || runtime?.kind !== 'wasm_js'
     || ![manifest.id, manifest.name, manifest.version].every((v) => typeof v === 'string' && v.trim())) {
     throw new Error('Expected a Schema v2 wasm_js manifest with id, name and version');

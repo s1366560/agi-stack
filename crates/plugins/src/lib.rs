@@ -27,8 +27,8 @@ mod market_index;
 pub mod program;
 pub use agipkg::{TrustedPublisherEntry, TrustedPublisherStore};
 pub use market_index::{
-    generate_market_index, generate_market_index_with_options, push_oci_package,
-    verify_market_index, IndexGenOptions, VerifiedMarketIndex,
+    generate_market_catalogs, generate_market_index, generate_market_index_with_options,
+    push_oci_package, verify_market_index, IndexGenOptions, VerifiedMarketIndex,
 };
 pub mod market_packs;
 pub mod market_parsers;
@@ -59,6 +59,7 @@ pub use host_plugin_events::{
 };
 pub use lifecycle::bootstrap::PluginBootstrapOptions;
 pub use lifecycle::first_boot::{BootstrapState, BootstrapStatus, TOPIC_HOST_BOOTSTRAP_PROGRESS};
+pub use lifecycle::uninstall::PluginRetirementView;
 pub use log_store::{
     InstalledVersionRecord, InstalledVersionsLedger, PendingRestartItem, PluginLogEntry,
     PluginLogQuery, PluginLogStore,

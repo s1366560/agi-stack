@@ -84,6 +84,26 @@ export function release(kit,id,edits,legacy) {
   }
   const two=pack(2);
   if(!legacy) return [one,two];
+  if (id === 'ptc-wasm') {
+    // A signed parallel 2.1 release, with the original service and stream ABI.
+    const previous=read(manifest).replace('schema_version = "3.0"', 'schema_version = "2.1"')
+      .replace(/^version = ".+"$/m, 'version = "0.3.5"')
+      .replace(/^\[delivery\]\n[\s\S]*?(?=^\[compatibility\])/m, '')
+      .replace(/^required_capabilities = .*\n/m, '')
+      .replace('"sandbox:script:execute"', '"event:request:host.service.ptc-wasm"');
+    assert.doesNotMatch(previous, /sandbox:script:execute|\[delivery\]/);
+    writeFileSync(join(dir,manifest),previous);
+    writeFileSync(join(backend,'src/guest.rs'),`
+      agistack_plugin_sdk::service_adapter!(
+          PtcWasmGuest, PtcWasmGuestFactory, "ptc-wasm", crate::policy::dispatch
+      );
+      agistack_plugin_sdk::stream_service!(PtcWasmGuest, "ptc-wasm");`);
+    writeFileSync(join(backend,'src/policy.rs'),read('backend/src/policy.rs')
+      .replace('#[cfg(any(test, target_arch = "wasm32"))]\npub fn catalog', '#[cfg(test)]\npub fn catalog')
+      .replace('#[cfg(feature = "in-host")]\npub fn dispatch', 'pub fn dispatch')
+      .replace('OUTPUT_PREFIX: &str = ""', 'OUTPUT_PREFIX: &str = "ptc-legacy-"'));
+    return [one,two,pack('legacy')];
+  }
   // Reproduce the pre-stream delegation ABI with the current SDK.
   for (const [file] of edits) writeFileSync(join(dir,file),read(file));
   const [name,old]={

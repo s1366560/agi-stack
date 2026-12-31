@@ -14,6 +14,7 @@ pub(crate) mod local;
 pub(crate) mod npm;
 pub(crate) mod oci;
 pub(crate) mod output;
+pub(crate) mod release_policy;
 mod sources;
 #[cfg(test)]
 mod tests;
@@ -177,14 +178,14 @@ impl Record {
 
     fn add(
         &mut self,
-        pkg: Package,
+        pkg: &Package,
         url: String,
         digest: String,
         candidate_published_at: Option<String>,
         policy: Option<&v2::HostCompatibilityPolicy>,
         emit_contracts: bool,
     ) -> Result<(), String> {
-        let manifest = pkg.manifest;
+        let manifest = &pkg.manifest;
         let version = Version::parse(&manifest.version).map_err(|_| "invalid package version")?;
         if let Some(existing) = self.versions.get(&version) {
             if existing["sha256"] != digest {
@@ -208,12 +209,16 @@ impl Record {
             "download_url":url,"sha256":digest,"signer_key_id":pkg.signer_key_id,
             "prerelease":is_prerelease,
         });
+        if let Some(delivery) = &manifest.delivery {
+            descriptor["delivery"] = json!(delivery);
+            descriptor["schema_version"] = json!(manifest.schema_version);
+        }
         if let Some(ts) = published_at {
             descriptor["published_at"] = Value::String(ts);
         }
         if emit_contracts || policy.is_some() || !pkg.contracts.is_empty() {
             let mut contracts = crate::compat_resolver::extract_version_contracts_from_manifest(
-                &manifest,
+                manifest,
                 &pkg.contracts,
             );
             if let Some(compat_policy) = policy {
@@ -228,7 +233,7 @@ impl Record {
                     .get(&manifest.id)
                     .is_some_and(|capped| capped == &manifest.version)
                 {
-                    let (summary_val, summary_icon) = Self::build_summary(&manifest, &pkg.files)?;
+                    let (summary_val, summary_icon) = Self::build_summary(manifest, &pkg.files)?;
                     self.summaries
                         .insert(version.clone(), (summary_val, summary_icon));
                 }
@@ -255,7 +260,7 @@ impl Record {
         self.descriptors_size += descriptor.to_string().len();
         self.versions.insert(version.clone(), descriptor);
         if !is_prerelease && self.latest.as_ref().is_none_or(|(v, _, _)| &version > v) {
-            let (value, icon) = Self::build_summary(&manifest, &pkg.files)?;
+            let (value, icon) = Self::build_summary(manifest, &pkg.files)?;
             self.summary_size =
                 value.to_string().len() + icon.as_ref().map_or(0, |i| i.bytes.len());
             self.latest = Some((version, value, icon));
@@ -265,7 +270,7 @@ impl Record {
                 .as_ref()
                 .is_none_or(|(v, _, _)| &version > v)
         {
-            let (value, icon) = Self::build_summary(&manifest, &pkg.files)?;
+            let (value, icon) = Self::build_summary(manifest, &pkg.files)?;
             if self.latest.is_none() {
                 self.summary_size =
                     value.to_string().len() + icon.as_ref().map_or(0, |i| i.bytes.len());
@@ -392,6 +397,45 @@ async fn generate_at(
     fetch: &impl Fetch,
     timestamp: chrono::DateTime<chrono::Utc>,
 ) -> Result<usize, String> {
+    generate_catalogs(input, output, options, fetch, timestamp, None, None).await
+}
+
+pub async fn generate_market_catalogs(
+    input: &Path,
+    output: &Path,
+    options: &IndexGenOptions,
+    v3_output: Option<&Path>,
+    policy: Option<&Path>,
+) -> Result<usize, String> {
+    generate_catalogs(
+        input,
+        output,
+        options,
+        &transport::Client(remote_download_net_guard_policy()),
+        chrono::Utc::now(),
+        v3_output,
+        policy,
+    )
+    .await
+}
+
+async fn generate_catalogs(
+    input: &Path,
+    output: &Path,
+    options: &IndexGenOptions,
+    fetch: &impl Fetch,
+    timestamp: chrono::DateTime<chrono::Utc>,
+    v3_output: Option<&Path>,
+    policy_file: Option<&Path>,
+) -> Result<usize, String> {
+    if options.v2_output.as_deref() == Some(output)
+        || v3_output.is_some_and(|p| p == output || Some(p) == options.v2_output.as_deref())
+    {
+        return Err("market index outputs must be distinct".into());
+    }
+    let release_policy = release_policy::Policy::load(policy_file)?;
+    let mut v3_records = BTreeMap::<String, Record>::new();
+    let mut excluded = std::collections::BTreeSet::new();
     let config: sources::Config = serde_yaml::from_slice(&read_file(input, 1024 * 1024)?)
         .map_err(|e| format!("invalid market sources: {e}"))?;
     let root = input.parent().unwrap_or(Path::new("."));
@@ -424,32 +468,54 @@ async fn generate_at(
             let (package, digest) = bytes
                 .and_then(|bytes| candidate.inspect(&bytes, keys.as_deref()))
                 .map_err(|e| format!("source {}: {e}", index + 1))?;
-            let record = records.entry(package.manifest.id.clone()).or_default();
-            total -= record.size();
-            if let Some(s) = candidate.stars {
-                record.stars = record.stars.max(s);
+            if !release_policy.visible(&package.manifest.id, &package.manifest.version, &digest)? {
+                excluded.insert((package.manifest.id, package.manifest.version));
+                continue;
             }
-            if let Some(f) = candidate.forks {
-                record.forks = record.forks.max(f);
+            if package.manifest.delivery.is_some() && v3_output.is_none() {
+                return Err("schema 3.0 packages require --v3-output".into());
             }
-            if record.fallback_repository.is_none() {
-                record.fallback_repository = candidate.repo_url;
+            for (is_v3, records) in [(false, &mut records), (true, &mut v3_records)] {
+                if (is_v3 && v3_output.is_none()) || (!is_v3 && package.manifest.delivery.is_some())
+                {
+                    continue;
+                }
+                let record = records.entry(package.manifest.id.clone()).or_default();
+                total -= record.size();
+                if let Some(s) = candidate.stars {
+                    record.stars = record.stars.max(s);
+                }
+                if let Some(f) = candidate.forks {
+                    record.forks = record.forks.max(f);
+                }
+                if record.fallback_repository.is_none() {
+                    record.fallback_repository = candidate.repo_url.clone();
+                }
+                if record.fallback_homepage.is_none() {
+                    record.fallback_homepage = candidate.homepage.clone();
+                }
+                record.add(
+                    &package,
+                    candidate.url.clone(),
+                    digest.clone(),
+                    candidate.published_at.clone(),
+                    policy.as_ref(),
+                    is_v3 || options.v2_output.is_some(),
+                )?;
+                total += record.size();
+                if total > MAX_PACKAGE {
+                    return Err("market metadata and icons exceed 64 MiB".into());
+                }
             }
-            if record.fallback_homepage.is_none() {
-                record.fallback_homepage = candidate.homepage;
-            }
-            record.add(
-                package,
-                candidate.url,
-                digest,
-                candidate.published_at,
-                policy.as_ref(),
-                options.v2_output.is_some(),
-            )?;
-            total += record.size();
-            if total > MAX_PACKAGE {
-                return Err("market metadata and icons exceed 64 MiB".into());
-            }
+        }
+    }
+    // A pinned historical allowlist must never re-enable a withdrawn
+    // archive. An absent release without a verified tombstone is still
+    // a broken compatibility policy and must fail generation.
+    let mut policy = policy;
+    if let Some(p) = &mut policy {
+        for (id, versions) in &mut p.legacy_v1_allowed_versions {
+            versions.retain(|v| !excluded.contains(&(id.clone(), v.clone())));
         }
     }
     let mut v1_entries = Vec::new();
@@ -457,53 +523,22 @@ async fn generate_at(
     let mut v2_entries = Vec::new();
     let mut v2_icons = Vec::new();
     for (id, mut record) in records {
-        let chosen = record.latest.or_else(|| {
-            options
-                .include_prerelease
-                .then_some(record.latest_prerelease)
-                .flatten()
-        });
-        let (_, mut v2_value, v2_icon) =
-            chosen.ok_or_else(|| format!("{id} has no stable release"))?;
-        let versions_array: Vec<Value> = record.versions.values().rev().cloned().collect();
-
-        let apply_common = |value: &mut Value, versions: Vec<Value>, updated_at: Option<&str>| {
-            if let Some(ts) = updated_at {
-                value["updated_at"] = Value::String(ts.to_owned());
-            }
-            if record.stars > 0 {
-                value["stars"] = Value::from(record.stars);
-            }
-            if record.forks > 0 {
-                value["forks"] = Value::from(record.forks);
-            }
-            if value["repository"].is_null() {
-                if let Some(repo) = &record.fallback_repository {
-                    value["repository"] = Value::String(repo.clone());
-                }
-            }
-            if value["homepage"].is_null() {
-                if let Some(home) = &record.fallback_homepage {
-                    value["homepage"] = Value::String(home.clone());
-                }
-            }
-            value["versions"] = Value::Array(versions);
-        };
-
-        apply_common(
-            &mut v2_value,
-            versions_array,
-            record.latest_updated_at.as_deref(),
-        );
-
+        let (v2_value, v2_icon) = catalog_entry(&id, &mut record, options)?;
         // Apply optional legacy v1 cap (e.g. Desktop 0.2.0 baseline): Legacy v1
         // exposes ONLY verified compatible versions (<= cap / explicit allowlist)
         // so frozen 0.2.0 Details and Installed-tab updates never offer 0.4.0,
         // while Contract-Aware v2 retains the complete immutable version history.
-        let (mut v1_value, v1_icon) = if let Some((compat_policy, cap_ver_str)) = policy
+        let (v1_value, v1_icon) = if let Some((compat_policy, cap_ver_str)) = policy
             .as_ref()
             .and_then(|p| p.legacy_v1_caps.get(&id).map(|v| (p, v)))
         {
+            if excluded.contains(&(id.clone(), cap_ver_str.clone())) {
+                // No automatic promotion of an unverified release when a
+                // frozen client loses its designated compatibility cap.
+                v2_entries.push(v2_value);
+                v2_icons.extend(v2_icon);
+                continue;
+            }
             let cap_ver = Version::parse(cap_ver_str)
                 .map_err(|_| format!("invalid legacy_v1_caps version '{cap_ver_str}' for {id}"))?;
             let (mut capped_val, capped_icon) = record.summaries.remove(&cap_ver).ok_or_else(|| {
@@ -518,7 +553,12 @@ async fn generate_at(
                 .filter_map(|v| v.get("published_at").and_then(Value::as_str))
                 .max()
                 .map(str::to_owned);
-            apply_common(&mut capped_val, v1_versions, v1_updated_at.as_deref());
+            apply_common(
+                &record,
+                &mut capped_val,
+                v1_versions,
+                v1_updated_at.as_deref(),
+            );
             compat_policy.apply_legacy_v1_upgrade_note(
                 &id,
                 &cap_ver,
@@ -536,8 +576,6 @@ async fn generate_at(
             )
         };
 
-        // Ensure top-level v1 entry has canonical fields.
-        let _ = &mut v1_value;
         v1_entries.push(v1_value);
         if let Some(icon) = v1_icon {
             v1_icons.push(icon);
@@ -547,10 +585,35 @@ async fn generate_at(
             v2_icons.push(icon);
         }
     }
-    if v1_entries.is_empty() {
+    if v1_entries.is_empty() && v3_records.is_empty() && excluded.is_empty() {
         return Err("empty plugin market".into());
     }
     let generated_at = timestamp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut count = v1_entries.len();
+    if let Some(path) = v3_output {
+        let mut entries = Vec::new();
+        let mut icons = Vec::new();
+        for (id, mut record) in v3_records {
+            let (entry, icon) = catalog_entry(&id, &mut record, options)?;
+            entries.push(entry);
+            icons.extend(icon);
+        }
+        count = entries.len();
+        let mut doc = v2::build_v2_index_document(
+            &options.title,
+            &generated_at,
+            policy.as_ref().map_or(&[], |p| p.host_releases.as_slice()),
+            entries,
+        );
+        doc["schema_version"] = json!(3);
+        doc["version"] = json!(3);
+        doc["release_policy"] = json!(release_policy);
+        release_policy::Policy::check_index(&doc)?;
+        output::publish(path, &doc, icons)?;
+        if let Some(key) = &options.sign_key {
+            output::sign_index(path, key)?;
+        }
+    }
     output::publish(
         output,
         &json!({
@@ -576,5 +639,56 @@ async fn generate_at(
             output::sign_index(v2_path, key)?;
         }
     }
-    Ok(v1_entries.len())
+    Ok(count)
+}
+
+fn catalog_entry(
+    id: &str,
+    record: &mut Record,
+    options: &IndexGenOptions,
+) -> Result<(Value, Option<output::Icon>), String> {
+    let chosen = record.latest.take().or_else(|| {
+        options
+            .include_prerelease
+            .then(|| record.latest_prerelease.take())
+            .flatten()
+    });
+    let (_, mut v2_value, v2_icon) = chosen.ok_or_else(|| format!("{id} has no stable release"))?;
+    let versions_array: Vec<Value> = record.versions.values().rev().cloned().collect();
+
+    apply_common(
+        record,
+        &mut v2_value,
+        versions_array,
+        record.latest_updated_at.as_deref(),
+    );
+    Ok((v2_value, v2_icon))
+}
+
+fn apply_common(
+    record: &Record,
+    value: &mut Value,
+    versions: Vec<Value>,
+    updated_at: Option<&str>,
+) {
+    if let Some(ts) = updated_at {
+        value["updated_at"] = Value::String(ts.to_owned());
+    }
+    if record.stars > 0 {
+        value["stars"] = Value::from(record.stars);
+    }
+    if record.forks > 0 {
+        value["forks"] = Value::from(record.forks);
+    }
+    if value["repository"].is_null() {
+        if let Some(repo) = &record.fallback_repository {
+            value["repository"] = Value::String(repo.clone());
+        }
+    }
+    if value["homepage"].is_null() {
+        if let Some(home) = &record.fallback_homepage {
+            value["homepage"] = Value::String(home.clone());
+        }
+    }
+    value["versions"] = Value::Array(versions);
 }

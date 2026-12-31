@@ -15,6 +15,7 @@ import {
   verifyPreviewPublication,
   verifyPublication,
 } from '../check-market-publication.mjs';
+import { createPayloadProbe } from '../plugin-governance/payload-probe.mjs';
 import { candidates } from '../../tests/e2e/lib/public_upgrade_catalog.mjs';
 
 test('public upgrades cover both cloud plugins and retain all prior targets', () => {
@@ -54,7 +55,7 @@ test('all current official manifests require an unambiguous signed download at t
 test('real CLI rejects unsigned, tampered and stale indexes before Pages upload', (t) => {
   const stage = mkdtempSync(join(tmpdir(), 'market-publication-'));
   t.after(() => rmSync(stage, { recursive: true, force: true }));
-  const host = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-host');
+  const host = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-plugin');
   const cli = (...args) => execFileSync(host, ['plugin', ...args], { cwd: stage, stdio: 'pipe' });
   const plugins = join(stage, 'plugins');
   const keys = join(stage, 'trusted.json');
@@ -66,7 +67,13 @@ test('real CLI rejects unsigned, tampered and stale indexes before Pages upload'
   writeFileSync(keys, JSON.stringify([readFileSync(join(stage, 'publisher.pub'), 'utf8').trim()]));
   cli('pack', 'plugins/agistack.probe', '--out-dir', 'dist');
   const [file] = readdirSync(join(stage, 'dist')).filter(name => name.endsWith('.agipkg'));
+  const staged = JSON.parse(cli('payload-digest', join('dist', file)));
   cli('sign', join('dist', file), '--key', 'publisher.key');
+  const published = JSON.parse(cli('payload-digest', join('dist', file), '--trusted-keys', keys));
+  assert.equal(published.trusted, true);
+  assert.equal(published.plugin_id, 'agistack.probe');
+  assert.equal(published.checksums_sha256, staged.checksums_sha256);
+  assert.notEqual(published.archive_sha256, staged.archive_sha256);
   writeFileSync(join(stage, 'sources.yaml'), 'trusted_keys: trusted.json\nsources:\n  - kind: directory\n    path: dist\n    base_url: https://example.org/releases\n');
   const generate = (...flags) => cli('index-gen', '--input', 'sources.yaml', '--output', index, ...flags);
   generate();
@@ -88,7 +95,7 @@ test('real CLI rejects unsigned, tampered and stale indexes before Pages upload'
 test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomic parity, and fails closed', (t) => {
   const stage = mkdtempSync(join(tmpdir(), 'market-dual-pub-'));
   t.after(() => rmSync(stage, { recursive: true, force: true }));
-  const host = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-host');
+  const host = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-plugin');
   const repoPolicyPath = resolve('market/host-compatibility.json');
   const cli = (...args) => execFileSync(host, ['plugin', ...args], { cwd: stage, stdio: 'pipe' });
 
@@ -167,12 +174,21 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   verifyPreviewPublication(dualOpts);
   assert.throws(() => verifyDualIndexPublication(dualOpts), /signature|trusted/);
 
-  // Signed dual-index generation passes both verifyDualIndexPublication and verifyPublication.
+  // Sign all projections with the same key. Deprecated versions remain discoverable.
+  const v3Index = join(stage, 'site/v3/index.json');
+  const marketPolicyPath = join(stage, 'market-policy.json');
+  const entry = {
+    plugin_id: 'agistack.probe', version: '0.1.0', state: 'deprecated', reason: 'Successor available',
+    archive_sha256: sha256Of(join(dist, 'agistack.probe-0.1.0.agipkg')),
+  };
+  writeFileSync(marketPolicyPath, JSON.stringify({ schema_version: 1, releases: [entry] }));
   cli(
     'index-gen', '--input', 'sources.yaml',
     '--output', v1Index, '--v2-output', v2Index,
+    '--v3-output', v3Index, '--policy', marketPolicyPath,
     '--compat-policy', policyPath, '--sign-key', 'publisher.key',
   );
+  verifyDualIndexPublication({ ...dualOpts, v3Index, marketPolicyPath });
   verifyDualIndexPublication(dualOpts);
   verifyPublication(dualOpts);
 
@@ -338,4 +354,59 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   writeFileSync(v2Index, readFileSync(v2Alt));
   writeFileSync(v2SigPath, readFileSync(`${v2Alt}.sig`));
   assert.throws(() => verifyDualIndexPublication(dualOpts), /Dual-index signer mismatch/);
+});
+
+test('standalone CLI compares actual same-version payloads and signs isolated v3 and all-withdrawn indexes', t => {
+  const root = mkdtempSync(join(tmpdir(), 'market-v3-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cli = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-plugin');
+  const run = (...args) => execFileSync(cli, args, { cwd: root, stdio: 'pipe', encoding: 'utf8' });
+  const id = 'agistack.demo';
+  const version = '0.1.0';
+  const file = `published/${id}-${version}.agipkg`;
+  const plugin = { id, version, mcpPrograms: [] };
+  const dir = `plugins/${id}`;
+  mkdirSync(join(root, 'plugins'));
+  mkdirSync(join(root, 'market'));
+  run('init', dir, '--template', 'declarative');
+  const manifest = join(root, dir, 'agistack-plugin.toml');
+  const source = readFileSync(manifest, 'utf8')
+    .replace(/^schema_version = .*$/m, 'schema_version = "3.0"')
+    .replace('[runtime]', '[runtime]\nparallel = true')
+    + '\n[delivery]\nabi_major = 3\ndata_read_min = 1\ndata_read_max = 1\ndata_write = 1\n';
+  writeFileSync(manifest, source);
+  run('keygen', '--out', 'publisher.key');
+  const keys = join(root, 'market/trusted-publishers.json');
+  writeFileSync(keys, JSON.stringify([readFileSync(join(root, 'publisher.pub'), 'utf8').trim()]));
+  run('pack', dir, '--out-dir', 'published');
+  run('pack', dir, '--out-dir', 'candidate');
+  run('sign', file, '--key', 'publisher.key');
+  const receipt = JSON.parse(run('payload-digest', file, '--trusted-keys', keys));
+  const base = { ...receipt, latest_stable_version: version };
+  const compare = candidateDir => createPayloadProbe({ root, cli, publishedDir: 'published', candidateDir })(
+    plugin, { targetVariants: ['portable'] }, base,
+  );
+  assert.deepEqual(compare('candidate').changedVariants, []);
+  writeFileSync(manifest, source.replace('name = "agistack.demo"', 'name = "Changed name"'));
+  run('pack', dir, '--out-dir', 'changed');
+  assert.deepEqual(compare('changed').changedVariants, ['package']);
+
+  writeFileSync(join(root, 'sources.yaml'), 'trusted_keys: market/trusted-publishers.json\nsources:\n  - kind: directory\n    path: published\n    base_url: https://example.org/releases\n');
+  const index = join(root, 'site/index.json');
+  const v2Index = join(root, 'site/v2/index.json');
+  const v3Index = join(root, 'site/v3/index.json');
+  const policy = join(root, 'market/host-compatibility.json');
+  const marketPolicyPath = join(root, 'plugins/market-policy.json');
+  writeFileSync(policy, JSON.stringify({ schema_version: 1, host_releases: [] }));
+  const generate = releases => {
+    writeFileSync(marketPolicyPath, JSON.stringify({ schema_version: 1, releases }));
+    run('index-gen', '--input', 'sources.yaml', '--output', index, '--v2-output', v2Index,
+      '--v3-output', v3Index, '--policy', marketPolicyPath, '--compat-policy', policy, '--sign-key', 'publisher.key');
+    verifyPublication({ host: cli, index, v2Index, v3Index, policy, marketPolicyPath, plugins: join(root, 'plugins'), keys });
+    return [index, v2Index, v3Index].map(p => JSON.parse(readFileSync(p, 'utf8')).packages.length);
+  };
+  assert.deepEqual(generate([]), [0, 0, 1]);
+  const release = { plugin_id: id, version, state: 'withdrawn', reason: 'End of support', archive_sha256: receipt.archive_sha256 };
+  assert.deepEqual(generate([release]), [0, 0, 0]);
+  assert.throws(() => generate([{ ...release, archive_sha256: 'b'.repeat(64) }]), /digest mismatch/);
 });

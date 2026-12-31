@@ -414,7 +414,7 @@ export const ZH_CN_DICTIONARY: I18nDictionary = {
   'plugin.confirm.cascadeTitle': '级联停用 {name}？',
   'plugin.confirm.cascadeDesc': '停用 {id} 将同时停用依赖它的 {count} 个插件：{deps}。',
   'plugin.confirm.uninstallTitle': '卸载 {name}？',
-  'plugin.confirm.uninstallDesc': '卸载 {id} 将移除该插件包并清除其隔离存储数据。',
+  'plugin.confirm.uninstallDesc': '卸载 {id} 会移除插件包和配置，撤销授权并清除凭据。默认保留插件业务数据，可另行删除。',
   'plugin.confirm.rollbackTitle': '回滚 {name}？',
   'plugin.confirm.rollbackDesc': '确定将 {id} 回滚到上一版本构建 {digest} 吗？',
   'plugin.hub.updateQueueProgress': '正在审查更新 {current}/{total}',

@@ -27,6 +27,9 @@ use crate::contracts_host::{
     format_settings_scope, format_ui_slot, PluginRouteSpecDto, PluginUiCommandDto, PluginUiViewDto,
 };
 
+mod retirement;
+pub use retirement::{PluginDataDeletionRequest, PluginRetirementDto};
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(
     export,

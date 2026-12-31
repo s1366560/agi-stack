@@ -14,7 +14,7 @@ mod plan;
 use crate::task_queue::PluginTaskSnapshot;
 pub(crate) use plan::provides;
 
-fn official_key_id() -> Result<String, String> {
+pub(crate) fn official_key_id() -> Result<String, String> {
     let key = option_env!("AGISTACK_OFFICIAL_PUBLISHER_KEY")
         .unwrap_or(crate::agipkg::DEFAULT_OFFICIAL_PUBLISHER_KEY);
     crate::agipkg::parse_public_key_b64(key).map(|bytes| crate::agipkg::key_id_from_public(&bytes))
@@ -27,11 +27,13 @@ pub(crate) fn official_remote(
     if item.install_spec != item.id || !agistack_runtime::is_valid_plugin_id(&item.id) {
         return Err("invalid or preview-only market entry".into());
     }
-    let target_version = item
-        .resolution
-        .as_ref()
-        .and_then(|r| r.latest_installable_version.as_deref())
-        .unwrap_or(&item.version);
+    let target_version = match &item.resolution {
+        Some(resolution) => resolution
+            .latest_installable_version
+            .as_deref()
+            .ok_or("no compatible official release for this host")?,
+        None => &item.version,
+    };
     let version = item
         .versions
         .iter()
@@ -303,6 +305,7 @@ impl PluginManager {
         if !result.unresolved.is_empty() {
             return Ok(result);
         }
+        let mut tasks = Vec::new();
         for step in plan.steps {
             if let Some(source) = sources.remove(&step.plugin_id) {
                 let req = PluginInstallRequest {
@@ -312,16 +315,16 @@ impl PluginManager {
                     risk_reason: None,
                 };
                 let binding = Some(source.binding);
-                result
-                    .enqueued_tasks
-                    .push(self.enqueue_missing_with_notifications(
-                        req,
-                        source.remote,
-                        binding,
-                        grants.contains(&step.plugin_id).then_some(true),
-                    )?);
+                tasks.push(self.prepare_missing_with_notifications(
+                    req,
+                    source.remote,
+                    binding,
+                    grants.contains(&step.plugin_id).then_some(true),
+                    Some(step.plugin_id.clone()),
+                )?);
             }
         }
+        result.enqueued_tasks = self.tasks.enqueue_batch(tasks)?;
         Ok(result)
     }
 }

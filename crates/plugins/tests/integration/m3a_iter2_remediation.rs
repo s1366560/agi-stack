@@ -37,6 +37,8 @@ fn make_temp_dir(label: &str) -> PathBuf {
 
 #[derive(Default)]
 struct InMemorySecretPort {
+    fail_cleanup: std::sync::atomic::AtomicBool,
+    cluster: std::sync::atomic::AtomicBool,
     records: RwLock<BTreeMap<(String, String, String), String>>,
 }
 
@@ -52,6 +54,20 @@ impl InMemorySecretPort {
 
 #[async_trait]
 impl ScopedSecretPort for InMemorySecretPort {
+    fn requires_cluster_retirement(&self) -> bool {
+        self.cluster.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn purge_plugin(&self, plugin_id: &str) -> RuntimeResult<u64> {
+        if self.fail_cleanup.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RuntimeError::Other("vault unavailable".into()));
+        }
+        let mut records = self.records.write().unwrap();
+        let before = records.len();
+        records.retain(|(_, id, _), _| id != plugin_id);
+        Ok((before - records.len()) as u64)
+    }
+
     async fn get_secret(
         &self,
         tenant_id: &str,

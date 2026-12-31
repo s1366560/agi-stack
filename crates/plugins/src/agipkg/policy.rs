@@ -129,6 +129,11 @@ impl PluginManager {
         dir: &Path,
     ) -> Result<(PluginManifestV2, PackageTrust), String> {
         let (manifest, contracts, trust) = self.read_package_metadata_with_contracts(dir)?;
+        self.market()
+            .check_official_release(&manifest, &trust, false)?;
+        if crate::manifest::check_script_contract(&manifest, &contracts)? {
+            trust.check_parallel(&manifest)?;
+        }
         for cap in &contracts.required_capabilities {
             if cap == "execution:process" && crate::plugin_host_executable().is_err() {
                 return Err(format!(
@@ -237,6 +242,8 @@ impl PluginManager {
         if update_id.is_some_and(|id| id != manifest.id) {
             return Err("update changed plugin identity".into());
         }
+        self.market()
+            .check_official_release(&manifest, &trust, true)?;
         trust.check_binding(&manifest, remote)?;
         trust.check_parallel(&manifest)?;
         trust.curated = curated;
