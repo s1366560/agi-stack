@@ -2,9 +2,11 @@
 use crate::{capabilities::Capabilities, CuaProvider, DshCuaEngine, DshCuaError};
 use agistack_automation_control::Drain;
 use agistack_cua_contracts::{CuaStatusDto, CuaSystemPermission, CuaSystemPermissionStateDto};
+use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::time::{timeout, Duration};
 
+pub(crate) const HELPER_GUIDANCE: &str = "Computer Use helper unavailable. Check the installed Computer Use plugin and refresh its settings before retrying. Do not request app or system permissions or switch control tools to bypass this stop.";
 const CHECK_LIMIT: Duration = Duration::from_secs(5);
 
 async fn probe(
@@ -28,6 +30,29 @@ fn ensure_requestable(provider: &dyn CuaProvider) -> Result<(), DshCuaError> {
 }
 
 impl DshCuaEngine {
+    pub fn catalog_entries(&self, plugin_id: &str) -> Vec<Value> {
+        let mut tools = crate::dsh_protocol::catalog_entries(plugin_id, self.validation_policy());
+        if self.registry.failed_preflight() {
+            for tool in &mut tools {
+                if matches!(tool["name"].as_str(), Some("cua" | "cua_run_code")) {
+                    tool["description"] = json!(crate::helper_handoff::HELPER_GUIDANCE);
+                }
+            }
+            return tools;
+        }
+        if let Some(caps) = self.registry.capabilities() {
+            caps.project(&mut tools);
+        }
+        tools
+    }
+
+    pub(crate) fn ensure_helper_ready(&self) -> Result<(), DshCuaError> {
+        if self.registry.failed_preflight() {
+            return Err(DshCuaError::new("CUA_HELPER_UNAVAILABLE", HELPER_GUIDANCE).rejected());
+        }
+        Ok(())
+    }
+
     pub async fn status(&self) -> CuaStatusDto {
         let connected = self.system_status().await.is_ok_and(|s| s.helper_available);
         let (provider_name, platform) = self
@@ -65,13 +90,14 @@ impl DshCuaEngine {
         provider: &Arc<dyn CuaProvider>,
     ) -> Result<CuaSystemPermissionStateDto, DshCuaError> {
         let result = probe(provider.as_ref()).await;
-        if !result
+        let available = result
             .as_ref()
-            .is_ok_and(|(state, caps)| state.helper_available && caps.is_none())
-        {
-            self.registry
-                .update_capabilities(provider, result.as_ref().ok().and_then(|(_, c)| c.clone()));
-        }
+            .is_ok_and(|(state, _)| state.helper_available);
+        self.registry.update_capabilities(
+            provider,
+            result.as_ref().ok().and_then(|(_, caps)| caps.clone()),
+            Some(available),
+        );
         let (mut state, _) = result?;
         if let Some(warning) = self
             .registry
@@ -99,7 +125,7 @@ impl DshCuaEngine {
         let _check = self.registry.checking.lock().await;
         let (_, provider) = self.require_provider()?;
         ensure_requestable(provider.as_ref())?;
-        self.registry.update_capabilities(&provider, None);
+        self.registry.update_capabilities(&provider, None, None);
         provider.request_permission(permission, locale).await?;
         self.refresh(&provider).await
     }

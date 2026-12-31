@@ -10,7 +10,8 @@
 use std::sync::Arc;
 
 use agistack_core::agent::loop_driver::{
-    LoopCancellation, ModelStepOutput, ModelStepRequest, ResolvedModelRoute, SurfaceModelPort,
+    LoopCancellation, ModelStepOutput, ModelStepRequest, ModelTransport, ResolvedModelRoute,
+    StepRoute, SurfaceModelPort,
 };
 #[cfg(test)]
 use agistack_core::agent::session::{CacheControlHint, DerivedRole};
@@ -132,6 +133,20 @@ impl SurfaceModelPort for AnthropicClient {
         on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
         cancel: Option<&LoopCancellation>,
     ) -> CoreResult<ModelStepOutput> {
+        self.stream_attempt(request, on_frame, cancel, &StepRoute::default())
+            .await
+    }
+
+    async fn stream_attempt(
+        &self,
+        request: &ModelStepRequest<'_>,
+        on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
+        cancel: Option<&LoopCancellation>,
+        route: &StepRoute,
+    ) -> CoreResult<ModelStepOutput> {
+        if let Ok(mut progress) = route.transport.lock() {
+            *progress = ModelTransport::Building;
+        }
         let bridged = bridge_cancellation(cancel);
         if bridged.token.is_cancelled() {
             return Err(aborted_error());
@@ -153,6 +168,7 @@ impl SurfaceModelPort for AnthropicClient {
             &url,
             &body,
             &bridged.token,
+            route,
             on_frame,
             |event, payload, sink| {
                 acc.apply_event(event, payload, sink)?;

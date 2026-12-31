@@ -1,5 +1,9 @@
 //! Only host-observed steps become audit events. The provider's independent
 //! records stay in the program reply and cannot add, remove or repeat a step.
+#[path = "ptc_budget.rs"]
+mod budget;
+use budget::ProgramBudget;
+
 use super::{PtcAuditLog, PtcToolCallRecord, PtcToolInvoker};
 use agistack_core::ports::CoreResult;
 use async_trait::async_trait;
@@ -10,6 +14,7 @@ use std::sync::{Arc, Mutex};
 pub(super) struct CompletedSteps {
     limit: usize,
     steps: Arc<Mutex<Vec<PtcToolCallRecord>>>,
+    budget: Arc<ProgramBudget>,
 }
 
 impl CompletedSteps {
@@ -69,8 +74,17 @@ impl<'a> ProgramReceipts<'a> {
             completed: CompletedSteps {
                 limit,
                 steps: Arc::default(),
+                budget: Arc::new(ProgramBudget::new(
+                    agistack_core::agent::PtcQuota::default().max_wall_ms,
+                )),
             },
         }
+    }
+    pub(super) fn failure(
+        &self,
+        err: agistack_core::ports::CoreError,
+    ) -> agistack_core::ports::CoreError {
+        self.completed.budget.failure(err)
     }
     pub(super) fn observer(&self) -> CompletedSteps {
         self.completed.clone()
@@ -129,7 +143,7 @@ impl PtcToolInvoker for RecordedDispatch<'_> {
         tool: &str,
         arguments: Value,
     ) -> CoreResult<PtcToolCallRecord> {
-        let result = self.0.invoke_tool(id, tool, arguments).await;
+        let result = self.1.budget.invoke(self.0, id, tool, arguments).await;
         self.1.observe(id, tool, &result);
         result
     }

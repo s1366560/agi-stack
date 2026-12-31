@@ -49,6 +49,7 @@ impl Operations {
         &self,
         store: &Store,
         r: &'a OperationReceipt,
+        confirm: bool,
     ) -> RuntimeResult<ResumeCheckpoint<'a>> {
         let stale = || error("STALE_OPERATION");
         let sid = r.session_id.as_deref().ok_or_else(stale)?;
@@ -176,6 +177,9 @@ impl Operations {
             }
             last_completed_step.saturating_add(1).max(1)
         };
+        if !desktop::ready(store, r, &log, turn, confirm).await {
+            return Err(stale());
+        }
         Ok(ResumeCheckpoint {
             upgrade: None,
             parent_message,
@@ -242,7 +246,7 @@ impl Operations {
             .rt
             .reserve_plugin_input()
             .map_err(|_| error("PLUGIN_UPDATING"))?;
-        let cp = match self.checkpoint(store, &r).await {
+        let cp = match self.checkpoint(store, &r, true).await {
             Ok(cp) => cp,
             Err(err) => {
                 if let Some(old) = store
@@ -255,17 +259,6 @@ impl Operations {
                 return Err(err);
             }
         };
-        if desktop::permission(&r).is_some() {
-            let log = self
-                .rt
-                .load_session(sid)
-                .await
-                .map_err(|_| error("OPERATION_STORAGE"))?;
-            let target = desktop::target(&log, cp.turn).ok_or_else(|| error("STALE_OPERATION"))?;
-            if !desktop::ready(store, &r, Some(target)).await {
-                return Err(error("STALE_OPERATION"));
-            }
-        }
         let mut receipt = OperationReceipt::new(&child, Status::Accepted);
         receipt.request_id = Some(req.request_id.clone());
         receipt.session_id = Some(sid.clone());

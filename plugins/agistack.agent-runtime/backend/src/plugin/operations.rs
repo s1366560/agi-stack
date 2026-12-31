@@ -583,10 +583,7 @@ impl Operations {
             }
             let unstarted = next.is_none()
                 || (reserved && next.is_some_and(|n| n.receipt.status == Status::Accepted));
-            if unstarted
-                && self.checkpoint(store, &result).await.is_ok()
-                && desktop::ready(store, &result, None).await
-            {
+            if unstarted && self.checkpoint(store, &result, false).await.is_ok() {
                 if let Some(f) = result.failure.as_mut() {
                     if !f
                         .actions

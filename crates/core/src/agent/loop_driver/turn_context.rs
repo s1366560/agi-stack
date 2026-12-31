@@ -40,6 +40,8 @@ fn tool_code(code: &str) -> &str {
         | "TOOL_FAILED"
         | "PERMISSION_DENIED"
         | "APPROVAL_REQUIRED"
+        | "CUA_HELPER_UNAVAILABLE"
+        | "CUA_APP_CONSENT_REQUIRED"
         | "CUA_ACCESSIBILITY_REQUIRED"
         | "CUA_SCREEN_RECORDING_REQUIRED"
         | "OPENSKY_ACCESSIBILITY_REQUIRED"
@@ -47,6 +49,12 @@ fn tool_code(code: &str) -> &str {
         | "OPENSKY_MICROPHONE_REQUIRED"
         | "TOOL_PROVIDER_CHANGED"
         | "RETRIEVAL_LIMIT"
+        | "WEB_FETCH_FAILED"
+        | "SSRF_DENIED"
+        | "SPILL_INVALID_ARGUMENT"
+        | "PTC_READ_BATCH_LIMIT"
+        | "TOOL_REPLAY_BLOCKED"
+        | "SESSION_MANAGEMENT_DENIED"
         | "PTC_TIMEOUT"
         | "PTC_FUEL_EXHAUSTED" => code,
         _ => "UNCLASSIFIED",

@@ -493,6 +493,10 @@ async fn preflight_probes_the_helper_once_and_unused_session_deletion_never_rest
         .await
         .unwrap();
     assert_eq!(kernel.events().publish(deletion("unused")).await, 1);
+    for _ in 0..2 {
+        let err = invoke(&kernel, "listApps", json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("CUA_HELPER_UNAVAILABLE"));
+    }
     assert_eq!(
         std::fs::read_to_string(dir.path().join("helper.started")).unwrap(),
         "probe\n"
@@ -625,4 +629,115 @@ async fn remote_management_cannot_request_system_dialogs_or_open_settings() {
         assert_eq!(status, 403, "{action}: {result}");
         assert_eq!(result["error"], "DESKTOP_OWNER_REQUIRED");
     }
+}
+
+#[tokio::test]
+async fn agent_consent_checkpoint_requires_the_original_app_and_explicit_confirmation() {
+    let (kernel, provider) = with_mock("desktop").await;
+    let mut principal = PrincipalContext::anonymous("default");
+    principal.user_id = "session:permissions".into();
+    principal.auth_method = "session_tool".into();
+    principal.role = "member".into();
+    let select = || {
+        kernel.events().request(EventEnvelope::new(
+            "tools.invoke.cua",
+            "agistack.agent-runtime",
+            &principal,
+            json!({
+                "session_id":"permissions",
+                "arguments":{"method":"getApp","params":{"selector":NOTES}}
+            }),
+        ))
+    };
+    let pause = select().await.unwrap();
+    assert_eq!(
+        pause["desktop_permission"]["code"],
+        "CUA_APP_CONSENT_REQUIRED"
+    );
+    let target = &pause["desktop_permission"]["target"];
+    assert_eq!(target["consent_app"], NOTES);
+    // A caught exception must not let another statement bypass the pause.
+    let scripted = kernel
+        .events()
+        .request(EventEnvelope::new(
+            "tools.invoke.cua_run_code",
+            "agistack.agent-runtime",
+            &principal,
+            json!({"session_id":"permissions","arguments":{"code":r#"
+                try { await cua.getApp('com.demo.Notes'); } catch {}
+                try { await cua.getCapabilities(); } catch {}
+                return true;
+            "#}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(scripted["desktop_permission"], pause["desktop_permission"]);
+    assert!(provider.dispatched_methods().is_empty());
+    let check = |target: Value, confirm: bool| {
+        kernel.events().request(EventEnvelope::new(
+            "cua.permission.check",
+            "agistack.agent-runtime",
+            &PrincipalContext::local_desktop(),
+            json!({
+                "session_id":"permissions","permission":"application",
+                "target":target,"confirm":confirm
+            }),
+        ))
+    };
+    assert_eq!(check(target.clone(), false).await.unwrap()["ready"], false);
+    owner(
+        &kernel,
+        DECISION,
+        json!({"id":NOTES,"decision":"always_allow"}),
+    )
+    .await;
+    assert_eq!(
+        check(json!({"consent_app":"com.other.App"}), true)
+            .await
+            .unwrap()["ready"],
+        false
+    );
+    assert_eq!(check(target.clone(), false).await.unwrap()["ready"], true);
+    assert!(provider.dispatched_methods().is_empty());
+    assert_eq!(check(target.clone(), true).await.unwrap()["ready"], true);
+    assert_eq!(provider.dispatched_methods(), ["getApp"]);
+    owner(
+        &kernel,
+        DECISION,
+        json!({"id":NOTES,"decision":"always_deny"}),
+    )
+    .await;
+    assert_eq!(check(target.clone(), true).await.unwrap()["ready"], false);
+    assert!(select()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("APP_ACCESS_DENIED"));
+    kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn captured_errors_are_counted_even_if_the_script_returns_success() {
+    let (kernel, _) = with_mock("desktop").await;
+    let result = kernel
+        .events()
+        .request(EventEnvelope::new(
+            "tools.invoke.cua_run_code",
+            "test",
+            &PrincipalContext::local_desktop(),
+            json!({"session_id":"permissions","arguments":{"code":r#"
+            await cua.getCapabilities();
+            try { await cua.getApp('com.private.Target'); } catch {}
+            return true;
+        "#}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result["output"]["result"], true);
+    assert_eq!(
+        result["execution"],
+        json!({"status":"partial_failure","total":2,"failed":1,"succeeded":1})
+    );
+    assert!(!result.to_string().contains("com.private.Target"));
+    kernel.dispose().await;
 }

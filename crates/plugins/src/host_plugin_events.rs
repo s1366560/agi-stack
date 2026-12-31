@@ -21,6 +21,8 @@ pub use agistack_runtime::management::{
 pub const TOPIC_HOST_PLUGINS_RECOMMEND: &str = "host.plugins.recommend";
 pub const TOPIC_HOST_PLUGIN_RECOMMENDED: &str = "host.plugin.recommended";
 
+mod management;
+
 impl PluginManager {
     /// Register Host-owned `host.plugins.{manage,market,runtime_inspect}` EventBus
     /// request/reply handlers using a weak back-reference to `self`.
@@ -130,14 +132,20 @@ impl PluginManager {
             );
         }
 
+        self.register_management_catalog();
+        let weak = Arc::downgrade(self);
         // A scope denial is known to precede any tool effects. Reject it in the
         // policy phase so recovery never mistakes it for an interrupted write.
         // The handlers still enforce the same check for direct bus requests.
         self.kernel.events().intercept(
             "tools.pipeline",
             20,
-            Arc::new(|mut env, next| {
+            Arc::new(move |mut env, next| {
+                let weak = weak.clone();
                 Box::pin(async move {
+                    if upgrade_manager(&weak)?.deny_management_option(&mut env) {
+                        return Ok(env.payload);
+                    }
                     let args = &env.payload["arguments"];
                     let scoped = match env.payload["tool"].as_str() {
                         Some("session_plugin" | "plugin_recommend") => true,
@@ -171,20 +179,7 @@ fn authorize_host_plugin_caller(
     }
     // A session may propose a change, never grant permissions, accept risk,
     // replace code or modify the global profile. Those require an admin.
-    let read_only = match topic {
-        TOPIC_HOST_PLUGINS_MANAGE => env.payload["action"] == "list",
-        TOPIC_HOST_PLUGINS_RUNTIME_INSPECT => matches!(
-            env.payload["scope"].as_str(),
-            Some("services" | "plugins" | "runtime" | "tools" | "client_slots")
-        ),
-        TOPIC_HOST_PLUGINS_MARKET => matches!(
-            env.payload["action"].as_str(),
-            Some("list_indexes" | "search" | "versions")
-        ),
-        TOPIC_HOST_PLUGINS_RECOMMEND
-        | crate::session_plugins::TOPIC_HOST_PLUGINS_SESSION_PLUGIN => true,
-        _ => false,
-    };
+    let read_only = management::allowed(topic, &env.payload);
     if read_only
         && !manager.profile_name.eq_ignore_ascii_case("cloud")
         && manager

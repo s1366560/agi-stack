@@ -150,13 +150,25 @@ impl Account {
             let receipt = self.peer(parent,id,review);
             let evidence = receipt.filter(|p|Self::has_result(p)).map(|p|p.task.result.as_str())
                 .or_else(||review.history(self,parent));
-            json!({"task_id":id, "target":review.target, "required":review.required,
+            let mut row=json!({"task_id":id, "target":review.target, "required":review.required,
                 "input_revision":review.revision,"needs_recheck":review.needs_recheck(parent),
                 "historical":review.prior.is_some(),"source_task_id":review.prior_task(),
                 "evidence":evidence,
                 "source_failure":receipt.and_then(|p|p.task.source_failure.as_ref()),
                 "receipt_revision":receipt.and_then(|p|p.task.revision).or_else(||review.prior_revision()),
-                "state":receipt.map(|p|p.task.state), "has_result":evidence.is_some()})
+                "state":receipt.map(|p|p.task.state), "has_result":evidence.is_some()});
+            if let Some(peer) = receipt.filter(|p|p.task.state == BotState::Failed) {
+                if let Some(partial)=peer.partial_output() {
+                    row["unverified_partial"]=json!(partial);
+                }
+                if let Some(failure)=&peer.task.failure {
+                    row["failure_code"]=json!(failure.code);
+                }
+                if let Some(catalog)=&peer.task.offered_capabilities {
+                    row["offered_capabilities"]=json!(catalog);
+                }
+            }
+            row
         }).collect()
     }
 

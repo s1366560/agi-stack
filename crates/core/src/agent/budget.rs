@@ -114,6 +114,12 @@ impl CostTracker {
         self.cost_micro_usd = self.cost_micro_usd.saturating_add(micro_usd);
     }
 
+    pub(crate) fn wall_deadline(&self, started: u64) -> u64 {
+        self.budget
+            .max_wall_ms
+            .map_or(u64::MAX, |ms| started.saturating_add(ms))
+    }
+
     pub fn observe_wall_elapsed_ms(&mut self, elapsed_ms: u64) {
         self.elapsed_wall_ms = self.elapsed_wall_ms.max(elapsed_ms);
     }

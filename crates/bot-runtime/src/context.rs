@@ -318,15 +318,7 @@ impl Account {
         } else {
             self.active_context(j)
         };
-        let targets = self
-            .targets(j)
-            .iter()
-            .map(|t| {
-                json!({"target":t,
-            "description":t.strip_prefix("bot:").and_then(|id|self.bots.get(id))
-                .map(|b|format!("{} {}",b.name,b.description))})
-            })
-            .collect::<Vec<_>>();
+        let targets = self.decision_targets(j, !observe && !personal && !recovery);
         let tools=tools.iter().map(|t|json!({"name":t["name"],"description":t["description"],"parameters":t["parameters"]})).collect::<Vec<_>>();
         let direct = !observe && targets.is_empty() && tools.is_empty() && tasks.is_empty();
         let memories = self.memory_for(j);
@@ -428,7 +420,11 @@ impl Account {
             }
             j.offer_workspace(&mut ctx, &mut system, &mut tool);
             if targets.iter().any(|t| t["target"] == "agent:default") {
-                system.push_str("\nDelegate to agent:default for session-based client capabilities such as web tools, computer use, skills, memory, retrieval, subagents and workflows. Select the workspace first for project work. Use only currently authorized capabilities. Only real receipts establish availability and results.");
+                if tools.is_empty() {
+                    system.push_str("\nNo direct tools here. This does not establish network denial. Delegate to agent:default for permitted client capabilities such as web tools. Select the workspace first for project work. Only receipts establish availability and results.");
+                } else {
+                    system.push_str("\nDelegate to agent:default for session-based client capabilities such as web tools, computer use, skills, memory, retrieval, subagents and workflows. Select the workspace first for project work. Use only currently authorized capabilities. Only real receipts establish availability and results.");
+                }
             }
         }
         if recovery {
@@ -446,6 +442,12 @@ impl Account {
             }
         }
         match j.correction() {
+            Some("history_selection_rejected") => {
+                ctx["correction"] = json!("No history was read. Copy one task_id from the current history, including the exact older: cursor for earlier tasks. Use only the matching request_id and next_offset if present. Do not repeat a page. If no match remains, ask or stop.");
+            }
+            Some("workspace_selection_rejected") => {
+                ctx["correction"] = json!("Nothing was delegated. Omit choose_workspace to use the authorized scope, choose an eligible Bot marked choose_workspace=true, or stop and explain the limitation.");
+            }
             Some("tool_arguments_required") => {
                 ctx["correction"] = json!("No tool ran for the last proposal. Supply both tool and arguments. Use tools[].parameters and include every required input. Keep prior results.");
             }

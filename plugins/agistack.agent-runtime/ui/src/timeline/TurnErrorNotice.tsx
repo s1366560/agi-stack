@@ -44,7 +44,7 @@ export function TurnErrorNotice({
   const partial = item.kind === 'turn_max_tokens' && item.reason === 'max_tokens'
     ? lastReply : failed?.partial;
   const showSettings = network || (model?.domain === 'model' &&
-    (model.actions.includes('open_settings') || model.code === 'AUTH_ERROR'));
+    (model.actions.includes('open_settings') || model.code === 'AUTH_ERROR' || model.code === 'INSUFFICIENT_QUOTA'));
   const [continuation, setContinuation] = useState<string>();
   const [pendingRetryConfirm, setPendingRetryConfirm] = useState<'tools' | 'charges' | null>(null);
   const truncated = item.reason === 'max_tokens' ||
@@ -96,7 +96,7 @@ export function TurnErrorNotice({
     <div className="turn-result" data-tone={tone} data-testid={id}>
       <div className="turn-result-heading" role="status">
         <Icon size={15} aria-hidden="true" />
-        <span>{failureTitle}</span>
+        <span>{failureTitle}{failed?.failedModel && <> · <code>{failed.failedModel}</code></>}</span>
         {duration && <span className="turn-result-duration mono">{duration}</span>}
       </div>
       {progress}
@@ -126,6 +126,10 @@ export function TurnErrorNotice({
       {diagnostic && (
         <details className="turn-result-detail">
           <summary>{tr('timeline.network.details')}</summary>
+          {failed?.httpStatus && <span>HTTP {failed.httpStatus} · </span>}
+          {failed?.requestBytes !== undefined && <span>{failed.requestBytes} B · </span>}
+          {model && !network && failed?.requestSent !== true && <span>
+            {tr(failed?.requestSent === false ? 'timeline.failure.unsent' : 'timeline.failure.unconfirmed')} · </span>}
           {tr('timeline.network.diagnostic')} <code>{diagnostic}</code> <ToolCopyButton text={diagnostic} />
         </details>
       )}

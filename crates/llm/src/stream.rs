@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::LlmProviderConfig;
 use crate::error::{
-    aborted_error, classify_stream_http_error, parse_retry_after_ms, stream_error,
-    stream_idle_timeout_error, LlmErrorCode,
+    aborted_error, classify_stream_http_error, stream_error, stream_idle_timeout_error,
+    stream_retry_after_ms, LlmErrorCode,
 };
 use crate::http_guard::{race_cancel, read_error_snippet, send_with_permit};
 use crate::sse::SseParser;
@@ -25,18 +25,21 @@ pub(crate) async fn consume(
     url: &str,
     body: &Value,
     token: &CancellationToken,
+    route: &agistack_core::agent::loop_driver::StepRoute,
     on_frame: &FrameSink<'_>,
     mut dispatch: impl FnMut(Option<&str>, &Value, &FrameSink<'_>) -> CoreResult<bool>,
 ) -> CoreResult<()> {
     let timeout = config.idle_timeout();
     let mut deadline = Instant::now() + timeout;
-    let (response, permit) =
-        timeout_at(deadline, send_with_permit(config, url, Some((body, token))))
-            .await
-            .map_err(|_| stream_error(LlmErrorCode::FirstTokenTimeout))??;
+    let (response, permit) = timeout_at(
+        deadline,
+        send_with_permit(config, url, Some((body, token)), Some(route)),
+    )
+    .await
+    .map_err(|_| stream_error(LlmErrorCode::FirstTokenTimeout))??;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        let retry_after_ms = parse_retry_after_ms(response.headers());
+        let retry_after_ms = stream_retry_after_ms(response.headers());
         let snippet = race_cancel(token, timeout_at(deadline, read_error_snippet(response)))
             .await?
             .unwrap_or_default();

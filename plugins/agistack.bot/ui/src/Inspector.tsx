@@ -12,7 +12,7 @@ import { legacyCheckpointNotice } from './budget';
 import { useDecision } from './ActionSessions';
 import type { RequestGroup } from './requests';
 import type { OpenExchange } from './Exchange';
-import { ReadEvidence, ReviewProgress } from './Evidence';
+import { OfferedCapabilities, ReadEvidence, ReviewProgress } from './Evidence';
 import { ActionCard } from './ActionCard';
 import { FileChanges } from './FileChanges';
 import { Routines } from './Routines';
@@ -220,6 +220,7 @@ export function Inspector({ center, embedded, sdk, conversation, client, exchang
           peer: bt('bot.inspector.awaitingPeer'),
           model: bt('bot.inspector.awaitingModel'),
         }[task.activity]}</small>}
+        <OfferedCapabilities task={task} />
         <ReviewProgress task={task} members={group?.members} bots={data.bots} />
         <ReadEvidence tasks={task.parent_task_id ? [task] : group?.members ?? [task]} bots={data.bots} />
         <RecoveryActions checkpointRevision={prompt?.requirements_revision} control={control} task={task} tasks={tasks} bots={data.bots} settings={settings} reply={reply} />
@@ -254,7 +255,9 @@ export function Inspector({ center, embedded, sdk, conversation, client, exchang
         </div>
         {descendants.get(task.task_id)?.map(child => <button key={child.task_id} className="bot-entry bot-row"
           onClick={() => setDetail(child.task_id)}>
-          <strong className="bot-cut">{nameFor(child.target, data.bots)}</strong><TaskState task={child} bots={data.bots} /><ChevronRight size={13} />
+          <strong className="bot-cut">{nameFor(child.target, data.bots)}</strong><TaskState task={child} bots={data.bots} />
+          {child.state === 'failed' && <OfferedCapabilities task={child} />}
+          <ChevronRight size={13} />
         </button>)}
         <TaskDetails key={task.task_id} task={task} page={client.page}
           messages={messages.filter(m => m.task_id === task.task_id)} bots={data.bots} />

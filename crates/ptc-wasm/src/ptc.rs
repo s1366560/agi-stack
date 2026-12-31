@@ -357,6 +357,11 @@ impl WasmtimePtcRuntime {
             .lock()
             .map_err(|_| CoreError::Tool("ptc bridge lock poisoned".into()))?;
 
+        if guard.timed_out {
+            return Err(CoreError::Tool(
+                "PTC_TIMEOUT: wall-clock limit exceeded".into(),
+            ));
+        }
         if !envelope.ok {
             let kind = envelope.kind.as_deref().unwrap_or("exception");
             let msg = envelope
@@ -496,10 +501,21 @@ async fn serve_host_calls(
     let mut ready: Vec<SettledTool> = Vec::new();
     let mut waiting_poll: Option<std_mpsc::Sender<Vec<SettledTool>>> = None;
 
-    let launch = |handle: i32, call_id: String, tool: String, arguments: Value| async move {
-        let outcome = invoker
-            .invoke_tool(&call_id, &tool, arguments.clone())
-            .await;
+    let launch = |deadline: Instant,
+                  handle: i32,
+                  call_id: String,
+                  tool: String,
+                  arguments: Value| async move {
+        // A queued callback can outlive the worker's remaining budget.
+        let outcome = if Instant::now() >= deadline {
+            Err(CoreError::Tool(
+                "PTC_TIMEOUT: wall-clock limit exceeded".into(),
+            ))
+        } else {
+            invoker
+                .invoke_tool(&call_id, &tool, arguments.clone())
+                .await
+        };
         SettledTool {
             handle,
             call_id,
@@ -526,21 +542,23 @@ async fn serve_host_calls(
             };
             match cmd {
                 HostCommand::Start {
+                    deadline,
                     handle,
                     call_id,
                     tool,
                     arguments,
-                } => in_flight.push(launch(handle, call_id, tool, arguments)),
+                } => in_flight.push(launch(deadline, handle, call_id, tool, arguments)),
                 HostCommand::Poll { reply } => {
                     while let Ok(extra) = cmd_rx.try_recv() {
                         if let HostCommand::Start {
+                            deadline,
                             handle,
                             call_id,
                             tool,
                             arguments,
                         } = extra
                         {
-                            in_flight.push(launch(handle, call_id, tool, arguments));
+                            in_flight.push(launch(deadline, handle, call_id, tool, arguments));
                         }
                     }
                     if !ready.is_empty() || in_flight.is_empty() {
@@ -557,13 +575,13 @@ async fn serve_host_calls(
                         break;
                     };
                     match cmd {
-                        HostCommand::Start { handle, call_id, tool, arguments } => {
-                            in_flight.push(launch(handle, call_id, tool, arguments));
+                        HostCommand::Start { deadline, handle, call_id, tool, arguments } => {
+                            in_flight.push(launch(deadline, handle, call_id, tool, arguments));
                         }
                         HostCommand::Poll { reply } => {
                             while let Ok(extra) = cmd_rx.try_recv() {
-                                if let HostCommand::Start { handle, call_id, tool, arguments } = extra {
-                                    in_flight.push(launch(handle, call_id, tool, arguments));
+                                if let HostCommand::Start { deadline, handle, call_id, tool, arguments } = extra {
+                                    in_flight.push(launch(deadline, handle, call_id, tool, arguments));
                                 }
                             }
                             if !ready.is_empty() {

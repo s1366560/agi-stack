@@ -55,7 +55,7 @@ const sourceCodes = new Set([
   'PROVIDER_FAILURE', 'PARTIAL_RESPONSE', 'QUOTA_EXCEEDED', 'ABORTED', 'EMPTY_RESPONSE', 'IMAGE_OFFLOAD_REQUIRED',
   'TLS_FAILED', 'CONNECT_FAILED', 'TRANSPORT_FAILED', 'UNCLASSIFIED', 'EXECUTION_FAILED',
   'TOOL_OUTCOME_UNKNOWN', 'TOOL_TIMEOUT', 'PTC_TIMEOUT', 'PTC_FUEL_EXHAUSTED', 'PERMISSION_DENIED',
-  'CUA_ACCESSIBILITY_REQUIRED', 'CUA_SCREEN_RECORDING_REQUIRED', 'OPENSKY_ACCESSIBILITY_REQUIRED',
+  'CUA_APP_CONSENT_REQUIRED', 'CUA_ACCESSIBILITY_REQUIRED', 'CUA_SCREEN_RECORDING_REQUIRED', 'OPENSKY_ACCESSIBILITY_REQUIRED',
   'OPENSKY_SCREEN_RECORDING_REQUIRED', 'DELIVERY_BLOCKED', 'DELIVERY_PARTIAL', 'DELIVERY_UNVERIFIED',
 ]);
 
@@ -92,6 +92,7 @@ export function FailureNotice({ failure, source, compact }: {
     <span className="bot-text">{bt(failureHintKey(failure))}</span>
     {label && source && <span className="bot-text">{[
       bt(label), source.tool && sourceTools.has(source.tool) && source.tool, source.code,
+      source.stage === 'tool' && source.code === 'CUA_APP_CONSENT_REQUIRED' && bt('bot.failure.appConsent'),
       !compact && source.step != null && Number.isSafeInteger(source.step) && bt('bot.failure.sourceStep', { step: source.step }),
       !compact && source.completed_calls != null && Number.isSafeInteger(source.completed_calls) && bt('bot.failure.sourceCompleted', { count: source.completed_calls }),
       source.partial && bt('bot.failure.sourcePartial'),

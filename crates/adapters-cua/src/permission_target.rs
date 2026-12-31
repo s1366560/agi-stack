@@ -3,6 +3,37 @@
 use crate::{CuaSessionState, DshCuaEngine, DshCuaRequest};
 use serde_json::{json, Value};
 
+// A first selection has no native handle yet. Checkpoint only the exact
+// application identifier that the desktop owner can approve in Settings.
+pub fn valid_application_id(id: &str) -> bool {
+    id.len() <= 255
+        && id.contains('.')
+        && id.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+impl crate::dsh_engine::CuaEffects {
+    pub fn with_app_checkpoint(mut self, enabled: bool) -> Self {
+        self.pause_for_app = enabled;
+        self
+    }
+
+    pub(crate) fn observe_app_consent(&self, req: &DshCuaRequest) {
+        if !self.pause_for_app || req.method != "getApp" {
+            return;
+        }
+        if let Some(id) = req.params["selector"]
+            .as_str()
+            .filter(|id| valid_application_id(id))
+        {
+            let _ = self
+                .permission
+                .set(("CUA_APP_CONSENT_REQUIRED", json!({"consent_app":id})));
+        }
+    }
+}
+
 fn window_key(row: &Value) -> Option<String> {
     let title = row["title"].as_str()?;
     let bounds = row["bounds"].as_object()?;
@@ -59,6 +90,12 @@ impl DshCuaEngine {
         let (Some(app), Some(pid)) = (target["app"].as_str(), target["pid"].as_u64()) else {
             return false;
         };
+        if pid == 0
+            || target["start"].as_str().is_none_or(|s| s.is_empty())
+            || !target["window"].is_boolean()
+        {
+            return false;
+        }
         let effects = self.effects();
         let select = DshCuaRequest {
             method: "getApp".into(),
@@ -76,7 +113,7 @@ impl DshCuaEngine {
         let Some(handle) = self.sessions.lookup_handle(session, key) else {
             return false;
         };
-        if handle.process_start.as_deref() != target["start"].as_str() || target["start"] == "" {
+        if handle.process_start.as_deref() != target["start"].as_str() {
             return false;
         }
         if target["window"] == false {

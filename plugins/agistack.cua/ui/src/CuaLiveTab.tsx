@@ -107,8 +107,8 @@ function DeviceStatus({sdk}: CuaLiveTabProps) {
   const missing: string[] = [];
   if (grants === null) missing.push(tr('cua.systemLoadFailed'));
   if (grants?.platform === 'unsupported') missing.push(tr('cua.unsupportedDesktopHint'));
+  else if (grants?.helper_available === false) missing.push(tr('cua.helperConnectionFailed'));
   else if (grants) {
-    if (grants.helper_available === false) missing.push(tr('cua.helperConnectionFailed'));
     if (grants.desktop_locked) missing.push(tr('cua.live.unlock'));
     if (grants.capture_available === false) missing.push(tr('cua.live.captureUnavailable'));
     if (grants.supports_system_input === false) missing.push(tr('cua.live.noInput'));

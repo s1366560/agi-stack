@@ -130,21 +130,29 @@ pub(crate) async fn check(state: &OpenskyState, env: &EventEnvelope) -> Value {
         return json!({"enabled":false,"epoch":"","ready":false});
     }
     let ready = if let Some(permission) = requested {
+        let cancel_epoch = state.cancel_epoch();
         let data = state
             .refresh_permissions(&env.to_principal())
             .await
             .unwrap_or_default();
         let p = &data["driver"]["permissions"];
+        let sharing_epoch = state.sharing.epoch();
         let granted = match permission {
             "screen_recording" => {
-                state.sharing.epoch().is_some()
+                usable(&p["screen"])
+                    && sharing_epoch.is_some()
                     && (!state.window_only_enabled() || state.locked_window_id().is_some())
             }
             "accessibility" => usable(&p["accessibility"]) && p.get("input").is_none_or(usable),
             "microphone" => usable(&p["microphone"]),
             _ => false,
         };
-        granted && (env.payload["confirm"] != true || confirm_target(state, env, permission).await)
+        // Foreground inspection can suspend while sharing is stopped or an
+        // emergency stop is issued. Never approve against the previous gate.
+        granted
+            && (env.payload["confirm"] != true || confirm_target(state, env, permission).await)
+            && state.cancel_epoch() == cancel_epoch
+            && (permission != "screen_recording" || state.sharing.epoch() == sharing_epoch)
     } else {
         false
     };

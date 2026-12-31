@@ -273,7 +273,8 @@ impl ToolErrorInfo {
             && !self.outcome_unknown()
             && matches!(
                 self.code.as_str(),
-                "CUA_ACCESSIBILITY_REQUIRED"
+                "CUA_APP_CONSENT_REQUIRED"
+                    | "CUA_ACCESSIBILITY_REQUIRED"
                     | "CUA_SCREEN_RECORDING_REQUIRED"
                     | "OPENSKY_ACCESSIBILITY_REQUIRED"
                     | "OPENSKY_SCREEN_RECORDING_REQUIRED"

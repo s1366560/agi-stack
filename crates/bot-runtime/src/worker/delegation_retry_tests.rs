@@ -272,3 +272,86 @@ fn independent_coordinator_failure_keeps_required_peer_cause() {
         Some("run_code")
     );
 }
+
+#[test]
+fn failed_peer_reports_offered_tools_separately_from_network_settings_and_targets() {
+    let (mut a, mut parent) = coordinator();
+    let mut child = a
+        .prepare_child(&parent, "bot:worker", "research".into())
+        .unwrap();
+    child.config.allow_network = true;
+    child.config.tools = vec!["unavailable".into()];
+    child.record_offered_capabilities(&json!({"tools":[],"targets":[{"target":"agent:default"}]}));
+    let first = child.task.offered_capabilities.as_ref().unwrap();
+    assert_eq!((first.direct_tools, first.delegation_targets), (0, 1));
+    assert!(!first.workspace_bound);
+    let mut bound = child.clone();
+    bound.config.workspace = "private-path".into();
+    bound.record_offered_capabilities(&json!({"tools":[
+        {"name":"read","binding":"private-key"},{"name":"mcp__private__endpoint"}],"targets":[]}));
+    let info = bound.task.offered_capabilities.as_ref().unwrap();
+    assert!(info.workspace_bound);
+    assert_eq!(info.workspace_tools, ["read"]);
+    assert_eq!(info.direct_tools, 2);
+    assert!(!json!(info).to_string().contains("private"));
+    a.finish_decision_failure(&mut child, "blocked");
+    a.save(child);
+    a.adopt_legacy_reviews(&mut parent);
+    let receipt = &a.review_context(&parent)[0];
+    assert_eq!(receipt["offered_capabilities"]["direct_tools"], 0);
+    assert_eq!(receipt["offered_capabilities"]["delegation_targets"], 1);
+    assert_eq!(receipt["failure_code"], "DECISION_FAILED");
+    assert_eq!(receipt["has_result"], false);
+}
+
+#[test]
+fn agent_reassignment_shares_only_the_scoped_receipt_and_never_grants_retry() {
+    let (mut a, mut parent) = coordinator();
+    let mut old = a
+        .prepare_child(&parent, "agent:default", "collect".into())
+        .unwrap();
+    old.set(BotState::Running, Phase::Bridge("poll".into()));
+    a.apply_bridge(&mut old,&json!({"status":"failed","text":"First reference available","source_failure":{
+        "stage":"tool","tool":"web_fetch","code":"EXECUTION_FAILED","completed_calls":1,"partial":true}}));
+    assert!(!old.can_auto_retry());
+    a.save(old.clone());
+    assert!(a
+        .observe(
+            &mut parent,
+            &json!({"action":"retry_child","task_id":old.task.task_id})
+        )
+        .is_err());
+    a.adopt_legacy_reviews(&mut parent);
+    let mut next = a
+        .prepare_review_child(
+            &parent,
+            Some(&old),
+            "agent:default",
+            "check other sources".into(),
+        )
+        .unwrap();
+    next.task.retry_of = Some(old.task.task_id.clone());
+    let root = parent.task.task_id.clone();
+    a.save(parent);
+    let message = a.agent_retry_message(&next).unwrap();
+    assert!(message.contains("web_fetch") && message.contains("EXECUTION_FAILED"));
+    assert!(message.contains("First reference available"));
+    assert_eq!(next.task.objective, "check other sources");
+    assert!(!a.jobs[&old.task.task_id].can_auto_retry());
+    a.jobs.get_mut(&old.task.task_id).unwrap().task.result = "token=redacted_fixture_only".into();
+    assert!(!a
+        .agent_retry_message(&next)
+        .unwrap()
+        .contains("redacted_fixture_only"));
+    let mut wrong = next.clone();
+    wrong.task.request_id = id();
+    assert!(a.agent_retry_message(&wrong).is_none());
+    wrong = next.clone();
+    wrong.task.target = "agent:other".into();
+    assert!(a.agent_retry_message(&wrong).is_none());
+    wrong = next.clone();
+    wrong.config.workspace = "/other".into();
+    assert!(a.agent_retry_message(&wrong).is_none());
+    a.jobs.get_mut(&root).unwrap().context.guarded = true;
+    assert!(a.agent_retry_message(&next).is_none());
+}

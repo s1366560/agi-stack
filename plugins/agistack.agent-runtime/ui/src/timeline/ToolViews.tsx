@@ -330,6 +330,14 @@ export function SpecializedToolRow({
 
   const trailingNode = useMemo<React.ReactNode>(() => {
     if (skipped) return <span className="stopped-inline-pill">{t('timeline.tool.skipped')}</span>;
+    if (isFailed && !isStopped) {
+      const label = tool.resultCode === 'TOOL_REPLAY_BLOCKED' ? 'timeline.tool.replayBlocked'
+        : tool.resultCode === 'SESSION_MANAGEMENT_DENIED' || tool.resultCode === 'SESSION_SCOPE_DENIED' ||
+          tool.resultCode === 'PLUGIN_POLICY_DENIED' ? 'timeline.tool.denied'
+        : tool.effect === 'unknown' ? 'timeline.tool.unknownEffect'
+        : tool.effect === 'none' ? 'timeline.tool.noEffect' : undefined;
+      if (label) return <span className="execution-state">{t(label)}</span>;
+    }
     const items: React.ReactNode[] = [];
 
     if (!isProgramCall && !isStopped && !isAwaitingHuman && (isRunning || isFailed)) {

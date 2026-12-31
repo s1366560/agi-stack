@@ -33,6 +33,7 @@ pub(super) fn decode(
     if matches!(tool, "cua" | "cua_run_code") && plugin == "agistack.cua" {
         if let Some(pause) = resp.get("desktop_permission") {
             let code = match pause["code"].as_str() {
+                Some("CUA_APP_CONSENT_REQUIRED") => "CUA_APP_CONSENT_REQUIRED",
                 Some("CUA_ACCESSIBILITY_REQUIRED") => "CUA_ACCESSIBILITY_REQUIRED",
                 Some("CUA_SCREEN_RECORDING_REQUIRED") => "CUA_SCREEN_RECORDING_REQUIRED",
                 _ => {

@@ -1,3 +1,4 @@
+import type { TimelineBodyItem } from './timeline/timelineExtractors';
 import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
 
 /** Only a structured error from the last attempt of this failed turn is actionable. */
@@ -25,9 +26,40 @@ export function failedAttempt(
       case 'assistant_attempt':
         if (payload.data.turn !== end.data.turn ||
             (interruptedStep !== undefined && payload.data.step !== interruptedStep)) return;
-        return payload.data;
+        return { ...payload.data, ...attemptDetails(events, index, payload.data.failure?.diagnostic_id) };
     }
   }
+}
+
+// New recordings put the transport facts directly before their attempt.
+// Ignore stale details from a different retry, turn, guest or partial page.
+function attemptDetails(events: readonly SessionEventDto[], index: number, diagnostic?: string):
+  Pick<Extract<TimelineBodyItem, {kind: 'turn_error'}>, 'failedModel' | 'httpStatus' | 'requestBytes' | 'requestSent'> | undefined {
+  const previous = events[index - 1]?.payload;
+  const attempt = events[index]?.payload;
+  if (!diagnostic || attempt?.type !== 'assistant_attempt') return;
+  if (previous?.type === 'plugin_custom' && previous.data.plugin_id === 'agistack.agent-runtime'
+    && previous.data.event_type === 'model.failure.v1') {
+    const raw = previous.data.payload;
+    if (!raw || typeof raw !== 'object') return;
+    const values = raw as Record<string, unknown>;
+    if (values.diagnostic_id !== diagnostic || values.turn !== attempt.data.turn || values.step !== attempt.data.step) return;
+    const bytes = values.request_bytes;
+    const status = values.http_status;
+    return {
+      failedModel: typeof values.model === 'string' ? values.model.slice(0, 160) : undefined,
+      requestBytes: typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : undefined,
+      httpStatus: typeof status === 'number' && Number.isInteger(status) && status >= 100 && status < 600 ? status : undefined,
+      requestSent: typeof values.request_sent === 'boolean' ? values.request_sent : undefined,
+    };
+  }
+  // Historic attempts can identify a configured model but cannot prove delivery.
+  for (let i = index - 1; i >= 0; i--) {
+    const prior = events[i].payload;
+    if (prior?.type === 'turn_end' || prior?.type === 'turn_start') break;
+    if (prior?.type === 'request_header') return { failedModel: prior.data.header.model };
+  }
+  return;
 }
 
 export function failedNetworkAttempt(events: readonly SessionEventDto[], endIndex: number) {

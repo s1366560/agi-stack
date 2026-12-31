@@ -354,6 +354,7 @@ fn outcome_to_value(blocks: &[ContentBlock]) -> (Value, String) {
                 total_bytes,
             } => (
                 json!({
+                    "kind": "spill_preview",
                     "spill_id": spill_id,
                     "preview": preview,
                     "total_lines": total_lines,

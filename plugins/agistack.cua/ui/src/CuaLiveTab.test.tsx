@@ -94,3 +94,19 @@ it('separates denied macOS grants from the saved input policy and leaves takeove
   fireEvent.click(screen.getByRole('button',{name:'Check permissions'}));
   expect(navigate).toHaveBeenCalledWith('agistack.cua:computer-use');
 });
+
+it('reports an unavailable helper without suggesting unrelated OS grant changes', async () => {
+  const fetch = vi.fn(async (path: string) => {
+    if (path === '/status') return {connected:false};
+    if (path === '/access/system') return {
+      platform:'darwin', helper_available:false, helper_error:'private diagnostic',
+      accessibility:'unknown', screen_recording:'unknown', capture_available:false,
+    };
+    return {target_id:'fixture', revision:1, can_control:true, manual:true, status:'running'};
+  });
+  const snapshot = {locale:'en', sessionId:null};
+  const sdk = {routes:{fetch}, scope:{getSnapshot:()=>snapshot, subscribe:()=>()=>{}}} as unknown as PluginUiSdk;
+  const {container} = render(<CuaLiveTab sdk={sdk}/>);
+  expect(await screen.findByText('The desktop helper is unavailable.')).toBeTruthy();
+  expect(container.textContent).not.toMatch(/private|Screen Recording|Accessibility/);
+});

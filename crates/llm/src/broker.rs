@@ -498,6 +498,9 @@ impl SurfaceModelPort for AutoBroker {
             context_window: (target.meta.max_context_tokens > 0)
                 .then_some(target.meta.max_context_tokens),
         };
+        if let Ok(mut slot) = route.resolved.lock() {
+            *slot = Some(resolved.clone());
+        }
         let mut messages = request.messages.to_vec();
         resolved.annotate_request(&mut messages);
         let routed_req = ModelStepRequest {
@@ -511,7 +514,7 @@ impl SurfaceModelPort for AutoBroker {
         crate::media_permission::check().await?;
         let mut out = target
             .port
-            .stream_step(&routed_req, on_frame, cancel)
+            .stream_attempt(&routed_req, on_frame, cancel, route)
             .await?;
         out.resolved_route = Some(resolved);
         Ok(out)

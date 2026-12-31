@@ -8,6 +8,7 @@ import { BotHeaderAction } from './BotHeaderAction';
 import { botNotices } from './botNotices';
 import { draftBot } from './client';
 import { task } from './fixtures';
+import { OfferedCapabilities } from './Evidence';
 import { FailureNotice, failureHint } from './FailureNotice';
 import { RecoveryActions } from './RecoveryActions';
 import { Section, TaskState } from './TaskFeed';
@@ -188,6 +189,25 @@ describe('Bot notice lifecycle', () => {
   ])('describes %s in both locales without a manual review prompt', (code, zh, en) => {
     expect(failureHint({ code, domain: code === 'TOOL_FAILED' ? 'tool' : 'coordination',
       severity: 'error', effect: 'unknown', diagnostic_id: 'd', actions: [] })).toEqual([zh, en]);
+  });
+
+  it('distinguishes unrecorded capabilities, zero direct tools and bound workspaces', () => {
+    const view = render(<OfferedCapabilities task={failed} />);
+    expect(view.container).toBeEmptyDOMElement();
+    const caps = { direct_tools: 0, workspace_tools: [], delegation_targets: 1, workspace_bound: false };
+    view.rerender(<OfferedCapabilities task={{ ...failed, offered_capabilities: caps }} />);
+    expect(screen.getByText(/Direct tools offered: 0.*Delegation targets: 1.*No workspace bound/)).toBeVisible();
+    view.rerender(<OfferedCapabilities task={{ ...failed, offered_capabilities: {
+      ...caps, direct_tools: 2, workspace_tools: ['read', 'list'], workspace_bound: true,
+    } }} />);
+    expect(screen.getByText(/Direct tools offered: 2.*read, list.*Workspace bound/)).toBeVisible();
+  });
+
+  it('distinguishes app consent from macOS recording and accessibility permissions', () => {
+    render(<FailureNotice compact source={{stage:'tool', code:'CUA_APP_CONSENT_REQUIRED',
+      tool:'private-bundle-id', partial:false, retryable:false}} />);
+    expect(screen.getByText(/CUA_APP_CONSENT_REQUIRED.*target app needs your consent/)).toBeVisible();
+    expect(document.body.textContent).not.toMatch(/private-bundle-id|screen recording|accessibility/i);
   });
 
   it('shows source and missing review together while rejecting private source fields', () => {

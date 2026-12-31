@@ -56,6 +56,7 @@ impl BotSourceFailure {
                     | "PTC_TIMEOUT"
                     | "PTC_FUEL_EXHAUSTED"
                     | "PERMISSION_DENIED"
+                    | "CUA_APP_CONSENT_REQUIRED"
                     | "CUA_ACCESSIBILITY_REQUIRED"
                     | "CUA_SCREEN_RECORDING_REQUIRED"
                     | "OPENSKY_ACCESSIBILITY_REQUIRED"

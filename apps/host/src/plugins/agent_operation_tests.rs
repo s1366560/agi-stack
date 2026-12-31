@@ -673,3 +673,6 @@ mod ask_user_preset;
 
 #[path = "agent_truncated_resume.rs"]
 mod truncated_resume;
+
+#[path = "desktop_permission_resume.rs"]
+mod desktop_permission_resume;

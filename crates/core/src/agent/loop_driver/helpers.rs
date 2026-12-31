@@ -18,6 +18,7 @@ pub(super) fn model_code(code: &str) -> bool {
         "FIRST_TOKEN_TIMEOUT"
             | "STREAM_IDLE_TIMEOUT"
             | "STREAM_INTERRUPTED"
+            | "PARTIAL_RESPONSE"
             | "INVALID_STREAM"
             | "INCOMPLETE_TOOL_CALL"
             | "OUTPUT_LIMIT"

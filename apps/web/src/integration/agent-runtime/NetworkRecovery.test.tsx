@@ -94,11 +94,37 @@ describe('Agent network failure recovery', () => {
     fireEvent.click(screen.getByRole('button', {name:/Tool calls · 2 failed/}));
     const rows = screen.getAllByTestId('timeline-tool-reused');
     expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("Effect unknown");
     for (const row of rows) {
       expect(row.querySelector('[role=button]')).toHaveAttribute('aria-expanded', 'false');
       expect(row.querySelector('[role=button]')).not.toHaveFocus();
     }
     expect(rows[1].compareDocumentPosition(result) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it.each(['INSUFFICIENT_QUOTA','RATE_LIMITED','PROVIDER_FAILURE'])('separates %s from account switching', code => {
+    const details = event(3,{type:'plugin_custom',data:{plugin_id:'agistack.agent-runtime',event_type:'model.failure.v1',
+      payload:{turn:1,step:1,diagnostic_id:'d1',model:'fixture-model',request_bytes:321,context_window:32768,
+        stage:'response',http_status:429,request_sent:true,raw:'private provider response'}}});
+    const failure = event(4,{type:'assistant_attempt',data:{turn:1,step:1,stream:[],
+      failure:{code,domain:'model',severity:'error',effect:'unknown',diagnostic_id:'d1',actions:['copy_diagnostic']}}});
+    const [turn] = assembleTimeline([start,input,details,failure,end]);
+    const configure = vi.fn(), retry = vi.fn();
+    render(<TimelineTurnView turn={turn} isLatestTurn onOpenModelsSettings={configure} onRetry={retry} />);
+    const result = screen.getByTestId('turn-error-6');
+    expect(result).toHaveTextContent('fixture-model');
+    expect(result).toHaveTextContent('HTTP 429');
+    expect(result).toHaveTextContent('321 B');
+    expect(result).not.toHaveTextContent('private provider response');
+    if (code === 'INSUFFICIENT_QUOTA') {
+      expect(result).toHaveTextContent('another model');
+      fireEvent.click(screen.getByRole('button', {name:'Model settings'}));
+      expect(configure).toHaveBeenCalledOnce();
+    } else {
+      expect(screen.queryByRole('button', {name:'Model settings'})).toBeNull();
+      expect(result).toHaveTextContent(code === 'RATE_LIMITED' ? 'rate limit' : 'provider failed');
+    }
+    expect(retry).not.toHaveBeenCalled();
   });
 
   it('offers model settings only for a structured model configuration failure', () => {

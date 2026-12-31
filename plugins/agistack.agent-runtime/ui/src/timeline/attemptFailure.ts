@@ -9,6 +9,7 @@ const REASON_KEYS: Readonly<Record<string, I18nKey>> = {
   INVALID_STREAM: 'timeline.failure.INVALID_STREAM',
   OUTPUT_LIMIT: 'timeline.failure.OUTPUT_LIMIT',
   INSUFFICIENT_QUOTA: 'timeline.failure.INSUFFICIENT_QUOTA',
+  PROVIDER_FAILURE: 'timeline.failure.PROVIDER_FAILURE',
   RATE_LIMITED: 'timeline.failure.RATE_LIMITED',
   AUTH_ERROR: 'timeline.failure.AUTH_ERROR',
   CONTEXT_WINDOW_EXCEEDED: 'timeline.failure.CONTEXT_WINDOW_EXCEEDED',

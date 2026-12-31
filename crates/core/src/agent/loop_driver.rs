@@ -10,6 +10,8 @@ pub(crate) mod effects;
 pub use effects::{EffectAuthority, EffectCapture, EffectReporter, EffectWork};
 mod helpers;
 mod model;
+mod model_diagnostics;
+pub use model_diagnostics::ModelTransport;
 mod recovery;
 mod retrieval;
 mod truncation;
@@ -319,6 +321,7 @@ impl<'a> AgentLoopDriver<'a> {
                     session,
                     model::ModelStep {
                         header: &step_header,
+                        context_window: options.context_window,
                         tools: &declared_tools,
                         turn,
                         step,
@@ -460,7 +463,7 @@ impl<'a> AgentLoopDriver<'a> {
                                 cancel,
                                 parallel_cap,
                                 generation_digest,
-                                replay: &replay,
+                                replay: &mut replay,
                             },
                         )
                         .await?;

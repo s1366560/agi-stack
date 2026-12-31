@@ -4,7 +4,9 @@
 use std::future::Future;
 use std::time::Duration;
 
-use agistack_core::agent::loop_driver::{CancelRegistration, LoopCancellation};
+use agistack_core::agent::loop_driver::{
+    CancelRegistration, LoopCancellation, ModelTransport, StepRoute,
+};
 use agistack_core::ports::{CoreError, CoreResult};
 use agistack_net_guard::{
     read_response_bytes_truncated, reqwest, validate_url_static, NetGuardPolicy,
@@ -62,7 +64,7 @@ pub(crate) async fn send_model_request(
     url: &str,
     stream: Option<(&serde_json::Value, &CancellationToken)>,
 ) -> CoreResult<reqwest::Response> {
-    send_with_permit(config, url, stream)
+    send_with_permit(config, url, stream, None)
         .await
         .map(|(response, _)| response)
 }
@@ -72,7 +74,14 @@ pub(crate) async fn send_with_permit<'a>(
     config: &'a LlmProviderConfig,
     url: &str,
     stream: Option<(&serde_json::Value, &CancellationToken)>,
+    route: Option<&StepRoute>,
 ) -> CoreResult<(reqwest::Response, RequestPermit<'a>)> {
+    let record = |stage| {
+        if let Some(mut progress) = route.and_then(|r| r.transport.lock().ok()) {
+            *progress = stage;
+        }
+    };
+    record(ModelTransport::Preparing(None));
     let mut policy = if stream.is_some() {
         stream_policy(config.allow_loopback)
     } else {
@@ -100,15 +109,24 @@ pub(crate) async fn send_with_permit<'a>(
     for (k, v) in &config.extra_headers {
         request = request.header(k, v);
     }
+    record(ModelTransport::Building);
+    let request = request.build().map_err(transport_error)?;
+    let bytes = request
+        .body()
+        .and_then(|body| body.as_bytes())
+        .map(<[u8]>::len);
+    record(ModelTransport::Preparing(bytes));
     if stream.is_some() {
         crate::media_permission::check().await?;
     }
     permit.check()?;
+    record(ModelTransport::Sending(bytes));
     let response = match stream {
-        Some((_, token)) => race_cancel(token, request.send()).await?,
-        None => request.send().await,
+        Some((_, token)) => race_cancel(token, http.execute(request)).await?,
+        None => http.execute(request).await,
     };
     let response = response.map_err(transport_error)?;
+    record(ModelTransport::Response(bytes, response.status().as_u16()));
     permit.check()?;
     Ok((response, permit))
 }

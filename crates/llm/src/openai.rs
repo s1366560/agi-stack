@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use agistack_core::agent::loop_driver::{
-    LoopCancellation, ModelStepOutput, ModelStepRequest, ResolvedModelRoute, SurfaceModelPort,
+    LoopCancellation, ModelStepOutput, ModelStepRequest, ModelTransport, ResolvedModelRoute,
+    StepRoute, SurfaceModelPort,
 };
 #[cfg(test)]
 use agistack_core::agent::session::DerivedRole;
@@ -382,6 +383,20 @@ impl SurfaceModelPort for OpenAiCompatibleClient {
         on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
         cancel: Option<&LoopCancellation>,
     ) -> CoreResult<ModelStepOutput> {
+        self.stream_attempt(request, on_frame, cancel, &StepRoute::default())
+            .await
+    }
+
+    async fn stream_attempt(
+        &self,
+        request: &ModelStepRequest<'_>,
+        on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
+        cancel: Option<&LoopCancellation>,
+        route: &StepRoute,
+    ) -> CoreResult<ModelStepOutput> {
+        if let Ok(mut progress) = route.transport.lock() {
+            *progress = ModelTransport::Building;
+        }
         let bridged = bridge_cancellation(cancel);
         if bridged.token.is_cancelled() {
             return Err(aborted_error());
@@ -394,6 +409,7 @@ impl SurfaceModelPort for OpenAiCompatibleClient {
                 request,
                 on_frame,
                 cancel,
+                route,
             )
             .await;
         }
@@ -414,6 +430,7 @@ impl SurfaceModelPort for OpenAiCompatibleClient {
             &url,
             &body,
             &bridged.token,
+            route,
             on_frame,
             |event, payload, sink| {
                 if event == Some("error") {

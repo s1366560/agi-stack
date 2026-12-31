@@ -1,3 +1,4 @@
+import type { EffectStatus } from '@agistack/plugin-contracts/generated/EffectStatus';
 import type { FailureInfo } from '@agistack/plugin-contracts/generated/FailureInfo';
 import type { LlmNetworkErrorDto } from '@agistack/plugin-contracts/generated/LlmNetworkErrorDto';
 import type { SessionEventPayloadDto } from '@agistack/plugin-contracts/generated/SessionEventPayloadDto';
@@ -32,6 +33,7 @@ export type HitlDecisionKind = 'approve_once' | 'approve_session' | 'deny' | 'an
 export interface TimelineToolItem {
   resultSeq?: number;
   resultCode?: string;
+  effect?: EffectStatus;
   callId: string;
   name: string;
   category: ProcessCategory;
@@ -152,6 +154,10 @@ export type TimelineBodyItem =
       kind: 'turn_error';
       networkError?: LlmNetworkErrorDto;
       failure?: FailureInfo;
+      failedModel?: string;
+      httpStatus?: number;
+      requestBytes?: number;
+      requestSent?: boolean;
       partial?: string;
       seq: number;
       message: string;

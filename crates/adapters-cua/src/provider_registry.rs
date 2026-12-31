@@ -83,6 +83,7 @@ pub trait CuaProvider: Send + Sync {
 
 struct RegisteredSlot {
     capabilities: Option<Capabilities>,
+    probe_failed: bool,
     name: String,
     provider: Arc<dyn CuaProvider>,
 }
@@ -129,6 +130,7 @@ impl CuaProviderRegistry {
             name,
             provider,
             capabilities: None,
+            probe_failed: false,
         });
         Ok(())
     }
@@ -142,6 +144,7 @@ impl CuaProviderRegistry {
             name: provider.provider_name().to_owned(),
             provider,
             capabilities,
+            probe_failed: false,
         });
     }
 
@@ -152,6 +155,14 @@ impl CuaProviderRegistry {
             return true;
         }
         false
+    }
+
+    pub(crate) fn failed_preflight(&self) -> bool {
+        self.slot
+            .lock()
+            .expect("provider registry lock")
+            .as_ref()
+            .is_some_and(|s| s.probe_failed)
     }
 
     pub(crate) fn capabilities(&self) -> Option<Capabilities> {
@@ -167,6 +178,7 @@ impl CuaProviderRegistry {
         &self,
         provider: &Arc<dyn CuaProvider>,
         caps: Option<Capabilities>,
+        probe_available: Option<bool>,
     ) {
         if let Some(slot) = self
             .slot
@@ -175,6 +187,12 @@ impl CuaProviderRegistry {
             .as_mut()
             .filter(|s| Arc::ptr_eq(&s.provider, provider))
         {
+            if let Some(available) = probe_available {
+                slot.probe_failed = !available;
+                if available && caps.is_none() {
+                    return;
+                }
+            }
             slot.capabilities = caps;
         }
     }

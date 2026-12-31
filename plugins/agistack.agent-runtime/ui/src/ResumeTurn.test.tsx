@@ -116,3 +116,18 @@ it.each([
     session_id:'s1', expected_revision:9, request_id:expect.any(String),
   });
 });
+
+it('separates app consent from system permission and prompts to check partial input', async () => {
+  const fetch = vi.fn().mockResolvedValue({
+    operation_id:'app', session_id:'s1', status:'failed', revision:3,
+    failure:{code:'CUA_APP_CONSENT_REQUIRED', effect:'applied', actions:[]},
+  });
+  const navigate = vi.fn();
+  render(<ResumeTurn operationId="app" sessionId="s1" routes={{fetch}} navigate={navigate}/>);
+  fireEvent.click(await screen.findByText('Review permissions'));
+  expect(navigate).toHaveBeenCalledWith('agistack.cua:computer-use');
+  expect(screen.getByText(/Application access/)).toBeVisible();
+  expect(screen.getByText(/earlier input/)).toBeVisible();
+  expect(screen.queryByText(/Screen Recording|Continue/)).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

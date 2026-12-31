@@ -198,6 +198,10 @@ export function applyTimelineEvent(
             message: errMsg,
             networkError: attempt?.network_error,
             failure: attempt?.failure,
+            failedModel: attempt?.failedModel,
+            httpStatus: attempt?.httpStatus,
+            requestBytes: attempt?.requestBytes,
+            requestSent: attempt?.requestSent,
             partial: attempt?.stream.filter(f => f.kind === 'text_delta').map(f => f.text).join(''),
             reason: reason === 'refusal' ? 'refusal' : 'error',
           });
@@ -522,6 +526,7 @@ export function applyTimelineEvent(
           }
           existing.resultSeq = ev.seq;
           existing.resultCode = errInfo.code;
+          existing.effect = error?.effect;
           existing.endedAtMs = ev.timestamp_ms;
           if (existing.startedAtMs && ev.timestamp_ms >= existing.startedAtMs) {
             existing.durationMs = ev.timestamp_ms - existing.startedAtMs;

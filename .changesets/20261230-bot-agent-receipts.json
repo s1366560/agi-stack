@@ -7,7 +7,7 @@
       "plugin_id": "agistack.bot",
       "bump": "patch",
       "prerelease_tag": null,
-      "reason": "Display sanitized Agent causes alongside review failures, merge frequent progress and preserve immediate approvals and terminal notifications."
+      "reason": "Display sanitized Agent causes alongside review failures, merge frequent progress and preserve immediate approvals and terminal notifications. Show effective task capabilities, constrain reselection to authorized candidates and retain scoped evidence on reassignment."
     },
     {
       "plugin_id": "agistack.bot-agent-bridge",

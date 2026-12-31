@@ -11,6 +11,8 @@ export const executionEn = {
   'execution.sessionScope': 'Session tools',
   'execution.running': 'Running',
   'execution.completed': 'Completed',
+  'execution.partial': 'Partial failure',
+  'execution.skipped': '{count} skipped',
   'execution.failed': 'Execution failed',
   'execution.actions': '{count} completed',
   'execution.issue': 'Step {step} failed · {name}',
@@ -34,6 +36,8 @@ export const executionZh: Record<keyof typeof executionEn,string> = {
   'execution.sessionScope': '会话工具',
   'execution.running': '执行中',
   'execution.completed': '已完成',
+  'execution.partial': '部分失败',
+  'execution.skipped': '跳过 {count} 步',
   'execution.failed': '执行失败',
   'execution.actions': '已完成 {count} 步',
   'execution.issue': '第 {step} 步失败 · {name}',
@@ -69,11 +73,43 @@ export function stepLabel(name: string, t:Translate) {
   }
 }
 
+function skipped(tool: TimelineToolItem) {
+  return tool.status === 'skipped' || tool.resultCode === 'TOOL_BATCH_SKIPPED';
+}
+
+// Older desktop scripts return their own sanitized receipts rather than
+// dispatch events. Do not count both sources or inspect script output.
+function desktopSteps(tool: TimelineToolItem) {
+  if (tool.name !== 'cua_run_code' || tool.status !== 'succeeded' || tool.subCalls.length || !tool.outputPreview) return;
+  try {
+    const reply: unknown = JSON.parse(tool.outputPreview);
+    if (!reply || typeof reply !== 'object') return;
+    if ('execution' in reply && reply.execution && typeof reply.execution === 'object') {
+      const counts = reply.execution;
+      if ('succeeded' in counts && 'failed' in counts && 'total' in counts) {
+        const {succeeded, failed, total} = counts;
+        if (typeof succeeded === 'number' && typeof failed === 'number' &&
+            [succeeded, failed, total].every(Number.isSafeInteger) &&
+            succeeded >= 0 && failed >= 0 && total === succeeded + failed && total > 0) {
+          return {failed, completed:succeeded};
+        }
+      }
+    }
+    if (!('tool_records' in reply)) return;
+    const records = reply.tool_records;
+    if (!Array.isArray(records) || !records.length ||
+        !records.every(row => typeof row?.is_error === 'boolean')) return;
+    const failed = records.filter(row => row.is_error).length;
+    return { failed, completed: records.length - failed };
+  } catch { return; }
+}
+
 export function toolState(tool: TimelineToolItem, t:Translate) {
-  if (tool.status === 'skipped') return t('timeline.tool.skipped');
+  if (skipped(tool)) return t('timeline.tool.skipped');
   if (tool.isAborted || tool.status === 'stopped') return t('timeline.stoppedBadge');
   if (tool.status === 'awaiting_human') return t(tool.name === 'ask_user' ? 'timeline.awaitingAnswer' : 'timeline.awaitingApproval');
   if (tool.isError || tool.status === 'failed') return t('execution.failed');
+  if (desktopSteps(tool)?.failed) return t('execution.partial');
   if (tool.status === 'preparing') return t('timeline.tool.preparing');
   return t(tool.status === 'running' ? 'execution.running' : 'execution.completed');
 }
@@ -84,16 +120,25 @@ export function programSummary(tool:TimelineToolItem,t:Translate) {
   const parts:string[] = [];
   if (tool.name === 'run_code') parts.push(t('execution.sessionScope'));
   if (tool.name === 'cua_run_code') parts.push(t('execution.desktopScope'));
+  const desktop = desktopSteps(tool);
+  if (desktop) {
+    if (desktop.failed) parts.push(t('execution.partial'));
+    parts.push(t('execution.actions',{count:desktop.completed}));
+    if (desktop.failed) parts.push(t('execution.moreFailures',{count:desktop.failed}));
+    return parts.join(' · ');
+  }
+  let omitted = 0;
   let completed = 0;
   let failures = 0;
   let firstFailure = -1;
   for (const [index, sub] of tool.subCalls.entries()) {
-    if (sub.status === 'failed') {
+    if (skipped(sub)) omitted++;
+    else if (sub.status === 'failed') {
       if (!failures) firstFailure = index;
       failures++;
     } else if (sub.status === 'succeeded') completed++;
   }
-  if ((!completed && !failures) || tool.status !== 'succeeded' || tool.isError) {
+  if ((!completed && !failures && !omitted) || tool.status !== 'succeeded' || tool.isError) {
     parts.push(toolState(tool,t));
   }
   if (completed) parts.push(t('execution.actions',{count:completed}));
@@ -103,15 +148,24 @@ export function programSummary(tool:TimelineToolItem,t:Translate) {
   } else if (completed && completed === tool.subCalls.length) {
     parts.push(tool.subCalls[tool.subCalls.length-1].name);
   }
+  if (omitted) parts.push(t('execution.skipped',{count:omitted}));
   return parts.join(' · ');
 }
 
 export function summarizeProcess(tools:TimelineToolItem[], active:TimelineToolItem|undefined,t:Translate) {
-  const problem = tools.find(item=>item.status === 'failed' || item.subCalls.some(step=>step.isError));
+  const omitted = tools.filter(skipped).length;
+  const omission = omitted ? t('execution.skipped',{count:omitted}) : '';
+  const suffix = omitted ? ' · ' + omission : '';
+  const problem = tools.find(item=> !skipped(item) && (item.status === 'failed' ||
+    item.subCalls.some(step=>!skipped(step) && step.isError) || desktopSteps(item)?.failed));
   const item = problem ?? active ?? (tools.length===1 && isProgram(tools[0]) ? tools[0] : undefined);
+  if (!item && omitted) {
+    return omitted === tools.length ? omission : t('timeline.stepsCount',{count:tools.length-omitted}) + suffix;
+  }
   if (!item) return tools.length ? t('timeline.stepsCount',{count:tools.length}) : '';
-  if (isProgram(item)) return programTitle(item,t) + ' · ' + programSummary(item,t);
-  if (problem) return item.name + ' · ' + toolState(item,t);
+  if (skipped(item)) return omission;
+  if (isProgram(item)) return programTitle(item,t) + ' · ' + programSummary(item,t) + suffix;
+  if (problem) return item.name + ' · ' + toolState(item,t) + suffix;
   const fields = scanTopLevelPartialStrings(item.rawArguments ?? '');
   const path = fields.file_path ?? fields.path;
   return path ? item.name + ' · ' + path.slice(0,100) : item.name;

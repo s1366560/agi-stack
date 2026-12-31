@@ -298,3 +298,154 @@ fn check_resume(colliding_ids: bool) {
         );
     }
 }
+
+#[test]
+fn uncertain_write_allows_reads_but_cannot_be_reissued_in_the_batch_or_on_resume() {
+    use agistack_core::{
+        enqueue_session_input, ContentBlock, InboxTarget, MessageSource, QueuedInput, TurnEndReason,
+    };
+    #[derive(Default)]
+    struct Batch {
+        calls: std::sync::Mutex<Vec<String>>,
+        step: AtomicUsize,
+    }
+    #[async_trait]
+    impl SurfaceModelPort for Batch {
+        async fn generate_step(
+            &self,
+            _: &EpochHeader,
+            _: &[DerivedModelMessage],
+        ) -> CoreResult<ModelStepOutput> {
+            if self.step.fetch_add(1, Ordering::SeqCst) % 2 == 1 {
+                return Ok(ModelStepOutput {
+                    content: vec![ContentBlock::Text {
+                        text: "verified progress".into(),
+                    }],
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                });
+            }
+            let tool_calls = ["write", "read", "write", "list"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| ToolCallSpec {
+                    call_id: i.to_string(),
+                    name: name.to_owned(),
+                    raw_arguments: if i == 2 {
+                        r#"{"b":2,"a":1}"#
+                    } else {
+                        r#"{"a":1,"b":2}"#
+                    }
+                    .into(),
+                })
+                .collect();
+            Ok(ModelStepOutput {
+                tool_calls,
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            })
+        }
+    }
+    #[async_trait]
+    impl ToolHost for Batch {
+        fn list_tools(&self) -> Vec<String> {
+            vec!["read".into(), "write".into(), "list".into()]
+        }
+        fn guarantees_read_only(&self, name: &str) -> bool {
+            name != "write"
+        }
+        async fn call(&self, name: &str, _: &str) -> CoreResult<String> {
+            self.calls.lock().unwrap().push(name.into());
+            if name == "write" {
+                Err(CoreError::Tool("lost acknowledgement".into()))
+            } else {
+                Ok("read".into())
+            }
+        }
+    }
+    let host = Batch::default();
+    let clock = Probe {
+        fail: "none",
+        writes: AtomicUsize::new(0),
+    };
+    let driver = AgentLoopDriver {
+        model: &host,
+        tools: &host,
+        pipeline: &ToolExecutionPipeline::default(),
+        spill: None,
+        hooks: &clock,
+        clock: &clock,
+        max_steps_per_turn: 4,
+    };
+    let header = EpochHeader {
+        provider: "local".into(),
+        model: "test".into(),
+        reasoning_effort: None,
+        max_tokens: None,
+        tool_names: host.list_tools(),
+    };
+    let step = ToolStep::from_definitions(
+        header
+            .tool_names
+            .iter()
+            .map(|n| ToolDefinition::name_only(n))
+            .collect(),
+        &["read", "list"],
+    );
+    let mut session = SessionLog::new("history");
+    for turn in [1, 2] {
+        if turn == 2 {
+            session = SessionLog::from_events("history", session.events().to_vec(), 0).unwrap();
+            session
+                .append(
+                    Event::PluginCustom {
+                        plugin_id: "agistack.agent-runtime".into(),
+                        event_type: "operation.bound.v1".into(),
+                        payload: serde_json::json!({"turn":2,"parent":{"turn":1}}),
+                    },
+                    2,
+                    None,
+                    vec![],
+                    "",
+                    false,
+                )
+                .unwrap();
+        }
+        enqueue_session_input(
+            &mut session,
+            InboxTarget::NextTurn,
+            QueuedInput {
+                message_id: format!("m{turn}"),
+                content: vec![ContentBlock::Text {
+                    text: "check".into(),
+                }],
+                source: MessageSource::User,
+            },
+            1,
+        )
+        .unwrap();
+        let outcome = futures::executor::block_on(driver.run_turn(
+            &mut session,
+            turn,
+            &header,
+            &step,
+            CostBudget::default(),
+        ))
+        .unwrap();
+        assert_eq!(outcome.reason, TurnEndReason::Completed);
+    }
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        ["write", "read", "list", "read", "list"]
+    );
+    assert_eq!(session.iter_events().filter(|e| matches!(&e.payload,
+        Event::ToolResult {error:Some(err),..} if err.code=="TOOL_REPLAY_BLOCKED" && !err.outcome_unknown())).count(),3);
+    assert_eq!(
+        session
+            .iter_events()
+            .filter(|e| matches!(&e.payload,
+        Event::PluginCustom{event_type,..} if event_type=="tool.dispatch.v1"))
+            .count(),
+        5
+    );
+}

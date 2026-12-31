@@ -197,3 +197,84 @@ async fn unload_stops_existing_stream_clients_and_probes_including_auto_targets(
         }
     }
 }
+
+#[tokio::test]
+async fn real_attempt_records_exact_body_size_and_status_without_echoing_provider_data() {
+    use agistack_core::agent::loop_driver::{ModelStepRequest, ModelTransport, StepRoute};
+    use agistack_core::EpochHeader;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = LlmProviderConfig::openai_compatible(format!("http://{addr}"), "", "fixture")
+        .with_allow_loopback(true);
+    let route = StepRoute::default();
+    let request = ModelStepRequest {
+        header: &EpochHeader {
+            provider: "fixture".into(),
+            model: "fixture".into(),
+            reasoning_effort: None,
+            max_tokens: None,
+            tool_names: vec![],
+        },
+        messages: &[],
+        tools: &[],
+        cache_hints: vec![],
+        turn: 1,
+        step: 1,
+    };
+    config
+        .extra_headers
+        .push(("bad header".into(), "fixture".into()));
+    let client = crate::build_surface_model(config.clone()).unwrap();
+    let failure = client
+        .stream_attempt(&request, &|_| {}, None, &route)
+        .await
+        .unwrap_err();
+    assert!(failure.to_string().contains("PROVIDER_FAILURE"));
+    assert!(matches!(
+        *route.transport.lock().unwrap(),
+        ModelTransport::Building
+    ));
+    config.extra_headers.clear();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let size = loop {
+            let mut chunk = [0; 4096];
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            request.extend_from_slice(&chunk[..n]);
+            let Some(head) = request.windows(4).position(|x| x == b"\r\n\r\n") else {
+                continue;
+            };
+            let size = std::str::from_utf8(&request[..head])
+                .unwrap()
+                .lines()
+                .find_map(|h| {
+                    h.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap();
+            if request.len() >= head + 4 + size {
+                break size;
+            }
+        };
+        socket.write_all(b"HTTP/1.1 503 Unavailable\r\nRetry-After: 7\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate").await.unwrap();
+        size
+    });
+    let client = crate::build_surface_model(config).unwrap();
+    let error = client
+        .stream_attempt(&request, &|_| {}, None, &route)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error,CoreError::Llm(ref s) if s=="PROVIDER_FAILURE: HTTP 503 (retry_after_ms=7000)")
+    );
+    let actual = server.await.unwrap();
+    assert!(actual > 0);
+    assert!(
+        matches!(*route.transport.lock().unwrap(),ModelTransport::Response(Some(n),503) if n==actual)
+    );
+}

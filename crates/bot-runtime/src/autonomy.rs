@@ -61,6 +61,31 @@ impl Job {
             && self.acp_selection.is_none()
     }
 
+    // Record only the catalog actually rendered for this execution. Neither raw
+    // endpoint identifiers nor binding tokens should reach other task views.
+    pub(super) fn record_offered_capabilities(&mut self, ctx: &Value) {
+        if !matches!(self.phase, Phase::Decide | Phase::Review)
+            || self.task.memory_receipt.is_some()
+            || self.check_prior_work()
+        {
+            return;
+        }
+        let Some(tools) = ctx["tools"].as_array() else {
+            return;
+        };
+        self.task.offered_capabilities = Some(BotTaskCapabilities {
+            direct_tools: tools.len() as u32,
+            workspace_tools: tools
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .filter(|name| WORKSPACE_TOOLS.contains(name))
+                .map(str::to_owned)
+                .collect(),
+            delegation_targets: ctx["targets"].as_array().map_or(0, |t| t.len() as u32),
+            workspace_bound: self.workspace_scope.is_some() || !self.config.workspace.is_empty(),
+        });
+    }
+
     pub(super) fn binding_matches(&self, name: &str, binding: &Value) -> bool {
         self.approval_bindings
             .as_ref()
