@@ -31,6 +31,7 @@ fn first_parallel_release_keeps_only_the_original_guest_grants() {
     single.validate().unwrap();
     assert!(!legacy::enabled(&single).unwrap());
     assert!(single.ui.settings_view.is_none());
+    assert!(single.ui.binding.is_none());
     assert!(!single.permissions.required.iter().any(|p| p == "ui:view"));
     assert!(single.events.publishes.iter().all(|e| !e.client_visible));
     assert_eq!(single.permissions.required.len(), 30);
@@ -41,6 +42,8 @@ fn first_parallel_release_keeps_only_the_original_guest_grants() {
         assert_eq!(manifest.version, version);
         assert!(legacy::enabled(&manifest).unwrap());
         assert!(manifest.ui.settings_view.is_none());
+        assert!(manifest.ui.binding.is_none());
+        manifest.validate().unwrap();
     }
     assert!(factory.legacy_guest_contract("cloud", "0.2.0").is_none());
     let old = factory
