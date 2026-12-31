@@ -4,7 +4,7 @@ import {existsSync, readFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
-import {waitUntil} from './lib/env.mjs';
+import {DEFAULT_TIMEOUT_MS,waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
@@ -22,6 +22,9 @@ const record = row => appendFileSync('acp.jsonl', JSON.stringify({pid,...row})+'
 const reply = data => console.log(JSON.stringify({jsonrpc:'2.0',...data}));
 let text, prompt;
 record({event:'launch'});
+// The peer can report both EOF and actual exit even if the container's
+// init process leaves orphaned children in the zombie state.
+process.stdin.once('end',()=>process.once('exit',()=>record({event:'eof-exit'})));
 createInterface({input:process.stdin}).on('line', line => {
   const {id,method,params,result} = JSON.parse(line);
   if (method === 'initialize') return reply({id,result:{protocolVersion:1,agentCapabilities:{}}});
@@ -83,12 +86,15 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
     await kit.install(host,['llm-router','bot']);
     const get = path => host.json('GET',path);
     const post = (path,json={}) => host.json('POST',path,{json});
+    const ready = async () => {
+      assert.ok((await get(bot+'/capabilities')).targets.includes(target),'signed ACP endpoint is available');
+    };
     const publish = async pkg => {
       const task = await installLocalPluginAndWait(host,pkg,{acceptRisk:false});
       assert.equal(task.status,'done',task.error);
+      await ready();
     };
     await publish(legacy);
-    assert.ok((await get(bot+'/capabilities')).targets.includes(target));
     assert.ok((await host.configureMockLlm(mock)).ok);
     const pending = new Set();
     mock.setDefaultTurn(({body})=>{
@@ -108,21 +114,26 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
       return decide({action:'answer',text:'Result received',verified:true,verification:'Read peer confirmation'});
     });
     const tasks = async () => (await get(bot+'/snapshot')).tasks;
-    const observe = async (select,state,label) => {
+    const observe = async (select,state,label,timeoutMs=20_000) => {
       const found = await waitUntil(async ()=>{
         const row = (await tasks()).find(select);
         return [state,'failed','completed','cancelled'].includes(row?.state) && row;
-      },{timeoutMs:20_000,label});
+      },{timeoutMs,label});
       assert.equal(found.state,state,label+' '+(found.failure?.code||found.state));
       return found;
     };
     const waitFor = (id,state) => observe(task=>task.task_id===id,state,id+' '+state);
+    let warmed;
     const delegate = async label => {
       const saved = await post(bot+'/bots',{name:'ACP '+label,targets:[target]});
       pending.add(label);
       const root = await post(bot+'/messages',{message_id:'message-'+label,conversation_id:'bot:'+saved.id,text:'Task '+label});
+      // Each Host restart rebuilds the model tokenizer on its first dispatch.
+      const coldStart = warmed !== host && process.env.AGISTACK_E2E_TIMEOUT_MS
+        ? Math.max(20_000,Math.min(DEFAULT_TIMEOUT_MS,60_000)) : undefined;
       const child = await observe(task=>task.root_task_id===root.task_id && task.target===target,
-        'waiting_approval','ACP approval '+label);
+        'waiting_approval','ACP approval '+label,coldStart);
+      warmed = host;
       assert.ok(child.approval_id);
       const frames = events('prompt').filter(({text})=>text.includes(label));
       assert.equal(frames.length,1);
@@ -180,7 +191,7 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
     assert.deepEqual(migrated.permissions_granted.filter(p=>p.startsWith('event:request:host.')),[
       'event:request:host.sandbox_duplex',
     ]);
-    assert.ok((await get(bot+'/capabilities')).targets.includes(target));
+    await ready();
     const original = await delegate('original-channel');
     assert.ok(!original.text.startsWith('[V2] '));
     await publish(v2);
@@ -194,6 +205,7 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
     const rollback = await post(plugin+'/rollback/'+current.revision);
     const result = await host.pollPluginTask(rollback.id);
     assert.equal(result.status,'done',result.error);
+    await ready();
     await approve(newer);
 
     const lost = await delegate('disconnect-after-choice');
@@ -219,7 +231,8 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
       },{label:'ACP peer receives approval before Host exit'});
       assert.ok(host.child.kill('SIGKILL'));
       await host.stop({keepDirs:true});
-      await waitUntil(()=>!alive(interrupted.pid),{label:'orphaned peer observes closed stdin'});
+      await waitUntil(()=>events('eof-exit').some(e=>e.pid===interrupted.pid),
+        {label:'orphaned peer exits after its input pipe closes'});
       assert.equal(latest.get().status,null);
     } finally { db.close(); }
     host = await startHost(kit.options);
