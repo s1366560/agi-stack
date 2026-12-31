@@ -194,7 +194,7 @@ impl ToolHost for DeliveryTool {
 
 // Only a successful, standalone call routed to this provider after the
 // latest user input and work can attest a verdict. No prose parsing.
-fn latest_report(session: &SessionLog, turn: u32) -> Option<Delivery> {
+pub(super) fn latest_report(session: &SessionLog, turn: u32) -> Option<Delivery> {
     let mut result = None;
     let mut dispatched = false;
     let mut matched_call = false;

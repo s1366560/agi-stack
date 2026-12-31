@@ -194,7 +194,19 @@ after each edit. Refresh the local index in the market, then review and
 install or reinstall the package. Each checkout has its own development key
 and data directories.
 
+## Cloud evaluation center
+
+[Set up the evaluation center](evals/center/README.md) to run curated Agent versions
+and private tenant suites, inspect failures and compare historical results. See
+the [DeepSeek validation report](evals/center/validation.md) for measured usage.
+
 ## Verification Commands
+
+The [Agent capability evaluation study](docs/agent-capability-evaluation.md)
+compares public benchmarks and shows how to measure task success, reliability,
+and cost across AGI Stack versions using a worked example with simulated data.
+The [headless evaluation guide](evals/README.md) covers signed plugins, four
+workspace tasks, two offline Harbor containers, and metered DeepSeek or local runs.
 
 ```bash
 make lint        # rustfmt --check + strict clippy -D warnings + TS typecheck

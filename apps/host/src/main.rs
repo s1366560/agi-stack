@@ -117,6 +117,11 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Parse CLI, strictly load & validate profile YAML, resolve bind address,
     //    and validate Cloud auth & vault policies BEFORE touching storage (fail-closed security).
     let mut cli = HostCli::from_env_and_args()?;
+    if matches!(cli.profile, HostProfile::Headless) {
+        if let Some(cache) = std::env::var_os("AGISTACK_HEADLESS_WASM_CACHE") {
+            agistack_ptc_wasm::ptc::init_headless_cache(std::path::Path::new(&cache));
+        }
+    }
     let profile_cfg = load_runtime_profile(cli.profile)?;
     let _otel_guard =
         logging::init_host_logging_for_profile(cli.profile, &profile_cfg.host.telemetry);
@@ -520,6 +525,9 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Arc::clone(&host_metrics)),
     );
     let harness = builder.into_arc();
+    if cli.profile == HostProfile::Headless {
+        headless::evaluation::register(&harness)?;
+    }
     let boot_context_limit = boot_catalog
         .provider(&provider_name)
         .and_then(|p| p.models.get(&model_name))

@@ -638,6 +638,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "agistack-evals"
+version = "0.1.0"
+dependencies = [
+ "agistack-evals-contracts",
+ "agistack-plugin-sdk",
+ "agistack-runtime",
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "agistack-evals-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ts-rs",
+]
+
+[[package]]
 name = "agistack-execd"
 version = "0.2.0"
 dependencies = [
@@ -667,6 +691,7 @@ dependencies = [
  "agistack-desktop-control",
  "agistack-dev-workspace",
  "agistack-dev-workspace-contracts",
+ "agistack-evals",
  "agistack-harness",
  "agistack-llm",
  "agistack-llm-router",

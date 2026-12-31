@@ -15,7 +15,7 @@ const bootstrap = root + '/bootstrap';
 const tasks = root + '/tasks';
 const core = ['agistack.llm-router','agistack.agent-runtime','agistack.tools-workspace'];
 const headless = [...core,'agistack.skills-rules'];
-const cloud = [...core,'agistack.cloud-sandbox','agistack.cloud-edge','agistack.rightbar','agistack.skills-rules','agistack.deliverables'];
+const cloud = [...core,'agistack.cloud-sandbox','agistack.cloud-edge','agistack.evals','agistack.rightbar','agistack.skills-rules','agistack.deliverables'];
 const desktop = [...core,'agistack.cloud-edge','agistack.rightbar','agistack.dev-workspace','agistack.skills-rules','agistack.deliverables'];
 const agent = '/api/v1/p/agistack.agent-runtime';
 
