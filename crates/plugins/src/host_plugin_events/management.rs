@@ -183,7 +183,7 @@ impl PluginManager {
         env.payload["denied_code"] = json!("SESSION_MANAGEMENT_DENIED");
         env.payload["allowed_options"] = json!(values);
         env.payload["denied_reason"] = json!(format!(
-            "{} not dispatched. Allowed {} options: {:?}",
+            "{} not dispatched. Session access is limited without platform superadmin privileges. Allowed {} options: {:?}",
             rule.name, rule.field, values
         ));
         true

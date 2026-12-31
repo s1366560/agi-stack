@@ -565,7 +565,9 @@ async fn scenario_agent_self_referential_plugin_tools_and_readonly_guard() {
     let events = harness.load_events_range("sess-fa", 0, None).await.unwrap();
     assert!(events.iter().any(|ev| matches!(&ev.payload,
         SessionEventPayload::ToolResult { call_id, is_error: true, error: Some(error), .. }
-        if call_id == "call-install-nonadmin" && error.reason.as_deref().is_some_and(|s| s.contains("superadmin"))
+        if call_id == "call-install-nonadmin" && error.code == "SESSION_MANAGEMENT_DENIED"
+            && !error.outcome_unknown()
+            && error.reason.as_deref().is_some_and(|s| s.contains("superadmin") && s.contains("list"))
     )));
     assert!(!bus_has_tool(&kernel, "text_metrics").await);
     assert_eq!(pm.diagnostics().await.installed_packages_count, 0);
