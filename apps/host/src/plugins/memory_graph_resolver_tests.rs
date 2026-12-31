@@ -188,3 +188,132 @@ async fn memory_graph_plugin_routes_and_tools_use_per_tenant_graph_resolver() {
 
     kernel.dispose().await;
 }
+
+#[tokio::test]
+async fn memory_graph_upgrade_preserves_records_and_only_then_enables_put() {
+    use crate::plugins::agent_runtime_tests::call_route;
+    use agistack_memory_graph_plugin::legacy_service_v04_manifest;
+    use agistack_runtime::{
+        scoped_api::service::GuestServiceGate, PluginManifestV2, RuntimeResult, ScopedHostApi,
+        ServiceContractSpec, ZeroPrivilegePlugin,
+    };
+
+    // Exercise the legacy service adapter and route registry without a signed
+    // package. The fixture guest supplies only the two portable policy replies.
+    struct Legacy;
+    #[async_trait::async_trait]
+    impl GuestServiceGate for Legacy {
+        async fn select(&self, _: PrincipalContext, op: &str) -> RuntimeResult<String> {
+            assert!(self.manifest().permissions.required.iter().any(|c| c == op));
+            Ok("memory-graph".into())
+        }
+        async fn policy(
+            &self,
+            _: PrincipalContext,
+            op: &str,
+            mut input: Value,
+        ) -> RuntimeResult<Value> {
+            match op {
+                "memory.list" => Ok(json!({"limit": 10})),
+                "memory.prepare" => {
+                    input["index_fields"] = json!([]);
+                    Ok(input)
+                }
+                _ => panic!("unexpected memory policy {op}"),
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl ZeroPrivilegePlugin for Legacy {
+        fn manifest(&self) -> PluginManifestV2 {
+            legacy_service_v04_manifest()
+        }
+        async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+            host.activate_guest_service(Arc::new(Legacy)).await
+        }
+    }
+
+    let sqlite = SqliteStore::open_in_memory().unwrap();
+    let factory = Arc::new(MemoryGraphFactory::new(
+        Arc::new(sqlite.memories()),
+        Arc::new(sqlite.graph()),
+        None,
+        None,
+    ));
+    let adapter = factory.clone();
+    let kernel = HostKernel::new("desktop");
+    let old = Legacy.manifest();
+    kernel
+        .register_guest_adapter_with_contracts(
+            factory.guest_contract(),
+            vec![ServiceContractSpec::from_manifest(
+                "memory-graph",
+                &old.version,
+                old.clone(),
+            )],
+            move || adapter,
+        )
+        .unwrap();
+    kernel.preflight_guest_service(&old).unwrap();
+    kernel
+        .mount_plugin(Arc::new(Legacy), None, None)
+        .await
+        .unwrap();
+    let owner = PrincipalContext::local_desktop();
+    let list = || {
+        call_route(
+            &kernel,
+            MEMORY_PLUGIN_ID,
+            "GET",
+            "/memories",
+            BTreeMap::new(),
+            owner.clone(),
+            None,
+        )
+    };
+    let (status, created) = call_route(
+        &kernel,
+        MEMORY_PLUGIN_ID,
+        "POST",
+        "/memories",
+        BTreeMap::new(),
+        owner.clone(),
+        Some(json!({"title":"First","content":"Original","tags":["one"]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let path = format!("/memories/{}", created["id"].as_str().unwrap());
+    assert!(kernel
+        .routes()
+        .match_route(MEMORY_PLUGIN_ID, "PUT", &path)
+        .is_none());
+    let (status, before) = list().await;
+    assert_eq!(status, 200);
+    assert_eq!(before[0]["id"], created["id"]);
+    assert_eq!(before[0]["content"], "Original");
+
+    kernel.unload_plugin(MEMORY_PLUGIN_ID, false).await.unwrap();
+    kernel
+        .mount_plugin(factory.build(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(list().await, (200, before.clone()));
+    let (status, updated) = call_route(
+        &kernel,
+        MEMORY_PLUGIN_ID,
+        "PUT",
+        &path,
+        BTreeMap::new(),
+        owner.clone(),
+        Some(json!({"title":"Second","content":"Updated","tags":["two"]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{updated}");
+    let (status, after) = list().await;
+    assert_eq!(status, 200);
+    assert_eq!(after.as_array().unwrap().len(), 1);
+    assert_eq!(after[0]["id"], created["id"]);
+    assert_eq!(after[0]["content"], "Updated");
+    assert_eq!(after[0]["version"], 2);
+    kernel.dispose().await;
+}

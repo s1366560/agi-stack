@@ -251,7 +251,9 @@ async function checkInterruptedTurn(page, reload, dir) {
     const group = chat(page).locator('.process-group-borderless .disclosure-header').first();
     assert.match(await group.innerText(), /Tool calls · 3 failed|工具调用 · 3 项失败/);
     await group.click();
-    await chat(page).getByTestId('timeline-tool-interrupted-3').waitFor();
+    const interrupted = chat(page).getByTestId('timeline-tool-interrupted-3');
+    await interrupted.waitFor();
+    assert.match(await interrupted.innerText(), /Effect unknown|结果未知/);
     assert.equal(await chat(page).locator('[data-testid^="timeline-tool-interrupted-"]').count(), 3);
     assert.equal(await input(page).isEnabled(), true);
   };

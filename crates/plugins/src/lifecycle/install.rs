@@ -489,7 +489,7 @@ impl PluginManager {
             if options.approval.is_none() || options.expected_release.is_some() {
                 return Err("a skipped guest requires a reviewed upgrade".into());
             }
-            self.validate_guest_repair(old, &manifest)?;
+            self.validate_guest_repair(old, &manifest, &approved)?;
         }
         let mut tx = self.begin_patch(None)?;
         let intent = self

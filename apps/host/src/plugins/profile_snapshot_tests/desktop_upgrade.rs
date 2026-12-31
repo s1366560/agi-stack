@@ -437,3 +437,30 @@ async fn pre_journal_edge_keeps_its_original_capabilities_only() {
         assert!(kernel.preflight_guest_service(&previous).is_err());
     }
 }
+
+#[tokio::test]
+async fn memory_graph_upgrade_requires_standalone_package_on_packaged_desktop() {
+    use agistack_memory_graph_plugin::{legacy_service_manifest, legacy_service_v04_manifest};
+    let temp = tempfile::tempdir().unwrap();
+    let manager = boot_packaged_profile(HostProfile::Desktop, temp.path()).await;
+    let kernel = manager.kernel();
+    let raw: serde_json::Value = toml::from_str(include_str!(
+        "../../../../../plugins/agistack.memory-graph/agistack-plugin.toml"
+    ))
+    .unwrap();
+    let contracts = agistack_runtime::CompatibilityContracts::from_manifest_value(&raw).unwrap();
+    assert!(contracts
+        .required_capabilities
+        .iter()
+        .any(|c| c == "host_port:memory_graph"));
+    let standalone: PluginManifestV2 = serde_json::from_value(raw).unwrap();
+    kernel
+        .preflight_guest_service_with_contracts(&standalone, &contracts)
+        .unwrap();
+    // Native adapter regression tests register a test-only service. A packaged
+    // profile must never silently grant that retired delegation to an old guest.
+    for legacy in [legacy_service_v04_manifest(), legacy_service_manifest()] {
+        assert!(kernel.preflight_guest_service(&legacy).is_err());
+    }
+    kernel.dispose().await;
+}
