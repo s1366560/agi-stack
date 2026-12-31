@@ -29,14 +29,25 @@ pub(super) struct History {
     instance: OnceLock<String>,
 }
 struct Scheduler {
+    artifact: String,
     host: ScopedHostApi,
     history: Arc<History>,
     ticket: OnceLock<JournalPublication>,
     wake: Notify,
 }
 
+// A manifest version cannot fence different artifacts carrying the same
+// version. Refuse the v3 worker before registration if the signed loader or
+// an activation wrapper failed to pass through its verified identity.
+fn worker_artifact(artifact: Option<&str>) -> RuntimeResult<&str> {
+    artifact
+        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(denied)
+}
+
 pub(super) fn mount(host: ScopedHostApi, history: Arc<History>) -> RuntimeResult<ResourceHandler> {
     let queue = Arc::new(Scheduler {
+        artifact: worker_artifact(host.policy_artifact())?.to_owned(),
         host: host.clone(),
         history,
         ticket: OnceLock::new(),
@@ -72,11 +83,10 @@ impl Scheduler {
             return Ok(ticket);
         }
         let current = h.clone();
-        let code = h.policy_artifact().unwrap_or(&h.manifest().version);
         let ticket = h
             .journal(USE)?
             .publish_worker(
-                code,
+                &self.artifact,
                 previous.as_ref(),
                 Arc::new(move || current.is_current()),
             )
@@ -280,4 +290,19 @@ fn cas_cannot_import_a_ticket_or_policy() {
     cmd["batch"].as_object_mut().unwrap().remove("publication");
     cmd["batch"]["admit_policy"] = json!(true);
     assert!(batch(cmd).is_err());
+}
+
+#[test]
+fn worker_requires_a_verified_artifact_instead_of_a_version_fallback() {
+    let digest = "a5".repeat(32);
+    assert_eq!(worker_artifact(Some(&digest)).unwrap(), digest);
+    for missing in [
+        None,
+        Some(""),
+        Some("0.6.0"),
+        Some("sha256"),
+        Some(&"x".repeat(64)),
+    ] {
+        assert!(worker_artifact(missing).is_err());
+    }
 }
