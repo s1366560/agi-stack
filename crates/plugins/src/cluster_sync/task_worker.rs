@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use super::install_review::{notification_choice, notification_grants, Expected};
+use super::install_review::{notification_choice, notification_grants, update_basis, Expected};
 use super::{now_millis, sanitize_cluster_error};
 use crate::agipkg;
 use crate::cluster_backend::{
@@ -305,15 +305,17 @@ impl PluginManager {
             spec,
             expected_sha256.map_or(Expected::Unpinned, Expected::Archive),
             false,
+            None,
         )
         .await
     }
 
-    pub(super) async fn stage_and_verify_spec_for_cluster_op(
+    async fn stage_and_verify_spec_for_cluster_op(
         &self,
         spec: &str,
         expected: Expected<'_>,
         is_update: bool,
+        member: Option<&str>,
     ) -> Result<VerifiedUploadPayload, String> {
         // Ensure local trusted_publishers.json reflects authoritative PG state before verification.
         let snap = self.cluster_load_snapshot().await?;
@@ -333,9 +335,20 @@ impl PluginManager {
         agipkg::TrustedPublisherStore::for_profile(&self.profile_dir).replace(&entries)?;
         let trusted_path = self.profile_dir.join("trusted_publishers.json");
 
-        let (archive_bytes, source_label) = self
-            .fetch_archive_bytes_for_cluster(spec, is_update)
-            .await?;
+        let (archive_bytes, source_label) = if let Some(id) = member {
+            let path = std::path::PathBuf::from(spec);
+            let profile = self.profile_dir.clone();
+            let id = id.to_string();
+            let bytes = tokio::task::spawn_blocking(move || {
+                agipkg::bundle::read_member(&path, &profile, &id)
+            })
+            .await
+            .map_err(|e| format!("read cluster bundle failed: {e}"))??;
+            (bytes, "seed".to_owned())
+        } else {
+            self.fetch_archive_bytes_for_cluster(spec, is_update)
+                .await?
+        };
         if archive_bytes.is_empty() || archive_bytes.len() > MAX_CLUSTER_ARCHIVE_BYTES {
             return Err("plugin archive size out of bounds".into());
         }
@@ -537,8 +550,9 @@ impl PluginManager {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let member = task.request_json["bundle_member"].as_str();
         let payload = self
-            .stage_and_verify_spec_for_cluster_op(spec, expected, is_update)
+            .stage_and_verify_spec_for_cluster_op(spec, expected, is_update, member)
             .await?;
         let plugin_id = payload.manifest.id.clone();
 
@@ -571,6 +585,11 @@ impl PluginManager {
                     return Err(ERR_REVISION_CONFLICT.into());
                 }
             }
+            if let Some(basis) = task.request_json.get("review_basis") {
+                if *basis != update_basis(&snap, &plugin_id)? {
+                    return Err("reviewed installation changed, preview again".into());
+                }
+            }
             let existing_pkg = snap.packages.iter().find(|p| p.plugin_id == plugin_id);
             if only_missing && existing_pkg.is_some() {
                 return Ok((
@@ -581,7 +600,8 @@ impl PluginManager {
             }
             let existing_row = snap.rows.iter().find(|r| r.row_id == plugin_id);
             let previous = existing_row.and_then(|r| r.granted_permissions_json.as_ref());
-            let grants = notification_grants(&payload.manifest, previous, choice)?;
+            let grants =
+                notification_grants(rt, existing_pkg, &payload.manifest, previous, choice).await?;
             if let Some(old) = existing_pkg {
                 // [I4] Enforce downgrade & idempotent up-to-date guards matching local install.rs.
                 if old.current_archive_sha256 == payload.archive_sha256

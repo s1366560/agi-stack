@@ -7,7 +7,9 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::{
-    cluster_hub_log_to_entry, cluster_task_to_snapshot, install_review::PACKAGE_BINDING, now_millis,
+    cluster_hub_log_to_entry, cluster_task_to_snapshot,
+    install_review::{update_basis, PACKAGE_BINDING},
+    now_millis,
 };
 use crate::agipkg::{self, TrustedPublisherEntry};
 use crate::cluster_backend::{
@@ -479,9 +481,10 @@ impl PluginManager {
         }
         let plugin_id = infer_cluster_plugin_id(&spec);
         let revision = self
-            .cluster_notification_revision(
+            .cluster_review_revision(
                 opts.allow_notifications,
                 opts.expected_sha256.as_deref(),
+                None,
             )
             .await?;
         self.enqueue_cluster_task_record(
@@ -524,13 +527,24 @@ impl PluginManager {
                 )
             };
         }
+        if let Some(review) = &opts.review {
+            if review.plugin_id != plugin_id
+                || req.expected_sha256.as_ref() != Some(&review.expected_sha256)
+                || req
+                    .target_version
+                    .as_ref()
+                    .is_some_and(|v| v != &review.target_version)
+            {
+                return Err("update does not match the reviewed release".into());
+            }
+        }
         let choice = opts
             .review
             .as_ref()
             .and_then(|r| r.allow_notifications)
             .or(opts.allow_notifications);
         let revision = self
-            .cluster_notification_revision(choice, req.expected_sha256.as_deref())
+            .cluster_review_revision(choice, req.expected_sha256.as_deref(), opts.review.as_ref())
             .await?;
         let spec = req
             .local_spec
@@ -621,15 +635,25 @@ impl PluginManager {
         if !self.is_cluster_mode() {
             return self.enqueue_confirmed_updates(reviews).await;
         }
-        if reviews.is_empty() {
+        let mut seen = BTreeSet::new();
+        if reviews.is_empty() || !reviews.iter().all(|r| seen.insert(&r.plugin_id)) {
             return Err("expected a non-empty selection of distinct plugin updates".into());
         }
         let batch_id = format!(
             "ubatch-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..10]
         );
+        let snapshot = self.cluster_load_snapshot().await?;
+        let revision = snapshot.head.desired_revision.max(0) as u64;
+        let bases = reviews
+            .iter()
+            .map(|r| {
+                self.validate_review(r, revision)?;
+                update_basis(&snapshot, &r.plugin_id)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let mut tasks = Vec::with_capacity(reviews.len());
-        for review in reviews {
+        for (review, basis) in reviews.into_iter().zip(bases) {
             let spec = format!("{}@{}", review.plugin_id, review.target_version);
             let item_idem = idempotency_key
                 .as_ref()
@@ -645,6 +669,8 @@ impl PluginManager {
                         "spec": spec,
                         "target_version": review.target_version,
                         "expected_sha256": review.expected_sha256,
+                        "allow_notifications": review.allow_notifications,
+                        "review_basis":basis,
                         "sha256_kind": PACKAGE_BINDING,
                     }),
                 )

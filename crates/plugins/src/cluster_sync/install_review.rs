@@ -3,7 +3,11 @@
 use agistack_runtime::{manifest::PERM_UI_NOTIFY, PluginManifestV2};
 use serde_json::{json, Value};
 
+use super::{control_plane::package_declares_notifications, ClusterPluginRuntime};
+use crate::cluster_backend::{ClusterDesiredPackageRecord, ClusterDesiredSnapshot};
+use crate::lifecycle::permissions::declares_notifications;
 use crate::manager::PluginManager;
+use crate::PluginUpdateReviewDto;
 use crate::{cluster_backend::ClusterTaskOperation, market_packs::BatchInstallResult};
 use std::sync::Arc;
 
@@ -87,6 +91,7 @@ impl PluginManager {
                     json!({
                         "spec": install.request.spec,
                         "only_missing": true,
+                        "bundle_member": install.bundle_member,
                         "expected_sha256": install.binding,
                         "sha256_kind": PACKAGE_BINDING,
                         "allow_notifications": install.allow_notifications,
@@ -100,20 +105,23 @@ impl PluginManager {
 
     // A queued decision cannot undo a subsequent grant edit. Ordinary
     // installs with no explicit notification choice retain the usual FIFO.
-    pub(super) async fn cluster_notification_revision(
+    pub(super) async fn cluster_review_revision(
         &self,
         choice: Option<bool>,
         digest: Option<&str>,
+        review: Option<&PluginUpdateReviewDto>,
     ) -> Result<Option<i64>, String> {
-        if choice.is_none() {
+        if choice.is_none() && review.is_none() {
             return Ok(None);
         }
         if !digest.is_some_and(valid_digest) {
             return Err("notification selection requires a package preview".into());
         }
-        Ok(Some(
-            self.cluster_load_snapshot().await?.head.desired_revision,
-        ))
+        let revision = self.cluster_load_snapshot().await?.head.desired_revision;
+        if let Some(review) = review {
+            self.validate_review(review, revision.max(0) as u64)?;
+        }
+        Ok(Some(revision))
     }
 }
 
@@ -128,17 +136,33 @@ pub(super) fn notification_choice(
     }
 }
 
-pub(super) fn notification_grants(
+// A different member of a batch may advance the global revision. Recheck
+// this plugin's installation and effective permissions on every CAS attempt.
+pub(super) fn update_basis(snap: &ClusterDesiredSnapshot, id: &str) -> Result<Value, String> {
+    let pkg = snap
+        .packages
+        .iter()
+        .find(|p| p.plugin_id == id)
+        .ok_or("reviewed plugin no longer installed")?;
+    let row = snap
+        .rows
+        .iter()
+        .find(|r| r.row_id == id)
+        .ok_or("reviewed plugin row missing")?;
+    Ok(json!({
+        "installation":pkg.installation_id, "release":pkg.parallel_revision,
+        "archive":pkg.current_archive_sha256, "enabled":row.enabled,"grants":row.granted_permissions_json,
+    }))
+}
+
+pub(super) async fn notification_grants(
+    rt: &ClusterPluginRuntime,
+    pkg: Option<&ClusterDesiredPackageRecord>,
     manifest: &PluginManifestV2,
     existing: Option<&Value>,
     choice: Option<bool>,
 ) -> Result<Option<Value>, String> {
-    let declares = manifest.ui.notifications.is_some()
-        && manifest
-            .permissions
-            .optional
-            .iter()
-            .any(|p| p == PERM_UI_NOTIFY);
+    let declares = declares_notifications(manifest);
     if choice.is_some() && !declares {
         return Err("notification selection requires a reviewed notification declaration".into());
     }
@@ -152,7 +176,13 @@ pub(super) fn notification_grants(
         None => manifest.permissions.required.clone(),
     };
     let was_granted = grants.iter().any(|p| p == PERM_UI_NOTIFY);
-    let allow = declares && choice.unwrap_or(was_granted);
+    let allow = match (choice, pkg) {
+        (Some(allow), _) => allow,
+        (None, Some(pkg)) if declares && was_granted => {
+            package_declares_notifications(rt, pkg).await?
+        }
+        _ => false,
+    };
     if allow && !was_granted {
         grants.push(PERM_UI_NOTIFY.into());
     } else if !allow {
