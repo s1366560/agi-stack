@@ -571,7 +571,11 @@ impl ScopedJournal {
             p.permissions.clear();
             host.verify_identity(&p)?;
             host.require_capability(&p.tenant_id, JOURNAL_CAPABILITY)?;
-            host.check_principal_permission(&p, permission)?;
+            if let Some(handler) = &bound.delegated_handler {
+                host.check_delegated_journal(&p, handler, permission)?;
+            } else {
+                host.check_principal_permission(&p, permission)?;
+            }
             *principal = Some(p);
         }
         Ok(bound)
@@ -627,8 +631,9 @@ impl ScopedJournal {
             host.verify_identity(p)?;
             if let Some(handler) = &self.delegated_handler {
                 host.check_delegated_journal(p, handler, permission)?;
+            } else {
+                host.check_principal_permission(p, permission)?;
             }
-            host.check_principal_permission(p, permission)?;
         }
         Ok(())
     }

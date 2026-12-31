@@ -576,6 +576,49 @@ impl ScopedHostApi {
         Ok(id)
     }
 
+    // Only the signed delegation for this exact requester and handler can
+    // borrow a v3 provider's user permission. Legacy bridges used capabilities.
+    pub(crate) fn permits_bridge_dependency(
+        bridge: &PluginManifestV2,
+        provider: &PluginManifestV2,
+        requester: &str,
+        handler: &str,
+        permission: &str,
+    ) -> bool {
+        if let Some(delivery) = &bridge.delivery {
+            let Some(grant) = delivery.delegations.get(handler) else {
+                return false;
+            };
+            if grant.source != requester
+                || grant.provider != provider.id
+                || grant.permission != permission
+                || !bridge
+                    .permissions
+                    .required
+                    .contains(&format!("event:request:{}", grant.topic))
+                || !provider
+                    .events
+                    .handles
+                    .iter()
+                    .any(|h| topic_matches(&h.topic, &grant.topic))
+            {
+                return false;
+            }
+        }
+        bridge.dependencies.iter().any(|d| {
+            let matches = if bridge.delivery.is_some() {
+                d.target == provider.id
+            } else {
+                provider.provides.contains(&d.target)
+            };
+            matches
+                && bridge.accepts_protocol(&d.target, provider)
+                && d.version_range.as_deref().is_none_or(|range| {
+                    crate::dependency_version_satisfies(&provider.version, range)
+                })
+        })
+    }
+
     pub fn check_provider_permission(
         &self,
         principal: &PrincipalContext,
@@ -601,10 +644,13 @@ impl ScopedHostApi {
             || (!target.dependencies.is_empty()
                 && self.kernel.active_manifests().iter().any(|m| {
                     declares(m)
-                        && target
-                            .dependencies
-                            .iter()
-                            .any(|d| m.provides.contains(&d.target))
+                        && Self::permits_bridge_dependency(
+                            &target,
+                            m,
+                            &self.plugin_id,
+                            topic,
+                            permission,
+                        )
                         && self.execution_activation(&m.id).is_some()
                 }));
         if !permitted

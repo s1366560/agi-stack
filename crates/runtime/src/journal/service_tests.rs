@@ -371,6 +371,29 @@ fn delegated_journal_is_bound_to_the_verified_handler_and_original_actor() {
                 let mut forged = env.clone();
                 forged.user_id = "someone".into();
                 assert!(api.authorize_delegated_event(&forged).is_err());
+                // The delegated permission belongs to the provider, even
+                // after publication moves this execution to the old slot.
+                let pending = api.bind_execution(&p).unwrap();
+                let draft = kernel.defer_lifecycle(["demo.bridge"].into_iter()).unwrap();
+                draft.preserve_executions("demo.bridge").unwrap();
+                draft
+                    .view()
+                    .run(async {
+                        kernel.unload_plugin("demo.bridge", false).await.unwrap();
+                        let next = Endpoint("demo.bridge", OnceLock::new());
+                        kernel
+                            .mount_plugin(Arc::new(next), None, None)
+                            .await
+                            .unwrap();
+                    })
+                    .await;
+                draft.commit().await;
+                pending
+                    .run(async {
+                        journal.check(&tenant, &user).unwrap();
+                        api.bind_journal_caller(ACCESS, &caller).unwrap();
+                    })
+                    .await;
                 kernel.permissions().revoke_plugin_grants(RUNNER);
                 assert!(journal.check(&tenant, &user).is_err());
                 assert!(api.bind_journal_caller(ACCESS, &caller).is_err());

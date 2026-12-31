@@ -429,3 +429,45 @@ fn first_ui_transition_allows_matching_client_module_view_and_command() {
         .push("sandbox:exec".into());
     assert!(!first_ui_transition(&before, &extra_backend));
 }
+
+#[test]
+fn a_bridge_delegates_only_to_its_declared_versioned_service() {
+    let mut bridge = Client::default().manifest();
+    let mut target = Model(true).manifest();
+    // Capability-based v2 adaptors still resolve the service they depend on.
+    assert!(ScopedHostApi::permits_bridge_dependency(
+        &bridge,
+        &target,
+        "demo.bot",
+        "bot.command",
+        GRANT
+    ));
+    bridge.dependencies[0].target = PROVIDER.into();
+    bridge.dependencies[0].version_range = Some("^1.0".into());
+    bridge.delivery = Some(
+        serde_json::from_value(json!({
+            "abi_major":3, "data_read_min":1, "data_read_max":1, "data_write":1,
+            "delegations":{"bot.command":{
+                "source":"demo.bot", "provider":PROVIDER, "permission":GRANT, "topic":TOPIC
+            }}
+        }))
+        .unwrap(),
+    );
+    let permitted = |m: &PluginManifestV2, requester, topic, permission| {
+        ScopedHostApi::permits_bridge_dependency(&bridge, m, requester, topic, permission)
+    };
+    assert!(permitted(&target, "demo.bot", "bot.command", GRANT));
+    assert!(!permitted(&target, "other.bot", "bot.command", GRANT));
+    assert!(!permitted(&target, "demo.bot", "bot.other", GRANT));
+    assert!(!permitted(
+        &target,
+        "demo.bot",
+        "bot.command",
+        "other:write"
+    ));
+    target.version = "2.0.0".into();
+    assert!(!permitted(&target, "demo.bot", "bot.command", GRANT));
+    target.version = "1.0.0".into();
+    target.id = "other.service".into();
+    assert!(!permitted(&target, "demo.bot", "bot.command", GRANT));
+}
