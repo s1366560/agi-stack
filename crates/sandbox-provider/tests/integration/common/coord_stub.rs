@@ -118,6 +118,7 @@ pub struct SharedCoordState {
     pub snapshots: Vec<WorkspaceVmSnapshotRecord>,
     pub versions: Vec<WorkspaceVolumeVersionRecord>,
     pub next_epoch: i64,
+    pub workspace_read_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
 
 pub struct SharedInMemoryCoordinator {
@@ -184,6 +185,11 @@ impl WorkspaceCoordinationPort for SharedInMemoryCoordinator {
         project_id: &str,
         workspace_id: &str,
     ) -> SandboxProviderResult<Option<WorkspaceRecord>> {
+        let barrier = self.state.lock().unwrap().workspace_read_barrier.take();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         Ok(self
             .state
             .lock()

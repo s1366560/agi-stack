@@ -35,6 +35,8 @@ pub struct ReconcileWireState {
     pub fail_create_503: bool,
     pub fail_health_503: bool,
     pub tokenless: bool,
+    pub pause_calls: usize,
+    pub fail_pause_503: bool,
     pub template_alias: Option<String>,
     pub fail_delete_503: bool,
     pub create_calls: usize,
@@ -86,6 +88,7 @@ pub async fn spawn_reconcile_server() -> (String, u16, Arc<Mutex<ReconcileWireSt
         .route("/volumes/{id}", delete(h_delete_vol))
         .route("/sandboxes", get(h_list_sbx).post(h_create_sbx))
         .route("/sandboxes/{id}", get(h_get_sbx).delete(h_delete_sbx))
+        .route("/sandboxes/{id}/pause", post(h_pause_sbx))
         .route("/health", get(h_health))
         .route("/files", get(h_envd_read).post(h_envd_write))
         .with_state(Arc::clone(&state));
@@ -254,6 +257,22 @@ async fn h_create_sbx(
         response["metadata"] = json!(metadata);
     }
     (StatusCode::CREATED, Json(response))
+}
+
+async fn h_pause_sbx(
+    State(st): State<Arc<Mutex<ReconcileWireState>>>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    let mut state = st.lock().await;
+    state.pause_calls += 1;
+    if state.fail_pause_503 {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    let Some(sbx) = state.sandboxes.get_mut(&id) else {
+        return StatusCode::NOT_FOUND;
+    };
+    sbx.state = "paused".into();
+    StatusCode::NO_CONTENT
 }
 
 async fn h_get_sbx(

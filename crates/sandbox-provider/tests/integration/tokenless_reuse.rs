@@ -26,7 +26,10 @@ fn manager(
     SessionSandboxManager::new_durable(
         SandboxProviderRegistry::new(),
         cube,
-        SessionSandboxConfig::cloud_durable_cubesandbox(),
+        SessionSandboxConfig {
+            idle_timeout_secs: 0,
+            ..SessionSandboxConfig::cloud_durable_cubesandbox()
+        },
     )
     .unwrap()
     .with_workspace_coordinator(coord)
@@ -54,6 +57,94 @@ async fn setup(tokenless: bool) -> Case {
         vault,
         id,
     }
+}
+
+#[tokio::test]
+async fn tokenless_lifecycle_rejected_resume_preserves_creator_only_on_renewal() {
+    for reacquire in [false, true] {
+        let c = setup(true).await;
+        if reacquire {
+            c.pg.lock().unwrap().leases.clear();
+        }
+        let err = c
+            .manager
+            .resume_sandbox_by_id("tenant", &c.id)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            agistack_sandbox_provider::SandboxProviderError::Conflict(_)
+        ));
+        let mut req = fs_write_req("/workspace/sample", "aGk=".into());
+        req.no_auto_provision = true;
+        let op = c
+            .manager
+            .fs_op_for_session("tenant", Some("session"), req)
+            .await;
+        assert_eq!(op.is_ok(), !reacquire);
+        let next = ensure(&c.manager).await.unwrap();
+        assert_eq!(next == c.id, !reacquire);
+        if !reacquire {
+            let state = c.remote.lock().await;
+            assert_eq!((state.create_calls, state.delete_calls), (1, 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn tokenless_lifecycle_failed_idle_pause_preserves_creator_until_actual_pause() {
+    let c = setup(true).await;
+    c.remote.lock().await.fail_pause_503 = true;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    assert_eq!(c.manager.reap_idle().await, 0);
+    assert_eq!(c.remote.lock().await.pause_calls, 1);
+    assert_eq!(ensure(&c.manager).await.unwrap(), c.id);
+    c.remote.lock().await.fail_pause_503 = false;
+    c.manager
+        .pause_sandbox_by_id("tenant", &c.id)
+        .await
+        .unwrap();
+    assert!(c.cube.local_tokenless_origin(&c.id).is_none());
+    assert_ne!(ensure(&c.manager).await.unwrap(), c.id);
+}
+
+#[tokio::test]
+async fn tokenless_lifecycle_renewal_rejects_mismatched_workspace_identity() {
+    let c = setup(true).await;
+    c.pg.lock()
+        .unwrap()
+        .workspaces
+        .values_mut()
+        .next()
+        .unwrap()
+        .workspace_id = "other".into();
+    assert!(c
+        .manager
+        .pause_sandbox_by_id("tenant", &c.id)
+        .await
+        .is_err());
+    assert_eq!(c.remote.lock().await.pause_calls, 0);
+}
+
+#[tokio::test]
+async fn tokenless_lifecycle_renewal_does_not_restore_detached_session() {
+    let c = setup(true).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    c.pg.lock().unwrap().workspace_read_barrier = Some(barrier.clone());
+    let pause = c.manager.pause_sandbox_by_id("tenant", &c.id);
+    let detach = async {
+        barrier.wait().await;
+        c.manager.detach_local_leases_only().await;
+        barrier.wait().await;
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(pause, detach)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(c.remote.lock().await.pause_calls, 0);
+    assert!(c.pg.lock().unwrap().leases.is_empty());
 }
 
 #[tokio::test]

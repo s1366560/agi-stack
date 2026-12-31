@@ -6,6 +6,7 @@ use crate::provider::{
     CloudSandboxProvider, SandboxInstance, SandboxProviderError, SandboxProviderResult,
     SandboxState,
 };
+use crate::session_coordinated::ActiveCoordinatedLease;
 use crate::session_coordinated_reconnect::WarmReconnectContext;
 use crate::session_fallback::SessionSandboxLease;
 use crate::session_manager::SessionSandboxManager;
@@ -13,7 +14,9 @@ use crate::workspace_reconcile::{
     META_ACCESS_MODE, META_CREATE_INTENT_ID, META_LEASE_EPOCH, META_PROJECT_ID, META_TENANT_ID,
     META_VOLUME_ID, META_WORKSPACE_ID,
 };
-use crate::workspace_store_port::WorkspaceCoordinationPort;
+use crate::workspace_store_port::{
+    WorkspaceCoordinationPort, WorkspaceLeaseGrant, WorkspaceRecord,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct TokenlessCreation {
@@ -48,6 +51,39 @@ fn stale() -> SandboxProviderError {
 }
 
 impl SessionSandboxManager {
+    /// Renew in place. Detach can remove the original entry while the PG calls
+    /// are in flight, so never reinstall a proof from the pre-renewal snapshot.
+    pub(crate) fn refresh_renewed_lifecycle_lease(
+        &self,
+        coord: &Arc<dyn WorkspaceCoordinationPort>,
+        key: &(String, String),
+        ws: &WorkspaceRecord,
+        grant: &WorkspaceLeaseGrant,
+        cached: Option<&ActiveCoordinatedLease>,
+    ) -> SandboxProviderResult<()> {
+        let origin = |a: &ActiveCoordinatedLease| a.tokenless_creation.as_ref().map(|p| p.origin);
+        let mut leases = self.coordinated_leases.write().map_err(|_| stale())?;
+        let active = leases.get_mut(key).ok_or_else(stale)?;
+        if active.project_id != ws.project_id
+            || active.workspace_id != ws.workspace_id
+            || active.lease_owner != grant.lease_owner
+            || active.lease_epoch != grant.lease_epoch
+            || origin(active) != cached.and_then(origin)
+            || active
+                .tokenless_creation
+                .as_ref()
+                .is_some_and(|proof| !proof.coordinator.ptr_eq(&Arc::downgrade(coord)))
+        {
+            return Err(stale());
+        }
+        if ws.lifecycle_state != "attached" || ws.active_sandbox_state.as_deref() != Some("running")
+        {
+            active.tokenless_creation = None;
+        }
+        active.writeback_mode.clone_from(&ws.writeback_mode);
+        Ok(())
+    }
+
     pub(crate) async fn try_local_tokenless_reconnect(
         &self,
         ctx: &WarmReconnectContext<'_>,

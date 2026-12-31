@@ -146,8 +146,11 @@ pub fn register_llm_config_routes(
                             resolved_provider,
                             resolved_model,
                             base_override.unwrap_or(""),
+                            is_cloud,
                         );
-                        let undo = match PreviousBinding::persist(&h, binding, &target, key).await {
+                        let undo = match PreviousBinding::persist(&h, binding.clone(), &target, key)
+                            .await
+                        {
                             Ok(undo) => undo,
                             Err(err) => {
                                 return map_runtime_error(
@@ -161,6 +164,7 @@ pub fn register_llm_config_routes(
                             &resolved,
                             base_override.unwrap_or(""),
                             context_limit,
+                            binding,
                         );
                         let my_gen = match commit {
                             Ok(generation) => generation,

@@ -16,7 +16,7 @@ use agistack_plugin_sdk::native::{
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use super::{binding::active_binding, bot_ports};
+use super::{binding::matches_binding, bot_ports};
 use crate::plugin::llm_allow_loopback_for_profile;
 use crate::plugin::llm_catalog_routes::{
     register_llm_routes, LlmRouteDeps, ACTIVE_BINDING_STORAGE_KEY,
@@ -172,7 +172,7 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
         };
         // A candidate must restore the exact persisted selection. Defaults
         // are for a first boot, never a substitute for malformed saved data.
-        if restoring && stored_binding.as_ref() != Some(&active_binding(&p, &m, boot_base)) {
+        if restoring && !matches_binding(boot_cfg, &p, &m, boot_base) {
             return Err(restore_error());
         }
         let bound_endpoint = Arc::new(RwLock::new(endpoint));

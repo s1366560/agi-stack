@@ -149,6 +149,45 @@ async fn running_cloud_replicas_follow_each_other_without_feedback_or_restarting
 }
 
 #[tokio::test]
+async fn activating_a_rotated_credential_rebuilds_the_peer_even_for_an_unchanged_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(ApplicationCredentialVault::open(dir.path()).unwrap());
+    let store = Arc::new(SharedSelection::default());
+    let a = mount("cloud", store.clone()).await;
+    let b = mount("cloud", store.clone()).await;
+    for host in [&a, &b] {
+        host.attach_secret_port(Arc::new(VaultScopedSecretAdapter::new(vault.clone())));
+    }
+    for key in ["first-fixture", "second-fixture"] {
+        let before = handle(&b);
+        let (code, _) = call_plugin_route(
+            &a,
+            "POST",
+            "/configure",
+            BTreeMap::new(),
+            Some(json!({
+                "provider_id":"openai", "model":"gpt-4o", "api_key": key, "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let local = handle(&a);
+        until(|| !Arc::ptr_eq(&before, &handle(&b))).await;
+        assert!(Arc::ptr_eq(&local, &handle(&a)));
+        assert_eq!(b.active_model_metadata().unwrap().model, "gpt-4o");
+        let binding = store.binding.lock().unwrap().clone().unwrap();
+        assert!(!binding.to_string().contains("fixture"));
+    }
+    let peer = handle(&b);
+    let reads = store.reads.load(Ordering::SeqCst);
+    until(|| store.reads.load(Ordering::SeqCst) >= reads + 4).await;
+    assert!(Arc::ptr_eq(&peer, &handle(&b)));
+    assert_eq!(store.writes.load(Ordering::SeqCst), 2);
+    a.dispose().await;
+    b.dispose().await;
+}
+
+#[tokio::test]
 async fn sync_ignores_invalid_bindings_retries_reads_and_stops_when_unloaded() {
     let store = Arc::new(SharedSelection::default());
     let peer = mount("cloud", store.clone()).await;

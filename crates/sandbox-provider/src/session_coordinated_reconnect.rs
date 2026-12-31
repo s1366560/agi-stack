@@ -546,6 +546,11 @@ impl SessionSandboxManager {
             None => Some(format!(
                 "WORKSPACE_LEASE_HELD: workspace '{workspace_id}' no longer exists"
             )),
+            Some(ref ws)
+                if ws.tenant_id != key.0 || ws.project_id != project_id || ws.workspace_id != workspace_id =>
+            {
+                Some("WORKSPACE_LEASE_HELD: workspace identity changed during lifecycle check".into())
+            }
             Some(ref ws) if matches!(ws.lifecycle_state.as_str(), "deleting" | "deleted") => {
                 Some(format!(
                     "WORKSPACE_DELETING: workspace '{}' is in state '{}'",
@@ -583,7 +588,11 @@ impl SessionSandboxManager {
         }
 
         let ws = ws_opt.expect("validated Some(ws)");
-        self.store_coordinated_lease(key, &ws, &grant, None);
+        if reacquired {
+            self.store_coordinated_lease(key, &ws, &grant, None);
+        } else {
+            self.refresh_renewed_lifecycle_lease(coord, key, &ws, &grant, cached.as_ref())?;
+        }
         Ok((ws, reacquired))
     }
 

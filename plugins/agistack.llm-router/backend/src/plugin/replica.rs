@@ -1,7 +1,7 @@
 //! Follow the shared, non-secret model selection on published cloud instances.
 //! A peer rebuilds the handle through its own scoped vault. It never calls
 //! /configure or mirrors plugin settings back into shared storage.
-use super::binding::active_binding;
+use super::binding::matches_binding;
 use super::llm_catalog_dto::{active_context_limit, LlmRouteDeps, ACTIVE_BINDING_STORAGE_KEY};
 use super::llm_secrets::{
     build_model_from_settings_via_host, HostModelBuildContext, RouterModel, LLM_SECRET_TENANT,
@@ -27,6 +27,7 @@ impl LlmRouteDeps {
         resolved: &RouterModel,
         base: &str,
         context_limit: Option<u64>,
+        binding: Value,
     ) -> RuntimeResult<u64> {
         let RouterModel {
             selection: (provider, model, port, intel),
@@ -52,7 +53,7 @@ impl LlmRouteDeps {
         *self
             .applied_binding
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(active_binding(provider, model, base));
+            .unwrap_or_else(|e| e.into_inner()) = Some(binding);
         *self.active_meta.write().unwrap_or_else(|e| e.into_inner()) =
             (provider.clone(), model.clone(), *intel);
         *self
@@ -112,7 +113,7 @@ impl LlmRouteDeps {
         let provider = string("provider")?;
         let model = string("model")?;
         let base = string("base_url")?;
-        if binding != active_binding(provider, model, base) || base.trim() != base {
+        if !matches_binding(&binding, provider, model, base) || base.trim() != base {
             return Err(invalid());
         }
         let catalog = self.registry.snapshot();
@@ -153,7 +154,7 @@ impl LlmRouteDeps {
         if current != binding || generation != self.rebind_gen.load(Ordering::Acquire) {
             return Ok(());
         }
-        let installed = self.install_selection(host, &resolved, base, context_limit)?;
+        let installed = self.install_selection(host, &resolved, base, context_limit, current)?;
         drop(writer);
         if host.is_current() && self.rebind_gen.load(Ordering::Acquire) == installed {
             host.events_publish(&PrincipalContext::system(), TOPIC_LLM_REBIND, payload)
