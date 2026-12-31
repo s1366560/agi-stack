@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { StatusBanner } from '@agistack/ui-primitives';
 
+import { sidecarRenderer, type SidecarOptions } from './PluginSidecar';
 import { FirstBootSetup, SetupDetails } from '@/components/FirstBootSetupOverlay';
 import { isClusterWritesPaused, PluginClusterSyncBanner } from '@/components/PluginClusterSyncBanner';
 import { PluginInstallReview } from '@/components/PluginInstallReview';
@@ -24,7 +25,6 @@ import { marketIssue, marketIssueArgs } from './marketIssues';
 import { HttpError } from '@/services/httpBase';
 import { hostApiClient } from '@/services/hostApiClient';
 import { useSlotRegistry } from '@/slots/SlotRegistry';
-
 import type { CompatibilityExemptionDto } from '@/generated/CompatibilityExemptionDto';
 import type { InstallPlanDto } from '@/generated/InstallPlanDto';
 import type { MarketIndexConfigDto } from '@/generated/MarketIndexConfigDto';
@@ -56,8 +56,8 @@ export type PluginNavigation = { tab: PluginSubTab; select: (tab: PluginSubTab) 
 
 export function PluginsPanel({
   navigation, profile, pageUpdates, discoveredUpdates, onReloadPage, onOpenPlugins, onAssemblyChanged,
-  access, onConfigure, sections, onCheckMarket,
-}: PluginEditorOptions & {
+  access, onConfigure, sections, onCheckMarket, sidecarRoutes, canManageMcp,
+}: PluginEditorOptions & SidecarOptions & {
   navigation?: PluginNavigation;
   profile?: string;
   pageUpdates?: readonly string[];
@@ -594,6 +594,8 @@ export function PluginsPanel({
 
   const writesPaused = isClusterWritesPaused(overview?.cluster_sync);
   const writeAccess = writesPaused ? { ...access, can_manage_plugins: false, can_manage_grants: false } : access;
+  const renderSidecar = sidecarRenderer(overview?.plugins, loading, { access:writeAccess, sections,
+    sidecarRoutes, canManageMcp, onConfigure });
   const developerMode = useDeveloperMode();
   const hasPluginIssues =
     Boolean(overview?.plugins.some((p) => p.state === 'failed' || Boolean(p.last_error))) ||
@@ -636,7 +638,7 @@ export function PluginsPanel({
 
       {selectedTab === 'market' && marketReady && (
         <PluginMarketTab
-          key={indexId} onCheckMarket={onCheckMarket}
+          key={indexId} onCheckMarket={onCheckMarket} renderSidecar={renderSidecar}
           progress={progress}
           submitted={receipt?.tasks}
           installedPlugins={overview?.plugins}
@@ -697,7 +699,7 @@ export function PluginsPanel({
             </div>
           )}
           <PluginInstalledTab
-            location={installedLocation} progress={progress} plugins={overview?.plugins ?? []} updates={updates}
+            renderSidecar={renderSidecar} location={installedLocation} progress={progress} plugins={overview?.plugins ?? []} updates={updates}
             checkingUpdates={checkingUpdates} batchState={batch?.phase} refreshing={loading}
             patchRevision={overview?.patchRevision} access={writeAccess} sections={sections}
             onConfigure={onConfigure} onToggle={handleToggle} onUpdatePermissions={handleUpdatePermissions}

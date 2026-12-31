@@ -34,6 +34,7 @@ import './PluginMarket.css';
 export interface PluginMarketTabProps extends PluginMarketSearchProps {
   onCheckMarket?: (host?: string) => void;
   progress?: RenderTask;
+  renderSidecar?: (id:string) => React.ReactNode;
   submitted?: PluginTaskDto[];
   market: MarketSearchResponseDto | null;
   packs?: MarketPackSummaryDto[];
@@ -78,7 +79,7 @@ export function PluginMarketTab({
   profile,
   canManageGrants,
   writesPaused = false,
-  installedPlugins, progress, submitted,
+  installedPlugins, progress, submitted, renderSidecar,
   page = 1,
   onPageChange,
   onListVersions,
@@ -405,6 +406,7 @@ export function PluginMarketTab({
                   </span>
                 )}
               </div>
+              {item.installed && renderSidecar?.(item.id)}
               {upgradeVersion && (
                 <div
                   style={{

@@ -256,7 +256,18 @@ impl LspHost {
     }
 
     async fn spawn_and_initialize(&self) -> Result<RunningServer, LspError> {
-        let mut child = Command::new(&self.config.command)
+        let mut command = Command::new(&self.config.command);
+        // A script such as pyright-langserver uses /usr/bin/env node. Apply
+        // the same PATH restrictions to its interpreter as to the server.
+        let dirs = crate::discovery::executable_dirs(&self.workspace_canon);
+        if dirs.is_empty() {
+            command.env_remove("PATH");
+        } else {
+            let path = std::env::join_paths(dirs)
+                .map_err(|_| LspError::Protocol("invalid server search path".into()))?;
+            command.env("PATH", path);
+        }
+        let mut child = command
             .args(&self.config.args)
             .current_dir(&self.workspace_canon)
             .stdin(Stdio::piped())

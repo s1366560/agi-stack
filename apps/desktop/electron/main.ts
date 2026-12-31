@@ -48,6 +48,7 @@ import {
 } from './securityGuards';
 import { resolvePackagedInitialWorkspace } from './updaterConfig';
 import { bindDesktopUpdateIpc } from './updateIpc';
+import { startHostBrowserBridge } from './desktopBridge';
 import { DesktopUpdateManager } from './updateManager';
 import {
   AuxBridgeSlot,
@@ -478,24 +479,15 @@ async function startAndConnectHost(opts: { disableExternalPlugins: boolean }): P
   const ipcSecret = crypto.randomBytes(32).toString('hex');
 
   const hostEnv: NodeJS.ProcessEnv = { ...baseEnv };
-  delete hostEnv.AGISTACK_DESKTOP_BRIDGE_TOKEN;
-  delete hostEnv.AGISTACK_DESKTOP_BRIDGE_PORT;
   delete hostEnv.AGISTACK_DESKTOP_SURFACE_TOKEN;
   delete hostEnv.AGISTACK_DESKTOP_SURFACE_PORT;
-  const bridge =
-    app.isPackaged || opts.disableExternalPlugins
-      ? null
-      : await import('./desktopBridge')
-          .then((m) => m.startDevelopmentBridge(hostEnv))
-          .catch(() => {
-            hostLogBuffer.pushLine('DESKTOP_BROWSER_BRIDGE_UNAVAILABLE');
-            return null;
-          });
-  if (bridge) {
-    hostEnv.AGISTACK_DESKTOP_BRIDGE_TOKEN = bridge.token;
-    hostEnv.AGISTACK_DESKTOP_BRIDGE_PORT = String(bridge.port);
-    activeBridgeToken = bridge.token;
-  }
+  const bridge = await startHostBrowserBridge(hostEnv, {
+    isPackaged: app.isPackaged, disableExternalPlugins: opts.disableExternalPlugins,
+  }).catch(() => {
+    hostLogBuffer.pushLine('DESKTOP_BROWSER_BRIDGE_UNAVAILABLE');
+    return null;
+  });
+  if (bridge) activeBridgeToken = bridge.token;
   activeBridge = bridge;
 
   let allowHeadlessQuit = false;

@@ -13,6 +13,7 @@ import {
 import { SandboxIframeHost } from '@/host/SandboxIframeHost';
 import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import { useI18n } from '@/i18n/localeRuntime';
+import { principalPermission } from './principalPermission';
 import { SlotEntryBoundary } from '@/slots/SlotRegistry';
 import { UnavailableView } from './notifications/NotificationCenter';
 
@@ -49,7 +50,7 @@ export function HostCanvasRenderer({
   activePluginView,
   assembly,
   profile, pageUpdates, discoveredUpdates, onReloadPage, navigation, onConfigure, onCheckMarket,
-  hostContext,
+  hostContext, principal,
   makeSdk,
   onRefreshAssembly,
   standaloneIndicator,
@@ -88,6 +89,8 @@ export function HostCanvasRenderer({
               onReloadPage={onReloadPage}
               navigation={navigation}
               access={assembly.host_access}
+              canManageMcp={principalPermission(principal, 'agistack.mcp:manage')}
+              sidecarRoutes={id => assembly.active_plugins.includes(id) ? makeSdk(id).routes : undefined}
               sections={assembly.settings_sections}
               onConfigure={onConfigure} onCheckMarket={onCheckMarket}
               onAssemblyChanged={onRefreshAssembly}

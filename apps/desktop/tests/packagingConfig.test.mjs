@@ -32,6 +32,7 @@ test('apps/desktop/package.json declares packaging dependencies, metadata, scrip
   const pkgPath = path.join(desktopDir, 'package.json');
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 
+  assert.ok(pkg.dependencies?.['playwright-core'], 'packaged desktop must include the isolated browser driver');
   assert.match(
     String(pkg.dependencies?.['electron-updater'] ?? ''),
     /^\^6\.8\./,

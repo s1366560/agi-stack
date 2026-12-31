@@ -225,7 +225,7 @@ pub(super) async fn connect(
         }
     }
     let device_id = configure(&mut cfg, &req, hash)?;
-    let isolated_chrome = desktop_bridge::configure(host, &req, &mut cfg, hash);
+    let isolated_chrome = desktop_bridge::configure(host, &req, &mut cfg, hash)?;
     let browser = automation::bind(instance, &req, &cfg, isolated_chrome);
     let manager = Arc::new(McpManager::new());
     let owner = format!("{}:{}", req.plugin_id, req.instance_id);
@@ -239,7 +239,14 @@ pub(super) async fn connect(
                 agistack_mcp::McpError::Disconnected(message)
                     if message == "MCP connection closed" =>
                 {
-                    "MCP sidecar closed during handshake"
+                    if isolated_chrome
+                        && std::env::var("AGISTACK_DESKTOP_BROWSER_UNAVAILABLE").as_deref()
+                            == Ok("1")
+                    {
+                        "MCP desktop browser unavailable"
+                    } else {
+                        "MCP sidecar closed during handshake"
+                    }
                 }
                 _ => "MCP sidecar handshake failed",
             };

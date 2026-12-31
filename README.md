@@ -94,22 +94,29 @@ identity store, set `AGISTACK_BOOTSTRAP_ADMIN_EMAIL` and
 preserved. Stop the running host with Ctrl+C before starting another on port
 8000.
 
-### Browser Bridge and LSP in desktop development
+### Browser Bridge and LSP on Desktop
 
-Install and enable MCP, Browser Bridge and LSP in the desktop plugin manager.
-With the default bridge URL, `make dev-desktop` checks for a compatible bridge
-on loopback port 9229. If none answers and Google Chrome is installed, the
-development shell provides an authenticated loopback bridge on a random port.
-The first browser operation starts sandboxed headless Chrome with a temporary
-profile. Personal tabs and cookies stay separate. The profile lasts for the
-connection. Custom plugin URLs take precedence. Set
-`AGISTACK_DESKTOP_BROWSER_BRIDGE=0` to disable the built-in bridge.
+Install and enable MCP, Browser Bridge and LSP in the plugin manager. Desktop
+uses the active workspace provided by the default Dev Workspace plugin. Under
+**Installed**, each connected plugin shows how many tools it provides. If a
+required program is missing, install it and choose **Reconnect**. Restart
+Desktop if you changed your login shell's PATH.
 
-LSP uses the active workspace and starts the language server on demand. For
-Rust, run `rustup component add rust-analyzer`, check `rust-analyzer --version`
-and open a workspace containing `Cargo.toml`. Initial indexing can take time.
-A connected MCP process confirms tool discovery. Verify a symbol with
-`goToDefinition` or `hover` to check the language server itself.
+With the default bridge address, packaged Desktop creates an authenticated
+loopback bridge on a random port. The first browser request starts sandboxed
+headless Chrome, Chromium or Edge from a standard installation location.
+The temporary profile lasts for that connection. Personal tabs and cookies
+stay separate. Set a custom bridge URL for an external service, or set
+`AGISTACK_DESKTOP_BROWSER_BRIDGE=0` to disable the built-in bridge. Only
+`make dev-desktop` also probes loopback port 9229 for an existing bridge.
+
+LSP automatically selects an installed server using project files. An empty
+workspace can discover the tool without a project manifest. When you open a
+file, automatic mode selects the matching program on PATH (`rust-analyzer`,
+`typescript-language-server`, `gopls` or `pyright-langserver`). An explicit
+language or command keeps your selection. Initial indexing may take time.
+Try `browser_list_tabs` and `goToDefinition` on a source file to verify both
+programs.
 
 ### Desktop Computer Use
 
