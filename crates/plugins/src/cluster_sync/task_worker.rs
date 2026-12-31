@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::sync::oneshot;
 
+use super::install_review::{notification_choice, notification_grants, Expected};
 use super::{now_millis, sanitize_cluster_error};
 use crate::agipkg;
 use crate::cluster_backend::{
@@ -36,6 +37,7 @@ pub(super) struct VerifiedUploadPayload {
     pub(super) manifest: agistack_runtime::PluginManifestV2,
     pub(super) signer_key_id: String,
     pub(super) source_label: String,
+    trust_generation: i64,
 }
 
 impl PluginManager {
@@ -299,14 +301,18 @@ impl PluginManager {
         spec: &str,
         expected_sha256: Option<&str>,
     ) -> Result<VerifiedUploadPayload, String> {
-        self.stage_and_verify_spec_for_cluster_op(spec, expected_sha256, false)
-            .await
+        self.stage_and_verify_spec_for_cluster_op(
+            spec,
+            expected_sha256.map_or(Expected::Unpinned, Expected::Archive),
+            false,
+        )
+        .await
     }
 
     pub(super) async fn stage_and_verify_spec_for_cluster_op(
         &self,
         spec: &str,
-        expected_sha256: Option<&str>,
+        expected: Expected<'_>,
         is_update: bool,
     ) -> Result<VerifiedUploadPayload, String> {
         // Ensure local trusted_publishers.json reflects authoritative PG state before verification.
@@ -334,12 +340,8 @@ impl PluginManager {
             return Err("plugin archive size out of bounds".into());
         }
         let archive_sha256 = agipkg::sha256(&archive_bytes);
-        if let Some(exp) = expected_sha256 {
-            if !exp.is_empty() && exp != archive_sha256 {
-                return Err(format!(
-                    "expected archive sha256 mismatch: expected {exp}, got {archive_sha256}"
-                ));
-            }
+        if matches!(expected, Expected::Archive(exp) if exp != archive_sha256) {
+            return Err("expected archive sha256 mismatch".into());
         }
 
         let staging_dir = self
@@ -373,11 +375,21 @@ impl PluginManager {
         if !trust.portable || !trust.trusted {
             return Err("Cloud mode requires trusted signed .agipkg packages".into());
         }
+        if let Expected::Binding(binding) = expected {
+            let dir = staging_dir.clone();
+            let actual = tokio::task::spawn_blocking(move || trust.binding(&dir))
+                .await
+                .map_err(|e| format!("cluster package inspection failed: {e}"))??;
+            if actual != binding {
+                return Err("package or publisher trust changed since inspection".into());
+            }
+        }
         self.validate_package_runtime(&staging_dir, &manifest)
             .await?;
         guard.cleanup_now();
 
         Ok(VerifiedUploadPayload {
+            trust_generation: snap.head.trust_generation,
             archive_bytes,
             archive_sha256,
             dir_sha256,
@@ -507,10 +519,8 @@ impl PluginManager {
             .get("spec")
             .and_then(|v| v.as_str())
             .unwrap_or(&task.plugin_id);
-        let expected_sha = task
-            .request_json
-            .get("expected_sha256")
-            .and_then(|v| v.as_str());
+        let expected = Expected::from_task(&task.request_json)?;
+        let choice = notification_choice(&task.request_json, expected)?;
         let allow_incompatible = task
             .request_json
             .get("allow_incompatible")
@@ -528,12 +538,13 @@ impl PluginManager {
             .unwrap_or(false);
 
         let payload = self
-            .stage_and_verify_spec_for_cluster_op(spec, expected_sha, is_update)
+            .stage_and_verify_spec_for_cluster_op(spec, expected, is_update)
             .await?;
         let plugin_id = payload.manifest.id.clone();
 
         // [I4] Enforce exact target plugin_id on Update tasks.
-        if is_update && plugin_id != task.plugin_id {
+        let only_missing = task.request_json["only_missing"] == true;
+        if (is_update || only_missing) && plugin_id != task.plugin_id {
             return Err(format!(
                 "update archive plugin_id '{plugin_id}' does not match target '{}'",
                 task.plugin_id
@@ -552,15 +563,31 @@ impl PluginManager {
 
         for _attempt in 0..MAX_COMMIT_RETRIES {
             let snap = self.cluster_load_snapshot().await?;
+            if snap.head.trust_generation != payload.trust_generation {
+                return Err("publisher trust changed during installation".into());
+            }
             if let Some(exp) = task.expected_patch_revision {
                 if snap.head.desired_revision != exp {
                     return Err(ERR_REVISION_CONFLICT.into());
                 }
             }
             let existing_pkg = snap.packages.iter().find(|p| p.plugin_id == plugin_id);
+            if only_missing && existing_pkg.is_some() {
+                return Ok((
+                    snap.head.desired_revision,
+                    json!({"plugin_id":plugin_id,"desired_revision":snap.head.desired_revision,"needs_reload":false}),
+                    format!("Skipped already installed plugin '{plugin_id}'"),
+                ));
+            }
+            let existing_row = snap.rows.iter().find(|r| r.row_id == plugin_id);
+            let previous = existing_row.and_then(|r| r.granted_permissions_json.as_ref());
+            let grants = notification_grants(&payload.manifest, previous, choice)?;
             if let Some(old) = existing_pkg {
                 // [I4] Enforce downgrade & idempotent up-to-date guards matching local install.rs.
-                if old.current_archive_sha256 == payload.archive_sha256 && !force {
+                if old.current_archive_sha256 == payload.archive_sha256
+                    && !force
+                    && grants.as_ref() == previous
+                {
                     let summary = format!(
                         "'{}' v{} is already up to date",
                         plugin_id, payload.manifest.version
@@ -617,7 +644,6 @@ impl PluginManager {
                     1,
                 ),
             };
-            let existing_row = snap.rows.iter().find(|r| r.row_id == plugin_id);
             let row = ClusterDesiredRowRecord {
                 row_id: plugin_id.clone(),
                 plugin_id: plugin_id.clone(),
@@ -628,8 +654,7 @@ impl PluginManager {
                     .map(|r| r.config_json.clone())
                     .unwrap_or_else(|| json!({})),
                 config_revision: existing_row.map(|r| r.config_revision).unwrap_or(1),
-                granted_permissions_json: existing_row
-                    .and_then(|r| r.granted_permissions_json.clone()),
+                granted_permissions_json: grants,
                 updated_at_ms: now_millis(),
             };
             let desired_pkg = ClusterDesiredPackageRecord {

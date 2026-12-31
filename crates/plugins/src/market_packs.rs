@@ -173,6 +173,20 @@ const OFFICIAL_PACKS: &[PackDefinition] = &[
     },
 ];
 
+pub(crate) struct ReviewedInstall {
+    pub plugin_id: String,
+    pub request: PluginInstallRequest,
+    pub remote: Option<crate::ResolvedRemotePackage>,
+    pub bundle_member: Option<String>,
+    pub binding: String,
+    pub allow_notifications: Option<bool>,
+}
+
+pub(crate) struct ReviewedBatch {
+    pub result: BatchInstallResult,
+    pub installs: Vec<ReviewedInstall>,
+}
+
 impl PluginManager {
     /// Distribution bundles use the same membership as the signed archives.
     /// The category lets newer clients offer a single review in the results list.
@@ -289,6 +303,40 @@ impl PluginManager {
         expected: Option<&str>,
         notification_grants: &[String],
     ) -> Result<BatchInstallResult, String> {
+        let ReviewedBatch {
+            mut result,
+            installs,
+        } = self
+            .reviewed_batch(
+                specs,
+                accept_risk,
+                allow_incompatible,
+                expected,
+                notification_grants,
+            )
+            .await?;
+        for install in installs {
+            result
+                .enqueued_tasks
+                .push(self.enqueue_missing_with_notifications(
+                    install.request,
+                    install.remote,
+                    install.bundle_member,
+                    Some(install.binding),
+                    install.allow_notifications,
+                )?);
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn reviewed_batch(
+        &self,
+        specs: &[String],
+        accept_risk: bool,
+        allow_incompatible: bool,
+        expected: Option<&str>,
+        notification_grants: &[String],
+    ) -> Result<ReviewedBatch, String> {
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
         }
@@ -317,7 +365,7 @@ impl PluginManager {
         {
             return Err("invalid batch notification grants".into());
         }
-        let mut result = BatchInstallResult {
+        let result = BatchInstallResult {
             requested: plan.requested,
             enqueued_tasks: Vec::new(),
             skipped_already_installed: plan
@@ -328,8 +376,9 @@ impl PluginManager {
                 .collect(),
             unresolved: plan.unresolved,
         };
+        let mut installs = Vec::new();
         if !result.unresolved.is_empty() {
-            return Ok(result);
+            return Ok(ReviewedBatch { result, installs });
         }
         for step in plan.steps {
             if let Some(source) = sources.remove(&step.plugin_id) {
@@ -339,19 +388,17 @@ impl PluginManager {
                     accept_risk: false,
                     risk_reason: None,
                 };
-                let binding = Some(source.binding);
-                result
-                    .enqueued_tasks
-                    .push(self.enqueue_missing_with_notifications(
-                        req,
-                        source.remote,
-                        source.bundle_member,
-                        binding,
-                        grants.contains(&step.plugin_id).then_some(true),
-                    )?);
+                installs.push(ReviewedInstall {
+                    allow_notifications: grants.contains(&step.plugin_id).then_some(true),
+                    plugin_id: step.plugin_id,
+                    request: req,
+                    remote: source.remote,
+                    bundle_member: source.bundle_member,
+                    binding: source.binding,
+                });
             }
         }
-        Ok(result)
+        Ok(ReviewedBatch { result, installs })
     }
 }
 

@@ -7,6 +7,7 @@ pub mod control_plane;
 pub mod control_plane_ops;
 pub mod gc;
 pub mod heartbeat;
+mod install_review;
 mod parallel;
 pub mod reconciler;
 pub mod reconciler_stage;
@@ -19,6 +20,8 @@ mod test_support;
 mod test_support_mocks;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_install_review;
 #[cfg(test)]
 mod tests_parallel;
 #[cfg(test)]
