@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {fixtureSource} from './packaged_fixture.mjs';
+import {fixtureSource,writeFixtureManifest} from './packaged_fixture.mjs';
 import {installLocalPluginAndWait} from './scenario_helpers.mjs';
 import {packageVersion} from './signed_packages.mjs';
 
@@ -13,11 +13,9 @@ function nextPackage(kit,id) {
   const parts=prior.split('.');
   parts[2]=String(Number(parts[2])+1);
   const next=parts.join('.');
-  for(const file of [manifest,'backend/Cargo.toml']){
-    const updated=read(file).replace('version = "'+prior+'"','version = "'+next+'"');
-    assert.notEqual(updated,read(file));
-    writeFileSync(join(dir,file),updated);
-  }
+  const bump=read(manifest).replace('version = "'+prior+'"','version = "'+next+'"');
+  assert.notEqual(bump,read(manifest));
+  writeFixtureManifest(dir,bump);
   const [file,before,after]=id==='cloud-edge' ? [
     'backend/src/guest.rs','Ok(json!(st))',
     'let mut v=json!(st); v["guest_release"]=json!("second"); Ok(v)',
