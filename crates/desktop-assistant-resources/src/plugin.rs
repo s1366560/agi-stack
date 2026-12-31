@@ -4,9 +4,7 @@
 
 use std::sync::Arc;
 
-use agistack_agent_runtime_contracts::{
-    tool_invoke_topic, TOPIC_AGENT_SESSION_DELETED, TOPIC_TOOLS_CATALOG,
-};
+use agistack_agent_runtime_contracts::{tool_invoke_topic, TOPIC_AGENT_SESSION_DELETED};
 use agistack_opensky_contracts::{OPENSKY_PLUGIN_ID, TOOL_DESKTOP};
 use agistack_plugin_sdk::native::{PrincipalContext, RuntimeResult, ScopedHostApi};
 use agistack_runtime::DesktopSurfaceRequest;
@@ -53,6 +51,7 @@ fn matches_current_instance(api: &ScopedHostApi, payload: &Value) -> bool {
     true
 }
 
+#[cfg(any(feature = "legacy", test))]
 fn desktop_tool_catalog_entry() -> Value {
     json!({
         "name": TOOL_DESKTOP,
@@ -150,9 +149,10 @@ pub(crate) fn attach(host: &ScopedHostApi, images: Option<OpenskyImageStore>) ->
 
     // 2. Intercept tools.catalog (priority 27) to advertise `desktop` tool
     //    with Host-verified `host_consent_surface: true`.
+    #[cfg(any(feature = "legacy", test))]
     if host.manifest().delivery.is_none() {
         host.events_intercept(
-            TOPIC_TOOLS_CATALOG,
+            agistack_agent_runtime_contracts::TOPIC_TOOLS_CATALOG,
             27,
             Arc::new(move |mut env, next| {
                 Box::pin(async move {

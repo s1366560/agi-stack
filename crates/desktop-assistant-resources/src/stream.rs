@@ -65,3 +65,42 @@ impl OpenskyState {
         json!({"cursor":cursor,"events":rows})
     }
 }
+
+#[cfg(any(feature = "legacy", test))]
+pub(crate) mod legacy;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn note(tenant: &str, timestamp_ms: u64) -> TenantSseEnvelope {
+        TenantSseEnvelope {
+            tenant_id: Some(tenant.into()),
+            event: OpenskyStreamEvent::Note {
+                text: "tenant note".into(),
+                timestamp_ms,
+            },
+        }
+    }
+    #[test]
+    fn pages_only_expose_this_tenant_and_resynchronize_stale_cursors() {
+        let frames = Frames::default();
+        frames.push(note("other", 0));
+        assert!(frames.page("mine", None).1.is_none());
+        let (cursor, rows) = frames.page("mine", Some(0));
+        assert_eq!(cursor, 1);
+        assert!(rows.unwrap().is_empty());
+        for n in 1..=MAX_ROWS + 1 {
+            frames.push(note(if n % 2 == 0 { "mine" } else { "other" }, n as u64));
+        }
+        assert!(frames.page("mine", Some(0)).1.is_none());
+        assert!(frames.page("mine", Some(u64::MAX)).1.is_none());
+        let (cursor, rows) = frames.page("mine", Some(2));
+        let rows = rows.unwrap();
+        assert_eq!(rows.len(), MAX_PAGE);
+        assert!(rows
+            .iter()
+            .all(|(_, e)| e.tenant_id.as_deref() == Some("mine")));
+        assert_eq!(cursor, rows.last().unwrap().0);
+        assert!(frames.page("mine", Some(cursor)).1.unwrap()[0].0 > cursor);
+    }
+}

@@ -1,20 +1,17 @@
 //! HTTP and SSE route handlers mounted strictly at `/api/v1/p/agistack.opensky/*`.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use agistack_opensky_contracts::{
-    OpenskyCommandRequest, OpenskyDeleteWorkflowRequest, OpenskyStopRequest, OpenskyStreamEvent,
+    OpenskyCommandRequest, OpenskyDeleteWorkflowRequest, OpenskyStopRequest,
     OpenskyVoiceActionRequest, OpenskyWorkflowRunRequest,
 };
 use agistack_plugin_sdk::native::{
     route_handler, PluginHttpRequest, PluginHttpResponse, PrincipalContext, RuntimeResult,
     ScopedHostApi,
 };
-use agistack_runtime::{format_sse_frame, PluginBodyStream};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::broadcast::error::RecvError;
 
 use crate::commands::{execute_command, run_diagnostics};
 use crate::learning;
@@ -41,22 +38,6 @@ pub(super) fn require_perm(
     host.check_principal_permission(principal, perm)
         .err()
         .map(|_| err_resp(403, "FORBIDDEN", &format!("permission '{perm}' required")))
-}
-
-fn sse_event_name(event: &OpenskyStreamEvent) -> &'static str {
-    match event {
-        OpenskyStreamEvent::Status { .. } => "status",
-        OpenskyStreamEvent::Note { .. } => "note",
-        OpenskyStreamEvent::Transcript { .. } => "transcript",
-        OpenskyStreamEvent::VoiceLevel { .. } => "voice_level",
-        OpenskyStreamEvent::ActionProposed { .. } => "action_proposed",
-        OpenskyStreamEvent::ActionCompleted { .. } => "action_completed",
-        OpenskyStreamEvent::ConsentRequired { .. } => "consent_required",
-        OpenskyStreamEvent::ConsentResolved { .. } => "consent_resolved",
-        OpenskyStreamEvent::BadgesUpdated { .. } => "badges_updated",
-        OpenskyStreamEvent::WorkflowProgress { .. } => "workflow_progress",
-        OpenskyStreamEvent::Error { .. } => "error",
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -333,113 +314,15 @@ fn register_core_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Runti
                     if let Some(resp) = require_perm(&api, &req.principal, PERM_USE) {
                         return resp;
                     }
-                    if api.manifest().delivery.is_some() {
-                        let after = req.query.get("after").and_then(|raw| raw.parse().ok());
-                        return PluginHttpResponse::ok_json(
-                            &st.frame_page(&req.principal.tenant_id, after),
-                        );
+                    #[cfg(any(feature = "legacy", test))]
+                    if api.manifest().delivery.is_none() {
+                        return super::stream::legacy::open(api, st, req.principal);
                     }
-                    let rx = st.subscribe_sse();
-                    let principal = req.principal;
-                    let stream: PluginBodyStream = Box::pin(futures::stream::unfold(
-                        (false, 0u64, rx),
-                        move |(initial_sent, seq, mut rx)| {
-                            let st = Arc::clone(&st);
-                            let api = api.clone();
-                            let principal = principal.clone();
-                            async move {
-                                if !api.is_current()
-                                    || api
-                                        .check_principal_permission(&principal, PERM_USE)
-                                        .is_err()
-                                {
-                                    return None;
-                                }
-                                if !initial_sent {
-                                    let ev = OpenskyStreamEvent::Status {
-                                        status: st.status_snapshot_for_tenant(&principal.tenant_id),
-                                    };
-                                    let data =
-                                        serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                                    let frame = format_sse_frame(Some("status"), Some("0"), &data);
-                                    return Some((Ok(frame), (true, 1, rx)));
-                                }
-                                let deadline =
-                                    tokio::time::Instant::now() + Duration::from_secs(15);
-                                loop {
-                                    match tokio::time::timeout_at(deadline, rx.recv()).await {
-                                        Ok(Ok(env)) => {
-                                            if !api.is_current()
-                                                || api
-                                                    .check_principal_permission(
-                                                        &principal, PERM_USE,
-                                                    )
-                                                    .is_err()
-                                            {
-                                                return None;
-                                            }
-                                            if env
-                                                .tenant_id
-                                                .as_deref()
-                                                .is_some_and(|tid| tid != principal.tenant_id)
-                                            {
-                                                continue;
-                                            }
-                                            let ev = match (&env.tenant_id, env.event) {
-                                                (None, OpenskyStreamEvent::Status { .. }) => {
-                                                    OpenskyStreamEvent::Status {
-                                                        status: st.status_snapshot_for_tenant(
-                                                            &principal.tenant_id,
-                                                        ),
-                                                    }
-                                                }
-                                                (_, other) => other,
-                                            };
-                                            let data = serde_json::to_string(&ev)
-                                                .unwrap_or_else(|_| "{}".into());
-                                            let id_str = seq.to_string();
-                                            let frame = format_sse_frame(
-                                                Some(sse_event_name(&ev)),
-                                                Some(&id_str),
-                                                &data,
-                                            );
-                                            return Some((
-                                                Ok(frame),
-                                                (true, seq.saturating_add(1), rx),
-                                            ));
-                                        }
-                                        Ok(Err(RecvError::Lagged(_))) => {
-                                            let ev = OpenskyStreamEvent::Status {
-                                                status: st.status_snapshot_for_tenant(
-                                                    &principal.tenant_id,
-                                                ),
-                                            };
-                                            let data = serde_json::to_string(&ev)
-                                                .unwrap_or_else(|_| "{}".into());
-                                            let id_str = seq.to_string();
-                                            let frame = format_sse_frame(
-                                                Some("status"),
-                                                Some(&id_str),
-                                                &data,
-                                            );
-                                            return Some((
-                                                Ok(frame),
-                                                (true, seq.saturating_add(1), rx),
-                                            ));
-                                        }
-                                        Ok(Err(RecvError::Closed)) => return None,
-                                        Err(_) => {
-                                            return Some((
-                                                Ok(b": keepalive\n\n".to_vec()),
-                                                (true, seq, rx),
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                    ));
-                    PluginHttpResponse::sse(stream)
+                    if !api.is_current() {
+                        return err_resp(409, "REPLACED", "desktop activation replaced");
+                    }
+                    let after = req.query.get("after").and_then(|raw| raw.parse().ok());
+                    PluginHttpResponse::ok_json(&st.frame_page(&req.principal.tenant_id, after))
                 }
             }),
         )?;

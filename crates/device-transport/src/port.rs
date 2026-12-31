@@ -214,7 +214,11 @@ impl Transport {
                 self.host
                     .bind_journal_caller(permission, &self.host.journal_caller_from_route(caller))
             }
-            ResourceOrigin::Event(env) if env.tenant_id == caller.tenant_id => {
+            ResourceOrigin::Event(env)
+                if env.tenant_id == caller.tenant_id
+                    && env.user_id == caller.user_id
+                    && env.to_principal().role == caller.role =>
+            {
                 match (&op, env.topic.as_str()) {
                     (Forward, topic) if topic.starts_with("wire.") => {
                         self.client.forward_wire_frame(topic, &env.payload);
@@ -375,6 +379,17 @@ impl Transport {
     }
 }
 
+// Reject requests the transport cannot preserve. A guest cannot reinterpret
+// an inspection or strip unsupported inputs from the bound user message.
+fn valid_dispatch_body(body: &Value) -> bool {
+    (body["operation_id"].is_null() || body["operation_id"].is_string())
+        && body["query_only"] != true
+        && body["has_overrides"] != true
+        && body["has_inline_attachments"] != true
+        && (body["attachment_ids"].is_null()
+            || body["attachment_ids"].as_array().is_some_and(Vec::is_empty))
+}
+
 fn same_dispatch(value: &Value, expected: &DispatchTaskRequest) -> bool {
     serde_json::from_value::<DispatchTaskRequest>(value.clone())
         .is_ok_and(|received| json!(received) == json!(expected))
@@ -480,7 +495,7 @@ impl Transport {
                     .map_err(unavailable)?))
             }
             Operation::Send { target: expected }
-                if expected == target && body["query_only"] != true =>
+                if expected == target && valid_dispatch_body(body) =>
             {
                 route
                     .turn(RemoteTurn::Dispatch {
@@ -506,6 +521,7 @@ impl Transport {
             }
             Operation::Control { target: expected }
                 if expected == target
+                    && body["action"] != "query_operation"
                     && body["expected_turn"].is_null()
                     && body["operation_id"].is_null() =>
             {
@@ -519,5 +535,57 @@ impl Transport {
             }
             _ => Err(denied()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dispatch_must_not_drop_model_overrides_or_attachment_inputs() {
+        assert!(valid_dispatch_body(
+            &json!({"message":"hello","operation_id":"op","attachment_ids":[]})
+        ));
+        for body in [
+            json!({"query_only":true,"view":"model"}),
+            json!({"has_overrides":true}),
+            json!({"has_inline_attachments":true}),
+            json!({"attachment_ids":["item"]}),
+            json!({"operation_id":33}),
+            json!({"attachment_ids":"bad-input"}),
+        ] {
+            assert!(!valid_dispatch_body(&body));
+        }
+    }
+
+    #[test]
+    fn a_device_lookup_cannot_select_dispatch_or_another_target() {
+        let mut request = agistack_runtime::PluginHttpRequest {
+            principal: PrincipalContext::local_desktop(),
+            method: "GET".into(),
+            plugin_id: CLOUD_EDGE_PLUGIN_ID.into(),
+            relative_path: "/sessions/s/target".into(),
+            full_path: String::new(),
+            path_params: [("session_id".into(), "s".into())].into(),
+            query: Default::default(),
+            headers: Default::default(),
+            body: br#"{"mode":"cloud"}"#.to_vec(),
+            trace_id: "request".into(),
+        };
+        let set = Operation::Assign {
+            session_id: "s".into(),
+            target: ExecutionTarget::Cloud,
+        };
+        assert!(!matches_route(&request, &set));
+        assert!(!matches_route(
+            &request,
+            &Operation::Target {
+                session_id: "other".into()
+            }
+        ));
+        request.method = "PUT".into();
+        assert!(matches_route(&request, &set));
+        request.body = br#"{"mode":"local"}"#.to_vec();
+        assert!(!matches_route(&request, &set));
     }
 }
