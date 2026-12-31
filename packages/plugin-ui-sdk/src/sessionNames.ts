@@ -1,9 +1,21 @@
 import { createElement, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { SessionSearchHitDto } from '@agistack/plugin-contracts/generated/SessionSearchHitDto';
 import type { SessionSummaryDto } from '@agistack/plugin-contracts/generated/SessionSummaryDto';
-import { createPluginI18n } from './i18n';
 
-const translateSessionUi = createPluginI18n({
+// Keep this bundled subpath completely self-contained (zero relative SDK imports)
+// so `agistack-host plugin pack` source-map normalization maps cleanly to
+// `node_modules/@agistack/plugin-ui-sdk/src/sessionNames.ts`.
+type SessionUiKey =
+  | 'newChat'
+  | 'searching'
+  | 'searchFailed'
+  | 'retry'
+  | 'awaitingApproval'
+  | 'running'
+  | 'error'
+  | 'draft';
+
+const SESSION_UI_MESSAGES: Readonly<Record<string, Readonly<Record<SessionUiKey, string>>>> = {
   en: {
     newChat: 'New chat',
     searching: 'Searching sessions…',
@@ -14,7 +26,7 @@ const translateSessionUi = createPluginI18n({
     error: 'Error',
     draft: 'Draft',
   },
-  zhCN: {
+  'zh-cn': {
     newChat: '新对话',
     searching: '正在搜索会话…',
     searchFailed: '未能搜索会话内容。',
@@ -24,7 +36,18 @@ const translateSessionUi = createPluginI18n({
     error: '异常',
     draft: '草稿',
   },
-});
+};
+
+function translateSessionUi(locale: string, key: SessionUiKey): string {
+  const normalized = (locale || 'en').trim().replace(/_/g, '-').toLowerCase();
+  const primary = normalized.split('-')[0] || 'en';
+  const exact = SESSION_UI_MESSAGES[normalized];
+  if (exact) return exact[key];
+  if (primary === 'zh') return SESSION_UI_MESSAGES['zh-cn'][key];
+  const byPrimary = SESSION_UI_MESSAGES[primary];
+  if (byPrimary) return byPrimary[key];
+  return SESSION_UI_MESSAGES.en[key];
+}
 
 // Public SDK subpath so independently updated plugins can bundle this formatter
 // without requiring new runtime exports from the host.
