@@ -118,7 +118,26 @@ async fn handle(host: &impl BridgeHost, env: EventEnvelope) -> Reply {
         "delegated-v1-{}",
         identifier(json!([env.tenant_id, env.user_id, req.task_id, req.target]))
     );
-    let mut db = Ledger::load(host, sid).await?;
+    // Heartbeats and human decisions share a session revision. Never merge
+    // stale rows or retry host errors. On a local CAS race, reauthorize, read
+    // the winning row, and check the run and decision before any dispatch.
+    let retryable = req.steer.is_none()
+        && matches!(
+            req.action.as_str(),
+            "poll" | "reconcile" | "approve" | "ack"
+        );
+    let mut retries = if retryable { 3 } else { 0 };
+    loop {
+        let mut db = Ledger::load(host, sid.clone()).await?;
+        let result = act(&mut db, &req, &mut payload).await;
+        if !db.conflict || retries == 0 {
+            return result;
+        }
+        retries -= 1;
+    }
+}
+
+async fn act(db: &mut Ledger<'_, impl BridgeHost>, req: &Request, payload: &mut Value) -> Reply {
     if let Some(previous) = &db.old {
         if previous.run_id != req.run_id {
             return Err(error("delegation run mismatch"));
@@ -151,7 +170,7 @@ async fn handle(host: &impl BridgeHost, env: EventEnvelope) -> Reply {
                 return Err(error("delegation launch conflict"));
             }
         } else {
-            return db.start(&req, digest, command).await;
+            return db.start(req, digest, command).await;
         }
     }
     if !matches!(
@@ -168,7 +187,7 @@ async fn handle(host: &impl BridgeHost, env: EventEnvelope) -> Reply {
         None if req.action == "cancel" => {
             // Fence an in-flight start even if it has not reserved its slot
             // yet. A late start observes this same user's terminal receipt.
-            let mut row = Record::reserve(&req, String::new(), db.now, &db.sid);
+            let mut row = Record::reserve(req, String::new(), db.now, &db.sid);
             row.stopping = true;
             return db
                 .finish(row, update("cancelled", "Cancelled before launch"))
@@ -178,7 +197,7 @@ async fn handle(host: &impl BridgeHost, env: EventEnvelope) -> Reply {
         None => return Ok(update("unknown", "Delegation unavailable")),
     };
     if let Some(steer) = &req.steer {
-        return db.steer(record, &req, steer).await;
+        return db.steer(record, req, steer).await;
     }
     if req.action == "steer_submit" {
         return Err(error("missing steering descriptor"));
@@ -195,7 +214,7 @@ async fn handle(host: &impl BridgeHost, env: EventEnvelope) -> Reply {
         return Ok(json!({"status":"acked","removed":false}));
     }
     let retry = if req.action == "approve" {
-        record.decision_retry(&req)?
+        record.decision_retry(req)?
     } else {
         false
     };
@@ -223,7 +242,7 @@ async fn handle(host: &impl BridgeHost, env: EventEnvelope) -> Reply {
         db.save(&record).await?;
         let _ = db.control(&record, CANCEL, db.private()).await;
     }
-    db.poll(record, (req.action == "approve" && !retry).then_some(&req))
+    db.poll(record, (req.action == "approve" && !retry).then_some(req))
         .await
 }
 

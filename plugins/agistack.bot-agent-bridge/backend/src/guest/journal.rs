@@ -96,6 +96,7 @@ pub(super) struct Ledger<'a, H> {
     pub seq: i64,
     pub old: Option<Record>,
     revision: i64,
+    pub conflict: bool,
 }
 impl<'a, H: BridgeHost> Ledger<'a, H> {
     pub async fn load(host: &'a H, sid: String) -> Result<Self, PluginError> {
@@ -116,6 +117,7 @@ impl<'a, H: BridgeHost> Ledger<'a, H> {
             host,
             sid,
             revision,
+            conflict: false,
             seq,
             old,
             now: host.now().await?,
@@ -145,6 +147,7 @@ impl<'a, H: BridgeHost> Ledger<'a, H> {
             // Rebase across unrelated tasks only. A competing cancellation,
             // decision or launch must be observed by a fresh invocation.
             if other.as_ref().map_or(0, |entry| entry.seq) != self.seq {
+                self.conflict = true;
                 return Err(error("delegation changed concurrently"));
             }
             self.revision = revision;

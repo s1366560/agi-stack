@@ -8,6 +8,7 @@ struct Mock {
     journal_reads: std::cell::Cell<usize>,
     time: std::cell::Cell<i64>,
     ledger: RefCell<Vec<AbiJournalEntry>>,
+    competing_write: RefCell<Option<AbiJournalEntry>>,
     calls: RefCell<Vec<(String, Value)>>,
     outcome: RefCell<Value>,
     events: RefCell<Value>,
@@ -76,6 +77,10 @@ impl BridgeHost for Mock {
     }
     async fn append(&self, expected: i64, row: AbiJournalEntry) -> Result<bool, PluginError> {
         let mut rows = self.ledger.borrow_mut();
+        if let Some(mut competing) = self.competing_write.take() {
+            competing.seq = rows.len() as i64 + 1;
+            rows.push(competing);
+        }
         if rows.len() as i64 != expected {
             return Ok(false);
         }
@@ -434,4 +439,61 @@ async fn revoked_authority_cannot_reopen_a_journaled_private_session() {
         assert!(host.send(action, json!({})).await.is_err());
     }
     assert_eq!(host.calls.borrow().len(), calls);
+}
+
+#[tokio::test]
+async fn approval_racing_a_poll_heartbeat_reloads_and_dispatches_once() {
+    let host = Mock::default();
+    host.start().await;
+    host.question();
+    let approval = host.send("poll", json!({})).await.unwrap();
+    let decision =
+        json!({"approval_id":approval["approval_id"],"approved":true,"answer":"same choice"});
+    let mut heartbeat = host.ledger.borrow().last().unwrap().clone();
+    let mut entry: Record = serde_json::from_str(&heartbeat.body).unwrap();
+    entry.heartbeat_ms += 5_001;
+    heartbeat.body = serde_json::to_string(&entry).unwrap();
+    host.competing_write.replace(Some(heartbeat));
+    host.send("approve", decision.clone()).await.unwrap();
+    host.send("approve", decision).await.unwrap();
+    let row: Record = serde_json::from_str(&host.ledger.borrow().last().unwrap().body).unwrap();
+    assert_eq!(row.heartbeat_ms, entry.heartbeat_ms);
+    assert_eq!(row.decisions.len(), 1);
+    assert_eq!(
+        host.calls
+            .borrow()
+            .iter()
+            .filter(|(_, v)| v["topic"] == APPROVE)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn poll_cannot_restore_a_challenge_over_a_concurrent_decision() {
+    let host = Mock::default();
+    host.start().await;
+    host.question();
+    let approval = host.send("poll", json!({})).await.unwrap();
+    let mut resolved = host.ledger.borrow().last().unwrap().clone();
+    let mut entry: Record = serde_json::from_str(&resolved.body).unwrap();
+    entry.decisions.insert(
+        entry.approval_id.take().unwrap(),
+        "different decision".into(),
+    );
+    resolved.body = serde_json::to_string(&entry).unwrap();
+    host.competing_write.replace(Some(resolved));
+    host.time.set(5_100);
+    assert_eq!(
+        host.send("poll", json!({})).await.unwrap()["status"],
+        "running"
+    );
+    let decision =
+        json!({"approval_id":approval["approval_id"],"approved":true,"answer":"other choice"});
+    assert!(host.send("approve", decision).await.is_err());
+    assert!(!host
+        .calls
+        .borrow()
+        .iter()
+        .any(|(_, v)| v["topic"] == APPROVE));
 }
