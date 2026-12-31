@@ -5,6 +5,8 @@ import test from 'node:test';
 import {readdirSync} from 'node:fs';
 import {REPO_ROOT} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
+import {buildAutomationRelease} from './lib/automation_release.mjs';
+import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
 
 test('standalone Host runs the complete signed first-party catalog', {
@@ -24,18 +26,26 @@ test('standalone Host runs the complete signed first-party catalog', {
     'mcp', 'ptc-wasm', 'plugin-tools', 'skills-rules', 'memory-graph',
     'plan-todo', 'deliverables', 'subagent-team', 'orchestration', 'workflows',
     'bot-agent-bridge', 'bot-acp', 'bot', 'cloud-edge', 'cloud-sandbox',
-    'cua', 'opensky', 'observability', 'rightbar', 'automations', 'browser', 'lsp',
+    'cua', 'opensky', 'observability', 'rightbar', 'browser', 'lsp',
   ];
   const expectedIds = ids.map(id => 'agistack.' + id);
   const catalog = readdirSync(REPO_ROOT + '/plugins', {withFileTypes:true})
     .filter(d => d.isDirectory() && d.name.startsWith('agistack.')).map(d => d.name);
-  assert.deepEqual([...expectedIds].sort(), catalog.sort());
+  assert.deepEqual([...expectedIds, 'agistack.automations'].sort(), catalog.sort());
   await kit.install(host, ids);
+  const components = ['orchestration', 'workflows'];
+  const archives = new Map(components.map(id => ['agistack.' + id, kit.pack(id)]));
+  const bundle = buildAutomationRelease(kit, archives, kit.stage);
+  const adopted = await installLocalPluginAndWait(host, bundle, {acceptRisk:false});
+  assert.equal(adopted.status, 'done', adopted.error);
   const programs = async () => (await host.json('GET', '/api/v1/plugins')).plugins;
   const checkStandalone = rows => {
     for (const id of expectedIds) {
       const plugin = rows.find(row => row.id === id);
       assert.equal(plugin?.state, 'active', `${id} must activate on standalone Host`);
+      if (components.includes(id.slice('agistack.'.length))) {
+        assert.equal(plugin.source, 'component:agistack.automations');
+      }
       assert.equal(plugin.enabled, true, `${id} must stay enabled`);
     }
   };
