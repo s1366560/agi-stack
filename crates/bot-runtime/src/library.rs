@@ -325,7 +325,7 @@ impl Account {
     }
     // A virtual artifact has no path or file-system capability. Only the
     // private coordinator may publish one when committing a verified answer.
-    pub(super) fn store_artifact(&mut self, j: &Job, artifact: &Value) -> Result<()> {
+    pub(super) fn store_artifact(&mut self, j: &Job, artifact: &Value) -> Result<BotMaterial> {
         if j.depth != 0
             || j.task.control == Some(true)
             || j.task.routine_id.is_some()
@@ -341,7 +341,7 @@ impl Account {
         if title.contains(['/', '\\']) || matches!(title, "." | "..") {
             return Err("invalid artifact title".into());
         }
-        self.append_material(BotMaterial {
+        let mut reference = self.append_material(BotMaterial {
             id: id(),
             version: 1,
             conversation_id: j.task.conversation_id.clone(),
@@ -355,6 +355,8 @@ impl Account {
             created_at: now(),
             ..Default::default()
         })?;
-        Ok(())
+        reference.content.clear();
+        reference.excerpt.clear();
+        Ok(reference)
     }
 }

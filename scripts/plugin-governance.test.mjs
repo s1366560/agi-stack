@@ -3,6 +3,7 @@ import './plugin-governance/semver.test.mjs';
 import './plugin-governance/automation-bundle.test.mjs';
 import './plugin-governance/toml.test.mjs';
 import './plugin-governance/inventory-deps.test.mjs';
+import './plugin-governance/products.test.mjs';
 import './plugin-governance/cargo-cfg.test.mjs';
 import './plugin-governance/change-planner.test.mjs';
 import './plugin-governance/cli.test.mjs';

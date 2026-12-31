@@ -87,7 +87,7 @@ function runCliJson(args) {
 }
 
 test('automation release needs independent signed index repair before reusing an omitted component', (t) => {
-  const fx = createSyntheticWorkspace(t);
+  const fx = createSyntheticWorkspace(t, { automations: true });
   const kp = makeSigner();
   const [changed, reused] = COMPONENTS;
   fx.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));

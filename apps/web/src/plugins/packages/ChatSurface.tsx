@@ -14,7 +14,8 @@ import { useModelSetup } from './useModelSetup';
 import { useSkillsCommands } from './SkillsCommands';
 import { PlanBridge, useSessionExtensions, type PlanPorts } from './sessionExtensions';
 
-type Props = ClientPluginViewProps & {chat:Chat;session:string|null;active:boolean;covered:boolean;modelSettingsView?:string};
+type Props = ClientPluginViewProps & {chat:Chat;session:string|null;active:boolean;covered:boolean;modelSettingsView?:string;
+  preview?:string;onPreview?:(session:string,id:string)=>void};
 const anchors = ['storage','workspace','mode','model','todos','review','toolbar','conversation'] as const;
 
 export function placement(input:unknown):Placement {
@@ -87,7 +88,7 @@ export async function confirmLocalTarget(sdk:ClientPluginViewProps['sdk']|undefi
   return !!target && typeof target==='object' && 'mode' in target && target.mode==='local';
 }
 
-export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsView}:Props) {
+export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsView,preview,onPreview}:Props) {
   const {plan,workspace,deliverables,runtimes,pages,skillsSdk,cloudEdgeSdk,embedded}=usePackageBindings();
   const [current,publish]=useState<PlanPorts>();
   const [boxes,place]=useState<Partial<Record<Anchor,Placement>>>({});
@@ -115,12 +116,13 @@ export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsV
     return ()=>observer.disconnect();
   },[active]);
   const state=useMemo<AgentState>(()=>({
-    canConfigureModel:setup.allowed,
+    canConfigureModel:setup.allowed,preview,canPreview:!!onPreview,
+    canReviewChanges:!!deliverables && (!!host.onOpenChanges || !!host.onToggleRightbar),
     session,headerWidth,active,covered,sidebar:host.sidebarOpen,rightbar:host.rightbarOpen,canChanges:!!host.onOpenChanges,canBottom:!!host.onToggleBottom,canRight:!!host.onToggleRightbar,
     workspaceInfo,workspaceRevision:selection?.workspaceRevision,skillsRevision,timeline,turnTail:tails?.ticket,
     plan:!!extensions?.applyDraftMode,mode:extensions?.mode??'unknown',todoCount:extensions?.todoCount??0,
     pendingApproval:!!extensions?.pendingApproval,planGate:extensions?.planGate,
-  }),[session,headerWidth,active,covered,host.sidebarOpen,host.rightbarOpen,host.onOpenChanges,host.onToggleBottom,host.onToggleRightbar,workspaceInfo,
+  }),[preview,onPreview,deliverables,session,headerWidth,active,covered,host.sidebarOpen,host.rightbarOpen,host.onOpenChanges,host.onToggleBottom,host.onToggleRightbar,workspaceInfo,
     selection?.workspaceRevision,skillsRevision,timeline,extensions,tails,setup.allowed]);
   useLayoutEffect(()=>runtime?.onMenuCommand?.(command=>chat.send('command',command)),[chat,runtime]);
   useLayoutEffect(()=>runtime?.onReconnect?.(()=>chat.send('reconnect')),[chat,runtime]);
@@ -188,6 +190,10 @@ export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsV
         }
         if (!gesture || !active || covered) throw Error();
         switch(method) {
+          case 'preview':
+            if (session && chat.activeSession.getSnapshot().sessionId===session && typeof a==='string'
+              && /^[\w-]{1,128}$/.test(a)) return onPreview?.(session,a);
+            break;
           case 'externalLink':return openChatLink(a);
           case 'right':return host.onToggleRightbar?.();
           case 'bottom':return host.onToggleBottom?.();

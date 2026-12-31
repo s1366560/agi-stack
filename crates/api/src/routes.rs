@@ -170,14 +170,19 @@ async fn spa_script_policy(mut response: Response) -> Result<Response, StatusCod
     let Ok(template) = std::str::from_utf8(&bytes) else {
         return Ok(Response::from_parts(parts, Body::from(bytes)));
     };
-    if !template.is_empty() && !template.contains(MARKER) {
+    let delivery_frame = template.contains(r#"<meta name="agistack-delivery-frame" content="1""#);
+    if !template.is_empty() && !delivery_frame && !template.contains(MARKER) {
         return Ok(Response::from_parts(parts, Body::from(bytes)));
     }
     // 16 bytes encode to 22 URL-safe characters, the same width as MARKER.
     // Keep ServeDir's Content-Length, including on bodyless HEAD responses.
     let nonce = agistack_vault_auth::secrets::try_generate_urlsafe_token(16)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let policy = if template.contains(r#"<meta name="agistack-plugin-frame" content="1""#) {
+    let policy = if delivery_frame {
+        // The static preview shell and its generated child have opaque origins.
+        // Only the parent application's per-page request broker can use HTTPS.
+        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'".to_owned()
+    } else if template.contains(r#"<meta name="agistack-plugin-frame" content="1""#) {
         // Chromium requires allow-forms to dispatch React submit events. Keep
         // all native submissions blocked independently by form-action.
         format!("sandbox allow-scripts allow-forms; default-src 'none'; script-src 'self' 'nonce-{nonce}' blob:; style-src 'self' 'unsafe-inline'; img-src data: blob:; worker-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'")

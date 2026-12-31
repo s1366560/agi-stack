@@ -4,7 +4,7 @@ import type { UserDeviceDto } from '@agistack/cloud-edge-contracts/generated/Use
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { useI18n, usePluginScope } from '@agistack/plugin-ui-sdk';
 import { ChevronDown, Cloud, Laptop, Monitor } from 'lucide-react';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   account,
   available,
@@ -199,6 +199,18 @@ function SessionTarget({
       : value === 'cloud' || cloud
         ? 'cloud'
         : 'local';
+
+  const mode = error || saving || effectiveLocation === 'undetermined' ? 'unknown'
+    : effectiveLocation === 'device' ? 'remote' : effectiveLocation;
+  const targetLabel = mode === 'remote' ? describeTarget(value) : undefined;
+  useEffect(() => {
+    // Report only a checked read or matching PUT receipt from this session.
+    // A pending confirmation still points to the previously verified target.
+    if (!id || !sdk.commands?.available('execution.target.status')) return;
+    void sdk.commands.execute('execution.target.status', {
+      session: id, mode, label: targetLabel,
+    }).catch(() => undefined);
+  }, [sdk, id, mode, targetLabel]);
 
   const placeholderText = !state
     ? tr('cloudEdge.locationPending')

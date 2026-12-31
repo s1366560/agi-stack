@@ -1,9 +1,10 @@
 import { chat, sessionList, guest } from './lib/plugin_frames.mjs';
 // Optional online regression. Keep the current public defaults check separate.
 import assert from 'node:assert/strict';
+import { installedVersions } from './lib/installed_versions.mjs';
 import { execFileSync } from 'node:child_process';
 import { keys, sha256, verifiedIndex, verifiedPackage } from './lib/public_market.mjs';
-import { copyFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -173,7 +174,7 @@ test('signed historical clients preserve their grants and only isolated interfac
       assert.match(rejected.error,/ERR_CLIENT_UPGRADE_REQUIRED.*llm-router/);
       const first = await install(model);
       assert.equal(first.status,'done',first.error);
-      const readVersions = ()=>JSON.parse(readFileSync(join(profile,'installed-versions.json'),'utf8')).packages;
+      const readVersions = ()=>installedVersions(join(profile,'installed-versions.json'));
       const second = await install(agent);
       assert.equal(second.status,'done',second.error);
       assert.equal(readVersions()[agent.id].version,agent.version);

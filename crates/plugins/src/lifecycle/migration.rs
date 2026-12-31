@@ -71,6 +71,24 @@ pub fn default_retirement_migrations() -> Vec<PluginMigrationRule> {
 }
 
 impl PluginManager {
+    /// Retirement is distinct from installation grouping. A disabled, skipped
+    /// or independently upgradeable child still owns its private rows. Limit
+    /// this check to automatic migrations so explicit migrations remain usable.
+    pub(super) fn retirement_migrations_for_boot(&self) -> Vec<PluginMigrationRule> {
+        default_retirement_migrations()
+            .into_iter()
+            .filter(|rule| {
+                let id = rule.from_plugin_id;
+                !self.has_known_plugin(id)
+                    && self
+                        .ledger
+                        .read()
+                        .is_ok_and(|ledger| !ledger.packages.contains_key(id))
+                    && matches!(self.installed_dir.join(id).try_exists(), Ok(false))
+            })
+            .collect()
+    }
+
     /// Run idempotent, non-destructive state migration from retired/absorbed
     /// plugin IDs into their absorbing target plugin IDs across the provided
     /// tenant namespaces. Never overwrites existing target keys or secrets.
@@ -447,6 +465,62 @@ mod tests {
                 .remove(&(tenant_id.into(), plugin_id.into(), key.into()))
                 .is_some())
         }
+    }
+
+    #[tokio::test]
+    async fn boot_migrates_only_retired_sources_and_preserves_disabled_sibling_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = HostKernel::new("desktop");
+        let storage = Arc::new(MemStorage::default());
+        kernel.attach_storage_port(storage.clone());
+        let manager = PluginManager::new("desktop", dir.path(), kernel, Arc::new(DummyPtc));
+        let source = "agistack.workflows";
+        let target = "agistack.orchestration";
+        for id in [source, target] {
+            manager.register_native_plugin(Arc::new(DummyFactory(PluginManifestV2::new(
+                id,
+                id,
+                "1.0.0",
+                PluginRuntimeKind::NativeModule,
+            ))));
+        }
+        storage
+            .set_value("default", source, "private", json!(42))
+            .await
+            .unwrap();
+        let mut tx = manager.begin_patch(None).unwrap();
+        tx.next.set_enabled(source, false, true);
+        tx.next.plugins.get_mut(source).unwrap().config = Some(json!({"private": 42}));
+        manager.publish_patch(tx).unwrap();
+
+        manager.bootstrap_all(&[]).await;
+        assert_eq!(
+            storage
+                .get_value("default", target, "workflows/private")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(manager
+            .patch
+            .read()
+            .unwrap()
+            .plugins
+            .get(target)
+            .and_then(|r| r.config.as_ref())
+            .is_none());
+        assert!(!manager.runtime().plugin_registry().is_active(source));
+        manager.native_factories.write().unwrap().remove(source);
+        let rules = manager.retirement_migrations_for_boot();
+        assert!(rules.iter().any(|r| r.from_plugin_id == source));
+        manager.migrate_retired_plugins(&rules, &["default"]).await;
+        assert_eq!(
+            storage
+                .get_value("default", target, "workflows/private")
+                .await
+                .unwrap(),
+            Some(json!(42))
+        );
     }
 
     #[tokio::test]

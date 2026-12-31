@@ -128,6 +128,11 @@ test('CLI inventory and deps commands work read-only against the real repository
   const invOut = JSON.parse(runCli(['inventory', '--root', REPO_ROOT, '--json']));
   assert.equal(invOut.official_count, 27);
   assert.ok(invOut.plugins.some(plugin => plugin.id === 'agistack.evals'));
+  assert.equal(invOut.product_count, 22);
+  assert.ok(invOut.products.some(p => p.id === 'agistack.evals'));
+  assert.equal(invOut.component_count, 5);
+  assert.equal(invOut.plugins.find(p => p.id === 'agistack.workflows').product_id, 'agistack.automations');
+  assert.equal(invOut.products.some(p => p.id === 'agistack.workflows'), false);
   assert.equal(invOut.curated_count, 4);
   assert.equal(invOut.toolchain.rustChannel, '1.100.1');
 
@@ -146,6 +151,16 @@ test('CLI inventory and deps commands work read-only against the real repository
   assert.equal(depsManifestOut.affected_count, 31);
   assert.ok(depsManifestOut.affected['agistack.automations']);
   assert.ok(depsManifestOut.affected['agistack.evals']);
+  const component = JSON.parse(runCli([
+    'deps', '--root', REPO_ROOT, '--changed-files', 'plugins/agistack.workflows/backend/src/lib.rs', '--json',
+  ]));
+  assert.deepEqual(Object.keys(component.affected), ['agistack.workflows']);
+  assert.deepEqual(component.affected_products, ['agistack.automations']);
+
+  assert.equal(depsManifestOut.affected_products.length, 22);
+  assert(depsManifestOut.affected_products.includes('agistack.evals'));
+  assert(depsManifestOut.affected_products.includes('agistack.agent-runtime'));
+  assert(!depsManifestOut.affected_products.includes('agistack.deliverables'));
   assert.ok(depsManifestOut.affected['agistack.browser']);
   assert.ok(depsManifestOut.affected['agistack.lsp']);
   assert.ok(depsManifestOut.affected['agistack.opensky']);

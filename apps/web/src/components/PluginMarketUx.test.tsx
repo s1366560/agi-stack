@@ -218,3 +218,103 @@ describe('PluginMarket UX: detail visibility, icons, and official catalog locali
     expect(mcpCard).toHaveTextContent('Custom updated MCP description');
   });
 });
+
+describe('signed distribution offers', () => {
+  const ids = ['agistack.plan-todo', 'agistack.subagent-team'];
+  const items = ids.map(id => ({ ...officialItem, id, install_spec: id, name: id }));
+  const pack = {
+    id: ids[0], name: 'Plans and teamwork',
+    description: 'Track a plan and delegate tasks to a team of agents.',
+    category: 'bundle', plugin_ids: ids, installed_count: 0, total_count: ids.length,
+  };
+  const market = { items, total: 2, page: 1, page_size: 24, categories: [], warnings: [] };
+  const specs = ['pack:' + pack.id];
+  const plan = {
+    requested: specs, plan_sha256: 'b'.repeat(64), unresolved: [], to_install_count: 2,
+    steps: ids.map(plugin_id => ({
+      plugin_id, name: plugin_id, version: '0.3.2', runtime_kind: 'wasm_module',
+      already_installed: false, required_by: [], permissions: ['storage:kv:self'],
+      permissions_optional: ['ui:notify'], official: true,
+    })),
+  };
+
+  function props() {
+    return {
+      market, packs: [pack], query: '', category: 'all', sort: 'relevance' as const,
+      loading: false, canManageGrants: true, onQueryChange: vi.fn(), onCategoryChange: vi.fn(),
+      onSortChange: vi.fn(), onSearch: vi.fn(), onInspect: vi.fn(), onInstall: vi.fn(),
+      onUpdate: vi.fn(), onPlanInstall: vi.fn().mockResolvedValue(plan),
+      onBatchInstall: vi.fn().mockResolvedValue(undefined),
+    };
+  }
+
+  it('uses the signed automations root and its takeover review instead of batch approval', async () => {
+    const options = props();
+    const root = 'agistack.automations';
+    const plugins = [root, 'agistack.orchestration', 'agistack.workflows'];
+    const releases = plugins.map(id => ({ ...officialItem, id, name: id, install_spec: id }));
+    render(<PluginMarketTab {...options} market={{ ...market, items: releases, total: releases.length }}
+      packs={[{ ...pack, id: root, plugin_ids: plugins, total_count: plugins.length }]} />);
+    expect(screen.queryByTestId('market-bundle')).toBeNull();
+    expect(screen.getByTestId('market-card-' + plugins[1])).not.toBeVisible();
+    fireEvent.click(screen.getByTestId('market-install-' + root));
+    await waitFor(() => expect(options.onInspect).toHaveBeenCalledWith(root));
+    expect(options.onPlanInstall).not.toHaveBeenCalled();
+  });
+
+  it('respects paused writes for grouped installation', () => {
+    render(<PluginMarketTab {...props()} writesPaused />);
+    expect(within(screen.getByTestId('market-bundle')).getByRole('button', {
+      name: 'Review and install together',
+    })).toBeDisabled();
+  });
+
+  it('offers one review, resets grants on cancel and submits only the chosen member at the reviewed digest', async () => {
+    localeRuntime.setLocale('zh-CN');
+    const options = props();
+    render(<PluginMarketTab {...options} />);
+    expect(screen.queryByTestId('market-starter-packs')).toBeNull();
+    const bundle = screen.getByTestId('market-bundle');
+    expect(bundle).toHaveTextContent('计划与团队协作');
+    expect(screen.getByText('插件（1）')).toBeVisible();
+    expect(screen.getByTestId('market-card-' + ids[0])).not.toBeVisible();
+    const action = within(bundle).getByRole('button', { name: '查看权限并一起安装' });
+    fireEvent.click(action);
+    const grants = await screen.findAllByTestId('notification-grant');
+    expect(options.onPlanInstall).toHaveBeenCalledWith(specs);
+    expect(options.onBatchInstall).not.toHaveBeenCalled();
+    expect(grants).toHaveLength(2);
+    expect(grants[0]).not.toBeChecked();
+    fireEvent.click(grants[0]);
+    fireEvent.click(action);
+    expect(screen.queryByTestId('pack-install-plan-preview')).toBeNull();
+    fireEvent.click(action);
+    const reopened = await screen.findAllByTestId('notification-grant');
+    expect(reopened[0]).not.toBeChecked();
+    fireEvent.click(reopened[1]);
+    fireEvent.click(screen.getByRole('button', { name: /确认安装/ }));
+    await waitFor(() => expect(options.onBatchInstall).toHaveBeenCalledExactlyOnceWith(
+      specs, plan.plan_sha256, [ids[1]],
+    ));
+  });
+
+  it('retains single actions under details, direct search, custom sources, and existing installations', async () => {
+    const options = props();
+    const { rerender } = render(<PluginMarketTab {...options} />);
+    fireEvent.click(screen.getByText('View or install separately'));
+    fireEvent.click(screen.getByTestId('market-install-' + ids[1]));
+    await waitFor(() => expect(options.onInspect).toHaveBeenCalledWith(ids[1]));
+    expect(options.onPlanInstall).not.toHaveBeenCalled();
+    rerender(<PluginMarketTab {...options} query="team" />);
+    expect(screen.queryByTestId('market-bundle')).toBeNull();
+    expect(screen.getByTestId('market-install-' + ids[0])).toBeVisible();
+    rerender(<PluginMarketTab {...options} market={{ ...market, items: items.map(item => ({ ...item, index_id: 'other' })) }} />);
+    expect(screen.queryByTestId('market-bundle')).toBeNull();
+    const installed = { ...items[0], installed: true, update_available: true };
+    rerender(<PluginMarketTab {...options} packs={[{ ...pack, installed_count: 1 }]}
+      market={{ ...market, items: [installed, items[1]] }} />);
+    expect(screen.queryByTestId('market-bundle')).toBeNull();
+    fireEvent.click(screen.getByTestId('market-install-' + ids[0]));
+    await waitFor(() => expect(options.onInspect).toHaveBeenLastCalledWith(ids[0] + '@' + installed.version));
+  });
+});

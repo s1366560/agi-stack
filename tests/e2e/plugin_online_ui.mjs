@@ -1,7 +1,8 @@
 // Explicit live acceptance. Both clients use the public market on first launch.
 import { chat } from './lib/plugin_frames.mjs';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { installedVersions } from './lib/installed_versions.mjs';
+import { readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -28,7 +29,7 @@ async function checkBootstrap(t, profile, dataDir, get, releases) {
   assert.deepEqual([...state.installed_plugins].sort(), expected);
   const { plugins } = await get('/api/v1/plugins');
   const path = join(dataDir, 'profiles', profile, 'installed-versions.json');
-  const { packages } = JSON.parse(readFileSync(path, 'utf8'));
+  const packages = installedVersions(path);
   assert.deepEqual(Object.keys(packages).sort(), expected);
   for (const id of expected) {
     const installed = packages[id], release = releases.get(id);

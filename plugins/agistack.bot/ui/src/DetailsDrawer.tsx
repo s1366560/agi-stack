@@ -87,7 +87,7 @@ export function DetailsDrawer({
   const activeGroupsCount = groups.filter((group) => group.active).length;
 
   const tabs: DetailsDrawerMode[] = room
-    ? ['details', 'activity', 'tasks']
+    ? ['details', 'activity', 'tasks', 'library']
     : ['details', 'activity', 'tasks', 'library', 'side'];
 
   const effectiveMode: DetailsDrawerMode = tabs.includes(mode) ? mode : 'details';
@@ -96,7 +96,7 @@ export function DetailsDrawer({
     details: bt('bot.details.tabDetails'),
     activity: bt('bot.inspector.tabActivity'),
     tasks: bt('bot.inspector.tabTasks'),
-    library: bt('bot.inspector.tabLibrary'),
+    library: room ? bt('bot.library.results') : bt('bot.inspector.tabLibrary'),
     side: bt('bot.details.tabSideChat'),
   };
 

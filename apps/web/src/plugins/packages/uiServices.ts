@@ -1,4 +1,4 @@
-import { principalPermission } from '@/host/principalPermission';
+import { canPreviewDelivery, principalPermission } from '@/host/principalPermission';
 import { MarkdownBody as Markdown } from '@agistack/ui-primitives';
 import type { PluginScope, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { PrincipalDto } from '@/generated/PrincipalDto';
@@ -9,11 +9,13 @@ import { translateForPage, type PackageMessages } from './translations';
 import { fileResource } from './navigation';
 import { localeRuntime } from '@/i18n/localeRuntime';
 import { PLUGIN_IDS, pluginFetch } from '@/services/httpBase';
+import { sessionExecution } from '@/host/sessionExecution';
 import { fetchCapabilitiesStatus } from './capabilities';
 
 export interface ScopeSources {
   session?: typeof activeSession;
   workspace?: typeof workspaceScope;
+  preview?: (session:string,id:string)=>void;
 }
 
 const empty = Object.freeze({});
@@ -30,6 +32,8 @@ function freeze(value: unknown): unknown {
 export function createUiServices(pluginId: string, opts: {
   readNavigation?: NavigationReader;
   sources?: ScopeSources;
+  generation?: string;
+  notificationGeneration?: string;
   getActivePlugins?: () => readonly string[];
   getMessages?: () => PackageMessages | undefined;
   getPrincipal: () => PrincipalDto | null;
@@ -126,6 +130,14 @@ export function createUiServices(pluginId: string, opts: {
   // Handlers expose fixed operations only. The providing route still checks RBAC and session access.
   const available = (name: string) => {
     if (lifetime.aborted || !active(pluginId)) return false;
+    if (name === 'execution.target.status') {
+      if (pluginId !== 'agistack.cloud-edge' || !sessionSource || !opts.generation
+          || (opts.notificationGeneration && opts.generation !== opts.notificationGeneration)) return false;
+      return principalPermission(opts.getPrincipal(), pluginId + ':read');
+    }
+    if (name === 'delivery.preview') return !!opts.sources?.preview && !!sessionSource && canPreviewDelivery(opts.getPrincipal())
+      && active(PLUGIN_IDS.DELIVERABLES) && active(PLUGIN_IDS.AGENT_RUNTIME)
+      && (pluginId === PLUGIN_IDS.DELIVERABLES || pluginId === 'agistack.workflows');
     if (pluginId === PLUGIN_IDS.PLAN_TODO && name === 'plan.open') return !!opts.readNavigation?.();
     if ((pluginId === PLUGIN_IDS.DELIVERABLES || pluginId === PLUGIN_IDS.PLAN_TODO || pluginId === PLUGIN_IDS.DEV_WORKSPACE)
       && name === 'workspace.openFile') return !!workspaceSource?.fileResource && active(PLUGIN_IDS.DEV_WORKSPACE) && !!opts.readNavigation?.();
@@ -148,6 +160,18 @@ export function createUiServices(pluginId: string, opts: {
         return (!!state && !!files?.execute(args,state)) as T;
       }
       if (records && name.startsWith('automation.')) return records.execute(name,args) as T;
+      if (name === 'execution.target.status') {
+        if (!sessionSource || !(args?.frame instanceof AbortSignal)) throw Error('Selector frame required');
+        sessionExecution(sessionSource).report(args.frame, lifetime, args);
+        return undefined as T;
+      }
+      if (name === 'delivery.preview') {
+        if (!sessionId || sessionId !== args?.session || typeof args.id !== 'string' || !/^[\w-]{1,128}$/.test(args.id)) {
+          throw new Error('Inactive delivery scope');
+        }
+        opts.sources?.preview?.(sessionId, args.id);
+        return undefined as T;
+      }
       if (name === 'capabilities.status') return await fetchCapabilitiesStatus(active, lifetime) as T;
       if (review && name.startsWith('memory.')) return await review.execute(name,args) as T;
       if (name === 'memory.distill' && sessionId) {

@@ -17,6 +17,38 @@
 
 Use [operation receipts and recovery](docs/recovery.md) to check delivery, inspect tool errors, or recover drafts after reconnecting. See the [fault tests and live verification](docs/recovery-acceptance.md) and the [Grok Bot client study](docs/grok-bot-error-handling.md).
 
+## Plugin upgrades
+
+The runtime now registers 21 installations for the 26 first-party components.
+Agent chat owns deliveries and the Bot bridge, planning owns team tasks, and
+Automations owns schedules and workflows. Existing profiles keep their component IDs for
+permissions, data, settings and release history. The host backs up and migrates
+the installation ledger on normal startup. To downgrade, stop all hosts using
+the data directory and use the new binary to convert the current ledger back
+before starting the old binary. See the [migration and rollback guide](docs/plugin-cli.md#插件合并与旧版回退).
+
+## Reviewing Agent results
+
+Choose **View** under a reply to open the saved result. Press Escape or choose
+**Close** to return. The Changes view lists the latest 12 results and loads
+older entries on request. A file path on its own refers to the current working
+copy. A saved snapshot holds the bytes read with the turn's existing workspace
+access, up to the 16 MiB attachment limit.
+
+DOCX and PPTX previews use a local Linux installation of LibreOffice,
+Bubblewrap, `prlimit` and fonts. The runtime image includes these packages.
+Enable unprivileged user namespaces where permitted. If the isolated converter
+cannot start, download the original. No document is sent to a third-party
+viewer. PDF pages render on demand. XLSX and CSV files are read locally.
+The grid shows saved values and supports worksheet selection. It does not
+recalculate formulas or run macros.
+
+Generated HTML runs inside sandboxed frames. Its inline scripts can request
+anonymous HTTPS GET access with `fetch`. Allow or deny each destination for
+that open page. The destination must support CORS. The viewer omits credentials,
+blocks redirects and limits each response to 2 MiB. Revoke permission in the
+viewer or close the preview to discard all grants.
+
 ## Personal Bots
 
 Open **Bot** in the upper-right corner of the Web or desktop client to create personal Bots, set up a group coordinator and follow delegated tasks. The Bot runtime can operate with the Agent plugin disabled. See the [workspace and library guide](docs/bots.md), [reply and delegation protocol](docs/bot-coordination.md), [routines and reports](docs/bot-routines.md), [tool permissions](docs/bot-tools.md) and [Agent adapters](docs/bot-bridges.md). The [Grok Bot study](docs/bot-grok-observations.md) distinguishes desktop observations from client protocol analysis.
@@ -32,9 +64,9 @@ The [Bot architecture guide](docs/bot-architecture.md) covers reconnects, per-me
 
 ### Local Development
 
-New profiles install the LLM router, Agent runtime, workspace tools and skills.
-Cloud and Desktop include [Workspace panels](plugins/agistack.rightbar/),
-[Deliverables](plugins/agistack.deliverables/) and device connectivity.
+New profiles install the LLM router, Agent runtime, workspace tools, skills
+and [Deliverables](plugins/agistack.deliverables/). Cloud and Desktop include
+[Workspace panels](plugins/agistack.rightbar/) and device connectivity.
 Desktop adds the developer workspace for files and terminals. Cloud adds the
 remote sandbox. Enable [Plan](plugins/agistack.plan-todo/) when needed.
 Review a result from the chat, or open Changes to revisit it. If the sidebar
@@ -176,8 +208,8 @@ choose a session target, verify remote tasks, and recover after a disconnect.
 ## Plugin development
 
 See the [plugin workspace](plugins/README.md) for package discovery, dependency
-boundaries, and DTO generation. The 24 first-party packages include 22 Wasm
-modules and 2 MCP programs (Browser and LSP). The [upgrade guide](docs/plugin-upgrade/phase-5.md)
+boundaries, and DTO generation. The 26 first-party components include 23 Wasm modules,
+2 MCP programs (Browser and LSP) and the Automations package. The [upgrade guide](docs/plugin-upgrade/phase-5.md)
 explains which changes require a new platform build and how to test a signed
 upgrade and rollback with work in flight.
 See the [migration plan](docs/plugin-upgrade/migration.md) for the rollout sequence,

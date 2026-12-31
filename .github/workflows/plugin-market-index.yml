@@ -13,6 +13,8 @@ on:
       - apps/host/src/plugin_cli/**
       - crates/plugins/src/program.rs
       - crates/plugins/src/market_index/**
+      - crates/plugins/src/agipkg/bundle.rs
+      - crates/runtime/src/families.rs
       - scripts/plugin-programs.mjs
       - scripts/plugin-programs.test.mjs
       - scripts/lib/plugin-programs.test.mjs
@@ -36,6 +38,8 @@ on:
       - crates/lsp/**
       - crates/plugins/src/program.rs
       - crates/plugins/src/market_index/**
+      - crates/plugins/src/agipkg/bundle.rs
+      - crates/runtime/src/families.rs
       - plugins/agistack.browser/**
       - plugins/agistack.cua/**
       - plugins/agistack.lsp/**
@@ -450,6 +454,24 @@ jobs:
           else
             node scripts/check-market-publication.mjs verify-preview
           fi
+
+      - name: Stage signed modules for product downloads
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/plugin-governance/market-products.mjs stage "$RUNNER_TEMP/product-members"
+
+      - name: Sign and verify complete products alongside the compatible indexes
+        if: env.PUBLISH == 'true'
+        env:
+          PLUGIN_SIGNING_KEY_B64: ${{ secrets.PLUGIN_SIGNING_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          KEY="$RUNNER_TEMP/product.key"
+          trap 'rm -f "$KEY"' EXIT
+          (umask 077; printf '%s' "$PLUGIN_SIGNING_KEY_B64" | base64 -d > "$KEY")
+          unset PLUGIN_SIGNING_KEY_B64
+          node scripts/plugin-governance/market-products.mjs publish "$RUNNER_TEMP/product-members" "$KEY"
 
       - name: Upload GitHub Pages artifact
         if: env.PUBLISH == 'true'

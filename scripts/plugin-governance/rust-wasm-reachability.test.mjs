@@ -276,6 +276,7 @@ test('real workspace: all 24 wasm_module plugins resolve complete=true with exac
     'plugins/agistack.deliverables/backend/src/guest.rs',
     'plugins/agistack.deliverables/backend/src/guest/records.rs',
     'plugins/agistack.deliverables/backend/src/lib.rs',
+    'plugins/agistack.deliverables/backend/src/page.rs',
     'plugins/agistack.deliverables/backend/src/remote_fs.rs',
   ]);
 

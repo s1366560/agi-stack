@@ -19,6 +19,8 @@ use serde_json::Value;
 use super::AgentRuntimePlugin;
 use crate::AGENT_RUNTIME_PLUGIN_ID;
 
+mod office;
+
 pub(super) use agistack_agent_runtime_contracts::{
     normalize_tenant_id, validate_session_id, SessionAuthError,
 };
@@ -382,6 +384,12 @@ impl AgentRuntimePlugin {
                             }
                             Err(e) => return PluginHttpResponse::error(500, e.to_string()),
                         };
+                        if req
+                            .query_param("session_id")
+                            .is_some_and(|sid| sid != meta.session_id)
+                        {
+                            return PluginHttpResponse::error(404, "attachment not found");
+                        }
                         match rt.read_session_header(&meta.session_id).await {
                             Ok(Some(h)) if !h.visibility.is_public() => {
                                 return PluginHttpResponse::error(404, "attachment not found")
@@ -397,7 +405,35 @@ impl AgentRuntimePlugin {
                             store.read_bytes_for_tenant(&caller_tenant, id)
                         };
                         match read_res {
-                            Ok(Some((meta, bytes))) => {
+                            Ok(Some((actual, bytes))) if actual == meta => {
+                                if let Some(format) = req.query_param("preview") {
+                                    if format != "pdf" {
+                                        return PluginHttpResponse::error(400, "unknown preview");
+                                    }
+                                    let preview = office::preview(&meta.filename, &bytes).await;
+                                    let Ok(owner) = authorize_http_existing(
+                                        &rt,
+                                        &meta.session_id,
+                                        &req.principal,
+                                    )
+                                    .await
+                                    else {
+                                        return PluginHttpResponse::error(
+                                            404,
+                                            "attachment not found",
+                                        );
+                                    };
+                                    if !store
+                                        .exists_for_session_for_tenant(&owner, &meta.session_id, id)
+                                        .unwrap_or(false)
+                                    {
+                                        return PluginHttpResponse::error(
+                                            404,
+                                            "attachment not found",
+                                        );
+                                    }
+                                    return preview;
+                                }
                                 let safe_name: String = meta
                                     .filename
                                     .chars()
@@ -416,6 +452,7 @@ impl AgentRuntimePlugin {
                                     status: 200,
                                     headers: [
                                         ("content-type".to_string(), meta.mime_type),
+                                        ("cache-control".into(), "private, no-store".into()),
                                         (
                                             "x-content-type-options".to_string(),
                                             "nosniff".to_string(),
@@ -431,7 +468,7 @@ impl AgentRuntimePlugin {
                                     body: agistack_plugin_sdk::native::PluginHttpBody::Bytes(bytes),
                                 }
                             }
-                            Ok(None) => PluginHttpResponse::error(404, "attachment not found"),
+                            Ok(_) => PluginHttpResponse::error(404, "attachment not found"),
                             Err(e) => PluginHttpResponse::error(500, e.to_string()),
                         }
                     }

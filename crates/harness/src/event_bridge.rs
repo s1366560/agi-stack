@@ -444,6 +444,11 @@ impl ToolHost for EventBusToolHost {
             "tool": tool,
             "arguments": arguments,
         });
+        if tool == agistack_deliverables_contracts::PRESENT_DELIVERABLE_TOOL {
+            if let Some(file) = crate::composite_tools::snapshot_for(&self.session_id, call_id) {
+                payload["attachment"] = json!(file);
+            }
+        }
         if let Some(binding) = &self.tools[tool].binding {
             payload["binding"] = Value::String(binding.clone());
         }

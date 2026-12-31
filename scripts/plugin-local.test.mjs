@@ -109,6 +109,19 @@ test('launchers share signed archives but isolate databases and build only missi
   assert.throws(() => prepare('cloud', ['--data-dir', env.AGISTACK_DATA_DIR]), /--data-dir/);
 });
 
+test('a bundled product supplies only listed profile defaults without rebuilding loose modules', t => {
+  const { prepare, root, sources } = fixture(t);
+  const { archives } = prepare('cloud', ['--skip-default-plugins']);
+  const runtime = join(root, 'crates/runtime/src');
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, 'families.rs'),
+    'pub const PLUGIN_FAMILIES: &[&[&str]] = &[&["sample.extra", "sample.core"]];');
+  writeFileSync(join(archives, 'sample.extra.agibundle'), '');
+  writeFileSync(join(archives, 'sample.desktop.agibundle'), '');
+  prepare('desktop');
+  assert.deepEqual(sources(), [join(root, 'plugins', 'sample.desktop')]);
+});
+
 test('setup never silently re-trusts a revoked publisher or replaces a lost key', t => {
   const { prepare, publish, commands } = fixture(t);
   const { env } = prepare('cloud');

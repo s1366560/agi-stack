@@ -216,12 +216,16 @@ describe('DetailsDrawer & BotDetails', () => {
     fireEvent.keyDown(nameInput2, { key: 'Enter' });
     await waitFor(() => expect(saveBot).toHaveBeenCalledWith(expect.objectContaining({ id: 'alpha', name: 'Alpha Prime' })));
 
+    await waitFor(() => expect(screen.queryByLabelText('Bot name')).toBeNull());
+
     // Inline role edit
     fireEvent.click(screen.getByRole('button', { name: /Edit role/ }));
     const roleInput = screen.getByLabelText('Role');
     fireEvent.change(roleInput, { target: { value: 'Principal Engineer' } });
     fireEvent.keyDown(roleInput, { key: 'Enter' });
     await waitFor(() => expect(saveBot).toHaveBeenCalledWith(expect.objectContaining({ id: 'alpha', role: 'Principal Engineer' })));
+
+    await waitFor(() => expect(screen.queryByLabelText('Role')).toBeNull());
 
     // 5-line instructions fold + Show more / Show less toggle
     const showMoreBtn = screen.getByRole('button', { name: 'Show more' });
@@ -237,6 +241,8 @@ describe('DetailsDrawer & BotDetails', () => {
     await waitFor(() =>
       expect(saveBot).toHaveBeenCalledWith(expect.objectContaining({ id: 'alpha', instructions: 'Always verify with tests.' })),
     );
+
+    await waitFor(() => expect(screen.queryByLabelText('Behavior instructions')).toBeNull());
 
     // Gear button opens full BotEditor
     fireEvent.click(screen.getByRole('button', { name: 'Full settings' }));
@@ -390,9 +396,9 @@ describe('DetailsDrawer & GroupDetails', () => {
       />,
     );
 
-    // Group exposes only Details | Activity | Tasks tabs
-    const tabButtons = screen.getAllByRole('button').filter((el) => el.hasAttribute('aria-pressed') && ['Details', 'Activity', 'Tasks', 'Library', 'Side Chat'].includes(el.textContent?.replace(/\d+$/, '').trim() ?? ''));
-    expect(tabButtons.map((el) => el.textContent?.replace(/\d+$/, '').trim())).toEqual(['Details', 'Activity', 'Tasks']);
+    // A room exposes delivered results without private materials or side chat.
+    const tabButtons = screen.getAllByRole('button').filter((el) => el.hasAttribute('aria-pressed') && ['Details', 'Activity', 'Tasks', 'Library', 'Results', 'Side Chat'].includes(el.textContent?.replace(/\d+$/, '').trim() ?? ''));
+    expect(tabButtons.map((el) => el.textContent?.replace(/\d+$/, '').trim())).toEqual(['Details', 'Activity', 'Tasks', 'Results']);
 
     // Inline notice edit
     fireEvent.click(screen.getByRole('button', { name: 'Edit notice' }));

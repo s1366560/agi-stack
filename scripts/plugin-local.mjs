@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { AUTOMATIONS, COMPONENTS } from './plugin-governance/automation-bundle.mjs';
 import { parseToml } from './plugin-governance/toml.mjs';
 import { profileDefaults } from './lib/profile-defaults.mjs';
+import { FAMILY_TABLE, readProductFamilies } from './plugin-governance/products.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const profiles = ['cloud', 'desktop'];
@@ -90,10 +91,18 @@ function missingDefaults(root, profile, archives, data) {
     }
   }
   const files = readdirSync(archives, { withFileTypes: true }).filter(item => item.isFile());
+  const provided = new Set();
+  if (stat(join(root, FAMILY_TABLE))?.isFile()) {
+    for (const family of readProductFamilies(root)) {
+      if (files.some(file => file.name === family[0] + '.agibundle')) {
+        for (const member of family) provided.add(member);
+      }
+    }
+  }
   // Match the exact or stable versioned names consumed by find_seed_archive.
   const stable = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?\.agipkg$/;
   return profileDefaults(root, profile).filter(id =>
-    !files.some(({ name }) => name === id + '.agipkg' ||
+    !provided.has(id) && !files.some(({ name }) => name === id + '.agipkg' ||
       (name.startsWith(id + '-') && stable.test(name.slice(id.length + 1))))
   ).map(id => join(root, 'plugins', id));
 }

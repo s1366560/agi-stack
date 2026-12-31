@@ -2,6 +2,7 @@
 //! lock spans Vault recovery, activation, publication and compensation across
 //! managers, including while atomic rename changes the patch's inode.
 
+use crate::manager::Installations;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::ops::Deref;
@@ -223,8 +224,23 @@ impl PluginManager {
         }
         self.check_profile_snapshot()?;
         self.recover_policy_change().await?;
-        self.finish_seed_retirement(true).await?;
         self.recover_row_removal().await?;
+        // The legacy undo record compares exact file bytes. Do not rewrite
+        // the ledger until its pending operations have all been recovered.
+        if !self.external_plugins_disabled()
+            || self
+                .ledger
+                .read()
+                .map_err(|_| RECOVERY_PENDING)?
+                .pending_seed_retirement
+                .is_some()
+        {
+            self.ledger
+                .write()
+                .map_err(|_| RECOVERY_PENDING)?
+                .migrate_locked(&self.ledger_path)?;
+        }
+        self.finish_seed_retirement(true).await?;
         Ok(file)
     }
 
@@ -473,7 +489,7 @@ impl PluginManager {
         patch.current = next_patch;
         patch.original = Some(patch_bytes);
         *ledger = next_ledger;
-        *packages = next_packages;
+        *packages = next_packages.into_iter().collect();
         Ok(())
     }
 }
@@ -484,7 +500,7 @@ pub(crate) struct InstallPublication<'a> {
     manager: &'a PluginManager,
     patch: RwLockWriteGuard<'a, ProfileState>,
     pub(crate) ledger: RwLockWriteGuard<'a, InstalledVersionsLedger>,
-    pub(crate) packages: RwLockWriteGuard<'a, BTreeMap<String, InstalledPackageState>>,
+    pub(crate) packages: RwLockWriteGuard<'a, Installations<InstalledPackageState>>,
 }
 
 impl InstallPublication<'_> {

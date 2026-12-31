@@ -25,6 +25,8 @@ interface Props {
   data: BotSnapshot;
   refresh: () => void;
   controlledOpen?: boolean;
+  startCreating?: boolean;
+  initialObjective?: string;
   onControlledClose?: () => void;
   hideTrigger?: boolean;
 }
@@ -121,13 +123,15 @@ export function Routines(props: Props) {
 
 function ConversationRoutines({
   sdk, conversation, data, tasks, inspect, refresh,
-  controlledOpen, onControlledClose, hideTrigger = false,
+  controlledOpen, onControlledClose, hideTrigger = false, startCreating = false, initialObjective = '',
 }: Props) {
   const { bt, locale } = useBotI18n();
   const [innerOpen, setInnerOpen] = useState(false);
   const open = controlledOpen ?? innerOpen;
   const { items, targets, editing, edit, post, error, busy, reload, conflict } =
-    useRoutines({ sdk, data, conversation, open, hideTrigger, refresh });
+    useRoutines({ sdk, data, conversation, open, hideTrigger, refresh,
+      initialDraft: startCreating ? () => ({ ...draftRoutine(conversation, false), objective: initialObjective }) : undefined,
+    });
   const active = targets.some(target => target.key === conversation);
   const enabled = items.filter(r => r.enabled);
   const next = enabled[0]?.next_run_at;

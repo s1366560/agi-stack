@@ -46,6 +46,15 @@ describe('Host URL router', () => {
     expect(resolve('cloud-edge-devices')).toBeUndefined();
   });
 
+  it('round trips a versioned result without exposing content or file paths', () => {
+    const chat=view('agistack.agent-runtime','chat','Chat');
+    const route=formatHostRoute({activeViewId:chat.full_view_id,activePluginView:chat,activeSessionId:'s',resultId:'d-1',
+      pluginTab:'installed',settingsOpen:false,settingsCategory:'general'});
+    expect(route).toBe('/chat/s/results/d-1');
+    expect(parseHostRoute(route)).toMatchObject({sessionId:'s',resultId:'d-1'});
+    expect(parseHostRoute('/chat/s/results/..')).not.toHaveProperty('resultId');
+  });
+
   it('parses all Mission Control routes including hash prefixes and encoded segments', () => {
     expect(parseHostRoute('#/chat/sess-42')).toEqual({
       kind: 'view',
@@ -77,6 +86,21 @@ describe('Host URL router', () => {
       category: 'workspace',
     });
     expect(parseHostRoute('#/unknown/route')).toBeNull();
+  });
+
+  it('keeps workspace views separate from conversation names, even after reload', () => {
+    const chat = view('agistack.agent-runtime', 'chat', 'Chat');
+    const changes = view('agistack.deliverables', 'changes', 'Changes');
+    const work = {...changes, view:{...changes.view,nav_group:'work'}};
+    const format = (activePluginView:UiAssemblyViewDto) => formatHostRoute({
+      activeViewId:activePluginView.full_view_id,activePluginView,activeSessionId:'changes',
+      pluginTab:'installed',settingsOpen:false,settingsCategory:'general',
+    });
+    expect(format(chat)).toBe('/chat/changes');
+    expect(format(work)).toBe('/work/changes/changes');
+    const parsed = parseHostRoute('#' + format(work));
+    expect(parsed).toEqual({kind:'view',group:'work',tab:'changes',sessionId:'changes'});
+    if (parsed?.kind === 'view') expect(resolveRouteToViewId(parsed,[chat,work])).toBe(work.full_view_id);
   });
 
   it('round-trips only the selected settings instance through an encoded route', () => {

@@ -6,6 +6,7 @@ impl PluginManager {
         id: &str,
         seed: Option<&Path>,
         catalog: &mut Option<Result<Vec<crate::MarketPluginSummary>, String>>,
+        state: &super::BootstrapState,
     ) -> Result<(), String> {
         if !agistack_runtime::is_valid_plugin_id(id) {
             return Err("invalid default plugin id".into());
@@ -47,6 +48,60 @@ impl PluginManager {
             }
             let digest = preview.package_sha256.ok_or("missing seed digest")?;
             self.enqueue_bootstrap_package(req(spec), None, Some(digest))?
+        } else if let Some(path) = seed.and_then(|dir| crate::agipkg::bundle::seed(dir, id)) {
+            // Commit selected members together, while respecting explicit single
+            // packages, prior user removals, disabled scopes and the profile.
+            if state.failed_plugins.keys().any(|other| {
+                agistack_runtime::plugin_owner(other) == agistack_runtime::plugin_owner(id)
+                    && seed.and_then(|dir| find_seed_archive(dir, other)).is_none()
+            }) {
+                return Err(format!(
+                    "product installation failed: {}",
+                    agistack_runtime::plugin_owner(id)
+                ));
+            }
+            let selected = state
+                .requested_plugins
+                .iter()
+                .filter(|other| {
+                    agistack_runtime::plugin_owner(other) == agistack_runtime::plugin_owner(id)
+                        && !state.installed_plugins.contains(other)
+                        && !state.failed_plugins.contains_key(*other)
+                        && seed.and_then(|dir| find_seed_archive(dir, other)).is_none()
+                        && !self.runtime().plugin_registry().is_active(other)
+                })
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            if selected.len() > 1 {
+                self.provision_selected(&[path], Some(&selected)).await?;
+                if selected
+                    .iter()
+                    .all(|item| self.runtime().plugin_registry().is_active(item))
+                {
+                    return Ok(());
+                }
+                return Err(format!("incomplete product activation for {id}"));
+            }
+            // Only the profile's requested member is eligible for first boot.
+            // A bundled bridge is never implicitly enabled by a chat default.
+            let profile = self.profile_dir.clone();
+            let member = id.to_owned();
+            let dir = tokio::task::spawn_blocking(move || {
+                let bytes = crate::agipkg::bundle::read_member(&path, &profile, &member)?;
+                let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                crate::agipkg::write_atomic(&dir.path().join(format!("{member}.agipkg")), &bytes)?;
+                Ok::<_, String>(dir)
+            })
+            .await
+            .map_err(|_| "failed to inspect seed bundle")??;
+            self.provision_missing(&[dir.path().join(format!("{id}.agipkg"))])
+                .await?;
+            return self
+                .runtime()
+                .plugin_registry()
+                .is_active(id)
+                .then_some(())
+                .ok_or_else(|| format!("{id} did not activate"));
         } else {
             if catalog.is_none() {
                 *catalog = Some(self.market.default_catalog().await);

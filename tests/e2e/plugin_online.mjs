@@ -1,6 +1,7 @@
 // Explicit live smoke test. Never add seeds, trust overrides or a test index.
 import assert from 'node:assert/strict';
-import {readFileSync, readdirSync} from 'node:fs';
+import { installedVersions } from './lib/installed_versions.mjs';
+import {readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import test from 'node:test';
 import { publicMarketArgs, onlineProfileEnv, publicReleases } from './lib/public_market.mjs';
@@ -42,7 +43,7 @@ test('live signed market installs defaults from GitHub Releases', {timeout:60000
         assert.deepEqual(state.requested_plugins,expected);
         assert.deepEqual(state.installed_plugins,expected);
         const {plugins}=await host.json('GET','/api/v1/plugins',{auth});
-        const {packages}=JSON.parse(readFileSync(join(dataDir,'profiles',profile,'installed-versions.json'),'utf8'));
+        const packages=installedVersions(join(dataDir,'profiles',profile,'installed-versions.json'));
         assert.deepEqual(Object.keys(packages).sort(),[...expected].sort());
         for(const id of expected) {
           const entry=packages[id];

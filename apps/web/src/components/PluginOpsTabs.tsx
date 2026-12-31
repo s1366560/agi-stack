@@ -346,7 +346,7 @@ export function PluginTasksTab({
                   {t('plugin.ops.progress', { status: taskLabel(task.status), progress: task.progress })}
                 </span>
                 <PluginTaskClusterSyncPill task={task} />
-                {!writesPaused && (task.status === 'pending' || task.status === 'running') && (
+                {!writesPaused && (task.status === 'pending' || (task.status === 'running' && task.stage !== 'publishing')) && (
                   <button
                     type="button"
                     className="btn ghost sm"

@@ -15,6 +15,8 @@ import {
   verifyPreviewPublication,
   verifyPublication,
 } from '../check-market-publication.mjs';
+import { buildProducts, planProducts, readProductFamilies } from '../plugin-governance/products.mjs';
+import { marketProducts, publishProducts, stageMembers } from '../plugin-governance/market-products.mjs';
 import { candidates } from '../../tests/e2e/lib/public_upgrade_catalog.mjs';
 
 test('public upgrades cover published cloud plugins and retain all prior targets', () => {
@@ -392,4 +394,84 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   writeFileSync(v2Index, readFileSync(v2Alt));
   writeFileSync(v2SigPath, readFileSync(`${v2Alt}.sig`));
   assert.throws(() => verifyDualIndexPublication(dualOpts), /Dual-index signer mismatch/);
+});
+
+test('real signer builds 22 products and reuses the five signed module releases for Pages', (t) => {
+  const stage = mkdtempSync(join(tmpdir(), 'official-products-'));
+  t.after(() => rmSync(stage, { recursive: true, force: true }));
+  const host = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-host');
+  const cli = (...args) => execFileSync(host, ['plugin', ...args], { cwd: stage, stdio: 'pipe' });
+  const key = join(stage, 'publisher.key');
+  const trustedKeys = join(stage, 'trusted.json');
+  cli('keygen', '--out', key);
+  const pub = readFileSync(join(stage, 'publisher.pub'), 'utf8').trim();
+  writeFileSync(trustedKeys, JSON.stringify([pub]));
+  const signer = createHash('sha256').update(Buffer.from(pub, 'base64')).digest('hex').slice(0, 32);
+  const input = join(stage, 'modules');
+  const output = join(stage, 'products');
+  // Small declarative fixtures exercise real signatures and archives without
+  // requiring native programs. The full guest suites cover the actual code.
+  const releases = officialPlugins(resolve('plugins')).map(({ id }) => ({ id, version: '0.1.0' }));
+  const families = readProductFamilies(process.cwd());
+  const repository = 'example/stack';
+  const automation = 'agistack.automations';
+  const children = families.find(ids => ids[0] === automation).slice(1);
+  // Sign the envelope after both of its signed inputs, exactly as in release.
+  const order = [...releases.filter(p => p.id !== automation), releases.find(p => p.id === automation)];
+  const packages = order.map(({ id, version }) => {
+    const dir = join(stage, id);
+    if (id === automation) {
+      const [orchestration, workflows] = children.map(name => join(input, name + '-' + version + '.agipkg'));
+      cli('bundle-automations', '--version', version, '--out-dir', input,
+        '--orchestration', orchestration, '--workflows', workflows);
+    } else {
+      mkdirSync(dir);
+      const runtime = { kind: 'declarative' };
+      if (children.includes(id)) {
+        Object.assign(runtime, { kind: 'wasm_module', parallel: true, entry: 'backend/plugin.wasm' });
+        mkdirSync(join(dir, 'backend'));
+        writeFileSync(join(dir, runtime.entry), Buffer.from('0061736d01000000', 'hex'));
+      }
+      writeFileSync(join(dir, 'agistack-plugin.json'), JSON.stringify({
+        schema_version: '2.1', id, version, name: id, runtime,
+      }));
+      cli('pack', dir, '--prebuilt', '--out-dir', input);
+    }
+    const filename = `${id}-${version}.agipkg`;
+    const path = join(input, filename);
+    cli('sign', path, '--key', key);
+    const sha256 = createHash('sha256').update(readFileSync(path)).digest('hex');
+    const download_url = `https://github.com/${repository}/releases/download/${id}%40${version}/${filename}`;
+    return { id, version, versions: [{ version, signer_key_id: signer, download_url, sha256 }] };
+  });
+  const products = planProducts(releases, families);
+  buildProducts({ products, input, output, key, trustedKeys, cli });
+  assert.equal(readdirSync(output).length, 22);
+  for (const p of products.filter(p => p.format === 'agipkg')) {
+    assert.deepEqual(readFileSync(join(output, p.archive)), readFileSync(join(input, p.archive)));
+  }
+
+  const plan = marketProducts({
+    index: { version: 2, schema_version: 2, packages }, releases, families, repository, trusted: new Set([signer]),
+  });
+  const staged = join(stage, 'staged');
+  const site = join(stage, 'site');
+  stageMembers(plan, staged, ({ filename }, dir) => {
+    writeFileSync(join(dir, filename), readFileSync(join(input, filename)));
+  });
+  assert.equal(readdirSync(staged).length, 5);
+  const publish = () => publishProducts(plan, { input: staged, output: site, key, trustedKeys, cli });
+  const first = join(staged, plan.members[0].filename);
+  writeFileSync(first, 'damaged');
+  assert.throws(publish, /mismatched/);
+  writeFileSync(first, readFileSync(join(input, plan.members[0].filename)));
+  publish();
+  assert.equal(readdirSync(site).filter(name => name.endsWith('.agibundle')).length, 2);
+  const page = readFileSync(join(site, 'index.html'), 'utf8');
+  assert.equal(page.match(/<a href=/g).length, 22);
+  for (const group of families) {
+    const link = group[0] === automation ? plan.assets.get(automation).download_url : group[0] + '.agibundle';
+    assert(page.includes('href="' + link + '"'));
+    for (const id of group.slice(1)) assert(!page.includes(id));
+  }
 });

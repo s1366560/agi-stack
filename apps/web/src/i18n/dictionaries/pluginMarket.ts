@@ -1,5 +1,13 @@
 export const pluginMarketEn = {
   'plugin.catalog.repo': 'Repo',
+  'plugin.catalog.bundle.review': 'Review and install together',
+  'plugin.catalog.bundle.separate': 'View or install separately',
+  'plugin.catalog.pack.agistack.agent-runtime.name': 'Agent conversations and files',
+  'plugin.catalog.pack.agistack.agent-runtime.description': 'Chat with the agent, view its files and connect bot conversations.',
+  'plugin.catalog.pack.agistack.plan-todo.name': 'Plans and teamwork',
+  'plugin.catalog.pack.agistack.plan-todo.description': 'Track a plan and delegate tasks to a team of agents.',
+  'plugin.catalog.pack.agistack.automations.name': 'Schedules and workflows',
+  'plugin.catalog.pack.agistack.automations.description': 'Run reusable workflows on a schedule and review pending steps.',
   'plugin.catalog.installedVersion': 'installed v{version}',
   'plugin.catalog.metadata': 'Metadata only',
   'plugin.catalog.pagination': 'Showing page {page} of {pages} ({count} plugins)',
@@ -98,6 +106,14 @@ export const pluginMarketEn = {
 
 export const pluginMarketZh = {
   'plugin.catalog.repo': '代码仓库',
+  'plugin.catalog.bundle.review': '查看权限并一起安装',
+  'plugin.catalog.bundle.separate': '分别查看或单独安装',
+  'plugin.catalog.pack.agistack.agent-runtime.name': '智能体对话与交付文件',
+  'plugin.catalog.pack.agistack.agent-runtime.description': '与智能体对话，查看生成的文件，接入机器人会话。',
+  'plugin.catalog.pack.agistack.plan-todo.name': '计划与团队协作',
+  'plugin.catalog.pack.agistack.plan-todo.description': '跟踪计划进度，将任务分配给多个智能体。',
+  'plugin.catalog.pack.agistack.automations.name': '定时任务与工作流',
+  'plugin.catalog.pack.agistack.automations.description': '定时运行工作流，查看并审批待处理的步骤。',
   'plugin.catalog.installedVersion': '已安装 v{version}',
   'plugin.catalog.metadata': '仅提供元数据',
   'plugin.catalog.pagination': '第 {page} 页，共 {pages} 页（{count} 个插件）',

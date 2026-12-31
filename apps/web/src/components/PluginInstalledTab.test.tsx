@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 
+import { installedBundles, installedCount } from './PluginInstalledBundles';
 import { PluginInstalledTab } from './PluginInstalledTab';
 import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import { localeRuntime } from '@/i18n/localeRuntime';
@@ -200,4 +201,69 @@ it('manages package updates and component permissions separately and explains de
   expect(screen.getByText(/Both components will stay installed/)).toBeVisible();
   fireEvent.click(screen.getByRole('button',{name:'Cancel'}));
   expect(uninstall).not.toHaveBeenCalled();
+  });
+
+const team = [
+  { ...plugin, id: 'agistack.plan-todo', name: 'Plan', source: 'market:agistack-github' },
+  { ...plugin, id: 'agistack.subagent-team', name: 'Team', source: 'market:agistack-github', permissions_optional: ['event:publish:team.*'] },
+];
+const packs = [{
+  id: team[0].id, name: 'Plans and teamwork', description: '', category: 'bundle',
+  plugin_ids: team.map(p => p.id), installed_count: 2, total_count: 2,
+}];
+
+it('counts real installations across partial installs and unhealthy components without a catalog', () => {
+  const installed = team.map((item, index) => ({
+    ...item, installation_id: team[0].id, enabled: index === 0,
+  }));
+  expect(installedCount(installed, [])).toBe(1);
+  expect(installedCount([installed[1]], [])).toBe(1);
+  expect(installedCount([...installed, plugin], [])).toBe(2);
+  expect(installedCount(team, [])).toBe(2);
+});
+
+it('collapses healthy installed members and keeps permission edits and confirmations scoped to one member', () => {
+  const props = {
+    access: { can_manage_plugins: true, can_manage_grants: true }, patchRevision: 3,
+    onToggle: vi.fn(), onUpdatePermissions: vi.fn(), onUpdate: vi.fn(), onUninstall: vi.fn(),
+  };
+  const bundles = installedBundles(team, packs, []);
+  render(<PluginInstalledTab {...props} plugins={team} bundles={bundles} />);
+  expect(installedCount(team, bundles)).toBe(1);
+  const toggle = screen.getByRole('button', { name: /Plans and teamwork/i });
+  expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  const member = screen.getByTestId('installed-plugin-' + team[1].id);
+  expect(member).not.toBeVisible();
+  fireEvent.click(toggle);
+  expect(member).toBeVisible();
+  fireEvent.click(within(member).getByText('Team'));
+  fireEvent.click(within(member).getByText('Advanced'));
+  fireEvent.click(within(member).getByText('Permissions'));
+  const field = within(member).getByLabelText('Add capability grant for ' + team[1].id);
+  fireEvent.change(field, { target: { value: 'editing' } });
+  fireEvent.click(toggle);
+  fireEvent.click(toggle);
+  expect(field).toBeVisible();
+  expect(field).toHaveValue('editing');
+  fireEvent.click(within(member).getByText('Uninstall'));
+  const dialog = screen.getByRole('dialog', { name: /Uninstall.*Team/ });
+  expect(dialog).toBeVisible();
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  expect(props.onUninstall).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Compiled WASM (2)'));
+  expect(screen.queryByTestId('installed-bundle-' + packs[0].id)).toBeNull();
+  expect(screen.getByTestId('installed-plugin-' + team[0].id)).toBeVisible();
+});
+
+it('keeps errors, updates, running operations, custom sources and inactive modules individually visible', () => {
+  const pending = {
+    plugin_id: team[0].id, name: team[0].name, current_version: team[0].version, latest_version: '2.0.0',
+    source: team[0].source, index_id: 'agistack-github', is_major_update: true,
+    signer_matches_installed: true, compatibility: plugin.compatibility, available_versions: ['2.0.0'],
+  };
+  expect(installedBundles(team, packs, [pending])).toEqual([]);
+  expect(installedBundles(team, packs, [], id => id === team[0].id && <span>Installing</span>)).toEqual([]);
+  for (const changes of [{ state: 'failed' }, { last_error: 'failed' }, { source: 'market:other' }, { enabled: false }]) {
+    expect(installedBundles([{ ...team[0], ...changes }, team[1]], packs, [])).toEqual([]);
+  }
 });

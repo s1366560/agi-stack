@@ -93,6 +93,20 @@ impl TaskContext {
         }
     }
 
+    /// Serialize the last cancellation checkpoint with cancel(). Once the
+    /// publisher wins, only the actual commit result can finish the task.
+    pub(crate) fn begin_publication(&self) -> Result<(), String> {
+        let mut guard = self.queue.state.lock().map_err(|_| "queue unavailable")?;
+        self.check_cancelled()?;
+        for id in &self.member_ids {
+            let entry = guard.active_tasks.get_mut(id).ok_or("inactive task")?;
+            entry.publishing = true;
+            entry.snapshot.progress = entry.snapshot.progress.max(95);
+            entry.snapshot.stage = "publishing".into();
+        }
+        Ok(())
+    }
+
     /// Advance monotonic progress (`0..=100`), stage label, and append an optional log line.
     pub fn report(&self, progress: u8, stage: impl Into<String>, line: Option<String>) {
         let stage = stage.into();
@@ -207,6 +221,7 @@ struct TaskEntry {
     seq: u64,
     snapshot: PluginTaskSnapshot,
     cancelled: Arc<AtomicBool>,
+    publishing: bool,
 }
 
 struct QueuedJob {
@@ -362,6 +377,7 @@ impl PluginTaskQueue {
                             seq,
                             snapshot: snapshot.clone(),
                             cancelled: Arc::clone(&cancelled),
+                            publishing: false,
                         },
                     );
                     snapshots.push(snapshot);
@@ -476,6 +492,9 @@ impl PluginTaskQueue {
                         )
                     }
                     PluginTaskStatus::Running => {
+                        if guard.active_tasks[task_id].publishing {
+                            return Ok(guard.active_tasks[task_id].snapshot.clone());
+                        }
                         let sibling_ids: Vec<String> = match group_id.as_deref() {
                             Some(gid) => guard
                                 .active_tasks

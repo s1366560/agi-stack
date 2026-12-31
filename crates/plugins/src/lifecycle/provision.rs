@@ -1,5 +1,7 @@
 //! Explicit, local, install-only bootstrap for profiles without an HTTP API.
-use crate::{CompatibilityState, PluginInstallRequest, PluginManager, PluginTaskStatus};
+use super::install::product::Feature;
+use crate::{agipkg, CompatibilityState, PluginInstallRequest, PluginManager, PluginTaskStatus};
+use agistack_runtime::plugin_owner;
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 impl PluginManager {
@@ -42,11 +44,55 @@ impl PluginManager {
     /// Inspect the complete input before the first FIFO mutation. A present
     /// package, including a disabled or quarantined one, is never overwritten.
     pub async fn provision_missing(self: &Arc<Self>, files: &[PathBuf]) -> Result<(), String> {
+        self.provision_selected(files, None).await
+    }
+
+    pub(super) async fn provision_selected(
+        self: &Arc<Self>,
+        files: &[PathBuf],
+        selected: Option<&BTreeSet<String>>,
+    ) -> Result<(), String> {
         let mut pending = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut inputs = Vec::new();
+        // Keep the signed sources alive until the FIFO operation has finished.
+        let mut bundled = BTreeSet::new();
+        let mut staging = Vec::new();
         for file in files {
+            if file.extension().is_some_and(|ext| ext == "agibundle") {
+                let path = file.clone();
+                let profile = self.profile_dir.clone();
+                let (dir, members) = tokio::task::spawn_blocking(move || {
+                    let bundle = agipkg::bundle::load(&path, &profile)?;
+                    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                    let mut paths = Vec::new();
+                    for (id, bytes) in bundle.members {
+                        let path = dir.path().join(format!("{id}.agipkg"));
+                        agipkg::write_atomic(&path, &bytes)?;
+                        paths.push(path);
+                    }
+                    Ok::<_, String>((dir, paths))
+                })
+                .await
+                .map_err(|_| "failed to read plugin bundle")??;
+                staging.push(dir);
+                for member in members {
+                    let id = member
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .ok_or("invalid component")?;
+                    if selected.is_none_or(|requested| requested.contains(id)) {
+                        bundled.insert(id.to_owned());
+                        inputs.push(member);
+                    }
+                }
+            } else {
+                inputs.push(file.clone());
+            }
+        }
+        for file in &inputs {
             if !file.is_file() || file.extension().is_none_or(|s| s != "agipkg") {
-                return Err("--plugin-package requires a local .agipkg".into());
+                return Err("--plugin-package requires a local .agipkg or .agibundle".into());
             }
             let path = file.canonicalize().map_err(|e| e.to_string())?;
             let spec = path
@@ -71,6 +117,13 @@ impl PluginManager {
             }
             if let Some(reason) = self.blocked_install(&preview.id)? {
                 return Err(reason);
+            }
+            // v1 distributions may include serial, declarative plugins.
+            // Only parallel Wasm products support a shared execution branch.
+            if preview.kind != agistack_runtime::PluginRuntimeKind::WasmModule
+                || !archive.manifest.runtime.parallel
+            {
+                bundled.remove(&preview.id);
             }
             pending.push((spec, archive));
         }
@@ -119,17 +172,41 @@ impl PluginManager {
                 preview.package_sha256.ok_or("missing preview digest")?,
             ));
         }
-        for (spec, id, digest) in ordered {
-            let task = self.enqueue_bootstrap_package(
-                PluginInstallRequest {
+        // One signed product occupies one FIFO slot. Resolve the external
+        // dependencies of its components before creating the private branch.
+        let mut remaining = ordered;
+        while !remaining.is_empty() {
+            let (spec, id, digest) = remaining.remove(0);
+            let owner = plugin_owner(&id);
+            let task = if bundled.contains(&id)
+                && remaining
+                    .iter()
+                    .any(|(_, other, _)| bundled.contains(other) && plugin_owner(other) == owner)
+            {
+                let mut features = vec![Feature {
                     spec,
-                    accept_risk: false,
-                    allow_incompatible: false,
-                    risk_reason: None,
-                },
-                None,
-                Some(digest),
-            )?;
+                    id: id.clone(),
+                    digest,
+                }];
+                while let Some(index) = remaining.iter().position(|(_, other, _)| {
+                    bundled.contains(other) && plugin_owner(other) == owner
+                }) {
+                    let (spec, id, digest) = remaining.remove(index);
+                    features.push(Feature { spec, id, digest });
+                }
+                self.enqueue_product(features)?
+            } else {
+                self.enqueue_bootstrap_package(
+                    PluginInstallRequest {
+                        spec,
+                        accept_risk: false,
+                        allow_incompatible: false,
+                        risk_reason: None,
+                    },
+                    None,
+                    Some(digest),
+                )?
+            };
             let done = self
                 .tasks
                 .wait_for(&task.id, 120_000)

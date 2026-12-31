@@ -1,3 +1,4 @@
+import { deliveryPreviewEn } from './deliveryPreview';
 import { desktopUpdaterEn } from './desktopUpdater';
 import { hostAdminEn } from './hostAdmin';
 import { noticeEn } from './notifications';
@@ -7,6 +8,7 @@ import { pluginInstalledEn } from './pluginInstalled';
 import { pluginMarketEn } from './pluginMarket';
 import { pluginTasksEn } from './pluginTasks';
 export const EN_DICTIONARY = {
+  ...deliveryPreviewEn,
   ...desktopUpdaterEn,
   ...hostAdminEn,
   ...noticeEn,
@@ -456,6 +458,10 @@ export const EN_DICTIONARY = {
   'status.connection.authExpired': 'Auth Expired',
   'status.host.local': 'Local host',
   'status.host.cloud': 'Cloud host',
+  'status.execution.localDesktop': 'Local Desktop',
+  'status.execution.cloudRemote': 'Cloud Remote',
+  'status.execution.unknown': 'Target unconfirmed',
+  'status.execution.target': 'Target: {name}',
   'palette.placeholder': 'Type a command, view, setting, or session...',
   'palette.filterLabel': 'Filter commands',
   'palette.empty': 'No matching commands',
@@ -478,18 +484,6 @@ export const EN_DICTIONARY = {
   'plugin.confirm.rollbackDesc': 'Roll back {id} to previous artifact {digest}?',
   'plugin.hub.updateQueueProgress': 'Reviewing update {current} of {total}',
   'plugin.hub.skipUpdate': 'Skip',
-  'onboarding.title': 'Quick start checklist',
-  'onboarding.subtitle': 'Complete these steps to get your workspace ready.',
-  'onboarding.progress': '{done}/{total} complete',
-  'onboarding.step1.title': 'Configure model provider',
-  'onboarding.step1.desc': 'Add an API key or select a local model endpoint.',
-  'onboarding.step1.action': 'Open Models',
-  'onboarding.step2.title': 'Review workspace & sandbox',
-  'onboarding.step2.desc': 'Verify mounted directories and local or cloud execution mode.',
-  'onboarding.step2.action': 'Open Workspace',
-  'onboarding.step3.title': 'Start your first task',
-  'onboarding.step3.desc': 'Launch a new agent session and send your first prompt.',
-  'onboarding.step3.action': 'New Session',
   'shell.recovery.verifying': 'Verifying your session. Writes are paused.',
   'shell.recovery.refreshFailed': 'Refresh failed. Showing the previous plugin list.',
   'shell.recovery.draftLocalOnly': 'Local storage unavailable. Drafts are kept in this window only.',

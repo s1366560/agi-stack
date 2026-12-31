@@ -68,7 +68,7 @@
   - **Insights**: Memory & Knowledge Graph, Observability & Traces.
   - **Pinned Footer**: `Plugins` (marketplace, installed lifecycle, permissions) and `Settings` (centered two-pane modal).
 - **Synchronized URL Routes**:
-  - `/chat/:sessionId` opens a conversation. A session named `changes` remains valid.
+  - `/chat/:sessionId` opens a conversation. A session named `changes` remains valid. Open a saved result at `/chat/:sessionId/results/:id` after checking session access.
   - `/work/changes/:sessionId` restores a review in that conversation. Keep file paths and directory roots out of browser history.
   - `/automations/:tab` (`schedules`, `goals`, `jobs`, `workflows`, `team`, `remote`). Remote opens Devices & Remote Tasks when authorized.
   - `/environment/:tab` (`devices`, `skills`, `mcp`, `browser`, `cua`)
@@ -98,6 +98,13 @@
 - Distinguish an empty result from an incomplete request, a read failure or a missing session. Retrying a read never repeats a write.
 
 ## Navigation, sign-in and reading results
+
+- Put a confirmed result directly under the reply, even when the process is collapsed. Opening an old result must never silently substitute a newer file. Keep an explicit action for the current working copy where a single authorized workspace resolves the path.
+- Open a result only on request. Keep editing the conversation while previews load. Repeating the action or pressing Escape closes the preview. Cancel pending reads, discard grants and detach the old viewer on session or identity change.
+- Process Office files inside the deployment. Preserve pages for documents and slides. Offer a scrolling grid and worksheet selector for spreadsheets. Keep the original available if conversion fails. Generated pages start offline. Grant each destination independently for this open version and make revocation visible next to it.
+- Use the runtime's confirmed model state in the composer. Opening a settings page never completes a setup task. Treat a missing execution report as unknown. Keep local echo explicitly labeled as a connection test.
+- Stop a selected Bot task directly. Confirm stopping a whole group, deleting memory, terminating a terminal process or cancelling future scheduled runs. Bind each confirmation to its original scope. Report an emergency stop as complete only after the target acknowledges release.
+- Register one installation and runtime lifetime per product, including upgrades from independent packages. Keep each component's permissions, data and enablement separate. Report the installation count consistently when an individual feature needs repair. Never infer consent to a new capability from the presence of its companion.
 
 - The settings rail, search, plugin links and browser history use one confirmed destination. Restore a protected draft on return. If an edit could be lost, allow cancellation before changing the editor. Preserve the URL and current input on cancellation.
 - Give each empty conversation a localized, distinguishable name. Resolve the same name in the workspace tree, header, command palette, action menus and removal dialog. Follow title changes immediately. Keep the identifier available through an explicit copy action.

@@ -71,10 +71,15 @@ function runInventory(root, opts) {
     repo_root: inv.repoRoot,
     toolchain: inv.toolchain,
     trusted_publisher_key_ids: inv.trustedPublisherKeyIds,
+    product_count: inv.products.length,
+    component_count: inv.officialPlugins.length - inv.products.length,
+    products: inv.products,
     official_count: inv.officialPlugins.length,
     curated_count: inv.curatedPlugins.length,
     plugins: inv.allPlugins.map((p) => ({
       id: p.id,
+      product_id: p.productId,
+      role: p.role,
       origin: p.origin,
       version: p.version,
       exported_versions: p.exportedVersions,
@@ -92,10 +97,18 @@ function runInventory(root, opts) {
     return 0;
   }
   process.stdout.write(
-    `Official plugins: ${payload.official_count}, Curated plugins: ${payload.curated_count}, `
+    `Official products: ${payload.product_count}, signed modules: ${payload.official_count}, `
+    + `curated plugins: ${payload.curated_count}, `
     + `Rust ${inv.toolchain.rustChannel}, Node ${inv.toolchain.nodeVersion}, Host API ${inv.toolchain.hostApiVersion}\n`,
   );
-  for (const p of payload.plugins) {
+  for (const product of inv.products) {
+    process.stdout.write(`  - ${product.archive}\n`);
+    for (const id of product.modules) {
+      const module = inv.byId.get(id);
+      process.stdout.write(`      ${id}@${module.version} [${module.role}/${module.kind}]\n`);
+    }
+  }
+  for (const p of inv.curatedPlugins) {
     process.stdout.write(`  - ${p.id}@${p.version} [${p.origin}/${p.kind}]\n`);
   }
   return 0;
@@ -109,7 +122,10 @@ function runDeps(root, opts) {
     const baseRef = typeof opts['base-ref'] === 'string' ? opts['base-ref'] : null;
     const impacts = affectedPluginsForFiles(graph, files, { baseRef });
     const affected = Object.fromEntries([...impacts.entries()].sort(([a], [b]) => a.localeCompare(b)));
-    const payload = { changed_files: files, affected_count: impacts.size, affected };
+    const affectedProducts = inv.products.filter(p => p.modules.some(id => impacts.has(id))).map(p => p.id);
+    const payload = {
+      changed_files: files, affected_count: impacts.size, affected, affected_products: affectedProducts,
+    };
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     return 0;
   }
@@ -118,6 +134,7 @@ function runDeps(root, opts) {
   const payload = selected.map((n) => ({
     id: n.id,
     origin: n.origin,
+    product_id: inv.byId.get(n.id)?.productId,
     kind: n.kind,
     target_variants: n.targetVariants,
     workspace_crates: n.workspaceCrateDirs,

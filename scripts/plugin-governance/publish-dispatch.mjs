@@ -110,7 +110,7 @@ function buildLiveShaByTag(parsedV2) {
   return byTag;
 }
 
-function expectedStateArchiveSha(releaseState, pluginId, version) {
+export function expectedStateArchiveSha(releaseState, pluginId, version) {
   const statePkg = releaseState?.packages?.[pluginId];
   if (!statePkg || typeof statePkg !== 'object') return null;
   if (statePkg.version_digests && typeof statePkg.version_digests[version] === 'string') {

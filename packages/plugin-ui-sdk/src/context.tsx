@@ -42,7 +42,7 @@ export function PluginSdkProvider({ sdk, sessionId, children }: {
       toggleBottom: () => { if (current()) nav.toggleBottom(); },
     };
     const allowed = (name: string) =>
-      name === 'plan.open' || name === 'workspace.openFile' ? current() : true;
+      name === 'delivery.preview' || name === 'plan.open' || name === 'workspace.openFile' ? current() : true;
     const commands: PluginUiSdk['commands'] = {
       available: name => allowed(name) && sdk.commands.available(name),
       execute: (name, args) => allowed(name)

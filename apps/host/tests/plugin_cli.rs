@@ -471,3 +471,49 @@ fn host_rejects_invalid_invocations_before_storage_or_execution() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
+
+#[test]
+fn signed_bundle_checks_every_member_and_preserves_the_single_install_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(root, &["keygen", "--out", "publisher.key"]);
+    run(root, &["keygen", "--out", "other.key"]);
+    let public = fs::read_to_string(root.join("publisher.pub")).unwrap();
+    fs::write(
+        root.join("trusted.json"),
+        serde_json::json!([public.trim()]).to_string(),
+    )
+    .unwrap();
+    for (id, key) in [
+        ("agistack.plan-todo", "publisher.key"),
+        ("agistack.subagent-team", "other.key"),
+    ] {
+        run(root, &["init", id, "--template", "declarative"]);
+        run(root, &["pack", id, "--out-dir", "signed"]);
+        run(
+            root,
+            &["sign", &format!("signed/{id}-0.1.0.agipkg"), "--key", key],
+        );
+    }
+    let args = [
+        "bundle",
+        "signed",
+        "--out-dir",
+        "dist",
+        "--key",
+        "publisher.key",
+    ];
+    assert!(!invoke(root, &args).status.success());
+    assert!(!root.join("dist").exists());
+    let child = "signed/agistack.subagent-team-0.1.0.agipkg";
+    run(root, &["sign", child, "--key", "publisher.key"]);
+    let single = fs::read(root.join(child)).unwrap();
+    assert!(run(root, &args).contains("Created 1"));
+    let bundle = "dist/agistack.plan-todo.agibundle";
+    let verify = ["verify", bundle, "--trusted-keys", "trusted.json"];
+    assert!(run(root, &verify).contains("modules=agistack.plan-todo,agistack.subagent-team"));
+    assert!(!invoke(root, &args).status.success());
+    assert_eq!(fs::read(root.join(child)).unwrap(), single);
+    fs::write(root.join("trusted.json"), "[]").unwrap();
+    assert!(!invoke(root, &verify).status.success());
+}

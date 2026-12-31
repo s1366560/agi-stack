@@ -180,6 +180,8 @@ impl std::fmt::Debug for PermissionGrantTable {
     }
 }
 
+mod staged_grants;
+
 impl PermissionGrantTable {
     pub fn new() -> Self {
         let table = Self::default();

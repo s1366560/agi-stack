@@ -94,6 +94,22 @@ pub(super) fn occurrence_receipt(
     (reply["effect_unconfirmed"] == false).then_some(reply)
 }
 
+pub(super) async fn reply_metadata(
+    rt: &agistack_harness::HarnessRuntime,
+    source: &str,
+    sid: &str,
+    turn: u32,
+    reply: &mut Value,
+) {
+    if reply["reason"] == "completed" && matches!(source, "host.headless" | "host.acp") {
+        if let Ok(items) = agistack_harness::attachments::turn_deliverables(rt, sid, turn).await {
+            if !items.is_empty() {
+                reply["deliverables"] = json!(items);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
