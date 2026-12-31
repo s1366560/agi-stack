@@ -24,7 +24,7 @@ export default defineConfig(({ command }) => ({
     },
   }],
   resolve: {
-    dedupe: ['react', 'react-dom', 'zustand', '@agistack/plugin-ui-sdk', '@agistack/ui-primitives'],
+    dedupe: ['react', 'react-dom', 'zustand', 'i18next', 'react-i18next', '@agistack/i18n', '@agistack/plugin-ui-sdk', '@agistack/ui-primitives'],
     alias: {
       '@/generated': path.join(repo, 'packages/plugin-contracts/src/generated'),
       '@': path.resolve(__dirname, 'src'),

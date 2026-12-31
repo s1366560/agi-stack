@@ -154,7 +154,7 @@ export class AgistackI18nRuntime {
       partialBundledLanguages: true,
       initAsync: false,
       keySeparator: false,
-      nsSeparator: ':',
+      nsSeparator: options.nsSeparator ?? (this.namespaces.length > 1 ? ':' : false),
       returnNull: false,
       returnEmptyString: false,
       interpolation: {

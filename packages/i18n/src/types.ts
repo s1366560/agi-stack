@@ -47,6 +47,7 @@ export interface AgistackI18nOptions {
   timezoneStorageKey?: string;
   defaultNamespace?: string;
   namespaces?: readonly string[];
+  nsSeparator?: string | false;
   fallbackLocale?: string;
   initialLocales?: readonly LocaleDescriptor[];
   initialResources?: Record<string, Record<string, Record<string, string>>>;

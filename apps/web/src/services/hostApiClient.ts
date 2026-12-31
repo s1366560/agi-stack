@@ -132,6 +132,23 @@ export const hostApiClient = {
 
   getPrincipal: (): Promise<PrincipalDto> => requestJson<PrincipalDto>(`${API_BASE}/auth/me`),
 
+  getPreferences: (): Promise<import('@/generated/LocalePreferencesDto').LocalePreferencesDto> =>
+    requestJson<import('@/generated/LocalePreferencesDto').LocalePreferencesDto>(
+      `${API_BASE}/auth/preferences`,
+      { cache: 'no-store' },
+    ),
+
+  updatePreferences: (
+    req: import('@/generated/UpdateLocalePreferencesRequest').UpdateLocalePreferencesRequest,
+  ): Promise<import('@/generated/LocalePreferencesDto').LocalePreferencesDto> =>
+    requestJson<import('@/generated/LocalePreferencesDto').LocalePreferencesDto>(
+      `${API_BASE}/auth/preferences`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(req),
+      },
+    ),
+
   mintWsTicket: (): Promise<WsTicketResponse> => requestWsTicket(),
 
   listApiKeys: (): Promise<ApiKeySummaryDto[]> =>

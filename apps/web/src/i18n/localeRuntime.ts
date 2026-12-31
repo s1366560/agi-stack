@@ -1,215 +1,170 @@
-import { formatDuration,formatRelativeTime } from './timeFormat';
 import { useCallback, useSyncExternalStore } from 'react';
+import {
+  BUILTIN_LOCALES,
+  createAgistackI18n,
+  createStaticJsonLoader,
+  matchSupportedLocale,
+  type AgistackI18nRuntime,
+  type LocaleDescriptor,
+  type LocaleResourceLoader,
+  type LocaleSnapshot,
+  type PreferenceHydrationInput,
+  type TimestampStyle,
+  type TimezonePreference,
+  type TranslationParams,
+} from '@agistack/i18n';
 
+import type { PrincipalDto } from '@/generated/PrincipalDto';
 import { EN_DICTIONARY, type I18nKey } from '@/i18n/dictionaries/en';
 import { ZH_CN_DICTIONARY } from '@/i18n/dictionaries/zh-CN';
 
-export type { I18nKey };
-
-export interface LocaleDescriptor {
-  id: string;
-  label: string;
-  fallback: string;
-}
-
-export interface LocaleSnapshot {
-  active: string;
-  locales: readonly LocaleDescriptor[];
-  revision: number;
-}
-
-export type TranslationParams = Record<string, string | number>;
+export type {
+  I18nKey,
+  LocaleDescriptor,
+  LocaleResourceLoader,
+  LocaleSnapshot,
+  TimestampStyle,
+  TimezonePreference,
+  TranslationParams,
+};
 
 const STORAGE_KEY = 'agistack.locale';
-const FALLBACK_LOCALE = 'en';
+const TIMEZONE_STORAGE_KEY = 'agistack.timezone';
 
-function readStoredLocale(): string | null {
-  try {
-    return typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
-  } catch {
-    return null;
+function syncDesktopLocale(localeId: string): void {
+  if (typeof window !== 'undefined' && window.agistackDesktop?.setLocale) {
+    void window.agistackDesktop.setLocale(localeId).catch(() => {});
   }
-}
-
-function writeStoredLocale(locale: string): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(STORAGE_KEY, locale);
-    }
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-function interpolate(template: string, params?: TranslationParams): string {
-  if (!params) return template;
-  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
-    Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match,
-  );
 }
 
 /**
- * Zero-dependency typed i18n runtime inspired by `deepseek-harness/packages/client/locale`.
+ * Typed i18n runtime facade for `apps/web`, backed by the shared `@agistack/i18n`
+ * (`i18next` + `react-i18next`) engine.
  *
- * Supports built-in `en` and `zh-CN` dictionaries plus dynamic language packs
- * and plugin-contributed translation namespaces with deterministic fallback
- * (`active -> descriptor.fallback -> en -> key`).
+ * Preserves synchronous built-in switching (`en`, `zh-CN`), lazy static JSON language packs,
+ * timezone preferences, `Accept-Language` generation, and server preference hydration.
  */
 export class LocaleRuntime {
-  private readonly descriptors = new Map<string, LocaleDescriptor>();
-  private readonly dictionaries = new Map<string, Map<string, string>>();
-  private readonly listeners = new Set<() => void>();
-  private snapshot: LocaleSnapshot;
+  private readonly inner: AgistackI18nRuntime;
 
   constructor() {
-    this.descriptors.set('en', { id: 'en', label: 'English', fallback: 'en' });
-    this.descriptors.set('zh-CN', { id: 'zh-CN', label: '简体中文', fallback: 'en' });
-    this.dictionaries.set('en', new Map(Object.entries(EN_DICTIONARY)));
-    this.dictionaries.set('zh-CN', new Map(Object.entries(ZH_CN_DICTIONARY)));
-
-    const initial = this.detectInitialLocale();
-    this.snapshot = {
-      active: initial,
-      locales: Array.from(this.descriptors.values()),
-      revision: 0,
-    };
-    this.syncDocumentLanguage();
+    this.inner = createAgistackI18n({
+      storageKey: STORAGE_KEY,
+      timezoneStorageKey: TIMEZONE_STORAGE_KEY,
+      defaultNamespace: 'translation',
+      namespaces: ['translation'],
+      nsSeparator: false,
+      fallbackLocale: 'en',
+      initialLocales: BUILTIN_LOCALES,
+      initialResources: {
+        en: { translation: EN_DICTIONARY as Record<string, string> },
+        'zh-CN': { translation: ZH_CN_DICTIONARY as Record<string, string> },
+      },
+      loader: createStaticJsonLoader('/locales'),
+      documentTitleKey: 'shell.windowTitle',
+      onLocaleChange: syncDesktopLocale,
+    });
+    syncDesktopLocale(this.inner.getSnapshot().active);
   }
 
-  private detectInitialLocale(): string {
-    const stored = readStoredLocale();
-    if (stored && this.descriptors.has(stored)) {
-      return stored;
-    }
-    if (typeof navigator !== 'undefined') {
-      const candidates = [
-        ...(Array.isArray(navigator.languages) ? navigator.languages : []),
-        navigator.language,
-      ].filter((v): v is string => typeof v === 'string' && v.length > 0);
-
-      for (const cand of candidates) {
-        const lower = cand.toLowerCase();
-        for (const id of this.descriptors.keys()) {
-          if (id.toLowerCase() === lower) return id;
-        }
-        const primary = lower.split('-')[0];
-        if (primary === 'zh' && this.descriptors.has('zh-CN')) return 'zh-CN';
-        for (const id of this.descriptors.keys()) {
-          if (id.toLowerCase().split('-')[0] === primary) return id;
-        }
-      }
-    }
-    return FALLBACK_LOCALE;
+  get i18n() {
+    return this.inner.i18n;
   }
 
-  getSnapshot = (): LocaleSnapshot => this.snapshot;
+  getSnapshot = (): LocaleSnapshot => this.inner.getSnapshot();
 
-  subscribe = (listener: () => void): (() => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
+  subscribe = (listener: () => void): (() => void) => this.inner.subscribe(listener);
 
-  setLocale(localeId: string): void {
-    if (!this.descriptors.has(localeId)) return;
-    writeStoredLocale(localeId);
-    this.commit(localeId);
+  getAcceptLanguageHeader(): string {
+    return this.inner.getAcceptLanguageHeader();
   }
 
-  addLanguage(desc: LocaleDescriptor): () => void {
-    const safeFallback = this.descriptors.has(desc.fallback) ? desc.fallback : FALLBACK_LOCALE;
-    this.descriptors.set(desc.id, { ...desc, fallback: safeFallback });
-    if (!this.dictionaries.has(desc.id)) {
-      this.dictionaries.set(desc.id, new Map());
-    }
-    this.commit(this.snapshot.active);
-    return () => {
-      if (desc.id === 'en' || desc.id === 'zh-CN') return;
-      this.descriptors.delete(desc.id);
-      this.dictionaries.delete(desc.id);
-      const nextActive = this.snapshot.active === desc.id ? FALLBACK_LOCALE : this.snapshot.active;
-      this.commit(nextActive);
+  setLocale(localeId: string, options?: { persist?: boolean; explicit?: boolean }): void {
+    this.inner.setLocale(localeId, options);
+  }
+
+  setTimezone(timezone: TimezonePreference, options?: { persist?: boolean }): void {
+    this.inner.setTimezone(timezone, options);
+  }
+
+  resetExplicitSelection(): void {
+    this.inner.resetExplicitSelection();
+  }
+
+  hydrateServerPreferences(
+    principal: Pick<
+      PrincipalDto,
+      | 'preferred_locale'
+      | 'preferred_timezone'
+      | 'tenant_default_locale'
+      | 'tenant_default_timezone'
+      | 'effective_locale'
+      | 'effective_timezone'
+    >,
+  ): void {
+    const input: PreferenceHydrationInput = {
+      preferredLocale: principal.preferred_locale ?? null,
+      preferredTimezone: principal.preferred_timezone ?? null,
+      tenantDefaultLocale: principal.tenant_default_locale ?? null,
+      tenantDefaultTimezone: principal.tenant_default_timezone ?? null,
+      effectiveLocale: principal.effective_locale ?? null,
+      effectiveTimezone: principal.effective_timezone ?? null,
     };
+    this.inner.hydrateFromServerPreferences(input);
+  }
+
+  addLanguage(desc: LocaleDescriptor, loader?: LocaleResourceLoader): () => void {
+    return this.inner.addLanguage(desc, loader);
   }
 
   registerMessages(localeId: string, entries: Record<string, string>): () => void {
-    let dict = this.dictionaries.get(localeId);
-    if (!dict) {
-      dict = new Map();
-      this.dictionaries.set(localeId, dict);
-    }
-    const addedKeys = Object.keys(entries);
-    for (const [k, v] of Object.entries(entries)) {
-      dict.set(k, v);
-    }
-    this.commit(this.snapshot.active);
-    return () => {
-      const target = this.dictionaries.get(localeId);
-      if (!target) return;
-      for (const k of addedKeys) {
-        target.delete(k);
-      }
-      this.commit(this.snapshot.active);
-    };
+    return this.inner.registerMessages(localeId, entries);
   }
 
   translate(key: I18nKey | (string & {}), params?: TranslationParams): string {
-    const visited = new Set<string>();
-    let cursor: string | undefined = this.snapshot.active;
-    while (cursor && !visited.has(cursor)) {
-      visited.add(cursor);
-      const dict = this.dictionaries.get(cursor);
-      const hit = dict?.get(key);
-      if (hit !== undefined) {
-        return interpolate(hit, params);
-      }
-      const next: string | undefined = this.descriptors.get(cursor)?.fallback;
-      cursor = next && next !== cursor ? next : undefined;
-    }
-    const fallbackHit = this.dictionaries.get(FALLBACK_LOCALE)?.get(key);
-    return interpolate(fallbackHit ?? key, params);
+    return this.inner.translate(key, params);
+  }
+
+  translateForLocale(
+    localeId: string,
+    key: I18nKey | (string & {}),
+    params?: TranslationParams,
+  ): string {
+    const resolved =
+      matchSupportedLocale(
+        localeId,
+        this.inner.getSnapshot().locales.map((item) => item.id),
+      ) ?? 'en';
+    const value = this.inner.i18n.t(key, {
+      lng: resolved,
+      defaultValue: key,
+      ...(params ?? {}),
+    });
+    return typeof value === 'string' ? value : key;
+  }
+
+  formatTimestamp(ms: number | null | undefined, style: TimestampStyle = 'datetime'): string {
+    return this.inner.formatTimestamp(ms, style);
+  }
+
+  formatNumber(value: number | bigint | null | undefined): string {
+    return this.inner.formatNumber(value);
+  }
+
+  formatBytes(bytes: number | null | undefined): string {
+    return this.inner.formatBytes(bytes);
   }
 
   formatDuration(ms: number): string {
-    return formatDuration(this.snapshot.active,ms);
+    return this.inner.formatDuration(ms);
   }
 
   formatRelativeTime(timestampMs: number): string {
-    return formatRelativeTime(this.snapshot.active,timestampMs);
+    return this.inner.formatRelativeTime(timestampMs);
   }
 
   formatCompactNumber(value: number): string {
-    try {
-      return new Intl.NumberFormat(this.snapshot.active, {
-        notation: value >= 10_000 ? 'compact' : 'standard',
-        maximumFractionDigits: 1,
-      }).format(value);
-    } catch {
-      return String(value);
-    }
-  }
-
-  private commit(active: string): void {
-    this.snapshot = {
-      active,
-      locales: Array.from(this.descriptors.values()),
-      revision: this.snapshot.revision + 1,
-    };
-    this.syncDocumentLanguage();
-    for (const listener of this.listeners) {
-      listener();
-    }
-  }
-
-  private syncDocumentLanguage(): void {
-    if (typeof document !== 'undefined') {
-      document.documentElement.lang = this.snapshot.active;
-      document.title = this.translate('shell.windowTitle');
-    }
-    if (typeof window !== 'undefined' && window.agistackDesktop?.setLocale) {
-      void window.agistackDesktop.setLocale(this.snapshot.active).catch(() => {});
-    }
+    return this.inner.formatCompactNumber(value);
   }
 }
 
@@ -217,9 +172,13 @@ export const localeRuntime = new LocaleRuntime();
 
 export function useI18n(): {
   locale: string;
+  timezone: TimezonePreference;
+  resolvedTimezone: string;
   locales: readonly LocaleDescriptor[];
   setLocale: (id: string) => void;
+  setTimezone: (tz: TimezonePreference) => void;
   t: (key: I18nKey | (string & {}), params?: TranslationParams) => string;
+  formatTimestamp: (ms: number | null | undefined, style?: TimestampStyle) => string;
   formatDuration: (ms: number) => string;
   formatRelativeTime: (timestampMs: number) => string;
   formatCompactNumber: (value: number) => string;
@@ -238,6 +197,14 @@ export function useI18n(): {
     [snap.revision],
   );
   const setLocale = useCallback((id: string) => localeRuntime.setLocale(id), []);
+  const setTimezone = useCallback((tz: TimezonePreference) => localeRuntime.setTimezone(tz), []);
+  const formatTimestamp = useCallback(
+    (ms: number | null | undefined, style?: TimestampStyle) => {
+      void snap.revision;
+      return localeRuntime.formatTimestamp(ms, style);
+    },
+    [snap.revision],
+  );
   const formatDuration = useCallback(
     (ms: number) => {
       void snap.revision;
@@ -261,9 +228,13 @@ export function useI18n(): {
   );
   return {
     locale: snap.active,
+    timezone: snap.timezone,
+    resolvedTimezone: snap.resolvedTimezone,
     locales: snap.locales,
     setLocale,
+    setTimezone,
     t,
+    formatTimestamp,
     formatDuration,
     formatRelativeTime,
     formatCompactNumber,
