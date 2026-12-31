@@ -175,6 +175,61 @@ pub(super) fn bind(
     )
 }
 
+pub(super) async fn handle(
+    host: ScopedHostApi,
+    providers: Arc<Instance>,
+    env: agistack_runtime::EventEnvelope,
+) -> RuntimeResult<Value> {
+    let denied = || RuntimeError::PermissionDenied {
+        plugin: env.source_plugin.clone(),
+        capability: "agistack.mcp:manage".into(),
+        reason: "Browser owner required".into(),
+    };
+    if env.source_plugin != "agistack.browser"
+        || host.runtime_profile() == "cloud"
+        || !matches!(env.caller_auth_method.as_str(), "local_ipc" | "local_dev")
+    {
+        return Err(denied());
+    }
+    let who = env.to_principal();
+    host.check_principal_permission(&who, "agistack.mcp:manage")?;
+    let lease: McpSidecarRequest =
+        serde_json::from_value(env.payload["lease"].clone()).map_err(|_| denied())?;
+    let peer = providers
+        .selected(&host)
+        .into_iter()
+        .find(|p| {
+            p.lease.plugin_id == env.source_plugin
+                && lease.plugin_id == env.source_plugin
+                && p.lease.instance_id == lease.instance_id
+                && p.lease.name == lease.name
+        })
+        .ok_or_else(|| RuntimeError::Other("STALE_TARGET".into()))?;
+    let target = peer.browser.as_ref().ok_or_else(denied)?;
+    let actor = (who.tenant_id, who.user_id);
+    let mut receipt = if env.payload["command"].is_null() {
+        target.control.status(&actor, true)
+    } else {
+        let input: AutomationRequest =
+            serde_json::from_value(env.payload["command"].clone()).map_err(|_| denied())?;
+        target
+            .control
+            .apply(actor, input, || async {
+                let native = async { target.isolated || target.device.drain_native().await };
+                let (browser, native) =
+                    tokio::join!(target.control.drain_peers(peer.as_ref()), native);
+                browser && native
+            })
+            .await
+            .map_err(|reason| match reason {
+                Refusal::Forbidden => denied(),
+                _ => RuntimeError::Other("STALE_TARGET".into()),
+            })?
+    };
+    receipt.blocked_by_other = target.device.control.ticket().is_none();
+    Ok(json!(receipt))
+}
+#[cfg(feature = "legacy")]
 pub(super) fn register(host: &ScopedHostApi, instance: &Arc<Instance>) -> RuntimeResult<()> {
     let owner = host.clone();
     let providers = instance.clone();
@@ -183,58 +238,7 @@ pub(super) fn register(host: &ScopedHostApi, instance: &Arc<Instance>) -> Runtim
         Arc::new(move |env| {
             let host = owner.clone();
             let providers = providers.clone();
-            Box::pin(async move {
-                let denied = || RuntimeError::PermissionDenied {
-                    plugin: env.source_plugin.clone(),
-                    capability: "agistack.mcp:manage".into(),
-                    reason: "Browser owner required".into(),
-                };
-                if env.source_plugin != "agistack.browser"
-                    || host.runtime_profile() == "cloud"
-                    || !matches!(env.caller_auth_method.as_str(), "local_ipc" | "local_dev")
-                {
-                    return Err(denied());
-                }
-                let who = env.to_principal();
-                host.check_principal_permission(&who, "agistack.mcp:manage")?;
-                let lease: McpSidecarRequest =
-                    serde_json::from_value(env.payload["lease"].clone()).map_err(|_| denied())?;
-                let peer = providers
-                    .selected(&host)
-                    .into_iter()
-                    .find(|p| {
-                        p.lease.plugin_id == env.source_plugin
-                            && lease.plugin_id == env.source_plugin
-                            && p.lease.instance_id == lease.instance_id
-                            && p.lease.name == lease.name
-                    })
-                    .ok_or_else(|| RuntimeError::Other("STALE_TARGET".into()))?;
-                let target = peer.browser.as_ref().ok_or_else(denied)?;
-                let actor = (who.tenant_id, who.user_id);
-                let mut receipt = if env.payload["command"].is_null() {
-                    target.control.status(&actor, true)
-                } else {
-                    let input: AutomationRequest =
-                        serde_json::from_value(env.payload["command"].clone())
-                            .map_err(|_| denied())?;
-                    target
-                        .control
-                        .apply(actor, input, || async {
-                            let native =
-                                async { target.isolated || target.device.drain_native().await };
-                            let (browser, native) =
-                                tokio::join!(target.control.drain_peers(peer.as_ref()), native);
-                            browser && native
-                        })
-                        .await
-                        .map_err(|reason| match reason {
-                            Refusal::Forbidden => denied(),
-                            _ => RuntimeError::Other("STALE_TARGET".into()),
-                        })?
-                };
-                receipt.blocked_by_other = target.device.control.ticket().is_none();
-                Ok(json!(receipt))
-            })
+            Box::pin(handle(host, providers, env))
         }),
     )
 }

@@ -1,0 +1,25 @@
+[package]
+name = "agistack-mcp-connections"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+legacy = []
+
+[dependencies]
+agistack-runtime = { path = "../runtime" }
+agistack-automation-control = { version = "0.2.0", path = "../automation-control" }
+tokio = { version = "1", features = ["sync"] }
+agistack-agent-runtime-contracts = { version = "0.2.0", path = "../../plugins/agistack.agent-runtime/contracts" }
+agistack-bot-contracts = { version = "0.2.0", path = "../../plugins/agistack.bot/contracts", features = ["in-host"] }
+agistack-core = { version = "0.2.0", path = "../core" }
+agistack-mcp = { version = "0.2.0", path = "../mcp" }
+agistack-mcp-contracts = { version = "0.2.0", path = "../../plugins/agistack.mcp/contracts" }
+agistack-plugin-sdk = { version = "0.2.0", path = "../plugin-sdk", features = ["in-host"] }
+async-trait = { version = "0.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+tracing = { version = "0.1" }
+agistack-workspace-policy = { version = "0.2.0", path = "../workspace-policy" }

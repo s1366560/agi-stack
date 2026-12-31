@@ -9,7 +9,7 @@ fn invalid() -> RuntimeError {
     RuntimeError::Other("invalid MCP policy response".into())
 }
 
-async fn catalog(
+pub(super) async fn catalog(
     instance: &Instance,
     host: &ScopedHostApi,
     env: &EventEnvelope,
@@ -111,7 +111,7 @@ fn check(
     Ok(actor)
 }
 
-async fn invoke(
+pub(super) async fn invoke(
     instance: &Instance,
     host: &ScopedHostApi,
     env: &EventEnvelope,
@@ -250,6 +250,9 @@ async fn invoke(
     }
     let (parts, media) =
         parse_mcp_call_parts(&raw).map_err(|e| RuntimeError::Other(e.to_string()))?;
+    if host.manifest().delivery.is_some() {
+        return Ok(json!({"parts":parts,"media":media}));
+    }
     let output = if host.has_stream_policy() {
         host.stream_policy(&env.to_principal(), "mcp.result", json!({"parts":parts}))
             .await?
@@ -266,6 +269,7 @@ async fn invoke(
     Ok(reply)
 }
 
+#[cfg(feature = "legacy")]
 pub(super) fn register(host: &ScopedHostApi, instance: &Arc<Instance>) -> RuntimeResult<()> {
     let bot_enabled = bot_ports::enabled(host, &[bot_ports::MCP]);
     let h = host.clone();

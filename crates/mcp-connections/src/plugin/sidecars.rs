@@ -285,7 +285,7 @@ pub(super) async fn connect(
     Ok((tools.len(), program))
 }
 
-async fn handle(
+pub(super) async fn handle(
     host: &ScopedHostApi,
     instance: &Arc<Instance>,
     env: EventEnvelope,
@@ -330,6 +330,7 @@ async fn handle(
     }
 }
 
+#[cfg(feature = "legacy")]
 pub(super) fn register(
     host: &ScopedHostApi,
     instance: &Arc<Instance>,

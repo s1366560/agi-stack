@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.mcp"
 name = "MCP Client Manager"
 version = "0.4.3"
@@ -14,8 +14,15 @@ projections = []
 host_api = "^0.2.0"
 platforms = ["*"]
 
-[compatibility.service_contracts]
-mcp = "^1.0.0"
+required_capabilities = ["host_port:mcp_connections:v1"]
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:mcp" = 1 }
+requires = {  }
 
 [runtime]
 kind = "wasm_module"
@@ -36,7 +43,8 @@ required = [
     "event:handle:tools.invoke.mcp__*",
     "event:handle:mcp.server.disconnect",
     "event:handle:tools.invoke.bot_mcp",
-    "event:request:host.service.mcp",
+    "event:request:host.mcp_connections",
+    "mcp:connections",
     "route:register:/servers",
     "route:register:/servers/{name}",
     "route:register:/servers/{name}/reload",
