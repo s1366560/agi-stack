@@ -4,6 +4,7 @@ import type { ConfirmSubmissionDto } from '@agistack/admin-contracts/generated/C
 import { Badge, Button, StatusBanner } from '@agistack/ui-primitives';
 
 import { adminApi } from '@/api/adminApi';
+import { useAdminI18n } from '@/i18n';
 import { errorMessage, generateIdempotencyKey } from '@/utils/format';
 
 export interface ConfirmActionSpec {
@@ -21,6 +22,7 @@ export interface ConfirmActionModalProps {
 }
 
 export function ConfirmActionModal({ spec, onClose, onExecute }: ConfirmActionModalProps) {
+  const { t } = useAdminI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const phraseInputId = useId();
@@ -100,11 +102,11 @@ export function ConfirmActionModal({ spec, onClose, onExecute }: ConfirmActionMo
     event.preventDefault();
     if (!challenge || !spec) return;
     if (expired) {
-      setError('Confirmation challenge expired. Close and re-issue a fresh challenge.');
+      setError(t('common:confirm.expiredError'));
       return;
     }
     if (!phraseMatches) {
-      setError(`Type the exact confirmation phrase: ${challenge.required_phrase}`);
+      setError(t('common:confirm.mismatchError', { phrase: challenge.required_phrase }));
       return;
     }
     setSubmitting(true);
@@ -144,13 +146,13 @@ export function ConfirmActionModal({ spec, onClose, onExecute }: ConfirmActionMo
         </h1>
 
         {loading ? (
-          <StatusBanner tone="info" title="Computing blast radius">
-            Requesting signed double-confirmation challenge from Admin API...
+          <StatusBanner tone="info" title={t('common:confirm.loadingTitle')}>
+            {t('common:confirm.loadingBody')}
           </StatusBanner>
         ) : null}
 
         {error ? (
-          <StatusBanner tone="danger" title="Confirmation blocked" role="alert">
+          <StatusBanner tone="danger" title={t('common:confirm.blockedTitle')} role="alert">
             {error}
           </StatusBanner>
         ) : null}
@@ -159,13 +161,14 @@ export function ConfirmActionModal({ spec, onClose, onExecute }: ConfirmActionMo
           <form onSubmit={handleSubmit} className="admin-section-stack">
             <div className="admin-dialog-meta">
               <div>
-                <strong>Impact Summary:</strong> {challenge.impact_summary}
+                <strong>{t('common:confirm.impactSummary')}</strong> {challenge.impact_summary}
               </div>
               <div>
-                <strong>Target:</strong> <span className="admin-mono">{challenge.target_ref}</span>
+                <strong>{t('common:confirm.target')}</strong>{' '}
+                <span className="admin-mono">{challenge.target_ref}</span>
               </div>
               <div className="admin-badge-group">
-                <strong>Affected Tenants:</strong>
+                <strong>{t('common:confirm.affectedTenants')}</strong>
                 {challenge.affected_tenants.length > 0 ? (
                   challenge.affected_tenants.map((tid) => (
                     <Badge key={tid} tone="warn">
@@ -173,23 +176,25 @@ export function ConfirmActionModal({ spec, onClose, onExecute }: ConfirmActionMo
                     </Badge>
                   ))
                 ) : (
-                  <Badge tone="neutral">No tenant bindings directly mapped</Badge>
+                  <Badge tone="neutral">{t('common:confirm.noAffectedTenants')}</Badge>
                 )}
               </div>
               <div>
-                <strong>Rollback Guidance:</strong> {challenge.rollback_guidance}
+                <strong>{t('common:confirm.rollbackGuidance')}</strong> {challenge.rollback_guidance}
               </div>
               <div className="admin-badge-group">
-                <strong>Challenge Window:</strong>
+                <strong>{t('common:confirm.challengeWindow')}</strong>
                 <Badge tone={expired ? 'err' : remainingSecs <= 30 ? 'warn' : 'ok'}>
-                  {expired ? 'Expired' : `Expires in ${remainingSecs}s`}
+                  {expired
+                    ? t('common:confirm.expired')
+                    : t('common:confirm.expiresIn', { seconds: remainingSecs })}
                 </Badge>
               </div>
             </div>
 
             <div className="form-row">
               <label htmlFor={phraseInputId} className="form-label">
-                Type confirmation phrase to authorize
+                {t('common:confirm.phraseLabel')}
               </label>
               <div>
                 <code className="admin-dialog-phrase">{challenge.required_phrase}</code>
@@ -221,21 +226,23 @@ export function ConfirmActionModal({ spec, onClose, onExecute }: ConfirmActionMo
                 disabled={submitting}
                 onClick={onClose}
               >
-                Cancel
+                {t('common:actions.cancel')}
               </Button>
               <Button
                 type="submit"
                 variant="danger"
                 disabled={submitting || expired || !phraseMatches}
               >
-                {submitting ? 'Executing...' : (spec.confirmButtonLabel ?? 'Confirm & Execute')}
+                {submitting
+                  ? t('common:confirm.executing')
+                  : (spec.confirmButtonLabel ?? t('common:confirm.defaultSubmit'))}
               </Button>
             </div>
           </form>
         ) : (
           <div className="admin-dialog-actions">
             <Button type="button" variant="default" autoFocus onClick={onClose}>
-              Close
+              {t('common:actions.close')}
             </Button>
           </div>
         )}

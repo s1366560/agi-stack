@@ -4,6 +4,7 @@ import type { AdminLoginResponse } from '@agistack/admin-contracts/generated/Adm
 import type { AdminLogoutResponse } from '@agistack/admin-contracts/generated/AdminLogoutResponse';
 import type { AdminMembershipDto } from '@agistack/admin-contracts/generated/AdminMembershipDto';
 import type { AdminOverviewDto } from '@agistack/admin-contracts/generated/AdminOverviewDto';
+import type { AdminPreferencesDto } from '@agistack/admin-contracts/generated/AdminPreferencesDto';
 import type { AdminPrincipalDto } from '@agistack/admin-contracts/generated/AdminPrincipalDto';
 import type { AdminSessionSummaryDto } from '@agistack/admin-contracts/generated/AdminSessionSummaryDto';
 import type { AdminTenantDto } from '@agistack/admin-contracts/generated/AdminTenantDto';
@@ -41,6 +42,7 @@ import type { TenantQuotaPolicyDto } from '@agistack/admin-contracts/generated/T
 import type { TenantUsageSummaryDto } from '@agistack/admin-contracts/generated/TenantUsageSummaryDto';
 import type { TriggerBackupRequest } from '@agistack/admin-contracts/generated/TriggerBackupRequest';
 import type { TriggerRestoreRequest } from '@agistack/admin-contracts/generated/TriggerRestoreRequest';
+import type { UpdateAdminPreferencesRequest } from '@agistack/admin-contracts/generated/UpdateAdminPreferencesRequest';
 import type { UpdateAdminTenantRequest } from '@agistack/admin-contracts/generated/UpdateAdminTenantRequest';
 import type { UpdateAdminUserRequest } from '@agistack/admin-contracts/generated/UpdateAdminUserRequest';
 import type { UpdateCubeSandboxDeploymentRequest } from '@agistack/admin-contracts/generated/UpdateCubeSandboxDeploymentRequest';
@@ -67,6 +69,15 @@ export const adminApi = {
   },
   me(): Promise<AdminPrincipalDto> {
     return adminRequest<AdminPrincipalDto>('/auth/me');
+  },
+  getPreferences(): Promise<AdminPreferencesDto> {
+    return adminRequest<AdminPreferencesDto>('/auth/preferences');
+  },
+  updatePreferences(body: UpdateAdminPreferencesRequest): Promise<AdminPreferencesDto> {
+    return adminRequest<AdminPreferencesDto>('/auth/preferences', {
+      method: 'PATCH',
+      body,
+    });
   },
   issueConfirmChallenge(body: ConfirmChallengeRequest): Promise<ConfirmChallengeDto> {
     return adminRequest<ConfirmChallengeDto>('/confirm-challenges', {

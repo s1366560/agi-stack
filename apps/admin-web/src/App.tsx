@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { AgistackI18nProvider } from '@agistack/i18n';
 import { StatusBanner, ToastProvider } from '@agistack/ui-primitives';
 import { useShallow } from 'zustand/react/shallow';
 
@@ -6,6 +7,7 @@ import { adminApi } from '@/api/adminApi';
 import { configureAdminHttp } from '@/api/http';
 import { AdminShell } from '@/components/AdminShell';
 import { LoginView } from '@/components/LoginView';
+import { adminI18n, useAdminI18n } from '@/i18n';
 import { useAdminStore } from '@/store/adminStore';
 import { AuditView } from '@/views/AuditView';
 import { ClusterPostureView } from '@/views/ClusterPostureView';
@@ -17,6 +19,7 @@ import { SandboxesView } from '@/views/SandboxesView';
 import { TenantsView } from '@/views/TenantsView';
 
 function AdminPortalContent() {
+  const { t } = useAdminI18n();
   const { token, principal, authChecked, activeNav, theme, setPrincipal, setAuthChecked, clearSession } =
     useAdminStore(
       useShallow((s) => ({
@@ -41,6 +44,18 @@ function AdminPortalContent() {
       () => useAdminStore.getState().clearSession(),
     );
   }, []);
+
+  useEffect(() => {
+    if (!principal) return;
+    adminI18n.hydrateFromServerPreferences({
+      preferredLocale: principal.preferred_locale ?? null,
+      preferredTimezone: principal.preferred_timezone ?? null,
+      tenantDefaultLocale: principal.tenant_default_locale ?? null,
+      tenantDefaultTimezone: principal.tenant_default_timezone ?? null,
+      effectiveLocale: principal.effective_locale ?? null,
+      effectiveTimezone: principal.effective_timezone ?? null,
+    });
+  }, [principal]);
 
   useEffect(() => {
     if (!token) {
@@ -68,8 +83,8 @@ function AdminPortalContent() {
   if (!authChecked) {
     return (
       <main className="admin-login-page">
-        <StatusBanner tone="info" title="Verifying session">
-          Validating active administrator session against control plane...
+        <StatusBanner tone="info" title={t('auth:verifyingTitle')}>
+          {t('auth:verifyingBody')}
         </StatusBanner>
       </main>
     );
@@ -105,8 +120,10 @@ function AdminPortalContent() {
 
 export function App() {
   return (
-    <ToastProvider>
-      <AdminPortalContent />
-    </ToastProvider>
+    <AgistackI18nProvider runtime={adminI18n}>
+      <ToastProvider>
+        <AdminPortalContent />
+      </ToastProvider>
+    </AgistackI18nProvider>
   );
 }

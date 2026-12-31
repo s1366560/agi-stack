@@ -290,6 +290,14 @@ export class AgistackI18nRuntime {
   }
 
   /**
+   * Clear the in-memory explicit-selection latch (for example on sign-out or between tests)
+   * so subsequent server preference hydration applies for the next authenticated principal.
+   */
+  resetExplicitSelection(): void {
+    this.userSelectedLocaleExplicitly = false;
+  }
+
+  /**
    * Hydrate effective locale and timezone from authenticated server principal data
    * (`user preference -> tenant default -> Accept-Language -> en`).
    */

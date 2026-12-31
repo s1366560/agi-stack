@@ -1,12 +1,21 @@
+import { adminI18n } from '@/i18n';
+
 export class AdminApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly params?: Record<string, string | number>;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    params?: Record<string, string | number>,
+  ) {
     super(message);
     this.name = 'AdminApiError';
     this.status = status;
     this.code = code;
+    this.params = params;
   }
 }
 
@@ -42,10 +51,22 @@ function buildUrl(path: string, query?: RequestOptions['query']): string {
   return qs ? `${base}?${qs}` : base;
 }
 
+function extractErrorParams(raw: unknown): Record<string, string | number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string | number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string' || typeof v === 'number') {
+      out[k] = v;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export async function adminRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const method = options.method ?? 'GET';
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'Accept-Language': adminI18n.getAcceptLanguageHeader(),
   };
 
   if (!options.skipAuth) {
@@ -80,14 +101,15 @@ export async function adminRequest<T>(path: string, options: RequestOptions = {}
   if (!response.ok) {
     const errObj =
       parsed && typeof parsed === 'object' && 'error' in parsed
-        ? (parsed as { error?: { code?: string; message?: string } }).error
+        ? (parsed as { error?: { code?: string; message?: string; params?: unknown } }).error
         : undefined;
     const code = errObj?.code ?? `http_${response.status}`;
     const message = errObj?.message ?? `Request failed with status ${response.status}`;
+    const params = extractErrorParams(errObj?.params);
     if (response.status === 401 && !options.skipAuth && unauthorizedHandler) {
       unauthorizedHandler();
     }
-    throw new AdminApiError(response.status, code, message);
+    throw new AdminApiError(response.status, code, message, params);
   }
 
   return parsed as T;

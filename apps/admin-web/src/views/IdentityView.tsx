@@ -10,10 +10,12 @@ import { useShallow } from 'zustand/react/shallow';
 
 import { adminApi } from '@/api/adminApi';
 import { ApiKeyStatusBadge, PlatformRoleBadge } from '@/components/StatusIndicators';
+import { useAdminI18n } from '@/i18n';
 import { isPlatformSuperadmin, useAdminStore } from '@/store/adminStore';
 import { errorMessage, formatTimestamp } from '@/utils/format';
 
 export function IdentityView() {
+  const { t } = useAdminI18n();
   const { principal } = useAdminStore(useShallow((s) => ({ principal: s.principal })));
   const canWrite = isPlatformSuperadmin(principal);
   const { pushToast } = useToast();
@@ -60,8 +62,8 @@ export function IdentityView() {
       setSessions(sList);
       setApiKeys(kList);
       if (tList.length > 0) {
-        setNewTenantId((prev) => (tList.some((t) => t.id === prev) ? prev : tList[0].id));
-        setMemberTenantId((prev) => (tList.some((t) => t.id === prev) ? prev : tList[0].id));
+        setNewTenantId((prev) => (tList.some((item) => item.id === prev) ? prev : tList[0].id));
+        setMemberTenantId((prev) => (tList.some((item) => item.id === prev) ? prev : tList[0].id));
       }
       if (uList.length > 0) {
         setRoleUserId((prev) => (prev ? prev : uList[0].id));
@@ -85,8 +87,13 @@ export function IdentityView() {
       await adminApi.updateUser(user.id, { display_name: null, is_active: !user.is_active });
       pushToast({
         tone: user.is_active ? 'warning' : 'success',
-        title: user.is_active ? 'User deactivated (0s revocation)' : 'User reactivated',
-        message: `${user.email} is now ${user.is_active ? 'inactive' : 'active'}`,
+        title: user.is_active
+          ? t('identity:toastDeactivatedTitle')
+          : t('identity:toastReactivatedTitle'),
+        message: t('identity:toastUserStateMsg', {
+          email: user.email,
+          state: user.is_active ? t('identity:statusDisabled') : t('identity:statusActive'),
+        }),
       });
       await load();
     } catch (err) {
@@ -98,9 +105,10 @@ export function IdentityView() {
     event.preventDefault();
     if (!canWrite) return;
     setError(null);
+    const createdEmail = newEmail.trim();
     try {
       await adminApi.createUser({
-        email: newEmail.trim(),
+        email: createdEmail,
         display_name: newDisplay.trim(),
         password: newPassword,
         tenant_id: newTenantId,
@@ -109,7 +117,11 @@ export function IdentityView() {
       setNewEmail('');
       setNewDisplay('');
       setNewPassword('');
-      pushToast({ tone: 'success', title: 'User created', message: newEmail.trim() });
+      pushToast({
+        tone: 'success',
+        title: t('identity:toastUserCreatedTitle'),
+        message: createdEmail,
+      });
       await load();
     } catch (err) {
       setError(errorMessage(err));
@@ -129,7 +141,11 @@ export function IdentityView() {
         role: roleValue,
         allowed_namespaces: allowedNamespaces,
       });
-      pushToast({ tone: 'success', title: 'Platform role updated', message: `${roleUserId} -> ${roleValue}` });
+      pushToast({
+        tone: 'success',
+        title: t('identity:toastRoleUpdatedTitle'),
+        message: `${roleUserId} -> ${roleValue}`,
+      });
       await load();
     } catch (err) {
       setError(errorMessage(err));
@@ -141,7 +157,7 @@ export function IdentityView() {
     setError(null);
     try {
       await adminApi.revokePlatformRole(userId);
-      pushToast({ tone: 'warning', title: 'Platform role revoked', message: userId });
+      pushToast({ tone: 'warning', title: t('identity:toastRoleRevokedTitle'), message: userId });
       await load();
     } catch (err) {
       setError(errorMessage(err));
@@ -159,7 +175,7 @@ export function IdentityView() {
       });
       pushToast({
         tone: 'success',
-        title: 'Membership updated',
+        title: t('identity:toastMembershipUpdatedTitle'),
         message: `${memberUserId} -> ${memberTenantId} (${memberRole})`,
       });
       await load();
@@ -173,7 +189,11 @@ export function IdentityView() {
     setError(null);
     try {
       await adminApi.removeMembership(tenantId, userId);
-      pushToast({ tone: 'warning', title: 'Membership removed', message: `${tenantId}/${userId}` });
+      pushToast({
+        tone: 'warning',
+        title: t('identity:toastMembershipRemovedTitle'),
+        message: `${tenantId}/${userId}`,
+      });
       await load();
     } catch (err) {
       setError(errorMessage(err));
@@ -185,7 +205,11 @@ export function IdentityView() {
     setError(null);
     try {
       await adminApi.revokeSession(sessionId);
-      pushToast({ tone: 'warning', title: 'Session revoked', message: sessionId });
+      pushToast({
+        tone: 'warning',
+        title: t('identity:toastSessionRevokedTitle'),
+        message: sessionId,
+      });
       await load();
     } catch (err) {
       setError(errorMessage(err));
@@ -197,7 +221,11 @@ export function IdentityView() {
     setError(null);
     try {
       await adminApi.revokeApiKey(key.id, key.tenant_id);
-      pushToast({ tone: 'warning', title: 'Credential revoked', message: `${key.key_prefix} (${key.id})` });
+      pushToast({
+        tone: 'warning',
+        title: t('identity:toastCredentialRevokedTitle'),
+        message: `${key.key_prefix} (${key.id})`,
+      });
       await load();
     } catch (err) {
       setError(errorMessage(err));
@@ -208,42 +236,40 @@ export function IdentityView() {
     <div className="admin-section-stack">
       <header className="admin-page-header">
         <div>
-          <h1 className="admin-page-title">Users, Sessions, API Keys & Platform Roles</h1>
-          <p className="admin-page-subtitle">
-            0-second revocation controls across active accounts, server-tracked sessions, API keys, and platform RBAC bindings.
-          </p>
+          <h1 className="admin-page-title">{t('identity:title')}</h1>
+          <p className="admin-page-subtitle">{t('identity:subtitle')}</p>
         </div>
         <div className="admin-actions-row">
           <Select
-            aria-label="Filter by tenant"
+            aria-label={t('identity:filterTenantAria')}
             value={tenantFilter}
             onChange={(e) => setTenantFilter(e.target.value)}
             options={[
-              { value: '', label: 'All tenants' },
-              ...tenants.map((t) => ({ value: t.id, label: t.id })),
+              { value: '', label: t('identity:allTenants') },
+              ...tenants.map((item) => ({ value: item.id, label: item.id })),
             ]}
           />
           <Button type="button" size="sm" onClick={load} disabled={loading}>
             <RefreshCw size={14} aria-hidden="true" />
-            <span>{loading ? 'Refreshing...' : 'Refresh'}</span>
+            <span>{loading ? t('common:actions.refreshing') : t('common:actions.refresh')}</span>
           </Button>
         </div>
       </header>
 
       {error ? (
-        <StatusBanner tone="danger" title="Identity action failed" role="alert">
+        <StatusBanner tone="danger" title={t('identity:actionFailedTitle')} role="alert">
           {error}
         </StatusBanner>
       ) : null}
 
       <Tabs
-        ariaLabel="Identity governance views"
+        ariaLabel={t('identity:tabsAria')}
         activeId={tab}
         onChange={(id) => setTab(id as 'users' | 'sessions' | 'keys')}
         items={[
-          { id: 'users', label: 'Users & Roles', count: users.length },
-          { id: 'sessions', label: 'Sessions', count: sessions.length },
-          { id: 'keys', label: 'API Keys & Device Tokens', count: apiKeys.length },
+          { id: 'users', label: t('identity:tabs.users'), count: users.length },
+          { id: 'sessions', label: t('identity:tabs.sessions'), count: sessions.length },
+          { id: 'keys', label: t('identity:tabs.keys'), count: apiKeys.length },
         ]}
       />
 
@@ -251,10 +277,12 @@ export function IdentityView() {
         <div className="admin-section-stack">
           {canWrite ? (
             <div className="admin-grid-2">
-              <Card title="Create User" description="Provision a tenant account">
+              <Card title={t('identity:createUserTitle')} description={t('identity:createUserDesc')}>
                 <form onSubmit={handleCreateUser} className="admin-form-grid">
                   <div className="form-row">
-                    <label htmlFor="new-user-email" className="form-label">Email</label>
+                    <label htmlFor="new-user-email" className="form-label">
+                      {t('identity:emailLabel')}
+                    </label>
                     <input
                       id="new-user-email"
                       type="email"
@@ -265,7 +293,9 @@ export function IdentityView() {
                     />
                   </div>
                   <div className="form-row">
-                    <label htmlFor="new-user-name" className="form-label">Display Name</label>
+                    <label htmlFor="new-user-name" className="form-label">
+                      {t('identity:displayNameLabel')}
+                    </label>
                     <input
                       id="new-user-name"
                       type="text"
@@ -276,7 +306,9 @@ export function IdentityView() {
                     />
                   </div>
                   <div className="form-row">
-                    <label htmlFor="new-user-pw" className="form-label">Initial Password</label>
+                    <label htmlFor="new-user-pw" className="form-label">
+                      {t('identity:initialPasswordLabel')}
+                    </label>
                     <input
                       id="new-user-pw"
                       type="password"
@@ -288,13 +320,13 @@ export function IdentityView() {
                     />
                   </div>
                   <Select
-                    label="Tenant"
+                    label={t('identity:tenantLabel')}
                     value={newTenantId}
                     onChange={(e) => setNewTenantId(e.target.value)}
-                    options={tenants.map((t) => ({ value: t.id, label: t.id }))}
+                    options={tenants.map((item) => ({ value: item.id, label: item.id }))}
                   />
                   <Select
-                    label="Tenant Role"
+                    label={t('identity:tenantRoleLabel')}
                     value={newRole}
                     onChange={(e) => setNewRole(e.target.value)}
                     options={[
@@ -304,34 +336,35 @@ export function IdentityView() {
                       { value: 'owner', label: 'owner' },
                     ]}
                   />
-                  <Button type="submit" variant="primary">Create User</Button>
+                  <Button type="submit" variant="primary">
+                    {t('identity:createUserBtn')}
+                  </Button>
                 </form>
               </Card>
 
-              <Card
-                title="Platform Roles & Memberships"
-                description="Grant PlatformSuperadmin / PlatformOperator / PlatformAuditor or assign tenant memberships"
-              >
+              <Card title={t('identity:rolesCardTitle')} description={t('identity:rolesCardDesc')}>
                 <div className="admin-section-stack">
                   <form onSubmit={handleAssignPlatformRole} className="admin-form-grid">
                     <Select
-                      label="User"
+                      label={t('identity:userLabel')}
                       value={roleUserId}
                       onChange={(e) => setRoleUserId(e.target.value)}
                       options={users.map((u) => ({ value: u.id, label: u.email }))}
                     />
                     <Select
-                      label="Platform Role"
+                      label={t('identity:platformRoleLabel')}
                       value={roleValue}
                       onChange={(e) => setRoleValue(e.target.value as PlatformRoleDto)}
                       options={[
-                        { value: 'platform_superadmin', label: 'PlatformSuperadmin' },
-                        { value: 'platform_operator', label: 'PlatformOperator' },
-                        { value: 'platform_auditor', label: 'PlatformAuditor' },
+                        { value: 'platform_superadmin', label: t('common:role.platform_superadmin') },
+                        { value: 'platform_operator', label: t('common:role.platform_operator') },
+                        { value: 'platform_auditor', label: t('common:role.platform_auditor') },
                       ]}
                     />
                     <div className="form-row">
-                      <label htmlFor="role-namespaces" className="form-label">Allowed Namespaces (CSV)</label>
+                      <label htmlFor="role-namespaces" className="form-label">
+                        {t('identity:allowedNamespacesLabel')}
+                      </label>
                       <input
                         id="role-namespaces"
                         type="text"
@@ -341,24 +374,26 @@ export function IdentityView() {
                         placeholder="agistack-alpha,agistack-beta"
                       />
                     </div>
-                    <Button type="submit" variant="primary">Grant Platform Role</Button>
+                    <Button type="submit" variant="primary">
+                      {t('identity:grantRoleBtn')}
+                    </Button>
                   </form>
 
                   <form onSubmit={handleAssignMembership} className="admin-form-grid">
                     <Select
-                      label="Membership User"
+                      label={t('identity:membershipUserLabel')}
                       value={memberUserId}
                       onChange={(e) => setMemberUserId(e.target.value)}
                       options={users.map((u) => ({ value: u.id, label: u.email }))}
                     />
                     <Select
-                      label="Target Tenant"
+                      label={t('identity:targetTenantLabel')}
                       value={memberTenantId}
                       onChange={(e) => setMemberTenantId(e.target.value)}
-                      options={tenants.map((t) => ({ value: t.id, label: t.id }))}
+                      options={tenants.map((item) => ({ value: item.id, label: item.id }))}
                     />
                     <Select
-                      label="Role"
+                      label={t('identity:roleLabel')}
                       value={memberRole}
                       onChange={(e) => setMemberRole(e.target.value)}
                       options={[
@@ -368,26 +403,34 @@ export function IdentityView() {
                         { value: 'owner', label: 'owner' },
                       ]}
                     />
-                    <Button type="submit">Assign Membership</Button>
+                    <Button type="submit">{t('identity:assignMembershipBtn')}</Button>
                   </form>
                 </div>
               </Card>
             </div>
           ) : null}
 
-          <Card title="Accounts" description={`${users.length} user(s)`}>
+          <Card
+            title={t('identity:accountsTitle')}
+            description={t('identity:accountsDesc', { count: users.length })}
+          >
             {users.length === 0 ? (
-              <EmptyState title="No users found" />
+              <EmptyState title={t('identity:noUsers')} />
             ) : (
-              <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Users table">
+              <div
+                className="admin-table-wrap"
+                tabIndex={0}
+                role="region"
+                aria-label={t('identity:usersTableAria')}
+              >
                 <table className="admin-table">
                   <thead>
                     <tr>
-                      <th>User</th>
-                      <th>Status</th>
-                      <th>Platform Role</th>
-                      <th>Tenant Memberships</th>
-                      <th>Actions</th>
+                      <th>{t('identity:colUser')}</th>
+                      <th>{t('identity:colStatus')}</th>
+                      <th>{t('identity:colPlatformRole')}</th>
+                      <th>{t('identity:colMemberships')}</th>
+                      <th>{t('identity:colActions')}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -399,7 +442,7 @@ export function IdentityView() {
                         </td>
                         <td>
                           <Badge tone={u.is_active ? 'ok' : 'err'} caps>
-                            {u.is_active ? 'active' : 'disabled'}
+                            {u.is_active ? t('identity:statusActive') : t('identity:statusDisabled')}
                           </Badge>
                         </td>
                         <td>
@@ -417,10 +460,13 @@ export function IdentityView() {
                                     type="button"
                                     size="sm"
                                     variant="ghost"
-                                    aria-label={`Remove ${u.email} from ${m.tenant_id}`}
+                                    aria-label={t('identity:removeMemberAria', {
+                                      email: u.email,
+                                      tenantId: m.tenant_id,
+                                    })}
                                     onClick={() => void handleRemoveMembership(m.tenant_id, u.id)}
                                   >
-                                    Remove
+                                    {t('common:actions.remove')}
                                   </Button>
                                 ) : null}
                               </span>
@@ -436,7 +482,7 @@ export function IdentityView() {
                               disabled={!canWrite}
                               onClick={() => void handleToggleUserActive(u)}
                             >
-                              {u.is_active ? 'Disable User' : 'Enable User'}
+                              {u.is_active ? t('identity:disableUser') : t('identity:enableUser')}
                             </Button>
                             {u.platform_role ? (
                               <Button
@@ -446,7 +492,7 @@ export function IdentityView() {
                                 disabled={!canWrite}
                                 onClick={() => void handleRevokePlatformRole(u.id)}
                               >
-                                Revoke Platform Role
+                                {t('identity:revokePlatformRole')}
                               </Button>
                             ) : null}
                           </div>
@@ -462,20 +508,25 @@ export function IdentityView() {
       ) : null}
 
       {tab === 'sessions' ? (
-        <Card title="Server-Tracked Sessions" description="Immediate 0s revocation across Host HTTP, WS, SSE, and Admin API">
+        <Card title={t('identity:sessionsTitle')} description={t('identity:sessionsDesc')}>
           {sessions.length === 0 ? (
-            <EmptyState title="No sessions recorded" />
+            <EmptyState title={t('identity:noSessions')} />
           ) : (
-            <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Sessions table">
+            <div
+              className="admin-table-wrap"
+              tabIndex={0}
+              role="region"
+              aria-label={t('identity:sessionsTableAria')}
+            >
               <table className="admin-table">
                 <thead>
                   <tr>
-                    <th>Session ID</th>
-                    <th>User</th>
-                    <th>Tenant</th>
-                    <th>State</th>
-                    <th>Expires</th>
-                    <th>Action</th>
+                    <th>{t('identity:colSessionId')}</th>
+                    <th>{t('identity:colUser')}</th>
+                    <th>{t('identity:colTenant')}</th>
+                    <th>{t('identity:colState')}</th>
+                    <th>{t('identity:colExpires')}</th>
+                    <th>{t('identity:colAction')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -486,7 +537,7 @@ export function IdentityView() {
                       <td className="admin-mono">{s.tenant_id}</td>
                       <td>
                         <Badge tone={s.active ? 'ok' : 'err'} caps>
-                          {s.active ? 'active' : 'revoked'}
+                          {s.active ? t('identity:stateActive') : t('identity:stateRevoked')}
                         </Badge>
                       </td>
                       <td className="admin-mono">{formatTimestamp(s.expires_at_ms)}</td>
@@ -498,7 +549,7 @@ export function IdentityView() {
                           disabled={!canWrite || !s.active}
                           onClick={() => void handleRevokeSession(s.session_id)}
                         >
-                          Revoke Session
+                          {t('identity:revokeSession')}
                         </Button>
                       </td>
                     </tr>
@@ -511,20 +562,25 @@ export function IdentityView() {
       ) : null}
 
       {tab === 'keys' ? (
-        <Card title="API Keys & Device Tokens" description="Explicit active / expired / revoked credential status">
+        <Card title={t('identity:keysTitle')} description={t('identity:keysDesc')}>
           {apiKeys.length === 0 ? (
-            <EmptyState title="No API keys or device tokens found" />
+            <EmptyState title={t('identity:noKeys')} />
           ) : (
-            <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="API keys table">
+            <div
+              className="admin-table-wrap"
+              tabIndex={0}
+              role="region"
+              aria-label={t('identity:keysTableAria')}
+            >
               <table className="admin-table">
                 <thead>
                   <tr>
-                    <th>Name & Prefix</th>
-                    <th>Tenant</th>
-                    <th>Kind / Role</th>
-                    <th>Status</th>
-                    <th>Expires</th>
-                    <th>Action</th>
+                    <th>{t('identity:colNamePrefix')}</th>
+                    <th>{t('identity:colTenant')}</th>
+                    <th>{t('identity:colKindRole')}</th>
+                    <th>{t('identity:colStatus')}</th>
+                    <th>{t('identity:colExpires')}</th>
+                    <th>{t('identity:colAction')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -540,7 +596,11 @@ export function IdentityView() {
                       <td>
                         <Badge tone="neutral">{k.token_kind}</Badge>{' '}
                         <Badge tone="neutral">{k.role}</Badge>
-                        {k.device_id ? <div className="admin-muted admin-mono">device: {k.device_id}</div> : null}
+                        {k.device_id ? (
+                          <div className="admin-muted admin-mono">
+                            {t('identity:devicePrefix', { deviceId: k.device_id })}
+                          </div>
+                        ) : null}
                       </td>
                       <td>
                         <ApiKeyStatusBadge status={k.status} />
@@ -554,7 +614,7 @@ export function IdentityView() {
                           disabled={!canWrite || k.status !== 'active'}
                           onClick={() => void handleRevokeKey(k)}
                         >
-                          Revoke Key
+                          {t('identity:revokeKey')}
                         </Button>
                       </td>
                     </tr>

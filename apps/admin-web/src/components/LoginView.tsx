@@ -4,10 +4,12 @@ import { Button, StatusBanner } from '@agistack/ui-primitives';
 import { useShallow } from 'zustand/react/shallow';
 
 import { adminApi } from '@/api/adminApi';
+import { useAdminI18n } from '@/i18n';
 import { useAdminStore } from '@/store/adminStore';
 import { errorMessage } from '@/utils/format';
 
 export function LoginView() {
+  const { locale, locales, setLocale, t } = useAdminI18n();
   const { setSession } = useAdminStore(useShallow((s) => ({ setSession: s.setSession })));
   const emailId = useId();
   const passwordId = useId();
@@ -42,17 +44,31 @@ export function LoginView() {
     <main className="admin-login-page">
       <section className="admin-login-card" aria-labelledby="admin-login-heading">
         <div className="admin-brand">
-          <div className="admin-brand-title" id="admin-login-heading">
-            <ShieldCheck size={20} aria-hidden="true" />
-            <span>AGI Stack SaaS Admin Portal</span>
+          <div className="admin-login-header">
+            <div className="admin-brand-title" id="admin-login-heading">
+              <ShieldCheck size={20} aria-hidden="true" />
+              <span>{t('auth:portalHeading')}</span>
+            </div>
+            <select
+              className="admin-pref-select"
+              style={{ flex: '0 0 auto' }}
+              aria-label={t('common:shell.languageLabel')}
+              data-testid="admin-login-locale-select"
+              value={locale}
+              onChange={(e) => setLocale(e.target.value)}
+            >
+              {locales.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
           </div>
-          <span className="admin-brand-sub">
-            Platform governance sign-in (PlatformSuperadmin, PlatformOperator, PlatformAuditor)
-          </span>
+          <span className="admin-brand-sub">{t('auth:portalSubtitle')}</span>
         </div>
 
         {error ? (
-          <StatusBanner tone="danger" title="Authentication failed" role="alert">
+          <StatusBanner tone="danger" title={t('auth:failedTitle')} role="alert">
             {error}
           </StatusBanner>
         ) : null}
@@ -60,7 +76,7 @@ export function LoginView() {
         <form onSubmit={handleSubmit} method="post" className="admin-section-stack">
           <div className="form-row">
             <label htmlFor={emailId} className="form-label">
-              Admin Email
+              {t('auth:emailLabel')}
             </label>
             <input
               id={emailId}
@@ -78,13 +94,13 @@ export function LoginView() {
               spellCheck={false}
               required
               disabled={submitting}
-              placeholder="superadmin@agistack.test"
+              placeholder={t('auth:emailPlaceholder')}
             />
           </div>
 
           <div className="form-row">
             <label htmlFor={passwordId} className="form-label">
-              Password
+              {t('auth:passwordLabel')}
             </label>
             <div className="admin-password-wrap">
               <input
@@ -105,7 +121,7 @@ export function LoginView() {
                 type="button"
                 variant="ghost"
                 aria-pressed={showPassword}
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                aria-label={showPassword ? t('auth:hidePassword') : t('auth:showPassword')}
                 onClick={() => setShowPassword((prev) => !prev)}
               >
                 {showPassword ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
@@ -115,7 +131,7 @@ export function LoginView() {
 
           <div className="form-row">
             <label htmlFor={tenantIdField} className="form-label">
-              Tenant Scope (Optional)
+              {t('auth:tenantScopeLabel')}
             </label>
             <input
               id={tenantIdField}
@@ -128,12 +144,12 @@ export function LoginView() {
               autoCapitalize="none"
               spellCheck={false}
               disabled={submitting}
-              placeholder="Leave blank for default home tenant"
+              placeholder={t('auth:tenantScopePlaceholder')}
             />
           </div>
 
           <Button type="submit" variant="primary" disabled={submitting}>
-            {submitting ? 'Signing in...' : 'Sign in to Admin Portal'}
+            {submitting ? t('auth:signingIn') : t('auth:submit')}
           </Button>
         </form>
       </section>
