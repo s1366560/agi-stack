@@ -2,7 +2,8 @@
 //! The caller has already checked the retained artifact digest for rollback.
 use agistack_runtime::scoped_api::service::{service_name, stream_service};
 use agistack_runtime::{
-    session_module, PluginManifestV2, PluginRuntimeKind, PluginUiRenderer, PluginUiViewChrome,
+    manifest::PluginUiSlotScope, session_module, PluginManifestV2, PluginRuntimeKind,
+    PluginUiRenderer, PluginUiViewChrome,
 };
 
 use super::session_approval::ui_grants;
@@ -28,6 +29,9 @@ pub(super) fn compatible(
     if before.ui.settings_view.is_none() && next.ui.settings_view.is_none() {
         return existing_view_change(before, next, restoring);
     }
+    if selector_export_alias(before, next) || (restoring && selector_export_alias(next, before)) {
+        return true;
+    }
     if !declares_ui_grants(before) || !declares_ui_grants(next) {
         return false;
     }
@@ -41,6 +45,34 @@ pub(super) fn compatible(
         }
         _ => false,
     }
+}
+
+// Both published modules export the same selector as default and by name.
+// Keep the old lease intact and accept only the declaration of that alias.
+fn selector_export_alias(original: &PluginManifestV2, named: &PluginManifestV2) -> bool {
+    if original.id != "agistack.cloud-edge"
+        || original.version != "0.3.0"
+        || named.version != "0.3.1"
+        || !matches!(service_name(original), Ok(Some("cloud-edge")))
+        || !granted_view(original)
+    {
+        return false;
+    }
+    let [slot] = original.ui.slots.as_slice() else {
+        return false;
+    };
+    if slot.id != "execution-target-selector"
+        || slot.slot != "composer.toolbar"
+        || slot.scope != PluginUiSlotScope::SessionMaybe
+        || slot.entry.as_deref() != Some("ui/client.mjs")
+        || slot.export_name.is_some()
+    {
+        return false;
+    }
+    let mut expected = original.clone();
+    expected.version.clone_from(&named.version);
+    expected.ui.slots[0].export_name = Some("ExecutionTargetSelector".into());
+    expected == *named
 }
 
 // A view-only service already has a client entry, even without a settings

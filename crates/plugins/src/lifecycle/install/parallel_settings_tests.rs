@@ -282,3 +282,84 @@ fn a_panel_can_change_its_copy_without_changing_its_lease_or_behavior() {
     });
     deny(|m| m.runtime.parallel = false);
 }
+
+fn cloud_edge_releases() -> (PluginManifestV2, PluginManifestV2) {
+    // The published manifests differ only in version and the selector export.
+    let mut named: PluginManifestV2 = toml::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../plugins/agistack.cloud-edge/agistack-plugin.toml"
+    )))
+    .unwrap();
+    named.version = "0.3.1".into();
+    let mut original = named.clone();
+    original.version = "0.3.0".into();
+    original.ui.slots[0].export_name = None;
+    original.validate().unwrap();
+    named.validate().unwrap();
+    (original, named)
+}
+
+#[test]
+fn cloud_edge_selector_accepts_upgrade_and_retained_rollback_only() {
+    let (original, named) = cloud_edge_releases();
+    assert!(!same_ui_contract(&original.ui, &named.ui));
+    assert_eq!(
+        classify_replacement(&original, &named, &[], false),
+        Ok(ReplacementMode::Normal)
+    );
+    assert_eq!(
+        classify_replacement(&named, &original, &[], true),
+        Ok(ReplacementMode::Normal)
+    );
+    // A second rollback may restore the retained newer package.
+    assert_eq!(
+        classify_replacement(&original, &named, &[], true),
+        Ok(ReplacementMode::Normal)
+    );
+    assert!(classify_replacement(&named, &original, &[], false).is_err());
+}
+
+#[test]
+fn cloud_edge_selector_rejects_other_surfaces_and_authority_changes() {
+    let (original, named) = cloud_edge_releases();
+    let deny = |old: &PluginManifestV2, new: &PluginManifestV2| {
+        let approved = &["ui:slot:header.actions"];
+        assert!(classify_replacement(old, new, approved, false).is_err());
+        assert!(classify_replacement(new, old, approved, true).is_err());
+    };
+    let change = |edit: fn(&mut PluginManifestV2)| {
+        let mut candidate = named.clone();
+        edit(&mut candidate);
+        deny(&original, &candidate);
+    };
+    change(|m| m.ui.slots[0].export_name = Some("OtherSelector".into()));
+    change(|m| m.ui.slots[0].entry = Some("ui/other.mjs".into()));
+    change(|m| m.ui.slots[0].action_event = Some("unrelated.event".into()));
+    change(|m| m.ui.settings_view = None);
+    change(|m| m.permissions.required.push("ui:slot:header.actions".into()));
+    change(|m| m.routes.clear());
+    change(|m| m.events.handles.clear());
+    change(|m| m.version = "0.3.2".into());
+    let mut already_named = original.clone();
+    already_named.ui.slots[0].export_name = Some("OtherSelector".into());
+    deny(&already_named, &named);
+    let both = |edit: fn(&mut PluginManifestV2)| {
+        let (mut old, mut new) = (original.clone(), named.clone());
+        edit(&mut old);
+        edit(&mut new);
+        deny(&old, &new);
+    };
+    both(|m| m.id = "test.other".into());
+    both(|m| m.permissions.required[0] = "event:request:host.service.other".into());
+    both(|m| m.ui.isolation = None);
+    both(|m| m.ui.slots[0].id = "another-selector".into());
+    both(|m| m.ui.slots[0].slot = "header.actions".into());
+    both(|m| m.ui.slots[0].scope = agistack_runtime::manifest::PluginUiSlotScope::Root);
+    both(|m| m.ui.slots[0].renderer = PluginUiRenderer::SandboxIframe);
+    both(|m| m.ui.slots[0].entry = Some("ui/other.mjs".into()));
+    both(|m| {
+        m.permissions
+            .required
+            .retain(|p| !p.starts_with("ui:slot:"))
+    });
+}
