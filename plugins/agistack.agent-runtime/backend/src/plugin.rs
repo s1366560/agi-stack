@@ -79,10 +79,15 @@ pub fn legacy_service_manifest(profile: &str, base_version: &str) -> Option<Plug
     );
     match (profile, base_version) {
         ("desktop", "0.2.1" | "0.2.2" | "0.2.3" | "0.2.4" | "0.2.5") => {
-            contract
-                .permissions
-                .required
-                .retain(|cap| !execution_router::ROUTING_CAPABILITIES.contains(&cap.as_str()));
+            // These historical builds predate remote execution. Their
+            // authority must not follow future changes to the live router.
+            contract.permissions.required.retain(|cap| {
+                !matches!(
+                    cap.as_str(),
+                    "event:request:agent.execution.dispatch"
+                        | "event:request:agent.execution.control"
+                )
+            });
         }
         (_, "0.2.6" | "0.2.7" | "0.3.0" | "0.3.1" | "0.3.2" | "0.3.3" | "0.3.4" | "0.3.5") => {}
         _ => return None,
