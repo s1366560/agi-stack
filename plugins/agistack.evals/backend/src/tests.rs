@@ -26,7 +26,10 @@ fn standalone_delivery_and_commands_match_the_declared_authority() {
     let manifest = manifest();
     manifest.validate().unwrap();
     assert_eq!(manifest.schema_version, "3.0");
-    assert_eq!(manifest.delivery.unwrap().provides["capability:evals"], 1);
+    assert_eq!(
+        manifest.delivery.as_ref().unwrap().provides["capability:evals"],
+        1
+    );
     assert!(manifest
         .permissions
         .required

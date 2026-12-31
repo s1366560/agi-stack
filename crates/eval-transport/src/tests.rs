@@ -597,7 +597,7 @@ impl ZeroPrivilegePlugin for OldGuest {
     }
 
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
-        host.activate_guest_service(Arc::new(Self))
+        host.activate_guest_service(Arc::new(Self)).await
     }
 }
 
