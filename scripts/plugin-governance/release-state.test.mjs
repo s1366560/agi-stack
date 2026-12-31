@@ -52,8 +52,19 @@ test('Stage 4B S5: repository receipts preserve bootstrap history across signed 
     .sort((a, b) => a.id.localeCompare(b.id));
   assert.ok(recordedOfficial.length >= 24, 'missing official bootstrap receipts');
   assert.deepEqual(officialReleases, recordedOfficial);
-  assert.equal(curatedReleases.length, 4);
-  assert.equal(curatedReleases.reduce((sum, c) => sum + c.exportedVersions.length, 0), 7);
+  const curated = new Map(curatedReleases.map((pkg) => [pkg.id, pkg]));
+  for (const name of ['json-tools', 'release-pack', 'text-metrics', 'nextgen-preview']) {
+    const id = `agistack-plugin-${name}`;
+    const initial = name === 'nextgen-preview' ? ['9.0.0-alpha.1'] : ['2.0.0', '2.0.1'];
+    for (const version of initial) {
+      assert.ok(curated.get(id)?.exportedVersions.includes(version), `missing bootstrap receipt ${id}@${version}`);
+    }
+  }
+  const recordedCurated = Object.entries(state.packages).filter(([, pkg]) => pkg.kind === 'curated');
+  assert.equal(curated.size, recordedCurated.length);
+  for (const [id, pkg] of recordedCurated) {
+    assert.deepEqual(curated.get(id)?.exportedVersions, Object.keys(pkg.version_digests).sort(compareSemver), id);
+  }
   for (const [id, initial] of [['agistack.plugin-tools', '0.2.7'], ['agistack.bot', '0.4.0']]) {
     const pkg = state.packages[id];
     assert.ok(compareSemver(pkg.latest_stable_version, initial) >= 0, id);
