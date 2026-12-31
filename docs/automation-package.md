@@ -30,7 +30,7 @@ agistack-host plugin sign "$release" --key "$PUBLISHER_KEY"
 agistack-host plugin verify "$release" --trusted-keys "$TRUSTED_KEYS"
 ```
 
-外层包与每个组件必须由同一发布者签名。归档只接受两个指定身份的并行 Wasm 组件，并校验各自的宿主服务。外层签名覆盖两个完整归档的摘要。不要重新签署已发布的相同版本，时间戳变化也会改变归档。
+外层包与每个组件必须由同一发布者签名。归档只接受两个指定身份的并行 Wasm 组件，并校验各自的清单与兼容性。外层签名覆盖两个完整归档的摘要。不要重新签署已发布的相同版本，时间戳变化也会改变归档。
 
 ## 预检与接管
 

@@ -271,4 +271,4 @@ LLM_PROVIDER=local LLM_MODEL=echo AGISTACK_MODELS_DEV_OFFLINE=1 agistack-host \
   --prompt "Hello"
 ```
 
-四种 Profile 均支持重复传入本地 `--plugin-package`。预检会验证签名、兼容性、路由传输和必需依赖。使用 `event:request:host.service.*` 的包必须明确声明一个具体服务，并且始终需要受信发布者。启动参数仅补装缺失的包，跳过已安装项，切换和升级使用管理接口。预检成功后按依赖逐包提交，实际挂载失败只回滚该包。`--disable-external-plugins` 优先于补装。`make headless` 使用临时密钥和目录执行同一流程。
+四种 Profile 均支持重复传入本地 `--plugin-package`。预检会验证签名、兼容性、路由传输和必需依赖。当前第一方包均可由默认宿主运行。使用 `event:request:host.service.*` 的历史包必须明确声明一个具体服务，需要受信发布者及[启用对应兼容特性的宿主](plugin-independent-delivery.md#宿主适配器退出)。启动参数仅补装缺失的包，跳过已安装项，切换和升级使用管理接口。预检成功后按依赖逐包提交，实际挂载失败只回滚该包。`--disable-external-plugins` 优先于补装。`make headless` 使用临时密钥和目录执行同一流程。

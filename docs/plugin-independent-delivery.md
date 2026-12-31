@@ -175,7 +175,7 @@ export const agistackUi = {
 ## 切换与回退
 
 1. 核对当前版本、可信发布者、变更权限、依赖、数据读写和保留槽。首次从宿主服务迁到独立 Wasm 时，要求同一可信发布者，且公开路由、事件、依赖、设置、投影和 UI 入口保持兼容。
-2. 宿主仅关闭被替换实例的调用入口，等待正在运行的调用结束。默认最多等待 30 秒。失败、取消或超时会重新开放旧实例。已经提交的操作不能再报告为取消。
+2. 宿主仅关闭被替换实例的调用入口，等待正在运行的调用结束。默认最多等待 30 秒。失败、取消或超时会重新开放旧实例。若旧版本尚不支持并行安装，首次切换同样需要排空，但不会为它创建并行回退槽。已经提交的操作不能再报告为取消。
 3. 常规兼容更新沿用双版本机制。旧任务和界面仍持有旧版时，不能回收被占用的槽位。回退绑定当前发布修订号，重新检查旧包、发布者、权限和数据契约。普通安装请求不能绕过降级限制。
 4. 集群把升级审批和版本一起入队。执行副本验证签名及解包后的目录绑定，按当前安装和已授予权限重建预览，检查通过后用期望修订号提交目标配置。普通下载校验使用归档摘要。各副本独立验证并排空，切换期间可能短时运行不同版本，因此数据契约仍须双向可读。
 
@@ -193,15 +193,30 @@ export const agistackUi = {
 
 ```bash
 make test-plugin-standalone
-cargo build --locked -p agistack-host -p agistack-plugin-host -p agistack-plugin-cli \
-  --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
+make plugin-test-host
 AGISTACK_HOST_BIN="$PWD/target/debug/agistack-host" \
 AGISTACK_PLUGIN_WASM_TARGET_DIR="$PWD/target/plugin-wasm" \
-node --test --test-concurrency=1 tests/e2e/plugin_workspace_upgrade.mjs \
-  tests/e2e/plugin_bot_agent_upgrade.mjs tests/e2e/plugin_restricted_stdio.mjs
+node --test --test-concurrency=1 tests/e2e/plugin_stream_upgrade.mjs \
+  tests/e2e/plugin_workspace_upgrade.mjs tests/e2e/plugin_mcp_upgrade.mjs \
+  tests/e2e/plugin_bot_upgrade.mjs tests/e2e/plugin_bot_acp_upgrade.mjs \
+  tests/e2e/plugin_bot_agent_upgrade.mjs tests/e2e/cua/packaged_helper.mjs \
+  tests/e2e/plugin_opensky_upgrade.mjs tests/e2e/plugin_cloud_edge.mjs
 ```
 
-[工作区用例](../tests/e2e/plugin_workspace_upgrade.mjs)让一个旧调用等待工具审批，逐个更新工具、PTC、技能和挂载资源，再验证新旧调用各自的输出、终端状态与回退结果。宿主进程在整个过程中保持不变。[Bridge 用例](../tests/e2e/plugin_bot_agent_upgrade.mjs)从旧适配器迁到 Wasm，跨升级和回退检查会话与审批。[受限程序用例](../tests/e2e/plugin_restricted_stdio.mjs)验证签名信任、程序摘要以及宿主调用回显。排空期间的流式响应、取消等待和并发访问由[运行时测试](../crates/runtime/src/upgrade/drain.rs)覆盖。可以单独执行 `cargo test --locked -p agistack-runtime --lib drain`。
+`make test-plugin-standalone` 检查默认宿主依赖树，启动空白 Desktop，按依赖安装全部签名包，验证自动化包接管组件和实际路由。第二步构建可加载历史包的宿主，运行以下独立场景。
+
+| 用例 | 验证内容 |
+| --- | --- |
+| [模型和 Agent](../tests/e2e/plugin_stream_upgrade.mjs) | 首次切换时的授权、在途流排空和新旧会话的版本绑定 |
+| [工作区](../tests/e2e/plugin_workspace_upgrade.mjs) | 等待审批时更新工具、PTC、技能与挂载资源，检查终端及附件 |
+| [MCP](../tests/e2e/plugin_mcp_upgrade.mjs) | 保持下游程序不变，切换工具描述、排空连接并回退 |
+| [Bot](../tests/e2e/plugin_bot_upgrade.mjs)、[ACP](../tests/e2e/plugin_bot_acp_upgrade.mjs) 和 [Bridge](../tests/e2e/plugin_bot_agent_upgrade.mjs) | 新旧任务认领、通道审批、会话归属及回退 |
+| [CUA](../tests/e2e/cua/packaged_helper.mjs) 和 [Opensky](../tests/e2e/plugin_opensky_upgrade.mjs) | 包内原生助手、版本化响应、长连接与桌面能力边界 |
+| [云边与沙箱](../tests/e2e/plugin_cloud_edge.mjs) | 独立切换设备和沙箱插件，检查反向隧道、取消与重连。跨端用例需要 PostgreSQL 和 MinIO 测试环境 |
+
+还可运行 `make test-plugin-process-native` 检查受限子进程的签名、程序摘要和调用结果。排空期间的流式响应、取消等待和并发访问由[运行时测试](../crates/runtime/src/upgrade/drain.rs)覆盖。可单独执行 `cargo test --locked -p agistack-runtime --lib drain`。
+
+在共享构建机上，若打包等待 Cargo 锁超时，可为测试设置 `AGISTACK_E2E_PACK_TIMEOUT_MS`。如需在多个套件间复用同一份源码构建的无签名包，将 `AGISTACK_E2E_UNSIGNED_CACHE` 指向本次运行的空目录。改动源码或工具链后换用新的空目录。每次测试独立签名，修改过的升级样本不写入共享目录。
 
 ## 市场与数据退役
 
