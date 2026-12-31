@@ -16,11 +16,18 @@ async fn ask(
     op: &str,
     input: Value,
 ) -> RuntimeResult<Value> {
+    if host.manifest().schema_version == "3.0" {
+        return host.resource_policy(caller, op, input).await;
+    }
+    #[cfg(any(feature = "legacy-services", test))]
     if host.has_stream_policy() {
         return host.stream_policy(caller, op, input).await;
     }
     // A pre-stream signed package or an embedded test adapter.
-    crate::policy::dispatch(op, input).ok_or_else(invalid)
+    #[cfg(any(feature = "legacy-services", test))]
+    return crate::legacy_policy::dispatch(op, input).ok_or_else(invalid);
+    #[cfg(not(any(feature = "legacy-services", test)))]
+    Err(invalid())
 }
 
 pub(super) async fn command(

@@ -21,7 +21,7 @@ use super::auth::{
     normalize_tenant_id, paginate_session_events_range_response, session_missing_or_reclaimed_http,
     validate_http_workspace_root_opt, validate_session_id,
 };
-use super::{parse_approval_decision, AgentRuntimePlugin};
+use super::{parse_approval_decision, HarnessResources};
 
 // Resolve only the recorded reference of an authorized session. The picker
 // directory intentionally omits enabled presets used for internal workflows.
@@ -71,7 +71,7 @@ fn supports_follow_up(manifest: &agistack_plugin_sdk::native::PluginManifestV2) 
         .any(|r| r.method == "POST" && r.path == FOLLOW_UP_PATH)
 }
 
-impl AgentRuntimePlugin {
+impl HarnessResources {
     pub(super) fn register_http_routes(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         self.operations.register_query(host)?;
         let is_cloud = host.runtime_profile().eq_ignore_ascii_case("cloud");
@@ -788,8 +788,9 @@ mod compatibility {
 
     #[test]
     fn only_contracts_with_a_follow_up_write_route_enable_guarded_submission() {
-        assert!(supports_follow_up(&crate::manifest()));
-        let legacy = super::super::legacy_service_manifest("desktop", "0.3.14").unwrap();
+        assert!(supports_follow_up(&crate::legacy_agent_manifest()));
+        let mut legacy = crate::legacy_agent_manifest();
+        legacy.routes.retain(|route| route.path != FOLLOW_UP_PATH);
         assert!(!supports_follow_up(&legacy));
     }
 }

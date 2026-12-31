@@ -20,7 +20,7 @@ use super::auth::{
     authorize_existing_session, ensure_or_authorize_session, map_tenant_write_runtime_error,
     normalize_tenant_id,
 };
-use super::{events, parse_approval_decision, AgentRuntimePlugin};
+use super::{events, parse_approval_decision, HarnessResources};
 
 mod authorize;
 mod overrides;
@@ -33,7 +33,7 @@ mod title;
 // deadline. This budget only limits waiting for a reply, never child runtime.
 const CHILD_REPLY: std::time::Duration = std::time::Duration::from_secs(3);
 
-impl AgentRuntimePlugin {
+impl HarnessResources {
     pub(super) fn register_event_handlers(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         self.register_targets(host)?;
         self.register_schedule_title(host)?;

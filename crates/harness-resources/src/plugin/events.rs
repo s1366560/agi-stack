@@ -81,7 +81,7 @@ fn preset_targets(catalog: &PresetCatalog, resolve: Option<&str>) -> Vec<String>
         .collect()
 }
 
-impl AgentRuntimePlugin {
+impl HarnessResources {
     pub(crate) fn register_targets(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         self.register_live_input(host)?;
         let rt = self.harness.clone();

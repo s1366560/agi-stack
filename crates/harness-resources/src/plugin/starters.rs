@@ -1,6 +1,6 @@
 //! Only facts from the authorized workspace and live tool catalog determine
 //! availability. A separate, opt-in model call can select one of those actions.
-use super::{policy, workspace, AgentRuntimePlugin};
+use super::{policy, workspace, HarnessResources};
 use agistack_contracts::session::{StarterOptionsDto, StarterRequest};
 use agistack_harness::guards::PermissionPreset;
 use agistack_plugin_sdk::native::{
@@ -27,7 +27,7 @@ fn eligible(
     .collect()
 }
 
-impl AgentRuntimePlugin {
+impl HarnessResources {
     pub(super) fn register_starters(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         const PATH: &str = "/starters";
         if !host

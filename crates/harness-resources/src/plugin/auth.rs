@@ -16,7 +16,7 @@ use agistack_plugin_sdk::native::{
 use base64::Engine;
 use serde_json::Value;
 
-use super::AgentRuntimePlugin;
+use super::HarnessResources;
 use crate::AGENT_RUNTIME_PLUGIN_ID;
 
 pub(super) use agistack_agent_runtime_contracts::{
@@ -263,7 +263,7 @@ pub(super) fn map_tenant_write_runtime_error(err: &CoreError) -> RuntimeError {
     }
 }
 
-impl AgentRuntimePlugin {
+impl HarnessResources {
     pub(super) fn register_attachment_routes(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         {
             let h = Arc::clone(&self.harness);

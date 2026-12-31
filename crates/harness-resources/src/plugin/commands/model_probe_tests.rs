@@ -14,7 +14,7 @@ async fn session_model_reads_the_route_without_a_turn_or_a_local_fallback() {
     )
     .with_event_bus(kernel.events().clone())
     .into_arc();
-    let plugin = Arc::new(AgentRuntimePlugin::new(
+    let plugin = Arc::new(HarnessResources::new(
         harness,
         "workspace_write".into(),
         Arc::new(NoopWorkspace),

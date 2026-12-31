@@ -12,12 +12,12 @@ use serde_json::{json, Value};
 use super::super::auth::{
     authorize_existing_session, map_tenant_write_runtime_error, normalize_tenant_id,
 };
-use super::super::{events, AgentRuntimePlugin};
+use super::super::{events, HarnessResources};
 
 #[path = "commands_session_wait.rs"]
 mod wait;
 
-impl AgentRuntimePlugin {
+impl HarnessResources {
     pub(super) fn register_telemetry_and_session_commands(
         &self,
         host: &ScopedHostApi,

@@ -1,4 +1,4 @@
-use super::{auth, execution_router, policy, AgentRuntimePlugin};
+use super::{auth, execution_router, policy, HarnessResources};
 use agistack_contracts::session::{AgentModelStateDto, SessionModelStateDto};
 use agistack_contracts::{PermissionPresetDto, PresetSummaryDto};
 use agistack_plugin_sdk::native::{
@@ -6,7 +6,7 @@ use agistack_plugin_sdk::native::{
 };
 use std::sync::Arc;
 
-impl AgentRuntimePlugin {
+impl HarnessResources {
     pub(super) fn register_preset_routes(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         {
             let h = Arc::clone(&self.harness);

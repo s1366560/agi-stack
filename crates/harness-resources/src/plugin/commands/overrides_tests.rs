@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use serde_json::json;
 
-use crate::AgentRuntimePlugin;
+use crate::HarnessResources;
 
 #[derive(Default)]
 struct MemAttachments {
@@ -182,7 +182,7 @@ async fn agent_command_send_message_propagates_overrides_and_inline_attachments(
     .with_event_bus(kernel.events().clone())
     .into_arc();
 
-    let plugin = Arc::new(AgentRuntimePlugin::new(
+    let plugin = Arc::new(HarnessResources::new(
         Arc::clone(&harness),
         "workspace_write".into(),
         Arc::new(NoopWorkspace),
@@ -441,7 +441,7 @@ async fn remote_bail_and_failed_fence_reject_overrides_without_persisting_orphan
     .with_event_bus(kernel.events().clone())
     .into_arc();
 
-    let plugin = Arc::new(AgentRuntimePlugin::new(
+    let plugin = Arc::new(HarnessResources::new(
         Arc::clone(&harness),
         "workspace_write".into(),
         Arc::new(NoopWorkspace),

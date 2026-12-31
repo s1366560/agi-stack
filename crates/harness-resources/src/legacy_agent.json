@@ -1,0 +1,586 @@
+{
+  "schema_version": "2.1",
+  "id": "agistack.agent-runtime",
+  "name": "Agent Loop & Sessions",
+  "version": "0.6.0",
+  "description": "Event-sourced SessionLog, AgentLoopDriver, CompactionSeam, HITL approvals, and attachments.",
+  "category": "runtime",
+  "keywords": [
+    "agent",
+    "sessions",
+    "chat",
+    "loop",
+    "approvals"
+  ],
+  "listed_by_default": true,
+  "provides": [
+    "capability:agent-runtime"
+  ],
+  "projections": [],
+  "compatibility": {
+    "host_api": "^0.2.0",
+    "platforms": [
+      "*"
+    ],
+    "service_contracts": {
+      "agent-runtime": "^1.1.0"
+    }
+  },
+  "runtime": {
+    "kind": "wasm_module",
+    "parallel": true,
+    "entry": "backend/plugin.wasm",
+    "tools": [],
+    "allowed_host_tools": [],
+    "mcp_servers": [],
+    "limits": {}
+  },
+  "dependencies": [
+    {
+      "target": "capability:llm",
+      "optional": true
+    },
+    {
+      "target": "capability:workspace-tools",
+      "optional": true
+    },
+    {
+      "target": "capability:dev-workspace",
+      "optional": true
+    }
+  ],
+  "permissions": {
+    "required": [
+      "event:publish:wire.session_event",
+      "event:publish:wire.stream_frame",
+      "event:publish:wire.projection",
+      "event:publish:agent.session.deleted",
+      "event:handle:agent.command.plugin_event",
+      "event:handle:agent.command.targets",
+      "event:handle:agent.command.open_private",
+      "event:handle:agent.command.steer_private",
+      "event:handle:agent.command.suggest_schedule_title",
+      "event:handle:agent.command.authorize",
+      "event:handle:agent.command.snapshot",
+      "event:handle:agent.command.send_message",
+      "event:handle:agent.command.steer",
+      "event:handle:agent.command.cancel",
+      "event:handle:agent.command.resolve_approval",
+      "event:handle:agent.command.approvals.list",
+      "event:handle:agent.subagent.spawn",
+      "event:handle:agent.subagent.list",
+      "event:handle:agent.subagent.wait",
+      "event:handle:agent.subagent.cancel",
+      "event:handle:agent.audit.record",
+      "event:handle:agent.audit.list",
+      "event:handle:agent.telemetry.summary",
+      "event:handle:agent.session.events",
+      "event:handle:agent.session.distill",
+      "event:subscribe:llm.model.rebound",
+      "event:subscribe:sandbox.config.updated",
+      "event:subscribe:workspace.switched",
+      "event:subscribe:workspace.reload",
+      "event:request:host.service.agent-runtime",
+      "llm:use",
+      "route:register:/operations/{id}",
+      "route:register:/operations/{id}/review",
+      "route:register:/starters",
+      "route:register:/presets",
+      "route:register:/permissions",
+      "route:register:/sessions",
+      "route:register:/sessions/search",
+      "route:register:/sessions/{id}",
+      "route:register:/sessions/{id}/title",
+      "route:register:/sessions/{id}/meta",
+      "route:register:/sessions/{id}/events",
+      "route:register:/sessions/{id}/lineage",
+      "route:register:/sessions/{id}/export",
+      "route:register:/sessions/{id}/messages",
+      "route:register:/sessions/{id}/follow-up",
+      "route:register:/sessions/{id}/steer",
+      "route:register:/sessions/{id}/cancel",
+      "route:register:/sessions/{id}/fork",
+      "route:register:/sessions/{id}/approvals",
+      "route:register:/sessions/{id}/approvals/{call_id}",
+      "route:register:/sessions/{id}/attachments",
+      "route:register:/attachments/{id}",
+      "storage:journal:self",
+      "ui:view",
+      "ui:client_module",
+      "event:request:workspace.snapshot",
+      "event:request:cua.permission.check",
+      "event:request:opensky.sharing.check",
+      "event:request:agent.execution.dispatch",
+      "event:request:agent.execution.control",
+      "event:subscribe:host.plugin.activated",
+      "event:subscribe:host.plugin.deactivated"
+    ],
+    "optional": [
+      "ui:notify"
+    ],
+    "declares": [
+      {
+        "id": "agistack.agent-runtime:read",
+        "description": "Read sessions, transcripts, presets, and attachments",
+        "default_roles": [
+          "owner",
+          "admin",
+          "member",
+          "viewer"
+        ]
+      },
+      {
+        "id": "agistack.agent-runtime:write",
+        "description": "Create sessions, send prompts, fork, steer, and resolve approvals",
+        "default_roles": [
+          "owner",
+          "admin",
+          "member"
+        ]
+      }
+    ]
+  },
+  "events": {
+    "metadata_only_topics": [
+      "agent.*",
+      "tools.*",
+      "wire.*",
+      "llm.*",
+      "prompt.assemble"
+    ],
+    "intercepts": [],
+    "publishes": [
+      {
+        "client_visible": false,
+        "mode": "serial",
+        "topic": "wire.session_event",
+        "description": "Canonical session_event wire frame"
+      },
+      {
+        "client_visible": false,
+        "mode": "serial",
+        "topic": "wire.stream_frame",
+        "description": "Canonical stream_frame wire frame"
+      },
+      {
+        "client_visible": false,
+        "mode": "serial",
+        "topic": "wire.projection",
+        "description": "Canonical projection wire frame"
+      },
+      {
+        "client_visible": false,
+        "mode": "serial",
+        "topic": "agent.session.deleted",
+        "description": "Emitted when a session is permanently deleted"
+      }
+    ],
+    "subscribes": [
+      {
+        "topic": "llm.model.rebound",
+        "description": "Hot-rebind active LLM provider/model on HarnessRuntime"
+      },
+      {
+        "topic": "sandbox.config.updated",
+        "description": "Update live tool timeout budget"
+      },
+      {
+        "topic": "workspace.switched",
+        "description": "Update active host-default workspace root on HarnessRuntime"
+      },
+      {
+        "topic": "workspace.reload",
+        "description": "Revalidate mounted folders against the current workspace snapshot"
+      },
+      {
+        "topic": "host.plugin.activated",
+        "description": "Reconcile the workspace provider lifecycle"
+      },
+      {
+        "topic": "host.plugin.deactivated",
+        "description": "Reconcile the workspace provider lifecycle"
+      }
+    ],
+    "handles": [
+      {
+        "topic": "agent.command.plugin_event",
+        "description": "Agent runtime handler for agent.command.plugin_event"
+      },
+      {
+        "topic": "agent.command.targets",
+        "description": "Agent runtime handler for agent.command.targets"
+      },
+      {
+        "topic": "agent.command.open_private",
+        "description": "Agent runtime handler for agent.command.open_private"
+      },
+      {
+        "topic": "agent.command.steer_private",
+        "description": "Agent runtime handler for agent.command.steer_private"
+      },
+      {
+        "topic": "agent.command.suggest_schedule_title",
+        "description": "Suggest a schedule title on explicit request without executing a task"
+      },
+      {
+        "topic": "agent.command.authorize",
+        "description": "Agent runtime handler for agent.command.authorize"
+      },
+      {
+        "topic": "agent.command.snapshot",
+        "description": "Agent runtime handler for agent.command.snapshot"
+      },
+      {
+        "topic": "agent.command.send_message",
+        "description": "Agent runtime handler for agent.command.send_message"
+      },
+      {
+        "topic": "agent.command.steer",
+        "description": "Agent runtime handler for agent.command.steer"
+      },
+      {
+        "topic": "agent.command.cancel",
+        "description": "Agent runtime handler for agent.command.cancel"
+      },
+      {
+        "topic": "agent.command.resolve_approval",
+        "description": "Agent runtime handler for agent.command.resolve_approval"
+      },
+      {
+        "topic": "agent.command.approvals.list",
+        "description": "Agent runtime handler for agent.command.approvals.list"
+      },
+      {
+        "topic": "agent.subagent.spawn",
+        "description": "Agent runtime handler for agent.subagent.spawn"
+      },
+      {
+        "topic": "agent.subagent.list",
+        "description": "Agent runtime handler for agent.subagent.list"
+      },
+      {
+        "topic": "agent.subagent.wait",
+        "description": "Agent runtime handler for agent.subagent.wait"
+      },
+      {
+        "topic": "agent.subagent.cancel",
+        "description": "Agent runtime handler for agent.subagent.cancel"
+      },
+      {
+        "topic": "agent.audit.record",
+        "description": "Agent runtime handler for agent.audit.record"
+      },
+      {
+        "topic": "agent.audit.list",
+        "description": "Agent runtime handler for agent.audit.list"
+      },
+      {
+        "topic": "agent.telemetry.summary",
+        "description": "Agent runtime handler for agent.telemetry.summary"
+      },
+      {
+        "topic": "agent.session.events",
+        "description": "Agent runtime handler for agent.session.events"
+      },
+      {
+        "topic": "agent.session.distill",
+        "description": "Agent runtime handler for agent.session.distill"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/operations/{id}",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "Read an authenticated operation receipt"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/operations/{id}/review",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Resume an eligible failed operation"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/starters",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Check available starter actions and optionally ask the model to choose one"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/presets",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "List agent presets"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/permissions",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "Get permission preset"
+    },
+    {
+      "response_mode": "unary",
+      "method": "PUT",
+      "path": "/permissions",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Update permission preset"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/sessions",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "List sessions"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/sessions",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Create a session"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/sessions/search",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "Full-text search sessions"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/sessions/{id}",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "Get session snapshot"
+    },
+    {
+      "response_mode": "unary",
+      "method": "DELETE",
+      "path": "/sessions/{id}",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Delete a session"
+    },
+    {
+      "response_mode": "unary",
+      "method": "PUT",
+      "path": "/sessions/{id}/title",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Rename a session"
+    },
+    {
+      "response_mode": "unary",
+      "method": "PUT",
+      "path": "/sessions/{id}/meta",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Update session workspace, pin, archive, or title metadata"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/sessions/{id}/events",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "List session events"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/sessions/{id}/lineage",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "Get session fork lineage"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/sessions/{id}/export",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "Export session as md or jsonl"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/sessions/{id}/messages",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Send message and run turn"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/sessions/{id}/follow-up",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Submit a time-limited message to a specific existing conversation"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/sessions/{id}/steer",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Enqueue mid-turn steer"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/sessions/{id}/cancel",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Cancel active turn"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/sessions/{id}/fork",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Fork session"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/sessions/{id}/approvals",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "List pending approvals"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/sessions/{id}/approvals/{call_id}",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Resolve pending approval"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/sessions/{id}/attachments",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "List session attachments"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/sessions/{id}/attachments",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:write",
+      "description": "Upload local attachment"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/attachments/{id}",
+      "auth": "required",
+      "permission": "agistack.agent-runtime:read",
+      "description": "Download local attachment bytes"
+    }
+  ],
+  "settings": {
+    "placement": "settings",
+    "scope": "tenant",
+    "category": "agent-loop",
+    "secret_fields": [],
+    "schema": {
+      "type": "object",
+      "properties": {
+        "preset": {
+          "enum": [
+            "read_only",
+            "workspace_write",
+            "full_access"
+          ],
+          "title": "Tool Permission Preset",
+          "x-preserve-explicit": true,
+          "type": "string"
+        }
+      }
+    },
+    "defaults": {
+      "preset": "workspace_write"
+    },
+    "ui_schema": {
+      "preset": {
+        "confirm_value": "full_access",
+        "help": "Controls live approval gating for mutating and elevated tools.",
+        "label": "Tool Permission Preset"
+      }
+    }
+  },
+  "ui": {
+    "binding": {
+      "version": 1,
+      "role": "chat",
+      "target": "view",
+      "key": "chat"
+    },
+    "isolation": "sandbox",
+    "slots": [],
+    "external_imports": [],
+    "views": [
+      {
+        "id": "chat",
+        "title": "Agent Chat",
+        "description": "Streaming agent sessions, tool cards, plan approvals, and attachments",
+        "icon": "message-square",
+        "nav_group": "work",
+        "order": 10,
+        "chrome": "fullscreen",
+        "renderer": "client_module",
+        "entry": "ui/client.mjs"
+      }
+    ],
+    "commands": [
+      {
+        "id": "open-chat",
+        "title": "Open Agent Chat",
+        "keywords": [
+          "chat",
+          "agent",
+          "sessions"
+        ],
+        "view_id": "agistack.agent-runtime:chat"
+      }
+    ],
+    "settings_view": {
+      "id": "permissions-config",
+      "title": "Agent permissions",
+      "description": "Global tool permissions for the current runtime and future starts.",
+      "icon": "shield",
+      "nav_group": "settings",
+      "order": 10,
+      "renderer": "client_module",
+      "entry": "ui/client.mjs"
+    },
+    "notifications": {
+      "types": [
+        "notice"
+      ]
+    }
+  },
+  "assets": {
+    "ui_dir": "ui"
+  }
+}

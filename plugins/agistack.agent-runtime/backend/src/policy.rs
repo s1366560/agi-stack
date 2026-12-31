@@ -180,3 +180,65 @@ mod tests {
         );
     }
 }
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn route(
+    method: &str,
+    path: &str,
+    params: &std::collections::BTreeMap<String, String>,
+) -> Option<&'static str> {
+    use agistack_agent_runtime_contracts::operations::operation;
+    // Preserve static segments (including /sessions/search). Two path
+    // parameters can have the same value, so never substitute by string value.
+    let parts = path.trim_matches('/').split('/').collect::<Vec<_>>();
+    let template = match parts.as_slice() {
+        ["sessions", id, "approvals", call]
+            if params.get("id")? == id && params.get("call_id")? == call =>
+        {
+            "/sessions/{id}/approvals/{call_id}".to_string()
+        }
+        ["sessions" | "operations" | "attachments", id, ..]
+            if params.contains_key("id") && params.get("id")? == id =>
+        {
+            let mut parts = parts.clone();
+            parts[1] = "{id}";
+            format!("/{}", parts.join("/"))
+        }
+        _ if params.is_empty() => path.to_owned(),
+        _ => return None,
+    };
+    operation(method, &template)
+}
+
+#[test]
+fn route_selection_preserves_static_paths_and_equal_opaque_parameters() {
+    let params = [
+        ("id".into(), "equal".into()),
+        ("call_id".into(), "equal".into()),
+    ]
+    .into();
+    assert_eq!(
+        route("POST", "/sessions/equal/approvals/equal", &params),
+        Some("approval.resolve")
+    );
+    assert_eq!(
+        route("POST", "/sessions/equal/approvals/other", &params),
+        None
+    );
+    assert_eq!(
+        route("GET", "/sessions/search", &Default::default()),
+        Some("session.search")
+    );
+    assert_eq!(
+        route(
+            "GET",
+            "/sessions/search",
+            &[("id".into(), "search".into())].into()
+        ),
+        Some("session.snapshot")
+    );
+    assert_eq!(
+        route("DELETE", "/sessions/other", &Default::default()),
+        None
+    );
+}

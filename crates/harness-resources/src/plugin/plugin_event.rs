@@ -1,12 +1,12 @@
 //! Append only a verified publisher's own custom session event.
 use super::auth::authorize_existing_session;
-use super::{events, AgentRuntimePlugin};
+use super::{events, HarnessResources};
 use agistack_agent_runtime_contracts::TOPIC_AGENT_CMD_PLUGIN_EVENT;
 use agistack_plugin_sdk::native::{RuntimeError, RuntimeResult, ScopedHostApi};
 use serde_json::json;
 use std::sync::Arc;
 
-impl AgentRuntimePlugin {
+impl HarnessResources {
     pub(crate) fn register_plugin_event(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         let harness = self.harness.clone();
         let api = host.clone();

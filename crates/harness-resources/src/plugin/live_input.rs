@@ -76,7 +76,7 @@ pub(crate) async fn run_fence<'a>(
     }))
 }
 
-impl AgentRuntimePlugin {
+impl HarnessResources {
     pub(super) fn register_live_input(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         let h = self.harness.clone();
         let scoped = host.clone();

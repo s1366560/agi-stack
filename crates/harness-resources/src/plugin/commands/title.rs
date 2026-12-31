@@ -1,10 +1,10 @@
 //! No schedule is created or executed by this endpoint. Probing never contacts the model.
-use super::{AgentRuntimePlugin, Arc, RuntimeError, RuntimeResult, ScopedHostApi};
+use super::{HarnessResources, Arc, RuntimeError, RuntimeResult, ScopedHostApi};
 use serde_json::json;
 
 const TITLE_TOPIC: &str = "agent.command.suggest_schedule_title";
 
-impl AgentRuntimePlugin {
+impl HarnessResources {
     pub(super) fn register_schedule_title(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         if !host
             .manifest()
