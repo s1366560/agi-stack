@@ -78,3 +78,94 @@ test('process permission pairs are exact and resource ports also support in-proc
   assert.equal(code(sample), null);
   assert.ok(auditPluginContractChange({ manifest: sample }).requiredCapabilities.includes(capability));
 });
+
+test('in-process resource ports bind all protected grants and require target capabilities', () => {
+  for (const [port, grants] of [
+    ['device_transport', ['device:transport', 'storage:kv:self', 'storage:journal:self', 'secret:self']],
+    ['tool_access', ['storage:journal:self']],
+    ['journal_worker', ['storage:journal:self', 'storage:kv:self']],
+    ['mcp_connections', ['mcp:connections', 'secret:self']],
+    ['harness', ['llm:use', 'storage:journal:self']],
+    ['model_provider', ['llm:bind', 'llm:use', 'storage:kv:self', 'secret:self']],
+    ['desktop_control', ['desktop:control']],
+    ['desktop_assistant', ['desktop:surface', 'desktop:consent']],
+    ['mounts', ['workspace:mounts']],
+    ['tool_runtime', ['sandbox:exec', 'network:public_https']],
+  ]) {
+    const sample = manifest();
+    delete sample.delivery.delegations;
+    delete sample.runtime.execution;
+    delete sample.runtime.activation;
+    const request = 'event:request:host.' + port;
+    const code = () => auditPluginContractChange({ manifest: sample }).code;
+    sample.permissions.optional = [request];
+    assert.equal(code(), 'BLOCK_INVALID_DELIVERY');
+    delete sample.permissions.optional;
+    sample.permissions.required.push(request, ...grants);
+    assert.equal(code(), 'BLOCK_UNDECLARED_RUNTIME_FEATURE');
+    sample.compatibility.required_capabilities.push('host_port:' + port + ':v1');
+    assert.equal(code(), null);
+    for (const missing of grants) {
+      sample.permissions.required = [request, ...grants.filter(g => g !== missing)];
+      assert.equal(code(), 'BLOCK_INVALID_DELIVERY');
+    }
+  }
+});
+
+test('only approved desktop programs can be bound to a v3 host resource', () => {
+  for (const [id, bucket, key, program, port, grants] of [
+    ['agistack.opensky', 'ui', 'native_companion', 'agistack-opensky-ui', 'desktop_assistant', ['desktop:surface','desktop:consent']],
+    ['agistack.cua', 'runtime', 'desktop_helper', 'agistack-cua-helper', 'desktop_control', ['desktop:control']],
+  ]) {
+    const sample = manifest();
+    delete sample.delivery.delegations;
+    delete sample.runtime.execution;
+    delete sample.runtime.activation;
+    sample.id = id;
+    sample.compatibility.platforms = ['desktop'];
+    sample.compatibility.required_capabilities.push('host_port:' + port + ':v1');
+    sample.permissions.required = ['event:request:host.' + port, ...grants];
+    sample[bucket] ??= {};
+    sample[bucket][key] = { program };
+    const code = manifest => auditPluginContractChange({ manifest }).code;
+    assert.equal(code(sample), null);
+    for (const mutate of [
+      m => { m.id = 'example.impostor'; },
+      m => { m[bucket][key].program = 'other'; },
+      m => { m.permissions.required.shift(); },
+      m => { m.runtime.execution = 'process'; },
+    ]) {
+      const copy = structuredClone(sample);
+      mutate(copy);
+      assert.equal(code(copy), 'BLOCK_INVALID_DELIVERY');
+    }
+  }
+});
+
+test('workspace sockets only run on the declared instance and transport port', () => {
+  for (const [id, path, port, grants] of [
+    ['agistack.dev-workspace', '/terminals/{id}', 'mounts', ['workspace:mounts']],
+    ['agistack.cloud-edge', '/device-tunnel', 'device_transport', ['device:transport','storage:journal:self','storage:kv:self','secret:self']],
+  ]) {
+    const sample = manifest();
+    delete sample.delivery.delegations;
+    delete sample.runtime.execution;
+    delete sample.runtime.activation;
+    sample.id = id;
+    sample.routes = [{ method: 'WS', path }];
+    sample.compatibility.required_capabilities.push('host_port:' + port + ':v1');
+    sample.permissions.required = ['event:request:host.' + port, ...grants];
+    const code = manifest => auditPluginContractChange({ manifest }).code;
+    assert.equal(code(sample), null);
+    for (const mutate of [
+      m => { m.id = 'example.other'; },
+      m => { m.routes[0].path = '/unknown'; },
+      m => { m.permissions.required.shift(); },
+      m => { m.runtime.execution = 'process'; },
+    ]) {
+      const copy = structuredClone(sample);
+      mutate(copy);
+      assert.equal(code(copy), 'BLOCK_INVALID_DELIVERY');
+    }
+  }
+});

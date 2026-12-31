@@ -28,6 +28,22 @@
     "sandboxPort": {
       "enum": ["event:request:host.sandbox_duplex", "event:request:host.sandbox"]
     },
+    "resourcePort": {
+      "enum": [
+        "event:request:host.model_provider",
+        "event:request:host.desktop_control",
+        "event:request:host.desktop_assistant",
+        "event:request:host.device_transport",
+        "event:request:host.tool_access",
+        "event:request:host.journal_worker",
+        "event:request:host.mcp_connections",
+        "event:request:host.harness",
+        "event:request:host.mounts",
+        "event:request:host.tool_runtime",
+        "event:request:host.sandbox",
+        "event:request:host.sandbox_duplex"
+      ]
+    },
     "processGrant": {
       "type": "string",
       "anyOf": [
@@ -61,39 +77,136 @@
   "allOf": [
     {
       "properties": { "permissions": { "properties": {
-        "optional": { "items": { "not": { "$ref": "#/$defs/sandboxPort" } } }
+        "optional": { "items": { "not": { "$ref": "#/$defs/resourcePort" } } }
       } } }
     },
     {
       "if": { "required": ["permissions"], "properties": { "permissions": {
-        "required": ["required"], "properties": { "required": { "contains": { "const": "event:request:host.sandbox_duplex" } } }
+        "required": ["required"], "properties": { "required": { "contains": { "$ref": "#/$defs/resourcePort" } } }
       } } },
       "then": {
         "required": ["compatibility"],
         "properties": {
           "schema_version": { "const": "3.0" },
           "runtime": { "properties": { "kind": { "const": "wasm_module" } } },
-          "permissions": { "properties": { "required": { "contains": { "const": "sandbox:duplex" } } } },
-          "compatibility": { "required": ["required_capabilities"], "properties": {
-            "required_capabilities": { "contains": { "const": "host_port:sandbox_duplex:v1" } }
-          } }
-        }
+          "compatibility": { "required": ["required_capabilities"] }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.model_provider" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "llm:bind" } }, { "contains": { "const": "llm:use" } }, { "contains": { "const": "storage:kv:self" } }, { "contains": { "const": "secret:self" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:model_provider:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.desktop_control" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "desktop:control" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:desktop_control:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.desktop_assistant" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "desktop:surface" } }, { "contains": { "const": "desktop:consent" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:desktop_assistant:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.device_transport" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "device:transport" } }, { "contains": { "const": "storage:kv:self" } }, { "contains": { "const": "storage:journal:self" } }, { "contains": { "const": "secret:self" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:device_transport:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.tool_access" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "storage:journal:self" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:tool_access:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.journal_worker" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "storage:journal:self" } }, { "contains": { "const": "storage:kv:self" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:journal_worker:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.mcp_connections" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "mcp:connections" } }, { "contains": { "const": "secret:self" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:mcp_connections:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.harness" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "llm:use" } }, { "contains": { "const": "storage:journal:self" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:harness:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.mounts" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "workspace:mounts" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:mounts:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.tool_runtime" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "sandbox:exec" } }, { "contains": { "const": "network:public_https" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:tool_runtime:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.sandbox" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "sandbox:provider:bind" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:sandbox:v1" } } } }
+            } }
+          },
+          {
+            "if": { "properties": { "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.sandbox_duplex" } } } } } },
+            "then": { "properties": {
+              "permissions": { "properties": { "required": { "allOf": [{ "contains": { "const": "sandbox:duplex" } }] } } },
+              "compatibility": { "properties": { "required_capabilities": { "contains": { "const": "host_port:sandbox_duplex:v1" } } } }
+            } }
+          }
+        ]
       }
     },
     {
-      "if": { "required": ["permissions"], "properties": { "permissions": {
-        "required": ["required"], "properties": { "required": { "contains": { "const": "event:request:host.sandbox" } } }
-      } } },
-      "then": {
-        "required": ["compatibility"],
-        "properties": {
+      "if": {
+        "required": ["routes"], "properties": {
           "schema_version": { "const": "3.0" },
           "runtime": { "properties": { "kind": { "const": "wasm_module" } } },
-          "permissions": { "properties": { "required": { "contains": { "const": "sandbox:provider:bind" } } } },
-          "compatibility": { "required": ["required_capabilities"], "properties": {
-            "required_capabilities": { "contains": { "const": "host_port:sandbox:v1" } }
-          } }
+          "routes": { "contains": { "properties": { "method": { "const": "WS" } } } }
         }
+      },
+      "then": {
+        "required": ["permissions"],
+        "oneOf": [
+          { "properties": {
+            "id": { "const": "agistack.dev-workspace" },
+            "permissions": { "required": ["required"], "properties": { "required": { "contains": { "const": "event:request:host.mounts" } } } },
+            "routes": { "items": {
+              "if": { "properties": { "method": { "const": "WS" } } },
+              "then": { "properties": { "path": { "const": "/terminals/{id}" } } }
+            } }
+          } },
+          { "properties": {
+            "id": { "const": "agistack.cloud-edge" },
+            "permissions": { "required": ["required"], "properties": { "required": { "contains": { "const": "event:request:host.device_transport" } } } },
+            "routes": { "items": {
+              "if": { "properties": { "method": { "const": "WS" } } },
+              "then": { "properties": { "path": { "const": "/device-tunnel" } } }
+            } }
+          } }
+        ]
       }
     },
     {
@@ -101,7 +214,6 @@
       "then": {
         "required": ["delivery"],
         "properties": {
-          "ui": { "properties": { "native_companion": false } },
           "permissions": {
             "properties": {
               "required": { "items": { "not": { "pattern": "^event:request:host[.]service[.]" } } },
@@ -318,6 +430,30 @@
       }
     },
     {
+      "if": { "required": ["runtime"], "properties": {
+        "schema_version": { "const": "3.0" }, "runtime": { "required": ["desktop_helper"] }
+      } },
+      "then": { "properties": {
+        "id": { "const": "agistack.cua" },
+        "runtime": { "properties": { "desktop_helper": {
+          "properties": { "program": { "const": "agistack-cua-helper" } }
+        } } }
+      } }
+    },
+    {
+      "if": { "required": ["ui"], "properties": {
+        "schema_version": { "const": "3.0" }, "ui": { "required": ["native_companion"] }
+      } },
+      "then": { "properties": {
+        "id": { "const": "agistack.opensky" },
+        "runtime": { "properties": { "kind": { "const": "wasm_module" }, "execution": false, "activation": false } },
+        "ui": { "properties": { "native_companion": {
+          "properties": { "program": { "const": "agistack-opensky-ui" } }
+        } } },
+        "permissions": { "properties": { "required": { "contains": { "const": "event:request:host.desktop_assistant" } } } }
+      } }
+    },
+    {
       "if": { "required": ["runtime"], "properties": { "runtime": { "required": ["desktop_helper"] } } },
       "then": {
         "required": ["permissions"],
@@ -337,7 +473,10 @@
             "required": ["required"],
             "properties": {
               "required": {
-                "contains": { "pattern": "^event:request:host[.]service[.][^*]+$" },
+                "contains": { "anyOf": [
+                  { "pattern": "^event:request:host[.]service[.][^*]+$" },
+                  { "const": "event:request:host.desktop_control" }
+                ] },
                 "maxContains": 1
               }
             }

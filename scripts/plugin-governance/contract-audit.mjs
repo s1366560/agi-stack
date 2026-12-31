@@ -413,7 +413,20 @@ function deliveryError(manifest) {
   if (manifest.schema_version !== '3.0') return spec ? 'delivery requires schema 3.0' : null;
   if (!isPlainObject(spec) || spec.abi_major !== 3 || manifest.runtime?.parallel !== true
       || manifest.runtime?.kind === 'native_module') return 'expected a parallel guest with delivery ABI 3';
-  if (manifest.ui?.native_companion) return 'v3 native programs must use restricted stdio';
+  const companion = manifest.ui?.native_companion;
+  const helper = manifest.runtime?.desktop_helper;
+  const bound = (id, port) => manifest.id === id && manifest.runtime.kind === 'wasm_module'
+    && !manifest.runtime.execution && !manifest.runtime.activation
+    && manifest.permissions?.required?.includes('event:request:host.' + port);
+  if (companion && (companion.program !== 'agistack-opensky-ui'
+      || !bound('agistack.opensky', 'desktop_assistant')
+      || manifest.compatibility?.platforms?.length !== 1 || manifest.compatibility.platforms[0] !== 'desktop')) {
+    return 'v3 native UI requires a bound desktop surface';
+  }
+  if (helper && (helper.program !== 'agistack-cua-helper'
+      || !bound('agistack.cua', 'desktop_control') || manifest.runtime.mcp_servers?.length)) {
+    return 'v3 desktop helper requires the desktop control port';
+  }
   if (spec.delegations !== undefined && !isPlainObject(spec.delegations)) return 'invalid delivery.delegations';
   const peer = id => typeof id === 'string' && /^[a-z0-9][a-z0-9._-]{0,127}$/.test(id)
     && !id.includes('..') && id !== 'host' && id !== manifest.id;
