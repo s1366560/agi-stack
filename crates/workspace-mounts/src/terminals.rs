@@ -9,8 +9,7 @@ use agistack_agent_runtime_contracts::{
 };
 use agistack_dev_workspace_contracts::CreateTerminalRequest;
 use agistack_plugin_sdk::native::{
-    route_handler, PluginHttpRequest, PluginHttpResponse, PrincipalContext, RuntimeResult,
-    ScopedHostApi,
+    PluginHttpRequest, PluginHttpResponse, PrincipalContext, RuntimeResult, ScopedHostApi,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -119,40 +118,16 @@ impl<P: DesktopPort> TerminalPool<P> {
         );
     }
 
-    pub(crate) fn register(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
-        let cleanup = self.clone();
-        host.events_subscribe(
-            TOPIC_AGENT_SESSION_DELETED,
-            "*",
-            Arc::new(move |event| {
-                let pool = cleanup.clone();
-                Box::pin(async move {
-                    if event.source_plugin != AGENT_RUNTIME_PLUGIN_ID {
-                        return;
-                    }
-                    if let Some(sid) = event.payload["session_id"].as_str() {
-                        pool.remove_session(&event.tenant_id, sid);
-                    }
-                })
-            }),
-        )?;
-        for (method, path) in [
-            ("GET", "/terminals"),
-            ("POST", "/terminals"),
-            ("DELETE", "/terminals/{id}"),
-        ] {
-            let pool = self.clone();
-            let api = host.clone();
-            host.routes_register(
-                method,
-                path,
-                route_handler(move |req| {
-                    let pool = pool.clone();
-                    let api = api.clone();
-                    async move { pool.handle(&api, req).await.unwrap_or_else(|error| error) }
-                }),
-            )?;
+    pub(crate) fn deleted(&self, event: agistack_runtime::EventEnvelope) {
+        if event.source_plugin == AGENT_RUNTIME_PLUGIN_ID
+            && event.topic == TOPIC_AGENT_SESSION_DELETED
+        {
+            if let Some(sid) = event.payload["session_id"].as_str() {
+                self.remove_session(&event.tenant_id, sid);
+            }
         }
+    }
+    pub(crate) fn register(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         crate::terminal_ws::register_terminal_ws_route(host, self.clone())?;
         let pool = self.clone();
         // A rejected draft never takes ownership. Publishing a replacement
@@ -171,10 +146,11 @@ impl<P: DesktopPort> TerminalPool<P> {
         Ok(())
     }
 
-    async fn handle(
+    pub(crate) async fn handle(
         &self,
         host: &ScopedHostApi,
         req: PluginHttpRequest,
+        size: Option<(u16, u16)>,
     ) -> Result<PluginHttpResponse, PluginHttpResponse> {
         let body = if req.method == "POST" {
             req.json_body_or_default::<CreateTerminalRequest>()
@@ -192,11 +168,6 @@ impl<P: DesktopPort> TerminalPool<P> {
             }
         }
         let sid = query.or(body.session_id.as_deref());
-        let size = if req.method == "POST" {
-            Some(crate::adapter::terminal_size(host, &req.principal, body.cols, body.rows).await?)
-        } else {
-            None
-        };
         self.with_group(host, &req.principal, sid, |tm, _| {
             if req.method != "GET" && !host.is_current() {
                 return PluginHttpResponse::error(409, "workspace replaced");

@@ -1,5 +1,4 @@
 //! Desktop owns its scoped settings, including upgrades from path-keyed profiles.
-use std::sync::Arc;
 
 use agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID;
 use agistack_dev_workspace_contracts::{
@@ -14,7 +13,7 @@ use super::WorkspaceRoutes;
 use crate::{validated_folders, WorkspaceFolderPort, WorkspaceRegistryState};
 
 impl<P: WorkspaceFolderPort> WorkspaceRoutes<P> {
-    pub(super) async fn restore(
+    pub(crate) async fn restore(
         &self,
         host: &ScopedHostApi,
         initial: Option<WorkspaceRegistryState<P>>,
@@ -26,7 +25,7 @@ impl<P: WorkspaceFolderPort> WorkspaceRoutes<P> {
             if let Some(saved) = host.storage_get("default", "workspaces").await? {
                 state = state.restore(saved).map_err(RuntimeError::Other)?;
             }
-            if host.has_stream_policy() {
+            if host.has_stream_policy() || host.manifest().delivery.is_some() {
                 let routes = self.clone();
                 let api = host.clone();
                 host.on_published(move || async move {
@@ -50,72 +49,61 @@ impl<P: WorkspaceFolderPort> WorkspaceRoutes<P> {
             (self.set_terminal_roots)(state.active_roots());
             *self.state.write().map_err(|_| poison())? = state;
         }
-        let registry = self.state.clone();
-        let api = host.clone();
-        host.events_handle(
-            SNAPSHOT,
-            Arc::new(move |env| {
-                let registry = registry.clone();
-                let api = api.clone();
-                Box::pin(async move {
-                    if !env.caller_superadmin || env.tenant_id != "default" {
-                        return Err(RuntimeError::PermissionDenied {
-                            plugin: env.source_plugin,
-                            capability: SNAPSHOT.into(),
-                            reason: "desktop workspace requires platform authorization".into(),
-                        });
-                    }
-                    if env.payload["bot_workspaces"] == true {
-                        if env.source_plugin != "agistack.tools-workspace" {
-                            return Err(RuntimeError::PermissionDenied {
-                                plugin: env.source_plugin,
-                                capability: SNAPSHOT.into(),
-                                reason: "workspace candidate caller denied".into(),
-                            });
-                        }
-                        api.check_principal_permission(
-                            &env.to_principal(),
-                            "agistack.dev-workspace:read",
-                        )?;
-                        return super::selection::bot_snapshot(
-                            &registry,
-                            env.payload.get("binding"),
-                        )
-                        .await;
-                    }
-                    if let Some(value) = env.payload.get("selection") {
-                        if !matches!(
-                            env.source_plugin.as_str(),
-                            AGENT_RUNTIME_PLUGIN_ID | "agistack.skills-rules"
-                        ) {
-                            return Err(RuntimeError::PermissionDenied {
-                                plugin: env.source_plugin,
-                                capability: SNAPSHOT.into(),
-                                reason: "workspace selection caller denied".into(),
-                            });
-                        }
-                        let Ok(selection) = serde_json::from_value(value.clone()) else {
-                            return Ok(
-                                json!({"status": 400, "error": "invalid workspace selection"}),
-                            );
-                        };
-                        return Ok(
-                            match super::selection::resolve(&registry, selection).await {
-                                Ok(binding) => json!({"binding": binding}),
-                                Err((status, error)) => json!({"status": status, "error": error}),
-                            },
-                        );
-                    }
-                    let state = registry.read().map_err(|_| poison())?;
-                    for root in state.active_roots() {
-                        P::mounted(&root).map_err(RuntimeError::Other)?;
-                    }
-                    Ok(state.event_payload())
-                })
-            }),
-        )
+        Ok(())
     }
 
+    pub(crate) async fn snapshot(
+        &self,
+        api: &ScopedHostApi,
+        env: agistack_runtime::EventEnvelope,
+    ) -> RuntimeResult<serde_json::Value> {
+        let poison = || RuntimeError::Other("workspace lock poisoned".into());
+        let registry = self.state.clone();
+        if !env.caller_superadmin || env.tenant_id != "default" {
+            return Err(RuntimeError::PermissionDenied {
+                plugin: env.source_plugin,
+                capability: SNAPSHOT.into(),
+                reason: "desktop workspace requires platform authorization".into(),
+            });
+        }
+        if env.payload["bot_workspaces"] == true {
+            if env.source_plugin != "agistack.tools-workspace" {
+                return Err(RuntimeError::PermissionDenied {
+                    plugin: env.source_plugin,
+                    capability: SNAPSHOT.into(),
+                    reason: "workspace candidate caller denied".into(),
+                });
+            }
+            api.check_principal_permission(&env.to_principal(), "agistack.dev-workspace:read")?;
+            return super::selection::bot_snapshot(&registry, env.payload.get("binding")).await;
+        }
+        if let Some(value) = env.payload.get("selection") {
+            if !matches!(
+                env.source_plugin.as_str(),
+                AGENT_RUNTIME_PLUGIN_ID | "agistack.skills-rules"
+            ) {
+                return Err(RuntimeError::PermissionDenied {
+                    plugin: env.source_plugin,
+                    capability: SNAPSHOT.into(),
+                    reason: "workspace selection caller denied".into(),
+                });
+            }
+            let Ok(selection) = serde_json::from_value(value.clone()) else {
+                return Ok(json!({"status": 400, "error": "invalid workspace selection"}));
+            };
+            return Ok(
+                match super::selection::resolve(&registry, selection).await {
+                    Ok(binding) => json!({"binding": binding}),
+                    Err((status, error)) => json!({"status": status, "error": error}),
+                },
+            );
+        }
+        let state = registry.read().map_err(|_| poison())?;
+        for root in state.active_roots() {
+            P::mounted(&root).map_err(RuntimeError::Other)?;
+        }
+        Ok(state.event_payload())
+    }
     // Serialize updates through publication so slow storage cannot reorder
     // root changes observed by the tool, skill, workflow or deliverable plugins.
     pub(super) async fn update_workspace(
