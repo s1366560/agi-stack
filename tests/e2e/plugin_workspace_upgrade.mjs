@@ -7,8 +7,8 @@ import {waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {extractToolResultText,findToolResults,installLocalPluginAndWait,waitForPendingApproval} from './lib/scenario_helpers.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
-import {release} from './lib/stream_upgrade.mjs';
+import {releaseTimeout,signedPackages} from './lib/signed_packages.mjs';
+import {assertResourceGrants,release} from './lib/stream_upgrade.mjs';
 import {connectRawWs} from './lib/ws_client.mjs';
 
 const api='/api/v1/p/agistack.';
@@ -17,7 +17,7 @@ const terminals=workspace+'/terminals';
 const session=id=>api+'agent-runtime/sessions/'+id;
 const policy='backend/src/policy.rs';
 
-test('signed workspace upgrades keep the original PTY, mounted assets and nested tool grants',{timeout:900000},async t=>{
+test('signed workspace upgrades keep the original PTY, mounted assets and nested tool grants',{timeout:releaseTimeout(900000,10)},async t=>{
   const kit=signedPackages();
   const mock=await startMockLlm();
   let host;
@@ -91,6 +91,8 @@ rules_dir = "rules"
     assert.equal(host.child.pid,pid);
   };
   for(const pkg of [dev[0],tools[0],skills[0],ptc[0]]) await publish(pkg);
+  const ports={'agistack.dev-workspace':'mounts','agistack.tools-workspace':'tool_runtime'};
+  await assertResourceGrants(host,ports);
   await publish(packages[0]);
   await kit.install(host,['llm-router','agent-runtime']);
   assert.equal((await host.configureMockLlm(mock)).ok,true);
@@ -222,6 +224,7 @@ rules_dir = "rules"
   await verify('restored-code',{read:true});
   await rollback('agistack.tools-workspace');
   await verify('restored-read');
+  await assertResourceGrants(host,ports);
   assert.equal(readFileSync(join(root,'target.txt'),'utf8'),'approved');
   assert.equal(host.child.pid,pid);
 });

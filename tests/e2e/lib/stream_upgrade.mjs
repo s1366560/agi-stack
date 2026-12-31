@@ -159,3 +159,16 @@ export async function streamPackages(kit,{legacy=false}={}) {
   ],legacy);
   return {model1,model2,agent1,agent2,oldModel,oldAgent};
 }
+
+// A successful operation alone does not establish that the v2 adapter was
+// retired. Verify the authority actually mounted after promotion and rollback.
+export async function assertResourceGrants(host, expected) {
+  const {plugins} = await host.json('GET', '/api/v1/plugins');
+  for (const [id, port] of Object.entries(expected)) {
+    const plugin = plugins.find(item => item.id === id);
+    assert.ok(plugin, 'missing plugin ' + id);
+    const grants = plugin.permissions_granted;
+    assert.ok(grants.includes('event:request:host.' + port), 'missing resource authority for ' + id);
+    assert.deepEqual(grants.filter(cap => cap.startsWith('event:request:host.service.')), [], id);
+  }
+}

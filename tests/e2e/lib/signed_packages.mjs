@@ -15,7 +15,26 @@ import {installLocalPluginAndWait} from './scenario_helpers.mjs';
 
 const execFileAsync = promisify(execFile);
 const LOCK_POLL_MS = 150;
-const LOCK_TIMEOUT_MS = 300000;
+const DEFAULT_CLI_TIMEOUT_MS = 300_000;
+const MAX_TIMER_MS = 2_147_483_647;
+
+// Slow, shared Cargo targets can queue for longer than a single compile. A
+// local override must not also hide hung keygen, signing or verification calls.
+export function packTimeout(command, raw = process.env.AGISTACK_E2E_PACK_TIMEOUT_MS) {
+  const timeout = Number(raw);
+  return command === 'pack' && Number.isSafeInteger(timeout) && timeout > 0 && timeout <= MAX_TIMER_MS
+    ? timeout : DEFAULT_CLI_TIMEOUT_MS;
+}
+
+export function releaseTimeout(baseMs, buildCount, raw = process.env.AGISTACK_E2E_PACK_TIMEOUT_MS) {
+  const extra = Math.max(0, packTimeout('pack', raw) - DEFAULT_CLI_TIMEOUT_MS);
+  return Math.min(MAX_TIMER_MS, baseMs + buildCount * extra);
+}
+
+function lockDeadline() {
+  return Date.now() + Math.max(DEFAULT_CLI_TIMEOUT_MS, packTimeout('pack'));
+}
+
 const DEFAULT_PACK_CONCURRENCY = 2;
 
 export function packageVersion(archive) {
@@ -24,14 +43,14 @@ export function packageVersion(archive) {
 
 function hostCli() {
   const binary = assertBinaryExists('host');
-  return (...args) => execFileSync(binary, ['plugin', ...args], {stdio: 'pipe', timeout: 300000});
+  return (...args) => execFileSync(binary, ['plugin', ...args], {stdio: 'pipe', timeout: packTimeout(args[0])});
 }
 
 function hostCliAsync() {
   const binary = assertBinaryExists('host');
   return async (...args) => {
     const {stdout} = await execFileAsync(binary, ['plugin', ...args], {
-      timeout: 300000,
+      timeout: packTimeout(args[0]),
       maxBuffer: 32 * 1024 * 1024,
     });
     return stdout;
@@ -89,7 +108,7 @@ function tryAcquireLock(cache, id) {
 }
 
 function acquireLockSync(cache, id, ready) {
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  const deadline = lockDeadline();
   while (Date.now() < deadline) {
     if (existsSync(ready)) return null;
     const attempt = tryAcquireLock(cache, id);
@@ -101,7 +120,7 @@ function acquireLockSync(cache, id, ready) {
 }
 
 async function acquireLockAsync(cache, id, ready) {
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  const deadline = lockDeadline();
   while (Date.now() < deadline) {
     if (existsSync(ready)) return null;
     const attempt = tryAcquireLock(cache, id);

@@ -227,3 +227,16 @@ test('stream and checkpoint fixtures keep v2 services isolated from v3 signed bu
     assert.match(manifest, /host_port:(harness|model_provider):v1/);
   }
 });
+
+test('explicit pack budget extends only cold builds, lock waits and release test deadlines', async () => {
+  const {packTimeout, releaseTimeout} = await import('../tests/e2e/lib/signed_packages.mjs');
+  for (const value of ['', 'abc', '0', '-1', '12junk', '2147483648']) {
+    assert.equal(packTimeout('pack', value), 300_000);
+    assert.equal(releaseTimeout(600_000, 4, value), 600_000);
+  }
+  assert.equal(packTimeout('pack', '900000'), 900_000);
+  assert.equal(packTimeout('sign', '900000'), 300_000);
+  assert.equal(releaseTimeout(600_000, 4, '900000'), 3_000_000);
+  assert.equal(releaseTimeout(600_000, 4, '1'), 600_000);
+  assert.equal(releaseTimeout(600_000, 4, '2147483647'), 2_147_483_647);
+});

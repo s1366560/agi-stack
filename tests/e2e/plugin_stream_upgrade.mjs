@@ -8,8 +8,8 @@ import {DatabaseSync} from 'node:sqlite';
 import {waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
-import {streamPackages} from './lib/stream_upgrade.mjs';
+import {releaseTimeout,signedPackages} from './lib/signed_packages.mjs';
+import {assertResourceGrants,streamPackages} from './lib/stream_upgrade.mjs';
 import {connectRawWs} from './lib/ws_client.mjs';
 import {findEventsByType,findToolResults,installLocalPluginAndWait,waitForPendingApproval} from './lib/scenario_helpers.mjs';
 
@@ -24,7 +24,7 @@ const delta=(ws,text)=>ws.waitForJson(f=>f.frame?.frame==='text_delta' && f.fram
 const ended=(ws,reason='completed')=>ws.waitForJson(f=>f.wire==='projection' &&
   f.snapshot.last_turn_end_reason===reason,10000);
 
-test('stream upgrades keep turns pinned across tool execution, approval and rollback',{timeout:600000},async t=>{
+test('stream upgrades keep turns pinned across tool execution, approval and rollback',{timeout:releaseTimeout(600000,7)},async t=>{
   const kit=signedPackages();
   const mock=await startMockLlm();
   const sockets=[];
@@ -102,6 +102,8 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
     {label:'legacy receipt',timeoutMs:5000});
   await migrate(router,['event:request:host.model_provider']);
   await migrate(agent,['event:request:host.harness','event:request:cua.permission.check','event:request:opensky.sharing.check']);
+  const ports={[agent]:'harness',[router]:'model_provider'};
+  await assertResourceGrants(host,ports);
   // Vec<u8> expands each 0xff byte to four bytes in a JSON guest frame.
   // The upload and the response must stay with the authenticated host request.
   const attachment=Buffer.alloc(1200*1024,0xff);
@@ -229,6 +231,7 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   restoredAgent.finish();
   await ended(restoredAgent.ws);
   await rollback(router);
+  await assertResourceGrants(host,ports);
   assert.equal((await post(path('cancel')+'/cancel',{})).cancelled,true);
   await ended(cancelling.ws,'aborted');
   newer.finish();
