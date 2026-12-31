@@ -183,6 +183,12 @@ rules_dir = "rules"
     assert.equal(output.includes('skills2-asset-'+asset),skill,id);
     assert.equal(/\[V2\] (?:1: )?alpha-content/.test(output),read,id);
   };
+  // Verify the isolated evaluator before exercising callbacks. Compiling
+  // QuickJS for the first time can otherwise consume the nested tool budget.
+  const calculation=await (await start('calculation','run_code',{
+    source:'return 21 + 21;',allowed_tools:[],
+  }))();
+  assert.match(calculation,/\b42\b/);
   await verify('baseline');
   await preset('workspace_write');
   const waiting=await start('waiting','run_code',program,true);
