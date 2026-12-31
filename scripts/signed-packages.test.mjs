@@ -250,16 +250,34 @@ test('explicit pack budget extends only cold builds, lock waits and release test
   assert.equal(releaseTimeout(600_000, 4, '2147483647'), 2_147_483_647);
 });
 
-test('Bot checkout releases reuse only unmodified first versions', async t => {
+test('checkout releases reuse only unmodified first versions', async t => {
   const {release} = await import('../tests/e2e/lib/stream_upgrade.mjs');
   const {kit, cache, calls} = fixture(t);
-  const ids = ['bot', 'bot-agent-bridge', 'bot-acp'];
+  const ids = ['bot', 'bot-agent-bridge', 'bot-acp', 'rightbar'];
   for (const id of ids) {
     release(kit(), id, [], false);
     release(kit(), id, [], false);
   }
   assert.deepEqual(readdirSync(cache).sort(), [...ids].sort());
-  assert.equal(calls.filter(call => call === 'pack').length, 9);
+  assert.equal(calls.filter(call => call === 'pack').length, ids.length * 3);
   release(kit(), 'bot', [], false, {firstManifest:source => source + '\n# variant\n'});
-  assert.equal(calls.filter(call => call === 'pack').length, 11);
+  assert.equal(calls.filter(call => call === 'pack').length, ids.length * 3 + 2);
+});
+
+test('CUA helper overrides stay private even when install and release use the same publisher', async t => {
+  const {release} = await import('../tests/e2e/lib/stream_upgrade.mjs');
+  const {kit, cache} = fixture(t);
+  const publisher = kit();
+  const helper = join(publisher.stage, 'helper');
+  writeFileSync(helper, 'dedicated binary');
+  publisher.options.env.AGISTACK_CUA_HELPER_BIN = helper;
+  const installed = publisher.pack('cua');
+  const [one, two] = release(publisher, 'cua', [], false);
+  for (const pkg of [installed, one, two]) {
+    const programs = join(readFileSync(pkg, 'utf8').split(' signed by ')[0], 'programs');
+    const [target] = readdirSync(programs);
+    const [binary] = readdirSync(join(programs, target));
+    assert.equal(readFileSync(join(programs, target, binary), 'utf8'), 'dedicated binary');
+  }
+  assert.deepEqual(readdirSync(cache), []);
 });

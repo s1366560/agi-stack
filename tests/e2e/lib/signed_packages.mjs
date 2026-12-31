@@ -235,7 +235,8 @@ export function signedPackages({
   // Never populate the shared checkout cache with a per-test binary.
   function sourceForFixture(id, source, argCount) {
     if (argCount !== 1 || id !== 'cua' || !options.env.AGISTACK_CUA_HELPER_BIN) return source;
-    const {dir} = fixtureSource(stage, id);
+    // release() owns release-cua and may edit its manifest after install.
+    const {dir} = fixtureSource(stage, id, 'installed-' + id);
     stageCuaFixture(dir, options.env.AGISTACK_CUA_HELPER_BIN);
     return dir;
   }

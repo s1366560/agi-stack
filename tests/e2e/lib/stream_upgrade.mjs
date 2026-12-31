@@ -67,8 +67,7 @@ export function release(kit,id,edits,legacy,{desktopHelper,firstManifest}={}) {
   // A fixture with unmodified sources is the immutable checkout. Reuse only
   // its unsigned build, then sign it with this test's isolated publisher key.
   const checkout=!firstManifest && !desktopHelper &&
-    ['llm-router','agent-runtime','ptc-wasm','skills-rules','tools-workspace','dev-workspace',
-      'cua','mcp','bot','bot-agent-bridge','bot-acp'].includes(id);
+    !(id==='cua' && kit.options.env.AGISTACK_CUA_HELPER_BIN);
   const one=checkout ? kit.pack(id) : pack(1);
   const version=read(manifest).replace(/^(version = "\d+\.\d+\.)(\d+)"/m,
     (_,base,n)=>base+(Number(n)+1)+'"');
