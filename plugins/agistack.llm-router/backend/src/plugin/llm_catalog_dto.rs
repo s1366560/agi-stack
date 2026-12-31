@@ -45,6 +45,7 @@ pub(super) fn active_context_limit(
 pub struct LlmRouteDeps {
     /// Local display metadata `(provider, model, llm_intelligence)` owned by `llm-router`.
     pub active_meta: Arc<RwLock<(String, String, bool)>>,
+    pub(super) applied_binding: Arc<Mutex<Option<serde_json::Value>>>,
     pub(super) bound_endpoint: Arc<RwLock<String>>,
     pub active_base_url: Arc<RwLock<String>>,
     /// Independent optional Realtime multimodal model slot state.

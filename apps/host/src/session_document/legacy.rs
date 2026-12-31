@@ -2,7 +2,7 @@
 //! No other plugin can select these keys, even with an identical document name.
 use super::*;
 const LEGACY_OWNER: &str = "agistack.plan-todo";
-#[cfg(any(test, feature = "legacy-plans"))]
+#[cfg(test)]
 use agistack_core::ports::session_document::{
     SessionDocument, SessionDocumentPort, SessionRevision,
 };
@@ -15,13 +15,13 @@ pub(super) fn purpose(plugin: &str, name: &str) -> DocumentPurpose {
     }
 }
 
-#[cfg(any(test, feature = "legacy-plans"))]
+#[cfg(test)]
 struct Legacy {
     store: Arc<dyn SessionDocumentStore>,
     name: &'static str,
 }
 
-#[cfg(any(test, feature = "legacy-plans"))]
+#[cfg(test)]
 pub(crate) fn legacy_document(
     store: Arc<dyn SessionDocumentStore>,
     name: &'static str,
@@ -29,7 +29,7 @@ pub(crate) fn legacy_document(
     Arc::new(Legacy { store, name })
 }
 
-#[cfg(any(test, feature = "legacy-plans"))]
+#[cfg(test)]
 impl Legacy {
     fn key(&self, tenant: &str, sid: &str) -> DocumentAddress {
         let plugin = LEGACY_OWNER;
@@ -43,7 +43,7 @@ impl Legacy {
     }
 }
 
-#[cfg(any(test, feature = "legacy-plans"))]
+#[cfg(test)]
 #[async_trait]
 impl SessionDocumentPort for Legacy {
     async fn read(&self, tenant: &str, sid: &str) -> Result<SessionDocument, Error> {

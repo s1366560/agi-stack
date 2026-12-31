@@ -7,7 +7,7 @@ use std::{future::Future, sync::OnceLock};
 use tokio::task::JoinSet;
 use wasmtime::{Config, InstanceAllocationStrategy, PoolingAllocationConfig};
 
-const SLOTS: u32 = MAX_CONCURRENT_GUEST_CALLS as u32 + 1;
+const SLOTS: u32 = agistack_plugin_host_protocol::MAX_WORKER_IN_FLIGHT as u32 + 1;
 
 /// Only the single-module child engine uses these limits. Dropping a store
 /// returns its slots to Wasmtime, which resets memory, tables and globals.

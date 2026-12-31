@@ -9,11 +9,10 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use croner::Cron;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::next_cron_fire;
+use crate::{next_cron_fire, CronExpr};
 
 pub const MIN_EVERY_SECONDS: u64 = 60;
 
@@ -212,7 +211,7 @@ impl ScheduleSpec {
                 time_zone,
             } => {
                 let tz = parse_tz(time_zone)?;
-                let cron = Cron::from_str(expression.trim())
+                let cron = CronExpr::from_str(expression.trim())
                     .map_err(|_| ScheduleError::InvalidCron(expression.clone()))?;
                 next_cron_fire(&cron, tz, observed_at)
                     .map(Some)

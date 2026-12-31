@@ -475,6 +475,7 @@ impl PluginManager {
             revision: release.revision,
             artifact: ledger.packages.get(id)?.sha256.clone(),
             previous_artifact: release.previous.as_ref().map(|p| p.sha256.clone()),
+            previous_version: release.previous.as_ref().map(|p| p.version.clone()),
             unavailable_optional: release.unavailable_optional.clone(),
         };
         drop(ledger);

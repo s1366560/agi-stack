@@ -699,5 +699,6 @@ async fn configure_failure_keeps_the_live_model_and_vault_unchanged() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+mod replica;
 mod stream_timeout;
 mod upgrade;

@@ -9,6 +9,7 @@ use serde_json::json;
 use super::CubeSandboxProvider;
 use crate::cubesandbox_client::validate_cube_path_id;
 use crate::cubesandbox_config::build_shell_command;
+use crate::cubesandbox_connect::{encode_start, CONNECT_JSON};
 use crate::cubesandbox_http::{
     classify_cube_http_error, cube_exec_connect_timeout, read_bounded_err_text,
     send_envd_kill_signal, stream_and_parse_envd_process, CubeEndpointScope, EnvdStreamOutcome,
@@ -44,7 +45,7 @@ impl CubeSandboxProvider {
         let exec_tag = format!("agistack-exec-{}", uuid::Uuid::new_v4().simple());
         let started = now_ms();
 
-        let body = json!({
+        let body = encode_start(&json!({
             "process": {
                 "cmd": "/bin/bash",
                 "args": ["-l", "-c", shell_cmd],
@@ -52,8 +53,8 @@ impl CubeSandboxProvider {
                 "cwd": cwd,
             },
             "tag": exec_tag,
-            "user": cfg.process_user,
-        });
+            "stdin": false,
+        }))?;
 
         let url = format!("{}/process.Process/Start", envd_base.trim_end_matches('/'));
         let connect_timeout = cube_exec_connect_timeout(timeout_ms);
@@ -70,7 +71,11 @@ impl CubeSandboxProvider {
             client
                 .post(validated_url)
                 .headers(headers.clone())
-                .json(&body)
+                // Start is a server-streaming RPC. Never replay a command to negotiate framing.
+                .header(reqwest::header::CONTENT_TYPE, CONNECT_JSON)
+                .header("connect-protocol-version", "1")
+                .basic_auth(&cfg.process_user, None::<&str>)
+                .body(body)
                 .send(),
         )
         .await;
@@ -147,6 +152,7 @@ impl CubeSandboxProvider {
                 })
             }
             EnvdStreamOutcome::Transport(msg) => Err(SandboxProviderError::Transport(msg)),
+            EnvdStreamOutcome::Execution(msg) => Err(SandboxProviderError::Execution(msg)),
         }
     }
 }

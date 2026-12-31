@@ -92,7 +92,7 @@ pub(super) fn verify(package: &VerifiedPackage, trusted_keys: Option<&Path>) -> 
             || child.manifest.ui.native_companion.is_some()
             || !child.manifest.runtime.parallel
             || child.manifest.runtime.kind != PluginRuntimeKind::WasmModule
-            || service != id.strip_prefix("agistack.")
+            || service.is_some_and(|s| Some(s) != id.strip_prefix("agistack."))
         {
             return Err(format!("unexpected automation component for {id}"));
         }

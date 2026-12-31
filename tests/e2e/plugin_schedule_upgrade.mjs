@@ -13,7 +13,7 @@ import {release} from './lib/stream_upgrade.mjs';
 
 const schedules='/api/v1/p/agistack.orchestration/schedules';
 const control='/api/v1/plugins/agistack.orchestration';
-const partition='agistack.orchestration:schedules';
+const partition='agistack.orchestration';
 const wait=(check,label)=>waitUntil(check,{timeoutMs:25000,label});
 
 test('signed scheduler reserves once, recovers both sides of dispatch and fences a retiring worker',
@@ -79,7 +79,7 @@ test('signed scheduler reserves once, recovers both sides of dispatch and fences
     // Keep V1's reservation pending without blocking fresh V2 sessions.
     const pid=host.child.pid;
     db.exec(`CREATE TRIGGER reject_reservation BEFORE INSERT ON plugin_journal_entries
-      WHEN NEW.plugin_id='agistack.agent-runtime:service:agistack.orchestration' AND NEW.item='frozen'
+      WHEN NEW.plugin_id='agistack.agent-runtime' AND NEW.item='frozen'
       BEGIN SELECT RAISE(ABORT,'simulated storage outage'); END;`);
     const first=await schedule('frozen');
     await wait(()=>Object.keys(outbox()).length===1,'V1 reserved');

@@ -700,7 +700,8 @@ async fn renew_ui_leases_batch_uses_single_transaction_and_blocking_summary_coun
     let pm = &seed.pm_a;
     let backend = &seed.backend;
 
-    let principal = PrincipalContext::local_desktop();
+    let mut principal = PrincipalContext::local_desktop();
+    principal.tenant_id = "batch-tenant".into();
     let owner = UiLeaseOwner::new("proj", &principal, "sess-batch");
     let rev = pm.client_modules(PANEL_ID).unwrap().revision;
     let entry = format!("/api/v1/plugins/{PANEL_ID}/assets/ui/main.mjs?rev={rev}");
@@ -733,6 +734,16 @@ async fn renew_ui_leases_batch_uses_single_transaction_and_blocking_summary_coun
         .await
         .unwrap();
 
+    // Leases persisted before migration 0018 have no plaintext tenant attribution.
+    backend
+        .rows
+        .lock()
+        .unwrap()
+        .get_mut(&l1.lease_id)
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("tenant_id");
     backend.transact_calls.store(0, Ordering::Relaxed);
     let results = pm
         .renew_ui_leases_batch(
@@ -751,6 +762,12 @@ async fn renew_ui_leases_batch_uses_single_transaction_and_blocking_summary_coun
     assert!(results[0].1.is_ok());
     assert!(results[1].1.is_ok());
     assert!(matches!(results[2].1, Err(UiLeaseError::Missing)));
+    for lease in [&l1, &l2] {
+        assert_eq!(
+            backend.rows.lock().unwrap()[&lease.lease_id]["tenant_id"],
+            "batch-tenant"
+        );
+    }
 
     let blocking = pm.blocking_ui_leases(Some(PANEL_ID)).await.unwrap();
     assert_eq!(blocking.len(), 1);

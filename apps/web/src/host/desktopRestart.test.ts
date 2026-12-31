@@ -126,3 +126,42 @@ it('skips backend terminal/job probes for page-reload while still enforcing fron
   }
 });
 
+it('scans action_required notices from any plugin, reports active plugin tasks, and uses reload copy for page-reload', async () => {
+  const { updateRecoveryRisk, restartInspection } = await import('./desktopRestart');
+  const inspect = restartInspection();
+  updateRecoveryRisk('me', 's1', {
+    draft: '',
+    edit: { revision: 'r1', attachmentIds: ['local-img-1'] },
+    operations: [],
+  });
+  const readChat = () => ({ sessions: ['s1'], sessionSummaries: { s1: { title: 'Main' } }, sessionStatusById: {} });
+  try {
+    const report = await inspect(() => ({
+      scope: 'page-reload',
+      owner: 'me',
+      active: ['agistack.agent-runtime', 'agistack.workflows'],
+      guard: 'g1',
+      readChat,
+      notices: [{
+        key: 'wf-approval',
+        source: 'agistack.workflows',
+        kind: 'action_required',
+        title: 'Approve deploy step',
+        sessionId: 's1',
+      } as never],
+      risks: [],
+      activePluginTasks: ['agistack.workflows'],
+      locale: 'en',
+    }));
+    expect(report.blocked).toBe(false);
+    const joined = report.items.join(' | ');
+    expect(joined).toMatch(/Approval.*Main/i);
+    expect(joined).toMatch(/Plugin task.*workflows/i);
+    expect(joined).toMatch(/Attachments to reselect after reload/i);
+    expect(joined).not.toMatch(/after restart/i);
+  } finally {
+    updateRecoveryRisk('me', 's1', { draft: '', operations: [] });
+  }
+});
+
+

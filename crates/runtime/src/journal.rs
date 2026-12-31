@@ -10,7 +10,7 @@ mod guest_abi;
 mod publication;
 #[cfg(test)]
 mod service_tests;
-pub use guest_abi::JournalCaller;
+pub use guest_abi::{GuestPolicyCommitContext, JournalCaller};
 pub use publication::JournalPublication;
 
 pub const JOURNAL_CAPABILITY: &str = "storage:journal:self";
@@ -40,8 +40,8 @@ pub trait ScopedIdentityPort: Send + Sync {
 pub(crate) struct JournalPorts {
     storage: Arc<RwLock<Option<Arc<dyn ScopedJournalPort>>>>,
     identity: Arc<RwLock<Option<Arc<dyn ScopedIdentityPort>>>>,
+    project_id: Arc<RwLock<Option<String>>>,
 }
-
 mod storage;
 pub use storage::{JournalRetention, PolicyJournal, ScopedJournalPort};
 
@@ -133,7 +133,9 @@ impl ScopedHostApi {
             .any(|cap| {
                 matches!(
                     cap.as_str(),
-                    JOURNAL_CAPABILITY | crate::sandbox_duplex::DUPLEX_CAPABILITY
+                    JOURNAL_CAPABILITY
+                        | agistack_plugin_abi::TIMER_CAPABILITY
+                        | crate::sandbox_duplex::DUPLEX_CAPABILITY
                 ) && self.require_capability(&p.tenant_id, cap).is_ok()
             })
         {

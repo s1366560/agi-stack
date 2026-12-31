@@ -396,6 +396,20 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn cold_start_resolves_kimi_code_plan_without_a_catalog_download() {
+        let catalog = ModelsDevRegistry::builtin_only().snapshot();
+        let provider = catalog.provider("kimi-code-plan-cn").unwrap();
+        let model = provider
+            .build_provider_config("test", Some("k3.2-flash"), None)
+            .unwrap();
+        assert_eq!(model.provider_id, "kimi-code-plan-cn");
+        assert_eq!(model.model_id, "k3.2-flash");
+        assert_eq!(model.config.kind, ProviderKind::OpenAiCompatible);
+        assert_eq!(model.config.base_url, "https://api.kimi.com/coding/v1");
+        assert!(model.model_meta.unwrap().tool_call);
+    }
+
+    #[test]
     fn builtin_deepseek_flash_accepts_images_in_provider_and_canonical_search() {
         let catalog = ModelsDevCatalog::builtin();
         let provider = catalog.provider("deepseek").unwrap();

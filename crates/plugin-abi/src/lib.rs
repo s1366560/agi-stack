@@ -3,14 +3,20 @@
 pub mod management;
 pub mod manifest;
 mod scope;
+mod timer;
 mod transport;
 
 pub use manifest::*;
 pub use scope::ScopePath;
+pub use timer::{
+    AbiTimerArmRequest, AbiTimerCallbackAction, AbiTimerCancelBySessionRequest,
+    AbiTimerCancelRequest, AbiTimerEntry, MAX_TIMERS_PER_OWNER, MAX_TIMER_PAYLOAD_BYTES,
+    TIMER_CAPABILITY,
+};
 pub use transport::{
-    AbiJournalAppendBatch, AbiJournalAppendResult, AbiJournalEntry, AbiJournalLoad,
-    AbiJournalPageQuery, CallContext, EventEnvelope, PluginError, PluginHttpRequest,
-    PluginHttpResponse, ProjectionFoldInput, ToolInput,
+    AbiEvalPinnedPolicyRequest, AbiHostRuntimeInfo, AbiJournalAppendBatch, AbiJournalAppendResult,
+    AbiJournalEntry, AbiJournalLoad, AbiJournalPageQuery, CallContext, EventEnvelope, PluginError,
+    PluginHttpRequest, PluginHttpResponse, ProjectionFoldInput, ToolInput,
 };
 
 /// Explicit dispatch contracts. Legacy publishers without a mode retain serial delivery.

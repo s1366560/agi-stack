@@ -1,9 +1,9 @@
 //! Zero-privilege Plugin Hub & Lifecycle wire contracts exported via `ts-rs`
 //! to `packages/plugin-contracts/src/generated/`.
-
 mod cluster_sync;
 mod market;
 mod ops;
+mod release;
 
 pub(crate) use cluster_sync::{resolve_cluster_sync, resolve_overview_cluster_sync_and_tasks};
 pub use cluster_sync::{PluginClusterSyncDto, PluginReplicaSyncDto};

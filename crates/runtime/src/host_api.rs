@@ -76,6 +76,8 @@ pub struct HostKernel {
     storage: Arc<RwLock<Arc<dyn ScopedStoragePort>>>,
     pub(crate) session_artifacts: Arc<std::sync::OnceLock<Arc<dyn crate::SessionArtifactPort>>>,
     pub(crate) journal: crate::journal::JournalPorts,
+    pub(crate) timer: Arc<RwLock<Option<Arc<dyn crate::ScopedTimerPort>>>>,
+    pub(crate) plugin_assets: Arc<RwLock<Option<Arc<dyn crate::PluginAssetMountPort>>>>,
     sandbox: Arc<RwLock<Option<Arc<dyn ScopedSandboxPort>>>>,
     desktop: Arc<RwLock<Option<Arc<dyn ScopedDesktopPort>>>>,
     active_model: Arc<Registry<Option<HostModelBinding>>>,
@@ -84,7 +86,10 @@ pub struct HostKernel {
     pub(crate) settings_default_overlays: Arc<RwLock<BTreeMap<String, Value>>>,
     pub(crate) host_capabilities: Arc<RwLock<BTreeSet<String>>>,
     pub(crate) verified_package_contracts: VerifiedContractsMap,
+    boot_id: Arc<RwLock<String>>,
 }
+
+static NEXT_KERNEL_BOOT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type VerifiedContractsMap =
     Arc<RwLock<BTreeMap<(String, String, String), crate::CompatibilityContracts>>>;
@@ -129,6 +134,8 @@ impl HostKernel {
             storage: Arc::new(RwLock::new(Arc::new(InMemoryScopedStorage::new()))),
             session_artifacts: Default::default(),
             journal: Default::default(),
+            timer: Arc::new(RwLock::new(None)),
+            plugin_assets: Arc::new(RwLock::new(None)),
             sandbox: Arc::new(RwLock::new(None)),
             desktop: Arc::new(RwLock::new(None)),
             active_model,
@@ -141,9 +148,47 @@ impl HostKernel {
                 "execution:process".to_owned(),
                 "execution:process:v2".to_owned(),
                 "wasm_abi:journal:v1".to_owned(),
+                crate::CAP_WASM_ABI_INTERVAL_V1.to_owned(),
+                crate::CAP_WASM_ABI_SHARED_CATALOG_V1.to_owned(),
+                crate::CAP_WASM_ABI_POLICY_RETENTION_V1.to_owned(),
             ]))),
             verified_package_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+            boot_id: Arc::new(RwLock::new(format!(
+                "kernel-{}",
+                NEXT_KERNEL_BOOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ))),
         }
+    }
+
+    pub fn boot_id(&self) -> String {
+        self.boot_id.read().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub fn set_boot_id(&self, id: impl Into<String>) {
+        if let Ok(mut g) = self.boot_id.write() {
+            *g = id.into();
+        }
+    }
+
+    /// Return the active execution activation identifier for `plugin_id` in the
+    /// current execution binding (if mounted).
+    pub fn execution_activation(&self, plugin_id: &str) -> Option<u64> {
+        self.events.activation(self, plugin_id).map(|(id, _)| id)
+    }
+
+    /// Register a synchronous disposal callback bound to `plugin_id`'s exact
+    /// activation `EffectStack`.
+    pub fn on_activation_dispose(
+        &self,
+        plugin_id: &str,
+        activation: u64,
+        callback: impl FnOnce() + Send + 'static,
+    ) -> RuntimeResult<()> {
+        self.events
+            .activation(self, plugin_id)
+            .filter(|(id, _)| *id == activation)
+            .and_then(|(_, effects)| effects.try_push_sync(callback))
+            .map(|_| ())
+            .ok_or_else(|| RuntimeError::Other("activation no longer available".into()))
     }
 
     /// Replace the Host's advertised runtime capabilities (used by

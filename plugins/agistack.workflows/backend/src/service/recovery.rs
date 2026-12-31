@@ -11,16 +11,22 @@ const CATEGORY: &str = "workflow.run.v1";
 
 pub(crate) fn retention(project: Option<String>) -> JournalRetention {
     JournalRetention {
-        category: CATEGORY,
+        category: CATEGORY.to_owned(),
         project,
-        active: &["running", "awaiting_approval", "resumable"],
-        terminal: &[
+        active: ["running", "awaiting_approval", "resumable"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        terminal: [
             "completed",
             "cancelled",
             "rejected",
             "failed",
             "interrupted",
-        ],
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
     }
 }
 

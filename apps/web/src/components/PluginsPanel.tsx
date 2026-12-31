@@ -5,13 +5,14 @@ import { FirstBootSetup, SetupDetails } from '@/components/FirstBootSetupOverlay
 import { isClusterWritesPaused, PluginClusterSyncBanner } from '@/components/PluginClusterSyncBanner';
 import { PluginInstallReview } from '@/components/PluginInstallReview';
 import { PluginInstalledTab, type PluginEditorOptions, type InstalledLocation } from '@/components/PluginInstalledTab';
-import { matchesBatchSelection, needsApproval, PluginBatchUpdateReview } from './PluginUpdateReview';
+import { matchesBatchSelection, needsApproval, PluginBatchUpdateReview, validReview } from './PluginUpdateReview';
 import { PluginPanelHeader, type PluginSubTab } from './PluginPanelHeader';
 import { TaskReceipt, taskRenderer, usePluginListNavigation } from './PluginListNavigation';
 import { PluginMarketTab } from '@/components/PluginMarketTab';
 import { PluginCustomInstallTab, PluginTasksTab } from '@/components/PluginOpsTabs';
 import { PluginDiagnosticsTab } from '@/components/PluginDiagnosticsTab';
 import { syncPluginUiSlots } from '@/host/syncPluginUiSlots';
+import { notifyPluginsMutated, publishDiscoveredPluginUpdates } from '@/host/usePluginUpdateDiscovery';
 import { useDeveloperMode } from '@/host/developerMode';
 import { useI18n, type I18nKey, type TranslationParams } from '@/i18n/localeRuntime';
 import { InlineIssues } from '@/host/notifications/InlineIssues';
@@ -54,12 +55,13 @@ type BatchUpdate =
 export type PluginNavigation = { tab: PluginSubTab; select: (tab: PluginSubTab) => void };
 
 export function PluginsPanel({
-  navigation, profile, pageUpdates, onReloadPage, onOpenPlugins, onAssemblyChanged,
+  navigation, profile, pageUpdates, discoveredUpdates, onReloadPage, onOpenPlugins, onAssemblyChanged,
   access, onConfigure, sections, onCheckMarket,
 }: PluginEditorOptions & {
   navigation?: PluginNavigation;
   profile?: string;
   pageUpdates?: readonly string[];
+  discoveredUpdates?: readonly PluginUpdateCandidateDto[];
   onReloadPage?: () => void;
   onCheckMarket?: (host?: string) => void;
   onOpenPlugins?: (targetView?: string) => void;
@@ -90,7 +92,7 @@ export function PluginsPanel({
   const [marketReady, setMarketReady] = useState(false);
   const [canEditIndexes,setCanEditIndexes] = useState(false);
   const [publishers, setPublishers] = useState<TrustedPublisherDto[]>([]);
-  const [updates, setUpdates] = useState<PluginUpdateCandidateDto[]>([]);
+  const [updates, setUpdates] = useState<PluginUpdateCandidateDto[]>(() => discoveredUpdates ? [...discoveredUpdates] : []);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [pendingUpdate, setPendingUpdate] = useState<{ spec: string; report: PluginInspectDto } | null>(null);
   const [batch, setBatch] = useState<BatchUpdate | null>(null);
@@ -98,7 +100,6 @@ export function PluginsPanel({
   const [exemptions, setExemptions] = useState<CompatibilityExemptionDto[]>([]);
   const [logs, setLogs] = useState<PluginLogEntryDto[]>([]);
   const [diagnostics, setDiagnostics] = useState<PluginDiagnosticsDto | null>(null);
-
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('all');
   const [kind, setKind] = useState('all');
@@ -120,6 +121,7 @@ export function PluginsPanel({
     if (error) panel.report('action',error.key,error.detail);
     else panel.resolve('action','removed');
   };
+  useEffect(() => { if (discoveredUpdates) setUpdates([...discoveredUpdates]); }, [discoveredUpdates]);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(null), 3200);
@@ -294,9 +296,8 @@ export function PluginsPanel({
       setNotice(null);
       setReceipt({tab:selectedTab, tasks:queued});
     }
-    if (!queued.some(inProgress)) await onAssemblyChanged?.();
+    if (!queued.some(inProgress)) { notifyPluginsMutated(); await onAssemblyChanged?.(); }
   };
-
   const refreshTasks = () => setTaskRequest(request => request + 1);
   usePluginTaskPolling({
     running: hasRunningTask, request: taskRequest, setRequest: setTaskRequest,
@@ -327,10 +328,7 @@ export function PluginsPanel({
         return;
       }
       if (res.enqueued_tasks.length) await showQueuedTasks(res.enqueued_tasks);
-      else {
-        await loadAll();
-        await onAssemblyChanged?.();
-      }
+      else { notifyPluginsMutated(); await loadAll(); await onAssemblyChanged?.(); }
     } catch (err) {
       panel.report('batch', ...marketIssueArgs(err, 'notice.checkTask'));
     }
@@ -353,11 +351,7 @@ export function PluginsPanel({
       panel.report('install', ...marketIssueArgs(err, 'notice.checkTask'));
     }
   };
-  const handleToggle = async (
-    pluginId: string,
-    enabled: boolean,
-    cascade = false,
-  ): Promise<void> => {
+  const handleToggle = async (pluginId: string, enabled: boolean, cascade = false): Promise<void> => {
     try {
       setError(null);
       setNotice(null);
@@ -366,6 +360,7 @@ export function PluginsPanel({
         enabled, cascade, expected_patch_revision: overview.patchRevision,
       });
       tracking?.toggled(res);
+      notifyPluginsMutated(pluginId);
       await loadAll();
       await onAssemblyChanged?.();
     } catch (err) {
@@ -413,6 +408,7 @@ export function PluginsPanel({
     try {
       const found = await hostApiClient.checkPluginUpdates(true);
       setUpdates(found);
+      publishDiscoveredPluginUpdates(found);
       reportCheck(found.length
         ? { key: 'plugin.hub.updatesAvailable', params: { count: found.length } }
         : { key: 'plugin.hub.upToDate' });
@@ -503,6 +499,7 @@ export function PluginsPanel({
         const found = await hostApiClient.checkPluginUpdates(true);
         if (!current()) return;
         setUpdates(found);
+        publishDiscoveredPluginUpdates(found);
         const candidate = found.find(item => item.plugin_id === pluginId);
         if (!candidate) return handleUpdate(pluginId);
         if (candidate.requires_client_upgrade) {
@@ -720,20 +717,28 @@ export function PluginsPanel({
       {selectedTab === 'tasks' && (
         <PluginTasksTab
           tasks={tasks} profile={profile ?? diagnostics?.profile} panel={panel} canManage={manage && !writesPaused}
+          canInspect={access.can_inspect_plugins} canManageGrants={writeAccess.can_manage_grants}
+          plugins={overview?.plugins} patchRevision={overview?.patchRevision}
           pageUpdates={pageUpdates} onReloadPage={onReloadPage} pendingRestarts={overview?.pending_restarts ?? []}
           writesPaused={writesPaused}
+          onRollback={(id, ...args) => handleUpdate(id, undefined, args)}
           onRetryTask={async (task) => {
+            if (writesPaused) return;
             if (task.spec.startsWith('rollback:')) {
-              const targetRev = task.spec.slice('rollback:'.length);
-              if (targetRev) await handleUpdate(task.plugin_id, undefined, [targetRev]);
+              const target = task.spec.slice('rollback:'.length);
+              const cached = overview?.plugins.find((p) => p.id === task.plugin_id)?.release;
+              const rel = cached ?? (await hostApiClient.getPluginRelease(task.plugin_id).catch(() => null));
+              if (!rel?.revision || (/^[0-9a-f]{64}$/i.test(target) && rel.previous_artifact !== target)) return;
+              const preview = await hostApiClient.previewPluginRollback(task.plugin_id, rel.revision).catch(() => null);
+              if (preview && preview.plugin_id === task.plugin_id && validReview(preview) && !needsApproval(preview)) {
+                await handleUpdate(task.plugin_id, undefined, [rel.revision, preview]);
+              } else { panel.report('rollback:' + task.plugin_id, 'plugin.rollback.review'); }
               return;
             }
             if (task.kind === 'update') {
               const ver = task.spec.startsWith(`${task.plugin_id}@`) ? task.spec.slice(task.plugin_id.length + 1) : undefined;
-              location.choose('installed');
-              activeTab.current = 'installed';
-              await handleReviewUpdate(task.plugin_id, ver);
-              return;
+              location.choose('installed'); activeTab.current = 'installed';
+              await handleReviewUpdate(task.plugin_id, ver); return;
             }
             if (task.kind === 'install') {
               await handleInstall({ spec: task.spec, allow_incompatible: false, accept_risk: false, risk_reason: null });

@@ -385,45 +385,30 @@ async fn desktop_upgrade_accepts_only_the_old_empty_workspace_schema() {
 }
 
 #[tokio::test]
-async fn pre_journal_workflow_and_orchestration_contracts_do_not_gain_new_grants() {
+async fn standalone_workflow_and_orchestration_reject_legacy_host_service_delegation() {
     let temp = tempfile::tempdir().unwrap();
     let manager = boot_packaged_profile(HostProfile::Desktop, temp.path()).await;
     let kernel = manager.kernel();
-    for mut manifest in [
-        agistack_workflows_plugin::manifest(),
-        agistack_orchestration_plugin::manifest(),
+    for (raw_toml, legacy_topic) in [
+        (
+            include_str!("../../../../../plugins/agistack.workflows/agistack-plugin.toml"),
+            "event:request:host.service.workflows",
+        ),
+        (
+            include_str!("../../../../../plugins/agistack.orchestration/agistack-plugin.toml"),
+            "event:request:host.service.orchestration",
+        ),
     ] {
-        if manifest.id == "agistack.orchestration" {
-            let mut pre_title = manifest.clone();
-            pre_title.version = "0.3.8".into();
-            pre_title
-                .permissions
-                .optional
-                .retain(|c| c != "event:request:agent.command.suggest_schedule_title");
-            kernel.preflight_guest_service(&pre_title).unwrap();
-            pre_title
-                .permissions
-                .required
-                .retain(|cap| cap != "storage:journal:self");
-            assert!(kernel.preflight_guest_service(&pre_title).is_err());
-            manifest
-                .permissions
-                .optional
-                .retain(|c| c != "event:request:agent.command.suggest_schedule_title");
-        }
-        // Removing a capability is compatible only with the exact old contract.
-        manifest
-            .permissions
-            .required
-            .retain(|cap| cap != "storage:journal:self");
-        assert!(kernel.preflight_guest_service(&manifest).is_err());
-        manifest.version = "0.3.1".into();
+        let mut manifest: PluginManifestV2 = toml::from_str(raw_toml).unwrap();
         kernel.preflight_guest_service(&manifest).unwrap();
-        manifest.version = "0.3.0".into();
-        kernel.preflight_guest_service(&manifest).unwrap();
-        manifest.permissions.required.push("sandbox:exec".into());
-        assert!(kernel.preflight_guest_service(&manifest).is_err());
+        manifest.permissions.required.push(legacy_topic.into());
+        assert!(
+            kernel.preflight_guest_service(&manifest).is_err(),
+            "{} must reject removed host service delegation {legacy_topic}",
+            manifest.id
+        );
     }
+    kernel.dispose().await;
 }
 
 #[tokio::test]

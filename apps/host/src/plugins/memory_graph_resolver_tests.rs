@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use agistack_core::ports::GraphStore;
-use agistack_guest_adapters::memory_graph::{MemoryGraphFactory, MEMORY_PLUGIN_ID};
 use agistack_harness::event_contracts::tool_invoke_topic;
 use agistack_memory_graph_contracts::storage::TenantGraphResolver;
+use agistack_memory_graph_plugin::{MemoryGraphFactory, MEMORY_PLUGIN_ID};
 use agistack_runtime::{
     EventEnvelope, HostKernel, PluginFactory, PluginHttpRequest, PrincipalContext,
 };

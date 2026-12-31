@@ -342,8 +342,10 @@ impl CubeSandboxProvider {
             read_only: spec.read_only,
         };
         if let Ok(mut guard) = self.instances.write() {
-            if let Some(inst) = guard.get_mut(sandbox_id) {
+            if let Some(cached) = guard.get_mut(sandbox_id) {
+                let inst = &mut cached.instance;
                 if !inst.volume_mounts.iter().any(|m| m == &mount) {
+                    cached.tokenless_origin = None;
                     inst.volume_mounts.push(mount);
                 }
             }

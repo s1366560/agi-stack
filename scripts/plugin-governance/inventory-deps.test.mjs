@@ -97,6 +97,7 @@ test('resolvePluginGraph matches exact real-repo wasm32 and native MCP workspace
       'agistack.orchestration',
       'agistack.plan-todo',
       'agistack.ptc-wasm',
+      'agistack.skills-rules',
       'agistack.subagent-team',
       'agistack.workflows',
     ],

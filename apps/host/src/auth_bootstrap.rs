@@ -226,3 +226,30 @@ pub(crate) fn maybe_bootstrap_initial_admin(
     }
     Ok(())
 }
+
+pub(crate) fn apply_http_auth_policy(
+    mut state: agistack_api::ApiState,
+    desktop_ipc_secret: Option<String>,
+    cloud_auth_policy: Option<CloudAuthPolicy>,
+) -> agistack_api::ApiState {
+    if let Some(secret) = desktop_ipc_secret {
+        state = state.with_ipc_secret(secret);
+    }
+    if let Some(policy) = cloud_auth_policy {
+        if !policy.require_auth {
+            tracing::warn!(
+                "AGISTACK_ALLOW_INSECURE_NO_AUTH is enabled in cloud profile; authentication is DISABLED (dev/test only)"
+            );
+        }
+        state = state.with_require_auth(policy.require_auth);
+        if let Some(secret) = policy.jwt_secret {
+            state = state.with_jwt_secret(secret);
+        }
+    } else if let Ok(jwt_secret) = std::env::var("SECRET_KEY") {
+        let secret = jwt_secret.trim();
+        if is_strong_jwt_secret(secret) {
+            state = state.with_jwt_secret(secret.as_bytes().to_vec());
+        }
+    }
+    state
+}

@@ -88,7 +88,16 @@ impl OrchestrationPlugin {
 
     pub fn build_manifest() -> PluginManifestV2 {
         let mut m = crate::manifest();
+        m.schema_version = "2.1".into();
         m.runtime.parallel = false;
+        m.runtime.execution = Default::default();
+        m.runtime.activation = Default::default();
+        m.permissions
+            .required
+            .retain(|cap| cap != "timer:self" && cap != "event:handle:orchestration.timer.fired");
+        m.events
+            .handles
+            .retain(|h| h.topic != "orchestration.timer.fired");
         m
     }
 }

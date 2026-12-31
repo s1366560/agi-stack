@@ -56,9 +56,7 @@ impl PluginManager {
             }
         });
 
-        // Step 1 (Security-First): Sync trusted_publishers.json & immediately revoke/deactivate
-        // any plugin whose package was removed, disabled, or whose publisher was revoked — even
-        // if S3 is temporarily unreachable!
+        // Apply trust and authorization changes before fetching artifacts from S3.
         let trusted_keys_set: BTreeSet<String> = snap
             .trusted_publishers
             .iter()
@@ -71,7 +69,8 @@ impl PluginManager {
         if cur_readiness.applied_trust_generation != snap.head.trust_generation {
             self.artifact_cache.bump_trust_store_generation();
         }
-        self.enforce_security_first_revocations(&snap, &trusted_keys_set)
+        let next_patch = build_patch_from_snapshot(&snap);
+        self.enforce_security_first_revocations(&snap, &trusted_keys_set, &next_patch)
             .await;
 
         // If first-boot bootstrap is Pending/Running/Failed and no desired revision exists yet,
@@ -114,7 +113,10 @@ impl PluginManager {
 
         // Step 2: Materialize & zero-trust locally re-verify every desired package from
         // --seed-plugins-dir (if SHA-256 matches) or untrusted S3 transport.
-        match self.apply_desired_snapshot_locked(&snap, &rt).await {
+        match self
+            .apply_desired_snapshot_locked(&snap, &rt, next_patch)
+            .await
+        {
             Ok(()) => {
                 let now = now_millis();
                 rt.update_readiness(|r| {
@@ -231,6 +233,7 @@ impl PluginManager {
         &self,
         snap: &ClusterDesiredSnapshot,
         trusted_keys: &BTreeSet<String>,
+        next_patch: &ProfilePatchFile,
     ) {
         let desired_pkgs: BTreeSet<&str> =
             snap.packages.iter().map(|p| p.plugin_id.as_str()).collect();
@@ -292,17 +295,22 @@ impl PluginManager {
             let row_disabled = row_entry.is_some_and(|r| !r.enabled);
             let multi_instance_removed = fid != backing_pkg && row_entry.is_none();
 
-            if pkg_removed
+            if self.cluster_grants_narrowed(next_patch, &fid)
+                || pkg_removed
                 || pkg_untrusted
                 || pkg_safe_mode_blocked
                 || row_disabled
                 || multi_instance_removed
             {
-                let _ = self.kernel.unload_plugin(&fid, false).await;
-                self.kernel.events().revoke_executions(&fid);
-                let _ = self.revoke_ui_leases(&fid);
-                if pkg_removed || pkg_untrusted || pkg_safe_mode_blocked || multi_instance_removed {
-                    self.kernel.permissions().revoke_plugin_grants(&fid);
+                let retired = self
+                    .kernel
+                    .unload_plugin(&fid, true)
+                    .await
+                    .unwrap_or_else(|_| vec![fid]);
+                for id in retired {
+                    self.kernel.events().revoke_executions(&id);
+                    let _ = self.revoke_ui_leases(&id);
+                    self.kernel.permissions().revoke_plugin_grants(&id);
                 }
                 revoked_any = true;
             }
@@ -337,6 +345,7 @@ impl PluginManager {
         &self,
         snap: &ClusterDesiredSnapshot,
         rt: &super::ClusterPluginRuntime,
+        next_patch: ProfilePatchFile,
     ) -> Result<(), String> {
         let mut next_packages: BTreeMap<String, InstalledPackageState> = BTreeMap::new();
         let mut next_ledger = InstalledVersionsLedger::default();
@@ -368,9 +377,6 @@ impl PluginManager {
             }
         }
 
-        // Build authoritative ProfilePatchFile projection from PG head + desired_rows.
-        let next_patch = build_patch_from_snapshot(snap);
-
         // Acquire profile lock first, then commit deferred non-parallel directory swaps and
         // atomically swap local patch + ledger + packages projection.
         let serial = self.lock_profile().await?;
@@ -399,11 +405,58 @@ impl PluginManager {
             .read()
             .map(|p| p.current.clone())
             .unwrap_or_default();
-        self.replace_cluster_projection(next_patch.clone(), next_ledger, next_packages)?;
+        let staged = self
+            .stage_cluster_parallel(
+                &old_patch,
+                &next_patch,
+                &next_ledger,
+                &next_packages,
+                &mut prev_dir_shas,
+            )
+            .await?;
+        if let Err(err) =
+            self.replace_cluster_projection(next_patch.clone(), next_ledger, next_packages)
+        {
+            if let Some(batch) = staged {
+                batch.rollback().await;
+            }
+            return Err(err);
+        }
+        let published = staged.map(|batch| (self.post_commit.reserve(), batch.commit()));
         if let Ok(mut cache) = rt.local_archive_cache.write() {
             *cache = next_archive_map;
         }
 
+        let result = self
+            .reconcile_mounted_rows(
+                snap,
+                external_disabled,
+                &desired_pkg_set,
+                &old_patch,
+                &next_patch,
+                &prev_dir_shas,
+            )
+            .await;
+        drop(serial);
+        let replaced = published.is_some();
+        if let Some((ticket, notify)) = published {
+            ticket.run(notify).await;
+        }
+        if result? || replaced {
+            self.kernel.notify_ui_changed().await;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_mounted_rows(
+        &self,
+        snap: &ClusterDesiredSnapshot,
+        external_disabled: bool,
+        desired_pkg_set: &BTreeSet<&str>,
+        old_patch: &ProfilePatchFile,
+        next_patch: &ProfilePatchFile,
+        prev_dir_shas: &BTreeMap<String, String>,
+    ) -> Result<bool, String> {
         // Reconcile mounted HostKernel fibers against the authoritative projection.
         let mut ui_changed = false;
         let desired_row_ids: BTreeSet<String> = snap
@@ -450,55 +503,55 @@ impl PluginManager {
             }
         }
 
-        // 2. Determine all enabled rows and mount / reload / live-update config in topological order.
-        let mut enabled_targets: Vec<(String, PluginManifestV2)> = Vec::new();
+        // 2. Retire changed providers and their dependents before mounting any rows.
+        // A consumer may precede its provider in the snapshot and still be active here.
+        let mut enabled_targets: Vec<(String, PluginManifestV2, Vec<String>)> = Vec::new();
         for (id, manifest, _) in self.all_known_manifests() {
             let row = snap.rows.iter().find(|r| r.row_id == id);
             let enabled = match row {
                 Some(r) => r.enabled,
                 None => next_patch.is_enabled(&id, self.is_default_enabled(&id)),
             };
-            if enabled {
-                enabled_targets.push((id, manifest));
+            if !enabled {
+                continue;
             }
+            let grants = super::parallel::canonical_grants(next_patch, &id, &manifest);
+            if self.runtime().plugin_registry().is_active(&id) {
+                let pkg_id = self.instance_package(&id).unwrap_or_else(|| id.clone());
+                let dir_changed = snap.packages.iter().any(|p| {
+                    p.plugin_id == pkg_id
+                        && prev_dir_shas.get(&pkg_id) != Some(&p.current_dir_sha256)
+                });
+                if dir_changed || self.kernel.permissions().plugin_grants(&id) != grants {
+                    let unloaded = self
+                        .kernel
+                        .unload_plugin(&id, true)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    for retired in unloaded {
+                        self.kernel.events().revoke_executions(&retired);
+                        let _ = self.revoke_ui_leases(&retired);
+                    }
+                }
+            }
+            enabled_targets.push((id, manifest, grants));
         }
 
+        // 3. Mount all inactive rows in dependency order, then sync unchanged rows' config.
         let mut remaining = enabled_targets;
         while !remaining.is_empty() {
             let before = remaining.len();
             let mut deferred = Vec::new();
-            for (row_id, manifest) in remaining {
+            for (row_id, manifest, desired_grants) in remaining {
                 let deps_ok = manifest
                     .required_dependency_targets()
                     .iter()
                     .all(|dep| self.kernel.is_dependency_satisfied(dep));
                 if !deps_ok {
-                    deferred.push((row_id, manifest));
+                    deferred.push((row_id, manifest, desired_grants));
                     continue;
                 }
-                let pkg_id = self
-                    .instance_package(&row_id)
-                    .unwrap_or_else(|| row_id.clone());
-                let new_dir_sha = snap
-                    .packages
-                    .iter()
-                    .find(|p| p.plugin_id == pkg_id)
-                    .map(|p| p.current_dir_sha256.as_str());
-                let dir_changed = new_dir_sha.is_some_and(|next_sha| {
-                    prev_dir_shas.get(&pkg_id).map(String::as_str) != Some(next_sha)
-                });
-                let desired_grants =
-                    next_patch.granted_permissions_for(&row_id, &manifest.permissions.required);
-                let was_active = self.runtime().plugin_registry().is_active(&row_id);
-                let grants_changed = was_active
-                    && self.kernel.permissions().plugin_grants(&row_id) != desired_grants;
-
-                if !was_active || dir_changed || grants_changed {
-                    if was_active {
-                        let _ = self.kernel.unload_plugin(&row_id, false).await;
-                        self.kernel.events().revoke_executions(&row_id);
-                        let _ = self.revoke_ui_leases(&row_id);
-                    }
+                if !self.runtime().plugin_registry().is_active(&row_id) {
                     self.activate_registered(&row_id, Some(desired_grants), false)
                         .await?;
                     ui_changed = true;
@@ -533,7 +586,7 @@ impl PluginManager {
                     "unsatisfied plugin dependencies during cluster sync: {}",
                     deferred
                         .into_iter()
-                        .map(|(id, _)| id)
+                        .map(|(id, _, _)| id)
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
@@ -541,11 +594,7 @@ impl PluginManager {
             remaining = deferred;
         }
 
-        drop(serial);
-        if ui_changed {
-            self.kernel.notify_ui_changed().await;
-        }
-        Ok(())
+        Ok(ui_changed)
     }
 }
 

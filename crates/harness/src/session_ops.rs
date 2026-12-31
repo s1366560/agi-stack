@@ -123,6 +123,19 @@ impl SessionPersistencePort for TenantScopedPersistence {
         self.inner.read_header(session_id).await
     }
 
+    async fn read_document_generation(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+    ) -> CoreResult<Option<i64>> {
+        if normalize_tenant_id(tenant_id) != self.expected_tenant {
+            return Ok(None);
+        }
+        self.inner
+            .read_document_generation(&self.expected_tenant, session_id)
+            .await
+    }
+
     async fn write_header(&self, header: &SessionHeader) -> CoreResult<()> {
         Err(CoreError::Storage(format!(
             "untyped write_header disallowed for tenant-scoped session '{}'",
@@ -206,6 +219,18 @@ impl HarnessRuntime {
 
     pub async fn read_session_header(&self, session_id: &str) -> CoreResult<Option<SessionHeader>> {
         self.persistence.read_header(session_id).await
+    }
+
+    pub async fn session_document_generation(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+    ) -> Option<i64> {
+        self.persistence
+            .read_document_generation(tenant_id, session_id)
+            .await
+            .ok()
+            .flatten()
     }
 
     pub async fn create_session_header(

@@ -180,6 +180,9 @@ async fn failed_candidate_restore_keeps_the_previous_model_instead_of_echo() {
     for invalid in [
         json!({"provider":"removed-model-service","model":"former","base_url":""}),
         json!({"provider":"ollama","model":false,"base_url":""}),
+        json!({"provider":"ollama","model":"alpha","base_url":"","revision":null}),
+        json!({"provider":"ollama","model":"alpha","base_url":"","revision":"invalid"}),
+        json!({"provider":"ollama","model":"alpha","base_url":"","api_key":"fixture"}),
         json!({"provider":"local","model":"wrong-model","base_url":""}),
         json!({"provider":"openai","model":"gpt-4o","base_url":"https://missing.example/v1"}),
     ] {
@@ -200,6 +203,18 @@ async fn failed_candidate_restore_keeps_the_previous_model_instead_of_echo() {
         let (meta, live) = kernel.active_model_handle::<BoundModelHandle>().unwrap();
         assert!(Arc::ptr_eq(&original, &live));
         assert_eq!(meta.model, "alpha");
+    }
+    for valid in [
+        json!({"provider":"ollama","model":"restored","base_url":""}),
+        json!({"provider":"ollama","model":"restored","base_url":"","revision":uuid::Uuid::new_v4().to_string()}),
+    ] {
+        *store.value.lock().unwrap() = Some(valid);
+        kernel.unload_plugin(LLM_PLUGIN_ID, false).await.unwrap();
+        kernel
+            .mount_plugin(Arc::new(StreamCandidate), config(), None)
+            .await
+            .unwrap();
+        assert_eq!(kernel.active_model_metadata().unwrap().model, "restored");
     }
     // A new installation without a persisted selection can still bootstrap.
     *store.value.lock().unwrap() = None;

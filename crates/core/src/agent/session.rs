@@ -1,16 +1,11 @@
 //! Event-sourced append-only Session log and SessionSurface projection (ADR-0013).
-//!
 //! Model-visible iff logged: every input that reaches a model call must first be
 //! appended as an immutable [`SessionEventEnvelope`] with contiguous `seq`.
 //! `derive_messages()` projects model history purely from the active surface.
-
-use std::collections::{BTreeMap, BTreeSet};
-
-use async_trait::async_trait;
-
 pub use crate::agent::session_types::*;
 use crate::ports::{CoreError, CoreResult};
-
+use async_trait::async_trait;
+use std::collections::{BTreeMap, BTreeSet};
 mod event_journal;
 #[cfg(test)]
 mod shared_prefix_tests;
@@ -590,14 +585,17 @@ pub trait SessionPersistencePort: Send + Sync {
     async fn read_header(&self, _session_id: &str) -> CoreResult<Option<SessionHeader>> {
         Ok(None)
     }
-
+    async fn read_document_generation(
+        &self,
+        _tenant_id: &str,
+        _session_id: &str,
+    ) -> CoreResult<Option<i64>> {
+        Ok(None)
+    }
     async fn write_header(&self, _header: &SessionHeader) -> CoreResult<()> {
         Ok(())
     }
-
-    /// Atomically insert a session header only when `header.session_id` does not
-    /// already exist. Returns `Ok(true)` if inserted, or `Ok(false)` without
-    /// modifying the existing row.
+    /// Atomically insert a session header only when absent.
     async fn create_header_if_absent(&self, header: &SessionHeader) -> CoreResult<bool> {
         if self.read_header(&header.session_id).await?.is_some() {
             return Ok(false);

@@ -36,6 +36,7 @@ pub(crate) struct ActiveCoordinatedLease {
     pub writeback_mode: String,
     pub lease_owner: String,
     pub lease_epoch: i64,
+    pub tokenless_creation: Option<crate::session_tokenless::TokenlessCreation>,
 }
 
 fn sandbox_state_wire_str(state: SandboxState) -> &'static str {
@@ -516,12 +517,13 @@ impl SessionSandboxManager {
                     key,
                     ws: &ws,
                     active_sbx_id,
+                    renewed: !newly_acquired && !must_reconcile,
+                    requested_template: template_override.or(cfg.default_template_id.as_deref()),
                     mounts: &mounts,
                     grant: &grant,
                 })
                 .await?
             {
-                self.store_coordinated_lease(key, &ws, &grant);
                 return Ok(reused);
             }
         }
@@ -680,7 +682,10 @@ impl SessionSandboxManager {
                 if let Ok(mut leases) = self.leases.write() {
                     leases.insert(key.clone(), lease.clone());
                 }
-                self.store_coordinated_lease(key, &ws, &grant);
+                let local = crate::session_tokenless::TokenlessCreation::committed(
+                    provider.as_ref(), &created, spec.template_id, intent_id, coord,
+                );
+                self.store_coordinated_lease(key, &ws, &grant, local);
                 Ok(lease)
             }
             Err(err) => {

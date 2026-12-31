@@ -18,6 +18,54 @@ use crate::provider::{SandboxProviderError, SandboxProviderResult};
 
 const FS_OP_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn invalid_entry() -> SandboxProviderError {
+    SandboxProviderError::Execution("invalid envd filesystem entry".into())
+}
+
+// ProtoJSON represents int64 sizes as decimal strings and can omit zero.
+// Older envd responses and emulators use JSON numbers.
+fn entry_size(entry: &Value) -> SandboxProviderResult<u64> {
+    match entry.get("size") {
+        None => Ok(0),
+        Some(Value::String(value)) => value.parse().map_err(|_| invalid_entry()),
+        Some(value) => value.as_u64().ok_or_else(invalid_entry),
+    }
+}
+
+fn directory_entries(value: &Value, path: &str) -> SandboxProviderResult<Vec<SandboxFsEntry>> {
+    let entries = match value.get("entries") {
+        Some(Value::Array(entries)) => entries,
+        None if value.as_object().is_some_and(|object| object.is_empty()) => return Ok(vec![]),
+        _ => return Err(invalid_entry()),
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid_entry)?;
+            let entry_path = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{}/{}", path.trim_end_matches('/'), name));
+            let is_dir = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.to_ascii_lowercase().contains("dir"))
+                || entry.get("isDir").and_then(Value::as_bool).unwrap_or(false);
+            Ok(SandboxFsEntry {
+                name: name.to_string(),
+                path: entry_path,
+                is_dir,
+                size_bytes: entry_size(entry)?,
+                modified_ms: 0,
+            })
+        })
+        .collect()
+}
+
 impl CubeSandboxProvider {
     pub(super) async fn envd_fs_op(
         &self,
@@ -94,6 +142,7 @@ impl CubeSandboxProvider {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(raw)
                     .map_err(|e| SandboxProviderError::Execution(e.to_string()))?;
+                let size_bytes = bytes.len() as u64;
                 let url = format!("{}/files", envd_base.trim_end_matches('/'));
                 let (client, validated_url) =
                     self.prepare_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES)?;
@@ -104,7 +153,8 @@ impl CubeSandboxProvider {
                         ("path", path.as_str()),
                         ("username", cfg.process_user.as_str()),
                     ])
-                    .body(bytes.clone())
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(bytes)
                     .send()
                     .await
                     .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
@@ -122,7 +172,7 @@ impl CubeSandboxProvider {
                     ok: true,
                     exists: true,
                     is_dir: false,
-                    size_bytes: bytes.len() as u64,
+                    size_bytes,
                     ..Default::default()
                 })
             }
@@ -136,6 +186,7 @@ impl CubeSandboxProvider {
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
+                    .basic_auth(&cfg.process_user, None::<&str>)
                     .json(&json!({ "path": path }))
                     .send()
                     .await
@@ -159,12 +210,18 @@ impl CubeSandboxProvider {
                 }
                 let val: Value = read_response_json_strict(resp, MAX_CUBE_JSON_BYTES)
                     .await
-                    .unwrap_or(Value::Null);
+                    .map_err(map_net_guard_err)?;
                 let entry = val.get("entry").unwrap_or(&val);
+                if !["type", "isDir", "size", "name", "path"]
+                    .iter()
+                    .any(|key| entry.get(*key).is_some())
+                {
+                    return Err(invalid_entry());
+                }
                 let is_dir = entry.get("type").and_then(Value::as_str).is_some_and(|t| {
                     t.eq_ignore_ascii_case("dir") || t.eq_ignore_ascii_case("file_type_directory")
                 }) || entry.get("isDir").and_then(Value::as_bool).unwrap_or(false);
-                let size_bytes = entry.get("size").and_then(Value::as_u64).unwrap_or(0);
+                let size_bytes = entry_size(entry)?;
                 Ok(SandboxFsResult {
                     ok: true,
                     exists: true,
@@ -183,6 +240,7 @@ impl CubeSandboxProvider {
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
+                    .basic_auth(&cfg.process_user, None::<&str>)
                     .json(&json!({ "path": path, "depth": if req.recursive { 8 } else { 1 } }))
                     .send()
                     .await
@@ -200,37 +258,7 @@ impl CubeSandboxProvider {
                 let val: Value = read_response_json_strict(resp, MAX_CUBE_JSON_BYTES)
                     .await
                     .map_err(map_net_guard_err)?;
-                let entries = val
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|e| {
-                                let name = e.get("name")?.as_str()?.to_string();
-                                let entry_path = e
-                                    .get("path")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| {
-                                        format!("{}/{}", path.trim_end_matches('/'), name)
-                                    });
-                                let is_dir = e
-                                    .get("type")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|t| t.to_ascii_lowercase().contains("dir"))
-                                    || e.get("isDir").and_then(Value::as_bool).unwrap_or(false);
-                                let size_bytes = e.get("size").and_then(Value::as_u64).unwrap_or(0);
-                                Some(SandboxFsEntry {
-                                    name,
-                                    path: entry_path,
-                                    is_dir,
-                                    size_bytes,
-                                    modified_ms: 0,
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let entries = directory_entries(&val, &path)?;
                 Ok(SandboxFsResult {
                     ok: true,
                     exists: true,
@@ -249,6 +277,7 @@ impl CubeSandboxProvider {
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
+                    .basic_auth(&cfg.process_user, None::<&str>)
                     .json(&json!({ "path": path }))
                     .send()
                     .await
@@ -280,6 +309,7 @@ impl CubeSandboxProvider {
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
+                    .basic_auth(&cfg.process_user, None::<&str>)
                     .json(&json!({ "path": path }))
                     .send()
                     .await

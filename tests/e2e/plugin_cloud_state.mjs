@@ -123,7 +123,19 @@ async function cloudState(t, storage) {
   assert.notEqual(first.graph.plugins[0].rev,secondPanel.graph.plugins[0].rev);
   const rollback = layout+'/rollback/';
   assert.equal((await host.request('POST',rollback+after.revision,{auth:actors.owner.auth})).status,403);
-  assert.equal((await host.request('POST',rollback+before.revision,{auth})).status,400);
+  const stale = await host.request('POST',rollback+before.revision,{auth});
+  if (storage.DATABASE_URL) {
+    // The cluster worker checks the expected release after claiming the rollback.
+    assert.equal(stale.status,200);
+    const rejected = await host.pollPluginTask(stale.json.id,{auth});
+    assert.equal(rejected.status,'failed');
+    assert.match(rejected.error,/rollback release mismatch/);
+    const unchanged = await get(layout+'/release');
+    assert.equal(unchanged.revision,after.revision);
+    assert.equal(unchanged.artifact,after.artifact);
+  } else {
+    assert.equal(stale.status,400);
+  }
   const retained = await checkpoint();
   const obsolete = await checkpoint();
   await host.stop({keepDirs:true});

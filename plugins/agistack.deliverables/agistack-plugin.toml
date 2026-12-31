@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "2.2"
 id = "agistack.deliverables"
 name = "Changes & Deliverables"
 version = "0.3.9"
@@ -10,10 +10,13 @@ provides = ["capability:deliverables", "tool:present_deliverable"]
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+required_capabilities = ["execution:process:v2"]
 
 [runtime]
 parallel = true
 kind = "wasm_module"
+execution = "process"
+activation = "on_request"
 entry = "backend/plugin.wasm"
 
 [[dependencies]]
@@ -41,9 +44,7 @@ required = [
   "ui:client_module",
   "event:request:workspace.snapshot",
   "event:request:workspace.changes",
-  "event:request:workspace.revert",
-  "event:subscribe:host.plugin.activated",
-  "event:subscribe:host.plugin.deactivated"
+  "event:request:workspace.revert"
 ]
 
 [[permissions.declares]]
@@ -70,14 +71,6 @@ description = "Invalidate outstanding reviews on workspace reload"
 [[events.subscribes]]
 topic = "agent.session.deleted"
 description = "Evict cached session deliverables when a session is deleted"
-
-[[events.subscribes]]
-topic = "host.plugin.activated"
-description = "Invalidate outstanding reviews after workspace activation"
-
-[[events.subscribes]]
-topic = "host.plugin.deactivated"
-description = "Invalidate outstanding reviews after workspace deactivation"
 
 [[events.intercepts]]
 topic = "tools.catalog"

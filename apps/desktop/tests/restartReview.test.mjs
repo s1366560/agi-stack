@@ -49,3 +49,54 @@ test('a replacement renderer cannot confirm a stale request or skip trusted-send
   handle({trusted:true},challenge,risk());
   assert.equal(await second,false);
 });
+
+test('page-reload scope sends scope to renderer and displays reload copy', async () => {
+  const { bindRestartReview } = createRequire(import.meta.url)('../dist/restartReview.js');
+  let handle;
+  let sent;
+  const lifecycle = bindRestartReview(
+    { handle: (_, cb) => { handle = cb; } },
+    (event) => { if (!event.trusted) throw Error(); },
+  );
+  const win = {
+    isDestroyed: () => false,
+    webContents: { isDestroyed: () => false, send: (...args) => { sent = args; } },
+  };
+  let asked;
+  const pending = lifecycle.inspect(win, async (opts) => { asked = opts; return 0; }, false, 'page-reload');
+  assert.equal(sent[0], 'desktop:restart-inspect');
+  assert.equal(sent[2], 'page-reload');
+  handle({ trusted: true }, sent[1], { token: 't-reload', items: ['Unsaved · Settings'], blocked: false });
+  assert.equal(await pending, false);
+  assert.match(asked.title, /Reload/i);
+  assert.match(asked.buttons[1], /Reload/i);
+});
+
+test('host-restart scope uses backend restart copy and rejects overlapping inspect calls without prompting', async () => {
+  const { bindRestartReview } = createRequire(import.meta.url)('../dist/restartReview.js');
+  let handle;
+  let sendCount = 0;
+  let lastSent;
+  const lifecycle = bindRestartReview(
+    { handle: (_, cb) => { handle = cb; } },
+    (event) => { if (!event.trusted) throw Error(); },
+  );
+  const win = {
+    isDestroyed: () => false,
+    webContents: { isDestroyed: () => false, send: (...args) => { sendCount++; lastSent = args; } },
+  };
+  let asks = 0;
+  let asked;
+  const first = lifecycle.inspect(win, async (opts) => { asks++; asked = opts; return 0; }, false, 'host-restart');
+  // Overlapping inspect must immediately return false without sending IPC or showing a spurious dialog.
+  const overlapping = await lifecycle.inspect(win, async () => { asks++; return 0; }, false, 'host-restart');
+  assert.equal(overlapping, false);
+  assert.equal(sendCount, 1);
+  assert.equal(asks, 0);
+  handle({ trusted: true }, lastSent[1], { token: 't-host', items: ['Terminal 1'], blocked: false });
+  assert.equal(await first, false);
+  assert.equal(asks, 1);
+  assert.equal(asked.title, 'Host Restart');
+  assert.match(asked.message, /backend service/i);
+});
+

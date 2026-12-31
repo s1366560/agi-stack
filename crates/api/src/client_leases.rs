@@ -389,6 +389,12 @@ async fn close(
             response.headers_mut().append(header::SET_COOKIE, cookie);
         }
     }
+    if key.is_none() {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("clear-site-data"),
+            HeaderValue::from_static("\"cache\""),
+        );
+    }
     result.map_err(status)?;
     Ok(response)
 }
@@ -482,7 +488,7 @@ async fn module(
         }
     }
     let (mime, data) = asset.ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-    Ok(module_response(mime, data))
+    Ok(module_response(&headers, mime, data))
 }
 
 async fn combo(

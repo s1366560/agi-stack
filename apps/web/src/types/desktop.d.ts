@@ -60,7 +60,7 @@ export interface DesktopUpdaterBridge {
   checkForUpdates: () => Promise<DesktopUpdateState>;
   downloadUpdate: () => Promise<DesktopUpdateState>;
   installAndRestart: (version?:string) => Promise<boolean>;
-  onRestartCheck?: (inspect:()=>Promise<{token:string;items:string[];blocked:boolean}>) => ()=>void;
+  onRestartCheck?: (inspect:(scope?:'host-restart'|'page-reload')=>Promise<{token:string;items:string[];blocked:boolean}>) => ()=>void;
   setPreferences: (
     patch: Partial<DesktopUpdatePreferences>,
   ) => Promise<DesktopUpdatePreferences>;
@@ -91,6 +91,7 @@ export interface AgiStackDesktopBridge {
   onFoldersAdded?: (cb: (folderPaths: string[]) => void) => () => void;
   setMenuCommands?: (commands:string[]) => Promise<boolean>;
   onMenuCommand?: (cb: (command: string) => void) => () => void;
+  restartHost?: () => Promise<boolean>;
   updater?: DesktopUpdaterBridge;
 }
 

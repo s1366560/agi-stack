@@ -19,6 +19,8 @@ pub struct PluginReleaseView {
     pub revision: u64,
     pub artifact: String,
     pub previous_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
     pub unavailable_optional: Vec<String>,
 }
 

@@ -65,6 +65,7 @@ impl PluginManager {
     ) -> Result<Vec<(String, Result<UiLeaseSnapshot, UiLeaseError>)>, UiLeaseError> {
         let _guard = self.lock_lease_profile().await?;
         let current = self.ui_leases.read_synced()?;
+        let tenant_id = owner::normalize_lease_tenant_id(&principal.tenant_id);
         let mut verified: BTreeMap<String, Option<session::DocumentScope>> = BTreeMap::new();
         let mut pre_errors: BTreeMap<String, UiLeaseError> = BTreeMap::new();
         for key in keys {
@@ -112,6 +113,7 @@ impl PluginManager {
                         row.last_active_at_ms = now;
                         match self.lease_snapshot(key, row) {
                             Some(snapshot) => {
+                                row.tenant_id = Some(tenant_id.clone());
                                 dirty = true;
                                 outcomes.insert(key.clone(), Ok(snapshot));
                             }
@@ -318,5 +320,74 @@ impl PluginManager {
             );
         }
         Ok(report)
+    }
+
+    /// Reclaim expired leases and idle non-session UI leases pinning `evicted_sha`
+    /// while the caller already holds `config_serial` and the exclusive profile lock.
+    ///
+    /// Acquires ONLY `ui-leases.lock` (preserving `config_serial -> patch_path ->
+    /// ui-leases.lock` ordering without self-deadlock). Session-bound leases
+    /// (`row.session.is_some()`) and leases pinning other artifacts are untouched.
+    pub(crate) fn reclaim_evicted_idle_leases_locked(
+        &self,
+        plugin_id: &str,
+        evicted_sha: &str,
+        min_idle_ms: u64,
+    ) -> Result<usize, String> {
+        let _leases_lock =
+            crate::config::transaction::lock_file(&self.profile_dir.join("ui-leases.lock"))?;
+        let (reclaimed_expired, reclaimed_idle, remaining) = self.ui_leases.mutate_raw_synced(
+            || "ui leases unavailable".to_string(),
+            |rows| {
+                let now = now_ms().map_err(|_| "system clock unavailable".to_string())?;
+                let mut reclaimed_expired = 0usize;
+                let mut reclaimed_idle = 0usize;
+                rows.retain(|_, row| {
+                    if row.expires_at_ms <= now {
+                        reclaimed_expired += 1;
+                        return false;
+                    }
+                    if row.session.is_none()
+                        && row
+                            .pins
+                            .get(plugin_id)
+                            .is_some_and(|pin| pin.artifact == evicted_sha)
+                    {
+                        let last_active = if row.last_active_at_ms > 0 {
+                            row.last_active_at_ms
+                        } else {
+                            row.expires_at_ms.saturating_sub(TTL_MS)
+                        };
+                        if now.saturating_sub(last_active) >= min_idle_ms {
+                            reclaimed_idle += 1;
+                            return false;
+                        }
+                    }
+                    true
+                });
+                let dirty = reclaimed_expired > 0 || reclaimed_idle > 0;
+                Ok((dirty, (reclaimed_expired, reclaimed_idle, rows.len())))
+            },
+        )?;
+        let total = reclaimed_expired + reclaimed_idle;
+        if total > 0 {
+            self.logs.record(
+                "info",
+                "ui_leases",
+                Some(plugin_id),
+                None,
+                format!(
+                    "Auto-reclaimed {reclaimed_expired} expired and {reclaimed_idle} idle UI lease(s) blocking slot eviction"
+                ),
+                serde_json::json!({
+                    "reclaimed_expired": reclaimed_expired,
+                    "reclaimed_idle": reclaimed_idle,
+                    "remaining": remaining,
+                    "evicted_sha": evicted_sha,
+                    "min_idle_ms": min_idle_ms,
+                }),
+            );
+        }
+        Ok(total)
     }
 }

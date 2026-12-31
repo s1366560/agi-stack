@@ -212,8 +212,8 @@ pub struct AbiJournalPageQuery {
 }
 
 /// Unprivileged CAS batch accepted by `journal_compare_and_append`.
-/// Deliberately omits privileged Host fields (`due`, `publication`,
-/// `policy_admission`, and `expires_at`).
+/// Host constructs privileged fields (`policy_admission`, `publication`) from
+/// verified mount metadata when `admit_policy` is requested.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AbiJournalAppendBatch {
@@ -224,12 +224,42 @@ pub struct AbiJournalAppendBatch {
     pub append: Vec<AbiJournalEntry>,
     #[serde(default)]
     pub trim: Vec<(String, String, i64)>,
+    #[serde(default)]
+    pub admit_policy: bool,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
 }
 
 /// Result returned by `journal_compare_and_append`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbiJournalAppendResult {
     pub committed: bool,
+}
+
+/// Read-only Host runtime identity returned by `host_runtime_info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbiHostRuntimeInfo {
+    pub profile: String,
+    pub shared_scheduling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entropy_hex: String,
+}
+
+/// Request passed to `eval_pinned_policy` to invoke a pure zero-import policy
+/// evaluation against the current or retained previous signed artifact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbiEvalPinnedPolicyRequest {
+    pub artifact: String,
+    pub op: String,
+    #[serde(default)]
+    pub input: Value,
 }
 
 #[cfg(test)]

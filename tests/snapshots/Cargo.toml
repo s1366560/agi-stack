@@ -15,7 +15,7 @@ agistack-agent-runtime-contracts = { path = "../../plugins/agistack.agent-runtim
 agistack-desktop-control = { path = "../../crates/desktop-control" }
 agistack-desktop-surface-protocol = { path = "../../crates/desktop-surface-protocol" }
 agistack-dev-workspace-contracts = { path = "../../plugins/agistack.dev-workspace/contracts", features = ["in-host"] }
-agistack-guest-adapters = { path = "../../apps/guest-adapters", features = ["skills-rules"] }
+agistack-guest-adapters = { path = "../../apps/guest-adapters" }
 agistack-lsp-plugin = { path = "../../plugins/agistack.lsp/backend", default-features = false }
 agistack-mcp-plugin = { path = "../../plugins/agistack.mcp/backend", features = ["in-host"] }
 agistack-opensky-contracts = { path = "../../plugins/agistack.opensky/contracts" }

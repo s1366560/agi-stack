@@ -199,7 +199,8 @@ async fn cubesandbox_bounds_oversized_stdout_and_sets_truncated() {
             .route("/health", get(|| async { StatusCode::NO_CONTENT }))
             .route(
                 "/process.Process/Start",
-                post(move |Json(body): Json<Value>| {
+                post(move |body: axum::body::Bytes| {
+                    let body = crate::cubesandbox_connect_tests::decode_start(&body);
                     let unary = big_stdout.clone();
                     let ndjson_b64 = big_b64.clone();
                     async move {
@@ -316,7 +317,8 @@ async fn cubesandbox_sends_remote_kill_signal_on_timeout() {
             .route(
                 "/process.Process/Start",
                 post(
-                    |State(st): State<KillMockState>, Json(body): Json<Value>| async move {
+                    |State(st): State<KillMockState>, body: axum::body::Bytes| async move {
+                        let body = crate::cubesandbox_connect_tests::decode_start(&body);
                         if let Some(tag) = body.get("tag").and_then(Value::as_str) {
                             st.tags.lock().await.push(tag.to_string());
                         }

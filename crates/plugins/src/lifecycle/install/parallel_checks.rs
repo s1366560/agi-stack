@@ -70,22 +70,24 @@ pub(crate) fn additive_routes(before: &[PluginRouteSpec], after: &[PluginRouteSp
 }
 
 pub(crate) fn additive_events(before: &PluginEventsSpec, after: &PluginEventsSpec) -> bool {
+    // Passive subscriptions do not provide a contract to other plugins, so
+    // dropping an obsolete subscriber (e.g. `host.plugin.*` during process v2
+    // migration) stays parallel-compatible while publishes/handles/intercepts
+    // remain strictly additive.
     before
         .publishes
         .iter()
         .all(|e| after.publishes.iter().any(|c| c == e))
         && before
-            .subscribes
-            .iter()
-            .all(|e| after.subscribes.iter().any(|c| c == e))
-        && before
             .handles
             .iter()
             .all(|e| after.handles.iter().any(|c| c == e))
-        && before
-            .intercepts
-            .iter()
-            .all(|e| after.intercepts.iter().any(|c| c == e))
+        && before.intercepts.iter().all(|e| {
+            after
+                .intercepts
+                .iter()
+                .any(|c| c.topic == e.topic && c.priority == e.priority)
+        })
         && before
             .metadata_only_topics
             .iter()

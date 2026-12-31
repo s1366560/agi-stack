@@ -283,8 +283,6 @@ pub(super) fn build_signed_declarative_agipkg(
     asset_body: &str,
     key_path: &Path,
 ) -> std::path::PathBuf {
-    let stage = dir.join(format!("stage-{plugin_id}-{version}"));
-    std::fs::create_dir_all(stage.join("ui")).unwrap();
     let mut manifest = PluginManifestV2::new(
         plugin_id,
         plugin_id,
@@ -301,9 +299,21 @@ pub(super) fn build_signed_declarative_agipkg(
             "api_token": { "type": "string", "secret": true }
         }
     }));
+    sign_test_manifest(dir, &manifest, asset_body, key_path)
+}
+
+pub(super) fn sign_test_manifest(
+    dir: &Path,
+    manifest: &PluginManifestV2,
+    asset_body: &str,
+    key_path: &Path,
+) -> std::path::PathBuf {
+    let (plugin_id, version) = (&manifest.id, &manifest.version);
+    let stage = dir.join(format!("stage-{plugin_id}-{version}"));
+    std::fs::create_dir_all(stage.join("ui")).unwrap();
     std::fs::write(
         stage.join("agistack-plugin.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
+        serde_json::to_vec_pretty(manifest).unwrap(),
     )
     .unwrap();
     std::fs::write(stage.join("ui/index.html"), asset_body).unwrap();

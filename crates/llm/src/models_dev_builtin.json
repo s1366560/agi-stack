@@ -225,6 +225,20 @@
       "modalities": { "input": ["text", "image"], "output": ["text"] },
       "limit": { "context": 262144, "output": 32768 }
     },
+    "moonshotai/kimi-k3.2-flash": {
+      "id": "moonshotai/kimi-k3.2-flash",
+      "name": "Kimi K3.2 Flash",
+      "family": "kimi-flash",
+      "attachment": true,
+      "reasoning": true,
+      "tool_call": true,
+      "temperature": false,
+      "release_date": "2026-12-22",
+      "last_updated": "2026-12-22",
+      "open_weights": false,
+      "modalities": { "input": ["text", "image", "video"], "output": ["text"] },
+      "limit": { "context": 1048576, "output": 1048576 }
+    },
     "zhipuai/glm-4.7": {
       "id": "zhipuai/glm-4.7",
       "name": "GLM-4.7",
@@ -781,6 +795,32 @@
           "cost": { "input": 0.3, "output": 0.9 },
           "limit": { "context": 256000, "output": 32768 },
           "modalities": { "input": ["text"], "output": ["text"] }
+        }
+      }
+    },
+    "kimi-code-plan-cn": {
+      "id": "kimi-code-plan-cn",
+      "name": "Kimi For Coding (kimi.com)",
+      "npm": "@ai-sdk/openai-compatible",
+      "api": "https://api.kimi.com/coding/v1",
+      "env": ["KIMI_API_KEY"],
+      "doc": "https://www.kimi.com/code/docs/en/kimi-code/models.html",
+      "models": {
+        "k3.2-flash": {
+          "id": "k3.2-flash",
+          "name": "Kimi K3.2 Flash",
+          "family": "kimi-flash",
+          "canonical_model_id": "moonshotai/kimi-k3.2-flash",
+          "attachment": true,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true,
+          "temperature": false,
+          "release_date": "2026-12-22",
+          "last_updated": "2026-12-22",
+          "open_weights": false,
+          "limit": { "context": 1048576, "output": 1048576 },
+          "modalities": { "input": ["text", "image", "video"], "output": ["text"] }
         }
       }
     },

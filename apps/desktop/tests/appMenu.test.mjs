@@ -28,3 +28,24 @@ test('native commands follow page availability, language and a replaced workspac
   assert.equal(menu.update(['unsupported']),false);
   assert.deepEqual(messages,[['desktop:menu-command','new-session']]);
 });
+
+test('View menu Reload invokes guarded onReload callback instead of bypassing restartReview', () => {
+  let fullTemplate;
+  let reloaded = 0;
+  const win = { isDestroyed: () => false, webContents: { send: () => {}, reload: () => { reloaded += 100; } } };
+  const menu = applicationMenu(
+    (template) => { fullTemplate = template; },
+    () => win,
+    async () => [],
+    () => { reloaded += 1; },
+  );
+  menu.reset();
+  const view = fullTemplate.find((row) => row.id === 'view-menu');
+  assert.ok(view && Array.isArray(view.submenu));
+  const reloadItem = view.submenu.find((item) => item.id === 'view-reload');
+  assert.ok(reloadItem);
+  assert.equal(reloadItem.accelerator, 'CmdOrCtrl+R');
+  reloadItem.click();
+  assert.equal(reloaded, 1);
+});
+
