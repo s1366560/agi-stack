@@ -14,6 +14,7 @@ fn respond(request: &Value) -> Option<Value> {
         Some("ping") => json!({}),
         Some("tools/list") => json!({"tools": [{
             "name": "echo", "description": "Return the provided text.",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
             "inputSchema": {"type":"object", "properties":{"text":{"type":"string"}}, "required":["text"]}
         }]}),
         Some("tools/call")

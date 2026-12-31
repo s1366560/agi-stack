@@ -170,13 +170,14 @@ export const agistackUi = {
 在已安装工作区依赖的 Linux 环境中执行下列命令。测试使用临时密钥、独立的桌面数据目录、本地模拟模型和真实终端。首次运行需要编译多个插件版本。
 
 ```bash
-cargo build --locked -p agistack-host -p agistack-plugin-host
+cargo build --locked -p agistack-host -p agistack-plugin-host -p agistack-plugin-cli
 AGISTACK_HOST_BIN="$PWD/target/debug/agistack-host" \
 AGISTACK_PLUGIN_WASM_TARGET_DIR="$PWD/target/plugin-wasm" \
-node --test tests/e2e/plugin_workspace_upgrade.mjs tests/e2e/plugin_bot_agent_upgrade.mjs
+node --test --test-concurrency=1 tests/e2e/plugin_workspace_upgrade.mjs \
+  tests/e2e/plugin_bot_agent_upgrade.mjs tests/e2e/plugin_restricted_stdio.mjs
 ```
 
-[工作区用例](../tests/e2e/plugin_workspace_upgrade.mjs)会先验证未审批的安装被拒绝，再检查升级和回退后授予及撤销的权限、实际脚本输出、终端和宿主进程。排空期间的流式响应、取消等待和并发访问由[运行时测试](../crates/runtime/src/upgrade/drain.rs)覆盖。可以单独执行 `cargo test --locked -p agistack-runtime --lib drain`。
+[工作区用例](../tests/e2e/plugin_workspace_upgrade.mjs)让一个旧调用等待工具审批，逐个更新工具、PTC、技能和挂载资源，再验证新旧调用各自的输出、终端状态与回退结果。宿主进程在整个过程中保持不变。[Bridge 用例](../tests/e2e/plugin_bot_agent_upgrade.mjs)从旧适配器迁到 Wasm，跨升级和回退检查会话与审批。[受限程序用例](../tests/e2e/plugin_restricted_stdio.mjs)验证签名信任、程序摘要以及宿主调用回显。排空期间的流式响应、取消等待和并发访问由[运行时测试](../crates/runtime/src/upgrade/drain.rs)覆盖。可以单独执行 `cargo test --locked -p agistack-runtime --lib drain`。
 
 ## 市场与数据退役
 

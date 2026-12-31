@@ -65,7 +65,7 @@ test('trusted v3 MCP exposes only a working restricted echo tool and fails close
   assert.equal(rejected.status, 'failed', JSON.stringify(rejected));
   // A missing launcher prevents even a signed package from satisfying its
   // declared host capability, before the publisher policy runs.
-  assert.match(rejected.error, existsSync(launcher) ? /untrusted publisher/i : /host_port:restricted_stdio/);
+  assert.match(rejected.error, existsSync(launcher) ? /parallel packages require a trusted signature/ : /host_port:restricted_stdio/);
   assert.deepEqual(await servers(), []);
 
   const supported = canIsolate(binary);

@@ -164,6 +164,7 @@ test('a single restricted v3 package builds, signs and serves MCP on static Linu
   assert.deepEqual(replies.map(reply => reply.id), [0, 2, 3]);
   assert.deepEqual(replies[0].result.capabilities, { tools: {} });
   assert.equal(replies[1].result.tools[0].name, 'echo');
+  assert.deepEqual(replies[1].result.tools[0].annotations, { readOnlyHint: true, destructiveHint: false });
   assert.equal(replies[2].result.content[0].text, 'Hello');
 
   cli('keygen', '--out', 'test.key');
