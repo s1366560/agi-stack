@@ -101,7 +101,7 @@ impl ScopedStoragePort for SqliteScopedStorageAdapter {
         key: &str,
         value: Value,
     ) -> RuntimeResult<bool> {
-        let target = Self::key_ns(tenant_id, plugin_id, key);
+        let target = Self::key_ns(tenant_id, plugin_id, key)?;
         self.state_store
             .create_setting_if_absent_async(
                 target,
@@ -287,6 +287,18 @@ mod scoped_storage_adapter_tests {
             .set_value("one:demo", "other", "key", json!(true))
             .await
             .is_err());
+        assert!(port
+            .create_if_absent("one:demo", "other", "key", json!(true))
+            .await
+            .is_err());
+        assert!(port
+            .create_if_absent("one", "demo:other", "key", json!(true))
+            .await
+            .is_err());
+        assert!(!port
+            .create_if_absent("one", "demo", "nested:key", json!("replacement"))
+            .await
+            .unwrap());
         assert_eq!(port.plugin_data_counts("demo").await.unwrap(), (2, 2));
         assert_eq!(port.purge_plugin("demo").await.unwrap(), 2);
         assert_eq!(port.plugin_data_counts("demo").await.unwrap(), (0, 0));
