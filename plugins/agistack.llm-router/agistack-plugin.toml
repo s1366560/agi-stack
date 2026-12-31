@@ -33,6 +33,10 @@ allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+# Request assembly parses the full conversation and builds a second wire body.
+# Bound this guest separately while retaining the host frame and time limits.
+max_fuel = 500000000
+max_memory_bytes = 67108864
 
 [permissions]
 required = [
