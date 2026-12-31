@@ -203,7 +203,7 @@ test('Cloud first boot and starter packs in Chrome', { timeout: Math.max(480000,
     await core.getByRole('button', { name: 'Install Pack' }).click();
     const { plan_sha256 } = await (await plan).json();
     assert.match(plan_sha256, /^[a-f0-9]{64}$/);
-    await preview.getByText(/event:request:host.service.agent-runtime/).waitFor();
+    await preview.getByText(/event:request:host.harness/).waitFor();
     const batch = page.waitForResponse(res => res.url().endsWith('/plugins/install/batch'));
     await preview.getByRole('button', { name: /Confirm & Install/ }).click();
     const response = await batch;
