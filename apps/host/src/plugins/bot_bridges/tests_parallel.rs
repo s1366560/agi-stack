@@ -15,7 +15,7 @@ struct PrivateAgent {
 #[async_trait::async_trait]
 impl ZeroPrivilegePlugin for PrivateAgent {
     fn manifest(&self) -> PluginManifestV2 {
-        agistack_agent_runtime::manifest()
+        agistack_agent_runtime::legacy_agent_manifest()
     }
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         for topic in agistack_bot_agent_bridge::TOPICS {

@@ -24,7 +24,7 @@ impl ZeroPrivilegePlugin for Caller {
             PluginRuntimeKind::NativeModule,
         );
         // Exercise provider discovery before and after each independent mount.
-        manifest.dependencies = agistack_bot::manifest().dependencies;
+        manifest.dependencies = agistack_bot::legacy_manifest().dependencies;
         for dep in &mut manifest.dependencies {
             dep.optional = true;
         }

@@ -8,7 +8,7 @@
 
 ### 代码边界与发布影响
 
-当前第一方目录的 26 份清单中有 23 个 Wasm、2 个 MCP 和 1 个声明式包。11 个 Wasm 仍请求编译在宿主里的业务服务。判断一次变更是否需要重发宿主时，应同时核对 [适配器列表](../apps/guest-adapters/Cargo.toml)、清单权限和客户端已公布的能力。清单标记为 Wasm 只说明入口的执行格式。
+当前第一方目录的 26 份清单中有 23 个 Wasm、2 个 MCP 和 1 个声明式包。所有清单均启用并行安装，没有一个请求 `host.service.*`。新装的默认宿主不编译插件 backend。历史包通过显式的兼容特性使用旧服务。判断一次变更是否需要重发宿主时，应同时核对[资源端口](../crates/plugin-abi/src/manifest/resource_ports.rs)、清单权限和客户端已公布的能力。
 
 | 变更 | 负责校验的代码 | 发布影响 |
 | --- | --- | --- |
@@ -17,6 +17,26 @@
 | 首次去掉宿主服务依赖 | [切换事务](../crates/plugins/src/lifecycle/install/parallel.rs) 和 [集群规则](../crates/plugins/src/cluster_sync/delivery.rs) | 只对该插件排空。新宿主接口先行，旧适配器保留到回退窗口结束 |
 | Web 中 11 种专用入口 | [签名绑定](../crates/plugin-abi/src/manifest/ui/binding.rs) 和 [Web 权限边界](../apps/web/src/plugins/packages/surfacePolicy.ts) | 现有角色内更换包内入口可独立发版，新增特权角色涉及宿主 |
 | 市场下架、停用及删除 | [签名策略](../crates/plugins/src/market_index/release_policy.rs)、[本地退役](../crates/plugins/src/lifecycle/uninstall/retirement.rs) 和 [PG 事务](../crates/storage-pg/src/plugin_registry/retirement.rs) | 分开控制新装、运行及数据保留。策略变更不重写历史包 |
+
+### Wasm 和宿主的分工
+
+每个 v3 资源请求都要在清单里声明对应的 `host_port:…:v1` 和必需权限。宿主在安装时匹配包、实例和授权，在调用时核对活跃代次。私有资源不经过公共事件总线。需要原始路由或事件的操作由宿主保存身份及输入，校验操作选择，并在产生副作用前消费一次调用凭据。宿主在处理流、工具和会话时可以向同一代 Wasm 请求不带宿主导入的策略计算。
+
+| 插件 | 随签名包发布 | 宿主提供的能力 |
+| --- | --- | --- |
+| dev-workspace | 工作区请求、终端参数和会话清理 | 挂载路径、Git、PTY 和终端连接 |
+| tools-workspace | 工具目录、请求和结果策略 | 沙箱和受限网络操作 |
+| mcp | 工具发现、调用策略和响应格式 | 连接、权限、凭据和租约 |
+| llm-router | 模型协议、流式结果和目录筛选 | 模型连接、凭据、绑定和探测 |
+| agent-runtime | 命令准入、预设和恢复决策 | 会话执行、日志、附件和并发控制 |
+| bot | 对话、委派、审批和任务推进 | 工作日志、调度租约、工具访问和用量 |
+| bot-acp | ACP 握手、消息和审批 | 受限双工端点和进程 |
+| cloud-sandbox | 配置、探测和提供方选择 | 沙箱提供方、配额和密钥 |
+| cloud-edge | 设备操作、目标选择和调度策略 | 设备连接、隧道、任务回执和转发 |
+| cua | 技能目录、激活和操作选择 | 设备同意、输入仲裁和签名助手 |
+| opensky | 桌面命令、工作流策略和流式显示 | 授权、窗口、录制、语音和工作流执行 |
+
+端口以及受保护的操作集合也有兼容边界。修改能力实现、增加宿主尚不支持的操作或扩大受信任范围，仍需先发布宿主。CUA 助手和 Opensky 桌面程序沿用各自的签名程序、包标识和平台校验，不开放任意原生插件入口。
 
 ### 单包构建
 
@@ -161,16 +181,20 @@ export const agistackUi = {
 
 ### 宿主适配器退出
 
-默认宿主启用 `legacy-bot-agent-bridge`，支持旧签名包和首次回退。迁移到 v3 后，下一次兼容升级会推进回退槽。检查每个部署和副本上的 `GET /api/v1/plugins/adapter-usage`，要求平台超级管理员和插件检查权限。核对当前槽、回退槽、禁用项目、活动服务、UI 引用及旧执行数。遇到 `complete=false`、未验证槽或还有旧服务调用时保留适配器。也要检查部署用的种子包、离线恢复包和待执行安装任务。此接口只报告当前副本，不代替其他环境的清点。
+已有部署先发布兼容宿主。桌面发布任务和 Cloud 镜像默认保留两组迁移特性，分别用于原 11 个服务和 Bridge。新包的权限变更仍需要审批。手动构建迁移版本可运行下文命令。
 
-服务退出后可构建 `cargo build --locked -p agistack-host --no-default-features --features native-ports`。确认客户端导出的服务契约不再包含旧适配器，市场候选解析应排除要求该服务的旧包。若发现遗漏的旧部署，恢复带原特性的宿主，再按可信回退流程处理。
+迁移到 v3 后，下一次兼容升级会推进回退槽。检查每个部署和副本上的 `GET /api/v1/plugins/adapter-usage`，要求平台超级管理员和插件检查权限。核对当前槽、回退槽、禁用项目、活动服务、UI 引用及旧执行数。遇到 `complete=false`、未验证槽或还有旧服务调用时保留适配器。也要检查部署用的种子包、离线恢复包和待执行安装任务。此接口只报告当前副本，不代替其他环境的清点。
+
+服务退出后移除桌面发布命令的迁移特性，构建 Cloud 镜像时设置 `--build-arg HOST_MIGRATION_FEATURES=`，或在仓库直接运行 `cargo build --locked -p agistack-host -p agistack-plugin-host`。确认客户端导出的服务契约不再包含旧适配器，市场候选解析应排除要求该服务的旧包。若发现遗漏的旧部署，恢复带原特性的宿主，再按可信回退流程处理。
 
 ### 在本机验证切换
 
 在已安装工作区依赖的 Linux 环境中执行下列命令。测试使用临时密钥、独立的桌面数据目录、本地模拟模型和真实终端。首次运行需要编译多个插件版本。
 
 ```bash
-cargo build --locked -p agistack-host -p agistack-plugin-host -p agistack-plugin-cli
+make test-plugin-standalone
+cargo build --locked -p agistack-host -p agistack-plugin-host -p agistack-plugin-cli \
+  --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
 AGISTACK_HOST_BIN="$PWD/target/debug/agistack-host" \
 AGISTACK_PLUGIN_WASM_TARGET_DIR="$PWD/target/plugin-wasm" \
 node --test --test-concurrency=1 tests/e2e/plugin_workspace_upgrade.mjs \

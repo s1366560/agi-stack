@@ -1,6 +1,6 @@
 [package]
 name = "agistack-guest-adapters"
-description = "Selectable native continuations for signed guests"
+description = "Scoped resources and opt-in v2 migration adapters for signed guests"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -8,23 +8,35 @@ rust-version.workspace = true
 
 [features]
 default = []
-current = ["cua", "opensky", "cloud-edge", "cloud-sandbox", "agent-runtime", "dev-workspace", "llm-router", "mcp", "tools-workspace", "bot", "bot-acp"]
+legacy-services = ["opensky", "cua", "agent-runtime", "llm-router", "mcp", "bot", "tools-workspace", "cloud-edge", "dev-workspace", "bot-acp", "cloud-sandbox"]
 agent-runtime = ["dep:agistack-agent-runtime"]
 dev-workspace = ["dep:agistack-dev-workspace"]
 llm-router = ["dep:agistack-llm-router"]
-mcp = ["dep:agistack-mcp-plugin", "dep:agistack-automation-control"]
+mcp = ["dep:agistack-mcp-plugin"]
 opensky = ["dep:agistack-opensky-plugin"]
 tools-workspace = ["dep:agistack-tools-workspace"]
 bot = ["dep:agistack-bot"]
 bot-acp = ["dep:agistack-bot-acp"]
 bot-agent-bridge = ["dep:agistack-bot-agent-bridge"]
 
-cua = ["dep:agistack-cua-plugin", "dep:agistack-automation-control"]
+cua = ["dep:agistack-cua-plugin"]
 cloud-edge = ["dep:agistack-cloud-edge"]
 cloud-sandbox = ["dep:agistack-cloud-sandbox"]
 
 [dependencies]
-agistack-automation-control = { path = "../../crates/automation-control", optional = true }
+agistack-desktop-assistant-resources = { path = "../../crates/desktop-assistant-resources" }
+agistack-desktop-input = { path = "../../crates/desktop-input" }
+agistack-harness-resources = { path = "../../crates/harness-resources" }
+agistack-model-provider = { path = "../../crates/model-provider" }
+agistack-mcp-connections = { path = "../../crates/mcp-connections" }
+agistack-work-ports = { path = "../../crates/work-ports" }
+agistack-workspace-mounts = { path = "../../crates/workspace-mounts" }
+agistack-device-transport = { path = "../../crates/device-transport" }
+agistack-tool-resources = { path = "../../crates/tool-resources" }
+agistack-cloud-sandbox-contracts = { path = "../../plugins/agistack.cloud-sandbox/contracts" }
+serde.workspace = true
+serde_json.workspace = true
+agistack-automation-control = { path = "../../crates/automation-control" }
 agistack-cua-plugin = { path = "../../plugins/agistack.cua/backend", features = ["in-host"], optional = true }
 agistack-opensky-plugin = { path = "../../plugins/agistack.opensky/backend", features = ["in-host"], optional = true }
 agistack-cloud-edge = { path = "../../plugins/agistack.cloud-edge/backend", features = ["in-host"], optional = true }

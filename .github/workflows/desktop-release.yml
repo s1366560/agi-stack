@@ -288,7 +288,7 @@ jobs:
               apt-get update
               apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev ca-certificates
               rustc --version
-              cargo build --locked --release -p agistack-host -p agistack-plugin-host --target "$TARGET"
+              cargo build --locked --release -p agistack-host -p agistack-plugin-host --target "$TARGET" --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
             '
           node scripts/desktop-stage-resources.mjs check-glibc \
             --binary "target/$TARGET/release/agistack-host" \
@@ -308,7 +308,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          cargo build --locked --release -p agistack-host -p agistack-plugin-host --target "$TARGET"
+          cargo build --locked --release -p agistack-host -p agistack-plugin-host --target "$TARGET" --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
 
       - name: Verify Windows ConPTY terminal and vault ACL semantics
         if: matrix.platform == 'win32'
@@ -332,7 +332,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          cargo build --locked --release -p agistack-host -p agistack-plugin-host --target "$TARGET"
+          cargo build --locked --release -p agistack-host -p agistack-plugin-host --target "$TARGET" --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
 
       - name: Download built Web SPA bundle
         uses: actions/download-artifact@v8

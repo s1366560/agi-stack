@@ -13,7 +13,7 @@ const DISPATCH: &str = "event:request:agent.execution.dispatch";
 const CONTROL: &str = "event:request:agent.execution.control";
 
 fn before_follow_up_and_starters() -> PluginManifestV2 {
-    let mut agent = agistack_agent_runtime::manifest();
+    let mut agent = agistack_agent_runtime::legacy_agent_manifest();
     agent
         .routes
         .retain(|r| !matches!(r.path.as_str(), "/sessions/{id}/follow-up" | "/starters"));
@@ -80,14 +80,14 @@ async fn desktop_upgrade_preserves_the_original_agent_and_cua_grants_on_both_040
         let manager = boot_packaged_profile(HostProfile::Desktop, temp.path()).await;
         let kernel = manager.kernel();
         let summaries = kernel.service_contract_summaries();
-        let mut agent = agistack_agent_runtime::manifest();
+        let mut agent = agistack_agent_runtime::legacy_agent_manifest();
         agent.permissions.required.retain(|cap| {
             !matches!(
                 cap.as_str(),
                 "event:request:cua.permission.check" | "event:request:opensky.sharing.check"
             )
         });
-        let mut cua = agistack_cua_plugin::manifest();
+        let mut cua = agistack_cua_plugin::legacy_manifest();
         cua.runtime.desktop_helper = None;
         cua.events
             .handles
@@ -159,14 +159,14 @@ async fn desktop_upgrade_keeps_local_chat_without_granting_execution_routing() {
     let temp = tempfile::tempdir().unwrap();
     let manager = boot_packaged_profile(HostProfile::Desktop, temp.path()).await;
     let kernel = manager.kernel();
-    let mut agent = agistack_agent_runtime::manifest();
+    let mut agent = agistack_agent_runtime::legacy_agent_manifest();
     agent.version = "0.2.5".into();
     agent.permissions.required.retain(|cap| cap != DISPATCH);
     assert!(kernel.preflight_guest_service(&agent).is_err());
     let mut agent = local_agent_manifest();
     kernel.preflight_guest_service(&agent).unwrap();
     let mut previous = before_follow_up_and_starters();
-    let current = agistack_agent_runtime::manifest();
+    let current = agistack_agent_runtime::legacy_agent_manifest();
     assert_eq!(previous.routes.len() + 2, current.routes.len());
     assert_eq!(
         previous.permissions.required.len() + 5,
@@ -273,7 +273,7 @@ async fn desktop_upgrade_accepts_only_the_original_polling_bot_contracts() {
         "/usage",
         "/bots/batch-model",
     ];
-    let mut bot_v0_3 = agistack_bot::manifest();
+    let mut bot_v0_3 = agistack_bot::legacy_manifest();
     bot_v0_3
         .routes
         .retain(|route| !v0_4_0_routes.contains(&route.path.as_str()));
@@ -292,7 +292,7 @@ async fn desktop_upgrade_accepts_only_the_original_polling_bot_contracts() {
     }
     let mut mutated_0_3_7 = bot_v0_3.clone();
     mutated_0_3_7.version = "0.3.7".into();
-    let bootstrap_route = agistack_bot::manifest()
+    let bootstrap_route = agistack_bot::legacy_manifest()
         .routes
         .into_iter()
         .find(|route| route.path == "/bootstrap")
@@ -339,7 +339,7 @@ async fn desktop_upgrade_accepts_only_the_original_polling_bot_contracts() {
         .required
         .retain(|cap| cap != "storage:journal:self");
     agent.events.publishes.clear();
-    let mut acp = agistack_bot_acp::manifest();
+    let mut acp = agistack_bot_acp::legacy_bridge_manifest();
     acp.events.publishes.clear();
 
     // The old Agent bridge used KV only. The ACP bridge already required a journal.

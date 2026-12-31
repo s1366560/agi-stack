@@ -178,7 +178,7 @@ test-desktop:
 
 .PHONY: plugin-test-host plugin-test-web
 plugin-test-host: cua-helper
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES) --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
 
 plugin-test-web:
 	pnpm --filter @agistack/web build
@@ -240,11 +240,10 @@ test-plugin-desktop-public: plugin-test-host
 test-plugin-cloud-public: plugin-test-host
 	node --test tests/e2e/plugin_cloud_dual_mount.mjs
 
-test-plugin-standalone:
-	@set -eu; deps="$$(cargo tree --locked -p agistack-host --no-default-features -e normal --prefix none)"; \
+test-plugin-standalone: cua-helper
+	@set -eu; deps="$$(cargo tree --locked -p agistack-host -e normal --prefix none)"; \
 	if printf '%s\n' "$$deps" | grep -E '/plugins/[^/]+/backend\)'; then echo "Unexpected plugin backend in standalone Host"; exit 1; fi
-	@set -eu; trap 'cargo build --locked $(HOST_PACKAGES)' EXIT; \
-	cargo build --locked $(HOST_PACKAGES) --no-default-features; \
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	AGISTACK_HOST_BIN="$${CARGO_TARGET_DIR:-target}/debug/agistack-host" node --test tests/e2e/plugin_standalone.mjs
 
 test-plugin-history: plugin-test-host plugin-test-web
