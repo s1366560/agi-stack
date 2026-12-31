@@ -57,7 +57,7 @@ fn classify_error_code(status: Option<u16>, text: &str) -> LlmErrorCode {
         || lower.contains("billing_hard_limit_reached")
     {
         LlmErrorCode::InsufficientQuota
-    } else if status == Some(429) || lower.contains("rate_limit") {
+    } else if status == Some(429) {
         LlmErrorCode::RateLimited
     } else if lower.contains("context_length_exceeded")
         || lower.contains("context_window_exceeded")
@@ -95,11 +95,23 @@ pub fn parse_retry_after_value(raw: &str) -> Option<u64> {
 pub fn parse_retry_after_ms(
     headers: &agistack_net_guard::reqwest::header::HeaderMap,
 ) -> Option<u64> {
-    let raw = headers
+    stream_retry_after_ms(headers).map(|ms| ms.min(MAX_RETRY_AFTER_MS))
+}
+
+/// Give the scheduler the full minimum. A shorter budget must stop the
+/// request instead of scheduling a premature retry at the legacy cap.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stream_retry_after_ms(
+    headers: &agistack_net_guard::reqwest::header::HeaderMap,
+) -> Option<u64> {
+    let seconds = headers
         .get(agistack_net_guard::reqwest::header::RETRY_AFTER)?
         .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
         .ok()?;
-    parse_retry_after_value(raw)
+    Some(seconds.saturating_mul(1000))
 }
 
 fn is_structured_context_admission_denial(payload: &serde_json::Value) -> bool {
@@ -153,9 +165,8 @@ pub fn classify_http_error_with_retry_after(
         )
     }) {
         return CoreError::Llm(format!(
-            "{}: HTTP {status} (retry_after_ms={})",
-            code.as_str(),
-            ms.min(MAX_RETRY_AFTER_MS)
+            "{}: HTTP {status} (retry_after_ms={ms})",
+            code.as_str()
         ));
     }
     CoreError::Llm(format!("{}: HTTP {status}", code.as_str()))
@@ -168,13 +179,7 @@ pub(crate) fn classify_stream_http_error(
     body: &str,
     retry_after_ms: Option<u64>,
 ) -> CoreError {
-    let error = classify_http_error(status, body);
-    if let (CoreError::Llm(message), Some(delay)) = (&error, retry_after_ms) {
-        if message.starts_with("RATE_LIMITED:") {
-            return CoreError::Llm(format!("RATE_LIMITED: retry_after_ms={delay}"));
-        }
-    }
-    error
+    classify_http_error_with_retry_after(status, body, retry_after_ms)
 }
 
 /// Classify a mid-stream SSE error payload (`response.failed` or `error`) into a canonical `CoreError::Llm`.
@@ -184,7 +189,13 @@ pub fn classify_stream_error(code: Option<&str>, message: &str) -> CoreError {
         Some(c) => c.to_string(),
         None => message.trim().to_string(),
     };
-    let err_code = classify_error_code(None, &combined);
+    let err_code = match (classify_error_code(None, &combined), code) {
+        (
+            LlmErrorCode::ProviderFailure,
+            Some("rate_limit_exceeded" | "rate_limit_error" | "rate_limited" | "rate_limit"),
+        ) => LlmErrorCode::RateLimited,
+        (category, _) => category,
+    };
     CoreError::Llm(format!("{}: provider rejected stream", err_code.as_str()))
 }
 
@@ -254,6 +265,7 @@ mod tests {
             "9999".parse().unwrap(),
         );
         assert_eq!(parse_retry_after_ms(&headers), Some(MAX_RETRY_AFTER_MS));
+        assert_eq!(stream_retry_after_ms(&headers), Some(9_999_000));
         let err = classify_http_error_with_retry_after(429, "rate_limit", Some(7_000));
         assert_eq!(
             err.to_string(),
@@ -263,8 +275,16 @@ mod tests {
 
     #[test]
     fn retry_after_is_numeric_and_never_masks_billing_denials() {
+        let bad = classify_stream_http_error(400, "invalid parameter rate_limit", Some(1000));
+        assert!(matches!(bad,CoreError::Llm(s) if s.starts_with("PROVIDER_FAILURE: HTTP 400")));
         let limited = classify_stream_http_error(429, "private", Some(3000));
-        assert!(matches!(limited,CoreError::Llm(s) if s=="RATE_LIMITED: retry_after_ms=3000"));
+        assert!(
+            matches!(limited,CoreError::Llm(s) if s=="RATE_LIMITED: HTTP 429 (retry_after_ms=3000)")
+        );
+        let busy = classify_stream_http_error(503, "private", Some(4000));
+        assert!(
+            matches!(busy,CoreError::Llm(s) if s=="PROVIDER_FAILURE: HTTP 503 (retry_after_ms=4000)")
+        );
         let quota = classify_stream_http_error(429, "insufficient_quota", Some(3000));
         assert!(matches!(quota,CoreError::Llm(s) if s=="INSUFFICIENT_QUOTA: HTTP 429"));
     }

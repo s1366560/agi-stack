@@ -59,7 +59,7 @@ function RunHistory({ item, sdk, history, inspect, client }: {
         </button>
         {expanded && <div className="bot-stack bot-run-detail">
           <strong className="bot-text">{task.objective}</strong>
-          {task.state === 'failed' ? <FailureNotice compact failure={task.failure} />
+          {task.state === 'failed' ? <FailureNotice compact failure={task.failure} source={task.source_failure} />
             : task.result && <p className="bot-text">{task.result}</p>}
           <small>{!live.has(task.task_id) && bt('bot.routines.archivedRun') + ' · '}{task.tokens} tokens</small>
         </div>}

@@ -189,6 +189,7 @@ describe('ComputerUseSettingsPanel', () => {
     });
     render(<ComputerUseSettingsPanel sdk={sdk} />);
     expect(await screen.findByText('Check helper path')).toBeTruthy();
+    expect(screen.getByTestId('cua-helper-status').textContent).toContain('unavailable');
     expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Could not load the system input policy.');
     for (const testId of ['cua-system-input-toggle', 'cua-request-screen_recording', 'cua-open-settings-screen_recording']) {
       expect(screen.getByTestId(testId)).toHaveProperty('disabled', true);

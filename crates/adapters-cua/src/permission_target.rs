@@ -3,6 +3,37 @@
 use crate::{CuaSessionState, DshCuaEngine, DshCuaRequest};
 use serde_json::{json, Value};
 
+// A first selection has no native handle yet. Checkpoint only the exact
+// application identifier that the desktop owner can approve in Settings.
+pub fn valid_application_id(id: &str) -> bool {
+    id.len() <= 255
+        && id.contains('.')
+        && id.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+impl crate::dsh_engine::CuaEffects {
+    pub fn with_app_checkpoint(mut self, enabled: bool) -> Self {
+        self.pause_for_app = enabled;
+        self
+    }
+
+    pub(crate) fn observe_app_consent(&self, req: &DshCuaRequest) {
+        if !self.pause_for_app || req.method != "getApp" {
+            return;
+        }
+        if let Some(id) = req.params["selector"]
+            .as_str()
+            .filter(|id| valid_application_id(id))
+        {
+            let _ = self
+                .permission
+                .set(("CUA_APP_CONSENT_REQUIRED", json!({"consent_app":id})));
+        }
+    }
+}
+
 fn window_key(row: &Value) -> Option<String> {
     let title = row["title"].as_str()?;
     let bounds = row["bounds"].as_object()?;
@@ -52,11 +83,32 @@ impl CuaSessionState {
     }
 }
 
+// Old helpers could omit the process start time or the window fingerprint.
+// Those checkpoints cannot be confirmed, even after permission is granted.
+fn checkpoint_identity(target: &Value) -> Option<(&str, u64, &str)> {
+    let app = target["app"].as_str()?;
+    let pid = target["pid"].as_u64()?;
+    let start = target["start"].as_str()?;
+    if app.is_empty() || pid == 0 || start.is_empty() {
+        return None;
+    }
+    if target["window"].as_bool()? && target["digest"].as_str()?.is_empty() {
+        return None;
+    }
+    Some((app, pid, start))
+}
+
 impl DshCuaEngine {
+    /// Check whether a permission pause can be offered for review without
+    /// selecting an application or enumerating any windows.
+    pub fn has_permission_target(target: &Value) -> bool {
+        checkpoint_identity(target).is_some()
+    }
+
     /// A new handle is obtained through normal app consent. Window IDs change
     /// on restart, so require a single match in the original process.
     pub async fn recheck_target(&self, session: &str, target: &Value) -> bool {
-        let (Some(app), Some(pid)) = (target["app"].as_str(), target["pid"].as_u64()) else {
+        let Some((app, pid, start)) = checkpoint_identity(target) else {
             return false;
         };
         let effects = self.effects();
@@ -76,7 +128,7 @@ impl DshCuaEngine {
         let Some(handle) = self.sessions.lookup_handle(session, key) else {
             return false;
         };
-        if handle.process_start.as_deref() != target["start"].as_str() || target["start"] == "" {
+        if handle.process_start.as_deref() != Some(start) {
             return false;
         }
         if target["window"] == false {

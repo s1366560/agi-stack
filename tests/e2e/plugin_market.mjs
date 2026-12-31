@@ -120,22 +120,34 @@ test('6. signed offline market, DSH previews and full package restart', async t 
   assert.deepEqual(run.steps.map(step=>step.output),['{"ok":true}','[42,false,null]','done']);
   await host.configureMockLlm(model);
   model.enqueueTurns([{toolCalls:[
+    {id:'deny-diagnostics',name:'runtime_inspect',arguments:{scope:'diagnostics'}},
     {id:'present',name:'present_deliverable',arguments:{kind:'report',title:'Report',content:'Package result'}},
     {id:'inspect',name:'runtime_inspect',arguments:{scope:'services'}},
+    {id:'deny-inspect',name:'plugin_manager',arguments:{action:'inspect'}},
+    {id:'list',name:'plugin_manager',arguments:{action:'list'}},
     {id:'deny-install',name:'plugin_manager',arguments:{action:'disable',plugin_id:'agistack.observability'}},
   ]},{text:'Done'}]);
-  // Let the scripted call reach the host's independent administration check.
-  // A one-time tool approval must never grant permission to disable a plugin.
+  // A stale model can still propose removed options. Reject these before
+  // prompting while retaining the normal approval policy for an allowed call.
   await Promise.all([
     host.json('POST',api+session+'/messages',{json:{message:'Show report'}}),
-    approveFixtureTools(host,session_id,[['deny-install','plugin_manager']]),
+    approveFixtureTools(host,session_id,[['list','plugin_manager']]),
   ]);
   const events=await get(session+'/events');
-  for(const call of ['present','inspect']) {
+  for(const call of ['present','inspect','list']) {
     const [result]=findToolResults(events,call);
     assert.equal(result?.is_error,false, result ? extractToolResultText(result).slice(0,120):call);
   }
-  assert.equal(findToolResults(events,'deny-install')[0]?.is_error,true);
+  for(const call of ['deny-diagnostics','deny-inspect','deny-install']) {
+    const [result]=findToolResults(events,call);
+    assert.equal(result?.error?.code,'SESSION_MANAGEMENT_DENIED',call);
+    assert.equal(result?.error?.effect,'none',call);
+    assert.match(extractToolResultText(result),call==='deny-diagnostics' ? /tools/ : /list/);
+  }
+  const tools=model.requests.find(req=>req.body?.tools?.some(t=>t.function?.name==='runtime_inspect'))?.body.tools;
+  const schema=name=>tools?.find(t=>t.function?.name===name)?.function.parameters.properties;
+  assert.deepEqual(schema('plugin_manager')?.action.enum,['list']);
+  assert.ok(!schema('runtime_inspect').scope.enum.includes('diagnostics'));
   await assertStates('active');
   const items=()=>get('deliverables/sessions/'+session_id+'/deliverables');
   assert.equal((await items())[0].content,'Package result');

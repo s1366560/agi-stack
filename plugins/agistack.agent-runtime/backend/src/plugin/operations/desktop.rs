@@ -10,6 +10,7 @@ pub(super) fn permission(r: &OperationReceipt) -> Option<(&'static str, &'static
         .as_ref()
         .filter(|f| f.domain == FailureDomain::Permission)?;
     Some(match f.code.as_str() {
+        "CUA_APP_CONSENT_REQUIRED" => ("cua.permission.check", "application"),
         "CUA_ACCESSIBILITY_REQUIRED" => ("cua.permission.check", "accessibility"),
         "CUA_SCREEN_RECORDING_REQUIRED" => ("cua.permission.check", "screen_recording"),
         "OPENSKY_ACCESSIBILITY_REQUIRED" => ("opensky.sharing.check", "accessibility"),
@@ -19,21 +20,27 @@ pub(super) fn permission(r: &OperationReceipt) -> Option<(&'static str, &'static
     })
 }
 
-pub(super) fn target(log: &SessionLog, turn: u32) -> Option<&Value> {
+fn target<'a>(log: &'a SessionLog, turn: u32, code: &str) -> Option<&'a Value> {
     log.iter_events().rev().find_map(|e| match &e.payload {
         Event::ToolResult {
             turn: t,
             error: Some(err),
             meta: Some(meta),
             ..
-        } if *t == turn && err.desktop_permission() => {
+        } if *t == turn && err.desktop_permission() && err.code == code => {
             meta.get("desktop_permission")?.get("target")
         }
         _ => None,
     })
 }
 
-pub(super) async fn ready(store: &Store, r: &OperationReceipt, target: Option<&Value>) -> bool {
+pub(super) async fn ready(
+    store: &Store,
+    r: &OperationReceipt,
+    log: &SessionLog,
+    turn: u32,
+    confirm: bool,
+) -> bool {
     let Some((topic, permission)) = permission(r) else {
         return true;
     };
@@ -43,14 +50,27 @@ pub(super) async fn ready(store: &Store, r: &OperationReceipt, target: Option<&V
     {
         return false;
     }
+    let Some(target) = r
+        .failure
+        .as_ref()
+        .and_then(|f| target(log, turn, &f.code))
+        .filter(|v| v.is_object())
+    else {
+        return false;
+    };
     let owner = if topic == "cua.permission.check" {
         "agistack.cua"
     } else {
         "agistack.opensky"
     };
-    let check = store.host.events_request_to(&store.principal, owner, topic, json!({
-        "session_id":r.session_id,"permission":permission,"confirm":target.is_some(),"target":target
-    }));
+    let check = store.host.events_request_to(
+        &store.principal,
+        owner,
+        topic,
+        json!({
+            "session_id":r.session_id,"permission":permission,"confirm":confirm,"target":target
+        }),
+    );
     tokio::time::timeout(std::time::Duration::from_secs(8), check)
         .await
         .is_ok_and(|reply| reply.is_ok_and(|value| value["ready"] == true))

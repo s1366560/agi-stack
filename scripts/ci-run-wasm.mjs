@@ -28,6 +28,11 @@ export function buildWasmCommands(wasmPlan, targetDir) {
 
   if (wasmModuleGuest) {
     commands.push({ cmd: 'cargo', args: ['build', '--locked', '-p', 'agistack-plugin-host'], env: {} });
+    commands.push({
+      cmd: 'cargo',
+      args: ['test', '--locked', '-p', 'agistack-plugins', '--lib', 'signed_skipped_service_to_process_requires_an_exact_review', '--', '--ignored'],
+      env: {},
+    });
   }
   if (observabilityJs) {
     commands.push({

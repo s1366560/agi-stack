@@ -287,10 +287,12 @@ impl<'a> SessionSpillTools<'a> {
     }
 
     async fn grep(&self, args: GrepArgs) -> CoreResult<Value> {
-        if args.pattern.is_empty()
-            || args.pattern.len() > MAX_PATTERN_BYTES
-            || !(1..=MAX_MATCHES).contains(&args.max_matches)
-        {
+        if !(1..=MAX_MATCHES).contains(&args.max_matches) {
+            return Err(CoreError::ToolRejected(format!(
+                "SPILL_INVALID_ARGUMENT: max_matches must be 1..={MAX_MATCHES}. For more matches pass next_byte as start_byte until null."
+            )));
+        }
+        if args.pattern.is_empty() || args.pattern.len() > MAX_PATTERN_BYTES {
             return Err(invalid_input());
         }
         if let Some(context_lines) = args.context_lines {
@@ -351,7 +353,7 @@ impl ToolHost for SessionSpillTools<'_> {
             )),
             GREP => Some(ToolDefinition::new(
                 GREP,
-                "Find literal, case-sensitive matches in an authorized spill visible in this session.",
+                "Find literal, case-sensitive matches in an authorized spill. Use max_matches 1..=32 and pass next_byte as start_byte until null.",
                 arg_schema(json!({
                     "pattern": {"type": "string", "minLength": 1, "maxLength": MAX_PATTERN_BYTES},
                     "max_matches": {"type": "integer", "minimum": 1, "maximum": MAX_MATCHES},
@@ -386,3 +388,7 @@ impl ToolHost for SessionSpillTools<'_> {
         Ok(value.to_string())
     }
 }
+
+#[cfg(test)]
+#[path = "spill_tools/bounds.rs"]
+mod bounds;

@@ -424,3 +424,47 @@ async fn workspace_file_grant_for_acp_cannot_move_to_a_different_project() {
         CHANGED
     );
 }
+
+#[test]
+fn independent_workspace_is_only_offered_to_eligible_bots_and_corrects_once() {
+    let (mut a, mut j) = fixture();
+    j.select_offered_workspace(&offer().choice().id, false)
+        .unwrap();
+    let packet = a.prompt(&j, &[], "");
+    assert!(
+        packet["tool"]["parameters"]["properties"]["assignments"]["items"]["properties"]
+            .get("choose_workspace")
+            .is_none()
+    );
+    for (name, autonomous) in [("manual", false), ("auto", true)] {
+        let mut peer = j.config.clone();
+        peer.id = name.into();
+        peer.autonomous = Some(autonomous);
+        a.bots.insert(peer.id.clone(), peer);
+        j.config.targets.push(format!("bot:{name}"));
+    }
+    let packet = a.prompt(&j, &[], "");
+    let context: Value = serde_json::from_str(packet["prompt"].as_str().unwrap()).unwrap();
+    for t in context["targets"].as_array().unwrap() {
+        assert_eq!(t["choose_workspace"] == true, t["target"] == "bot:auto");
+    }
+    let invalid = json!({"arguments":{"action":"delegate","assignments":[
+        {"target":"bot:auto","objective":"inspect"},
+        {"target":"agent:default","objective":"check","choose_workspace":true}
+    ]}});
+    a.decide(&mut j, invalid.clone(), &[]).unwrap();
+    assert!(a.jobs.is_empty());
+    assert_eq!(j.phase, Phase::Review);
+    let mut restarted: Job = serde_json::from_value(json!(j)).unwrap();
+    assert!(a.decide(&mut restarted, invalid, &[]).is_err());
+    assert!(a.jobs.is_empty());
+    a.decide(
+        &mut j,
+        json!({"arguments":{"action":"delegate","assignments":[
+        {"target":"agent:default","objective":"check"}]}}),
+        &[],
+    )
+    .unwrap();
+    let child = a.jobs.values().next().unwrap();
+    assert_eq!(child.task.workspace, j.task.workspace);
+}

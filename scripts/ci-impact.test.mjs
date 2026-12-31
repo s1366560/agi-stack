@@ -536,6 +536,7 @@ test('buildWasmCommands emits minimal targeted commands for incremental plans an
   }, '/repo/target');
   assert.ok(full.some((c) => c.cmd === 'node' && c.args.includes('plugins/agistack.observability/tests/guest.mjs')));
   assert.ok(full.some((c) => c.args.includes('wasm_module_guest') && c.env.AGISTACK_TEST_RIGHTBAR.endsWith('agistack_rightbar.wasm')));
+  assert.ok(full.some((c) => c.args.includes('signed_skipped_service_to_process_requires_an_exact_review') && c.args.includes('--ignored')));
   assert.ok(full.some((c) => c.args.includes('parallel_records') && c.env.AGISTACK_TEST_RECORDS.endsWith('agistack_deliverables.wasm')));
 
   assert.throws(() => buildWasmCommands({ mode: 'bogus' }, '/repo/target'), /Unsupported wasm_plan mode/);

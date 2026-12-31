@@ -77,7 +77,10 @@ fn normalize_legacy_receipt(receipt: &mut OperationReceipt) {
             )
     ) {
         receipt.status = OperationStatus::Failed;
-        failure.code = "AGENT_EXECUTION_FAILED".into();
+        failure.original_code = Some(std::mem::replace(
+            &mut failure.code,
+            "AGENT_EXECUTION_FAILED".into(),
+        ));
         failure.actions = vec![RecoveryAction::CopyDiagnostic];
     }
 }
@@ -321,6 +324,10 @@ mod tests {
         assert_eq!(receipt.revision, Some(27));
         let failure = receipt.failure.unwrap();
         assert_eq!(failure.code, "AGENT_EXECUTION_FAILED");
+        assert_eq!(
+            serde_json::to_value(&failure).unwrap()["original_code"],
+            "TOOL_OUTCOME_UNKNOWN"
+        );
         assert_eq!(failure.diagnostic_id, diagnostic);
         assert_eq!(failure.actions, [RecoveryAction::CopyDiagnostic]);
     }

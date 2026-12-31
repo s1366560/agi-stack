@@ -466,3 +466,41 @@ async fn fresh_subagent_spawn_enforces_sessions_quota() {
     assert_eq!(g.session_commits, 2);
     assert!(g.active_session_res.is_empty());
 }
+
+#[tokio::test]
+async fn provider_usage_on_output_limit_is_billed_once_before_any_recovery() {
+    struct CutOff;
+    #[async_trait]
+    impl SurfaceModelPort for CutOff {
+        async fn generate_step(
+            &self,
+            _: &EpochHeader,
+            _: &[DerivedModelMessage],
+        ) -> CoreResult<ModelStepOutput> {
+            Err(CoreError::OutputLimit(TokenUsage {
+                prompt_tokens: 150,
+                cached_tokens: 100,
+                cache_write_tokens: 20,
+                completion_tokens: 8192,
+            }))
+        }
+    }
+    let quota = Arc::new(BudgetQuotaPort::new(None, Some(8200), false));
+    let rt = HarnessRuntime::new(
+        HarnessConfig::default(),
+        Arc::new(InMemorySessionPersistence::new()),
+        Arc::new(CutOff),
+    )
+    .with_turn_quota(quota.clone());
+    rt.create_session_header_if_absent_for_tenant("s-cut", "acme", None, None, None)
+        .await
+        .unwrap();
+    let error = rt
+        .send_message_with_attachments_for_tenant("s-cut", "acme", "hello", None, &[])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("OUTPUT_LIMIT"));
+    let state = quota.state.lock().unwrap();
+    assert_eq!(state.tokens_used, 8222);
+    assert_eq!(state.recorded_steps.len(), 1);
+}

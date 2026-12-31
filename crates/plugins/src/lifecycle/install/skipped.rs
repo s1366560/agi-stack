@@ -1,5 +1,6 @@
 //! Review metadata for signed services skipped after a host contract change.
 //! Never insert the old guest into the runtime, UI graph or artifact cache.
+use super::parallel::parallel_checks::{classify_replacement, ReplacementMode};
 use super::*;
 use agistack_runtime::{scoped_api::service::service_name, session_module, PluginManifestV2};
 
@@ -59,10 +60,23 @@ impl PluginManager {
         &self,
         old: &PluginManifestV2,
         next: &PluginManifestV2,
+        approved: &[&str],
     ) -> Result<(), String> {
-        if !next.runtime.parallel
+        // An unloaded service has no active mount for the usual replacement
+        // check. Apply the same surface and grant checks to its signed manifest
+        // before allowing a process-v2 successor to drop the service.
+        let compatible = match (service_name(old), service_name(next)) {
+            (Ok(Some(before)), Ok(Some(after))) => before == after,
+            (Ok(Some(_)), Ok(None)) if next.requires_process_v2() => matches!(
+                classify_replacement(old, next, approved, false),
+                Ok(ReplacementMode::StreamToStandalone)
+            ),
+            _ => false,
+        };
+        if old.id != next.id
+            || !next.runtime.parallel
             || session_module(next)
-            || service_name(old).ok() != service_name(next).ok()
+            || !compatible
             || self.has_instances(&next.id)
         {
             return Err("incompatible service repair".into());

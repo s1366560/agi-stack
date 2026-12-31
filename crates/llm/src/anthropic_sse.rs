@@ -378,7 +378,7 @@ impl AnthropicStreamAccumulator {
         // Some compatible servers send message_stop without a message_delta
         // for text. Tools always require an explicit tool_use reason.
         let reason = self.stop_reason.unwrap_or(StopReason::EndTurn);
-        crate::stream::validate_calls(reason, &tool_calls)?;
+        crate::stream::validate_calls(reason, &tool_calls, self.saw_usage.then_some(&self.usage))?;
         if content.is_empty() && tool_calls.is_empty() && reason == StopReason::EndTurn {
             return Err(empty_response_error(provider, model));
         }

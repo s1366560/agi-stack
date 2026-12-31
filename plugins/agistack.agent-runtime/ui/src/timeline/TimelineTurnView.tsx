@@ -35,7 +35,7 @@ import { TurnErrorNotice } from './TurnErrorNotice';
 
 import type { LlmNetworkErrorDto } from '@agistack/plugin-contracts/generated/LlmNetworkErrorDto';
 import type { AttachmentMetaDto } from '@agistack/plugin-contracts/generated/AttachmentMetaDto';
-import type { I18nKey } from '../locale';
+import { translateLocal, type I18nKey } from '../locale';
 import type {
   ProcessCategory,
   TimelineBodyItem,
@@ -443,7 +443,7 @@ function TimelineTurnViewImpl({
   onOpenModelsSettings,
   onEditPrompt,
 }: TimelineTurnViewProps): React.JSX.Element {
-  const { t, formatDuration } = useI18n();
+  const { t, locale, formatDuration } = useI18n();
   const { timelineDensity, autoCollapseTurns, collapseTiming, foldedReplies } = useTimelinePreferences();
 
   const groups = turn.items.filter(it => it.kind === 'process_group');
@@ -452,6 +452,11 @@ function TimelineTurnViewImpl({
   const hasProcess = groups.length > 0 && !singleProgram;
   const terminal = [...turn.items].reverse().find(item => item.kind === 'turn_error' || item.kind === 'turn_max_tokens');
   const hasNotice = Boolean(terminal);
+  const hasTools = groups.some(group => group.tools.length > 0);
+  const showDelivery = !hasNotice && turn.status === 'completed' && (hasTools || turn.delivery);
+  const completionLabel = showDelivery
+    ? translateLocal(`timeline.delivery.${turn.delivery?.outcome ?? 'unverified'}`, locale, t)
+    : t('timeline.completedPrefix');
   const isTurnFoldable =
     hasProcess && !hasNotice &&
     turn.status === 'completed' &&
@@ -521,7 +526,7 @@ function TimelineTurnViewImpl({
       lastReply={lastReplyText}
       prompt={openingPrompt}
       images={turn.userMessages.flatMap(message => message.images)}
-      hasToolCalls={turn.items.some(it => it.kind === 'process_group' && it.tools.length > 0)}
+      hasToolCalls={hasTools}
       progress={progress}
       onRetry={onRetry}
       onOpenModelsSettings={onOpenModelsSettings}
@@ -689,11 +694,11 @@ function TimelineTurnViewImpl({
             <span className="turn-fold-label">
               {formattedDuration ? (
                 <>
-                  <span>{t('timeline.completedPrefix')}</span>
+                  <span>{completionLabel}</span>
                   <span className="turn-fold-duration mono">{formattedDuration}</span>
                 </>
               ) : (
-                <span>{t('timeline.completedPrefix')}</span>
+                <span>{completionLabel}</span>
               )}
               {categorySummary && <span className="turn-fold-cats">· {categorySummary}</span>}
             </span>
@@ -712,7 +717,7 @@ function TimelineTurnViewImpl({
                   ? t('timeline.turnStopped')
                   : turn.status === 'failed'
                     ? t('timeline.turnFailed')
-                    : t('timeline.completedPrefix')}
+                    : completionLabel}
               </span>
               {formattedDuration && (
                 <span className="turn-fold-duration mono">{formattedDuration}</span>
@@ -737,6 +742,19 @@ function TimelineTurnViewImpl({
       )}
 
       {terminal ? renderBodyItem(terminal) : progress}
+      {showDelivery && (turn.delivery || !showTurnProcessBar) && (
+        <div className="turn-delivery" data-testid={`turn-delivery-${turn.turn}`}>
+          {!showTurnProcessBar && <strong>{completionLabel}</strong>}
+          {turn.delivery?.remaining && <div>{turn.delivery.remaining}</div>}
+          {turn.delivery && <div className="turn-delivery-evidence">
+            {translateLocal('timeline.delivery.evidence', locale, t)}
+            {turn.delivery.evidence.map(seq => {
+              const tool = groups.flatMap(group => group.tools).find(item => item.resultSeq === seq);
+              return <span key={seq}>#{seq} {tool?.name}</span>;
+            })}
+          </div>}
+        </div>
+      )}
 
       {(turn.modifiedFiles.length > 0 || showAssistantActions) && (
         <div className="turn-tail-bar">

@@ -14,7 +14,7 @@ import {
 
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { SlotHost } from '@agistack/plugin-ui-sdk';
-import { isProgram, programSummary, programTitle, stepLabel, toolState } from './executionSummary';
+import { isProgram, processFacts, programSummary, programTitle, stepLabel, toolState } from './executionSummary';
 import { TextShimmer } from './MessagePrimitives';
 import {
   extractPartialByteSize,
@@ -330,6 +330,14 @@ export function SpecializedToolRow({
 
   const trailingNode = useMemo<React.ReactNode>(() => {
     if (skipped) return <span className="stopped-inline-pill">{t('timeline.tool.skipped')}</span>;
+    if (isFailed && !isStopped) {
+      const label = tool.resultCode === 'TOOL_REPLAY_BLOCKED' ? 'timeline.tool.replayBlocked'
+        : tool.resultCode === 'SESSION_MANAGEMENT_DENIED' || tool.resultCode === 'SESSION_SCOPE_DENIED' ||
+          tool.resultCode === 'PLUGIN_POLICY_DENIED' ? 'timeline.tool.denied'
+        : tool.effect === 'unknown' ? 'timeline.tool.unknownEffect'
+        : tool.effect === 'none' ? 'timeline.tool.noEffect' : undefined;
+      if (label) return <span className="execution-state">{t(label)}</span>;
+    }
     const items: React.ReactNode[] = [];
 
     if (!isProgramCall && !isStopped && !isAwaitingHuman && (isRunning || isFailed)) {
@@ -352,11 +360,19 @@ export function SpecializedToolRow({
       );
     }
 
-    if (view?.card === 'terminal' && view.exit_code !== null && view.exit_code !== 0) {
+    const process = processFacts(tool);
+    if (tool.status === 'succeeded' && (process.timedOut || process.denied ||
+        process.runnerFailed || (process.exitCode !== null && process.exitCode !== 0))) {
+      items.push(<span key="returned">{t('execution.returned')}</span>);
+    }
+    if (process.timedOut) items.push(<span key="timeout">{t('execution.timeout')}</span>);
+    if (process.denied) items.push(<span key="policy">{t('execution.policyDenied')}</span>);
+    if (process.runnerFailed) items.push(<span key="runner">{t('execution.runnerFailed')}</span>);
+    if (process.exitCode !== null && process.exitCode !== 0) {
       items.push(
         <span key="exit" className="exit-code-badge mono">
           <span className="exit-code-dot" aria-hidden="true" />
-          {t('timeline.tool.exitCode', { code: view.exit_code })}
+          {t('timeline.tool.exitCode', { code: process.exitCode })}
         </span>,
       );
     }
@@ -395,7 +411,7 @@ export function SpecializedToolRow({
     }
 
     return items.length > 0 ? <>{items}</> : null;
-  }, [isProgramCall, stateText, isRunning, isFailed, skipped, isAwaitingHuman, isPreparing, isStopped, partialByteSize, t, tool.hitlDecision, tool.name, view]);
+  }, [isProgramCall, stateText, isRunning, isFailed, skipped, isAwaitingHuman, isPreparing, isStopped, partialByteSize, t, tool, view]);
 
   const renderExpandedBody = (): React.ReactNode => {
     if (skipped && !isProgramCall) return <pre className="mono">{command || tool.rawArguments}</pre>;

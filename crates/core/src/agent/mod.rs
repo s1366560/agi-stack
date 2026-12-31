@@ -3,6 +3,7 @@
 pub mod budget;
 pub mod compaction;
 pub mod compaction_seam;
+pub mod delivery;
 pub mod hitl_validation;
 pub mod image_offload;
 pub mod inbox;

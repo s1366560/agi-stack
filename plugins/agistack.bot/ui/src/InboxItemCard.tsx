@@ -394,7 +394,7 @@ export function InboxItemCard({
             </DeepViewActions>
           }
         >
-          <FailureNotice compact failure={task?.failure} />
+          <FailureNotice compact failure={task?.failure} source={task?.source_failure} />
         </DeepView>
         {canRetry ? (
           <ConfirmDialog

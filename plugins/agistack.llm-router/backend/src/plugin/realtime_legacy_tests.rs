@@ -62,7 +62,7 @@ async fn legacy_037_activates_chat_without_realtime() {
     let (status, body) = h.call("GET", "/status", None).await;
     assert_eq!(status, 200);
     assert_eq!(body["provider"], "local");
-    assert!(h.kernel.active_model_handle::<BoundModelHandle>().is_some());
+    assert_offline_chat(&h).await;
     assert!(h.kernel.active_realtime_model_metadata().is_none());
     assert!(h.rebound_events.lock().unwrap().is_empty());
     for method in ["GET", "POST"] {
@@ -86,8 +86,41 @@ async fn legacy_037_activates_chat_without_realtime() {
     // Reinstalling a compatible package should still recover the saved selection.
     h.kernel.unload_plugin(LLM_PLUGIN_ID, false).await.unwrap();
     h.mount_llm_router().await;
+    assert_offline_chat(&h).await;
+    assert_eq!(h.call("GET", "/realtime", None).await.0, 200);
     assert_eq!(
         h.kernel.active_realtime_model_metadata().unwrap().model,
         "gemini-live-rollback"
+    );
+}
+
+async fn assert_offline_chat(h: &TestHarness) {
+    use agistack_core::{ContentBlock, DerivedModelMessage, DerivedRole, EpochHeader};
+    let (_, handle) = h.kernel.active_model_handle::<BoundModelHandle>().unwrap();
+    let response = handle
+        .0
+        .generate_step(
+            &EpochHeader {
+                provider: "local".into(),
+                model: "echo".into(),
+                reasoning_effort: None,
+                max_tokens: None,
+                tool_names: vec![],
+            },
+            &[DerivedModelMessage {
+                seq: 1,
+                role: DerivedRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "upgrade chat".into(),
+                }],
+                tool_calls: vec![],
+                call_id: None,
+                is_error: false,
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(response.content.as_slice(),[ContentBlock::Text{text}] if text.contains("upgrade chat"))
     );
 }

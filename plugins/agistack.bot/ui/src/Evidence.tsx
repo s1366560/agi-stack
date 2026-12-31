@@ -8,6 +8,18 @@ import type { BotDefinition } from '@agistack/bot-contracts/generated/BotDefinit
 import type { BotReadReceipt } from '@agistack/bot-contracts/generated/BotReadReceipt';
 import type { BotTask } from '@agistack/bot-contracts/generated/BotTask';
 
+export function OfferedCapabilities({ task }: { task: BotTask }) {
+  const { bt } = useBotI18n();
+  const offered = task.offered_capabilities;
+  if (!offered) return null;
+  return <small className="bot-text">{[
+    bt('bot.inspector.offeredTools', { count: offered.direct_tools }),
+    offered.workspace_tools.join(', '),
+    bt('bot.inspector.offeredTargets', { count: offered.delegation_targets }),
+    bt(offered.workspace_bound ? 'bot.inspector.boundWorkspace' : 'bot.inspector.unboundWorkspace'),
+  ].filter(Boolean).join(' · ')}</small>;
+}
+
 type Lines = [number, number];
 function ranges(items: Lines[]) {
   const result: Lines[] = [];

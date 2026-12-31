@@ -47,7 +47,7 @@ pub fn process(op: &str, input: Value) -> Result<Value, &'static str> {
             let status = match input["reason"].as_str() {
                 Some("completed") if input["has_text"] == true => "completed",
                 Some("aborted") => "cancelled",
-                Some("error" | "refusal" | "max_steps") => "failed",
+                Some("error" | "refusal" | "max_steps" | "max_tokens") => "failed",
                 _ => "unknown",
             };
             Ok(json!(status))

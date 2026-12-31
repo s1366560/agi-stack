@@ -41,6 +41,9 @@ impl Account {
             Some("completed") => self.finish(j, BotState::Completed, text),
             Some("cancelled") => self.finish(j, BotState::Cancelled, text),
             Some("failed") => {
+                if j.task.target.starts_with("agent:") {
+                    j.task.source_failure = BotSourceFailure::from_receipt(reply);
+                }
                 // A terminal error alone does not prove that the peer did no work.
                 j.task.side_effects_possible = Some(reply["side_effects_possible"] != false);
                 j.auto_retry_blocked |= reply["retryable"] == false;
@@ -74,7 +77,13 @@ impl Account {
             Some("running") => {
                 j.task.approval_id = None;
                 j.task.approval_text.clear();
+                let new_error = reply["progress_code"] == PROGRESS_PEER_TOOL_FAILED
+                    && !text.trim().is_empty()
+                    && text != j.task.progress;
                 self.progress(j, text, false);
+                if let Some(parent) = j.task.parent_task_id.as_deref().filter(|_| new_error) {
+                    self.request_observe(parent, true);
+                }
                 let next = if j.prepare_steer() { "steer" } else { "poll" };
                 j.set(BotState::Running, Phase::Bridge(next.into()));
                 j.due += if next == "poll" && j.has_recent_heartbeat(now()) {

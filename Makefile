@@ -260,6 +260,7 @@ test: test-rust test-web test-desktop test-quickjs
 
 wasm:
 	cargo build -p agistack-plugin-host
+	cargo test --locked -p agistack-plugins --lib signed_skipped_service_to_process_requires_an_exact_review -- --ignored
 	cargo build -p agistack-observability --features in-host
 	cargo build -p agistack-core -p agistack-runtime -p agistack-plugin-abi -p agistack-skill-core --target wasm32-unknown-unknown
 	cargo check --locked --target wasm32-unknown-unknown -p agistack-schedule

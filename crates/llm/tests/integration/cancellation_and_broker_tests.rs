@@ -150,6 +150,11 @@ async fn auto_broker_stamps_resolved_route_and_honors_router_cancellation() {
             _h: &EpochHeader,
             _m: &[DerivedModelMessage],
         ) -> CoreResult<ModelStepOutput> {
+            let selected = format!(
+                "Selected execution route for this request: {}/{}",
+                _h.provider, _h.model
+            );
+            assert!(serde_json::to_string(_m).unwrap().contains(&selected));
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(ModelStepOutput {
                 content: vec![ContentBlock::Text {

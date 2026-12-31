@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Default)]
 pub(super) struct ReplayIndex {
     completed: BTreeMap<String, String>,
+    uncertain: BTreeMap<String, String>,
 }
 
 fn dispatch_key(payload: &serde_json::Value) -> Option<(u64, u64, &str)> {
@@ -20,7 +21,19 @@ fn dispatch_key(payload: &serde_json::Value) -> Option<(u64, u64, &str)> {
 
 impl ReplayIndex {
     pub(super) fn build(session: &SessionLog, turn: u32) -> Self {
+        Self::collect(session, turn, false)
+    }
+
+    /// Also fence effects already committed before a truncated generation.
+    pub(super) fn for_repair(session: &SessionLog, turn: u32) -> Self {
+        Self::collect(session, turn, true)
+    }
+
+    fn collect(session: &SessionLog, turn: u32, include_current: bool) -> Self {
         let mut lineage = BTreeSet::new();
+        if include_current {
+            lineage.insert(u64::from(turn));
+        }
         let mut current = u64::from(turn);
         for event in session.iter_events().rev() {
             if let SessionEventPayload::PluginCustom {
@@ -128,6 +141,14 @@ impl ReplayIndex {
                                 && meta
                                     .as_ref()
                                     .is_some_and(|m| m["desktop_permission"]["progress"] == true);
+                        if lineage.contains(&u64::from(*turn))
+                            && error.as_ref().is_some_and(|e| e.outcome_unknown())
+                        {
+                            index.uncertain.insert(
+                                canonical_call_fingerprint(name, arguments),
+                                provider.unwrap_or_default().into(),
+                            );
+                        }
                         if ((!is_error || desktop_progress) && lineage.contains(&u64::from(*turn)))
                             || (!is_error && verified.remove(&key))
                         {
@@ -145,15 +166,19 @@ impl ReplayIndex {
     }
 
     fn barrier(&self, call: &ToolCallSpec, host: &dyn ToolHost) -> Option<&'static str> {
-        if self.completed.is_empty() {
+        if self.completed.is_empty() && self.uncertain.is_empty() {
             return None;
         }
         let key = canonical_call_fingerprint(&call.name, &call.raw_arguments);
-        let owner = self.completed.get(&key)?;
+        let (owner, code) = if let Some(original) = self.uncertain.get(&key) {
+            (original, "TOOL_REPLAY_BLOCKED")
+        } else {
+            (self.completed.get(&key)?, "TOOL_ALREADY_COMPLETED")
+        };
         if owner.is_empty() || *owner != host.dispatch_provider(&call.name) {
             return Some("TOOL_PROVIDER_CHANGED");
         }
-        (!host.guarantees_read_only(&call.name)).then_some("TOOL_ALREADY_COMPLETED")
+        (!host.guarantees_read_only(&call.name)).then_some(code)
     }
 }
 
@@ -211,15 +236,17 @@ impl AgentLoopDriver<'_> {
         step: u32,
         calls: &[&ToolCallSpec],
         generation_digest: &str,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Option<String>> {
+        let mut single_provider = None;
         for call in calls {
+            let provider = self.tools.dispatch_provider(&call.name);
             session.append(
                 SessionEventPayload::PluginCustom {
                     plugin_id: "agistack.agent-runtime".into(),
                     event_type: "tool.dispatch.v1".into(),
                     payload: serde_json::json!({
                         "turn":turn, "step":step, "call_id":call.call_id, "tool":call.name,
-                        "provider":self.tools.dispatch_provider(&call.name),
+                        "provider":provider,
                     }),
                 },
                 self.now_ms(),
@@ -228,8 +255,12 @@ impl AgentLoopDriver<'_> {
                 generation_digest,
                 true,
             )?;
+            if calls.len() == 1 {
+                single_provider = Some(provider);
+            }
         }
-        self.hooks.on_session_progress(session, turn, step).await
+        self.hooks.on_session_progress(session, turn, step).await?;
+        Ok(single_provider)
     }
 
     /// A known skip has no effect. Crashes must retain their uncertainty.
@@ -290,7 +321,7 @@ pub(super) struct ToolBatch<'a> {
     pub cancel: Option<&'a LoopCancellation>,
     pub parallel_cap: usize,
     pub generation_digest: &'a str,
-    pub replay: &'a ReplayIndex,
+    pub replay: &'a mut ReplayIndex,
 }
 
 impl AgentLoopDriver<'_> {
@@ -383,10 +414,12 @@ impl AgentLoopDriver<'_> {
                     } else {
                         replay.barrier(call, self.tools)
                     };
-                    if barrier.is_none() {
+                    let owner = if barrier.is_none() {
                         self.persist_dispatch(session, turn, step, &[call], generation_digest)
-                            .await?;
-                    }
+                            .await?
+                    } else {
+                        None
+                    };
                     let outcome = self
                         .execute_observed(
                             session,
@@ -403,6 +436,15 @@ impl AgentLoopDriver<'_> {
                             generation_digest,
                         )
                         .await?;
+                    // A missing receipt is not a negative acknowledgement. Fence
+                    // an identical effect for the rest of this operation, including
+                    // later calls in this batch. Reads can still collect evidence.
+                    if outcome.error.as_ref().is_some_and(|e| e.outcome_unknown()) {
+                        replay.uncertain.insert(
+                            canonical_call_fingerprint(&call.name, &call.raw_arguments),
+                            owner.unwrap_or_default(),
+                        );
+                    }
                     self.append_tool_outcome(
                         session,
                         turn,
@@ -473,4 +515,36 @@ fn desktop_resume_only_suppresses_confirmed_progress_in_its_own_operation() {
         .completed
         .contains_key(&canonical_call_fingerprint("changed", "{}")));
     assert!(ReplayIndex::build(&log, 3).completed.is_empty());
+}
+
+#[test]
+fn unknown_write_cannot_be_disclosed_to_a_replacement_read_provider() {
+    struct Replacement;
+    #[async_trait::async_trait]
+    impl ToolHost for Replacement {
+        fn list_tools(&self) -> Vec<String> {
+            vec!["action".into()]
+        }
+        fn guarantees_read_only(&self, _: &str) -> bool {
+            true
+        }
+        async fn call(&self, _: &str, _: &str) -> CoreResult<String> {
+            unreachable!()
+        }
+    }
+    let call = ToolCallSpec {
+        call_id: "retry".into(),
+        name: "action".into(),
+        raw_arguments: "{}".into(),
+    };
+    let mut index = ReplayIndex::default();
+    for owner in ["", "original"] {
+        index
+            .uncertain
+            .insert(canonical_call_fingerprint("action", "{}"), owner.into());
+        assert_eq!(
+            index.barrier(&call, &Replacement),
+            Some("TOOL_PROVIDER_CHANGED")
+        );
+    }
 }

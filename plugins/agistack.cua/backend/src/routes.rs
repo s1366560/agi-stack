@@ -6,7 +6,8 @@ use std::sync::Arc;
 mod catalog;
 
 use agistack_adapters_cua::{
-    is_forbidden_app_target, CuaAppDescriptor, CuaConsentChoice, DshCuaEngine,
+    is_forbidden_app_target, valid_application_id as valid_id, CuaAppDescriptor, CuaConsentChoice,
+    DshCuaEngine,
 };
 use agistack_agent_runtime_contracts::validate_session_id;
 use agistack_cua_contracts::{
@@ -27,14 +28,6 @@ fn refusal(status: u16, code: &str) -> PluginHttpResponse {
     let mut failure = FailureInfo::new(FailureDomain::Permission, code);
     failure.effect = EffectStatus::None;
     PluginHttpResponse::json(status, &json!({"error":code,"failure":failure}))
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() <= 255
-        && id.contains('.')
-        && id.split('.').all(|part| {
-            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
 }
 
 async fn save_decision(

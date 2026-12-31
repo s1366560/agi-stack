@@ -343,6 +343,11 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
 
         {platform === 'darwin' ? (
           <div className="cua-perm-list">
+            <div className="cua-perm-row" data-testid="cua-helper-status">
+              <span>{tr('cua.helper')}</span>
+              <span>{tr(sysPerms?.helper_available === true ? 'cua.helperConnected'
+                : sysPerms?.helper_available === false ? 'cua.helperUnavailable' : 'cua.status.unknown')}</span>
+            </div>
             {(['accessibility', 'screen_recording'] as const).map((perm) => {
               const permStatus =
                 perm === 'accessibility'

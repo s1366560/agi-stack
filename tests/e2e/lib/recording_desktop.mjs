@@ -49,7 +49,10 @@ while True:
         assert p["user_id"]=="local" and p["tenant_id"]=="default"
         result=dict(input_generation="fixture",input_mode=p["input_mode"])
     elif method=="getApp":
-        result=dict(appHandle="app"+str(request["id"]),appId="com.demo.Alpha",appName="Zoom",pid=65 if (root/"changed").exists() and (root/"changed").read_text()=="yes" else 64)
+        changed=(root/"changed").read_text() if (root/"changed").exists() else ""
+        result=dict(appHandle="app"+str(request["id"]),appId="com.demo.Alpha",appName="Zoom",
+                    pid=65 if changed=="pid" else 64,processStart="101" if changed=="start" else "100")
+        if changed=="missing": del result["processStart"]
     elif method=="listWindows":
         assert (root/"authorized").exists()
         if p["session_id"]=="permission-wait": action("B")

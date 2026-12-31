@@ -5,6 +5,7 @@ import { UiSurfaceProvider, type UiSurface } from '@agistack/plugin-ui-sdk';
 import { en, zhCN } from '../locale';
 import type { TimelineToolItem } from './timelineExtractors';
 import { SpecializedToolRow } from './ToolViews';
+import { summarizeProcess } from './executionSummary';
 
 function step(overrides: Partial<TimelineToolItem> = {}): TimelineToolItem {
   return {
@@ -127,4 +128,70 @@ it('reviews edits in their own project and does not send a missing review to a f
   rerender(row(false));
   expect(container).toHaveTextContent('same.ts');
   expect(screen.queryByRole('button',{name:'same.ts'})).toBeNull();
+});
+
+it('S06 distinguishes the outer bash receipt from timeout and process exit',()=>{
+  const {container}=mount(step({
+    name:'bash',category:'commands',rawArguments:'{}',
+    outputPreview:JSON.stringify({timed_out:true,exit_code:124,stderr:'private event'}),
+  }));
+  expect(container).toHaveTextContent('Tool returned');
+  expect(container).toHaveTextContent('Process timed out');
+  expect(container).toHaveTextContent('exit code 124');
+  expect(container).not.toHaveTextContent('private event');
+});
+
+it('S05 exposes a policy rejection without inferring whether it was expected',()=>{
+  const {container}=mount(step({
+    name:'write',category:'write',isError:true,status:'failed',resultCode:'FS_PERMISSION_DENIED',rawArguments:'{}',
+  }));
+  expect(container).toHaveTextContent('Blocked by policy');
+  expect(container).not.toHaveTextContent('Delivered');
+});
+
+it('does not infer a timeout or sandbox denial from stderr',()=>{
+  const {container}=mount(step({
+    name:'bash',category:'commands',rawArguments:'{}',
+    outputPreview:JSON.stringify({exit_code:0,timed_out:false,stderr:'Process timed out, policy_denied'}),
+  }));
+  expect(container).not.toHaveTextContent('Process timed out');
+  expect(container).not.toHaveTextContent('Blocked by policy');
+});
+
+it('counts caught CUA failures from legacy receipts without exposing the command or output', () => {
+  const {container} = mount(step({name:'cua_run_code', outputPreview:JSON.stringify({
+    output:'private', tool_records:[{is_error:false},{is_error:true},{is_error:true}],
+  })}));
+  expect(container).toHaveTextContent('Partial failure');
+  expect(container).toHaveTextContent('1 completed');
+  expect(container).toHaveTextContent('2 failed');
+  expect(container).not.toHaveTextContent(/private|Completed/);
+});
+
+it('keeps skipped batch entries separate from attempted failures', () => {
+  const {container} = mount(step({subCalls:[
+    step({name:'read', status:'failed', isError:true}),
+    step({name:'write', status:'failed', isError:true, resultCode:'TOOL_BATCH_SKIPPED'}),
+  ]}));
+  expect(container).toHaveTextContent('Step 1 failed');
+  expect(container).toHaveTextContent('1 skipped');
+  expect(container).not.toHaveTextContent('2 failed');
+});
+
+it('reads aggregate desktop counts when individual records are absent', () => {
+  const {container} = mount(step({name:'cua_run_code', outputPreview:JSON.stringify({
+    execution:{status:'partial_failure',total:7,succeeded:4,failed:3}, output:'private',
+  })}));
+  expect(container).toHaveTextContent('Partial failure');
+  expect(container).toHaveTextContent('4 completed');
+  expect(container).toHaveTextContent('3 failed');
+  expect(container).not.toHaveTextContent('private');
+});
+
+it('does not name a skipped batch sibling as the failed tool', () => {
+  const omitted = step({name:'write',status:'failed',isError:true,resultCode:'TOOL_BATCH_SKIPPED'});
+  const failed = step({name:'read',status:'failed',isError:true});
+  const t = surface('en').i18n.t;
+  expect(summarizeProcess([omitted, failed], undefined, t)).toBe('read · Execution failed · 1 skipped');
+  expect(summarizeProcess([omitted], undefined, t)).toBe('1 skipped');
 });

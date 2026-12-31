@@ -97,7 +97,7 @@ export function TaskArchive({ sdk, conversation, bots, live, search, jump }: Pro
             <small>{nameFor(task.target, bots)} · {new Date(task.updated_at).toLocaleString(locale)}</small>
           </span>
         </summary>
-        {task.state === 'failed' ? <FailureNotice compact failure={task.failure} />
+        {task.state === 'failed' ? <FailureNotice compact failure={task.failure} source={task.source_failure} />
           : <div className="bot-text"><MathText text={task.result || task.progress} /></div>}
         {task.workspace && <small className="bot-text">{formatWorkspace(task.workspace, bt)}</small>}
         {jump && <button className="btn sm" onClick={() => jump(task)}>{bt('bot.inspector.viewInChat')}</button>}

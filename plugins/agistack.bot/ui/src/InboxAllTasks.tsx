@@ -281,7 +281,7 @@ export function InboxAllTasks({
           <p className="bot-text">{selectedTask.progress}</p>
         ) : null}
         {selectedTask.state === 'failed' ? (
-          <FailureNotice failure={selectedTask.failure} />
+          <FailureNotice failure={selectedTask.failure} source={selectedTask.source_failure} />
         ) : (
           selectedTask.result &&
           selectedTask.state !== 'waiting_input' && (

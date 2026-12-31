@@ -723,7 +723,8 @@ fn shared_module_lru_caches_on_shared_engine_and_evicts_oldest() {
     );
     let _second = WasmModuleHost::compile_with_limits(&bytes, expected.clone(), limits).unwrap();
 
-    // Non-shared engine (e.g. a dedicated Engine::default()) must NOT insert into shared_module_cache.
+    // A dedicated engine must respect the process-wide trap handler on macOS
+    // while remaining independent of the shared module cache.
     let other_bytes = fixture(
         "",
         "i64.const 0",
@@ -731,7 +732,7 @@ fn shared_module_lru_caches_on_shared_engine_and_evicts_oldest() {
     );
     let other_hash: [u8; 32] = Sha256::digest(&other_bytes).into();
     let other_key = (other_hash, checked);
-    let dedicated = wasmtime::Engine::default();
+    let dedicated = wasmtime::Engine::new(&crate::ptc::base_config()).unwrap();
     let _ = WasmModuleHost::compile_on(&other_bytes, expected, limits, &dedicated).unwrap();
     assert!(
         shared_module_cache()

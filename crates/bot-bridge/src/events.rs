@@ -184,6 +184,7 @@ impl EventContext {
             "failed" => (
                 "failed",
                 BotEventPayload::TaskFailed {
+                    source_failure: crate::BotSourceFailure::from_receipt(value),
                     code,
                     message: text,
                     retryable: !side_effects && value["retryable"] != false,

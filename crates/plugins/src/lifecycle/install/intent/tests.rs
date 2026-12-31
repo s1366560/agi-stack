@@ -32,6 +32,15 @@ impl PluginFactory for Factory {
 }
 
 fn package(root: &Path, manifest: &PluginManifestV2, signer: &Path) -> PluginInstallRequest {
+    package_with_contracts(root, manifest, signer, &Default::default())
+}
+
+fn package_with_contracts(
+    root: &Path,
+    manifest: &PluginManifestV2,
+    signer: &Path,
+    contracts: &agistack_runtime::CompatibilityContracts,
+) -> PluginInstallRequest {
     let stage = tempfile::tempdir().unwrap();
     fs::create_dir(stage.path().join("backend")).unwrap();
     let contract = serde_json::to_string(manifest).unwrap();
@@ -58,9 +67,16 @@ fn package(root: &Path, manifest: &PluginManifestV2, signer: &Path) -> PluginIns
     ))
     .unwrap();
     fs::write(stage.path().join("backend/plugin.wasm"), module).unwrap();
+    if let Some(dir) = &manifest.assets.ui_dir {
+        let ui = stage.path().join(dir);
+        fs::create_dir(&ui).unwrap();
+        fs::write(ui.join("client.mjs"), "export {};").unwrap();
+    }
+    let mut metadata = serde_json::to_value(manifest).unwrap();
+    contracts.merge_into_manifest_value(&mut metadata);
     fs::write(
         stage.path().join("agistack-plugin.json"),
-        serde_json::to_vec(manifest).unwrap(),
+        serde_json::to_vec(&metadata).unwrap(),
     )
     .unwrap();
     let path = root.join("notes.agipkg");

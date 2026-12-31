@@ -11,7 +11,8 @@
 use std::sync::Arc;
 
 use agistack_core::agent::loop_driver::{
-    LoopCancellation, ModelStepOutput, ModelStepRequest, ResolvedModelRoute, SurfaceModelPort,
+    LoopCancellation, ModelStepOutput, ModelStepRequest, ModelTransport, ResolvedModelRoute,
+    StepRoute, SurfaceModelPort,
 };
 use agistack_core::agent::session::{CompactStreamFrame, DerivedModelMessage, EpochHeader};
 #[cfg(test)]
@@ -26,7 +27,6 @@ use serde_json::Value;
 
 use crate::config::{ImageBlobResolver, LlmProviderConfig};
 use crate::error::aborted_error;
-use crate::error::{stream_error, LlmErrorCode};
 use crate::http_guard::{bridge_cancellation, validate_endpoint};
 use crate::openai::{list_openai_models, models_url_for_openai_base};
 use agistack_core::agent::session::StopReason;
@@ -101,6 +101,7 @@ pub(crate) async fn stream_responses_step(
     request: &ModelStepRequest<'_>,
     on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
     cancel: Option<&LoopCancellation>,
+    route: &StepRoute,
 ) -> CoreResult<ModelStepOutput> {
     let bridged = bridge_cancellation(cancel);
     if bridged.token.is_cancelled() {
@@ -119,6 +120,7 @@ pub(crate) async fn stream_responses_step(
         &url,
         &body,
         &bridged.token,
+        route,
         on_frame,
         |event, payload, sink| {
             acc.apply_event(event, payload, sink)?;
@@ -134,7 +136,7 @@ pub(crate) async fn stream_responses_step(
     if out.stop_reason == Some(StopReason::MaxTokens)
         && (!out.tool_calls.is_empty() || !has_visible_text)
     {
-        return Err(stream_error(LlmErrorCode::OutputLimit));
+        return Err(crate::stream::output_limit(out.usage.as_ref()));
     }
     if request.header.model.trim().is_empty() && !config.default_model.trim().is_empty() {
         out.resolved_route = Some(ResolvedModelRoute {
@@ -170,12 +172,27 @@ impl SurfaceModelPort for OpenAiResponsesClient {
         on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
         cancel: Option<&LoopCancellation>,
     ) -> CoreResult<ModelStepOutput> {
+        self.stream_attempt(request, on_frame, cancel, &StepRoute::default())
+            .await
+    }
+
+    async fn stream_attempt(
+        &self,
+        request: &ModelStepRequest<'_>,
+        on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
+        cancel: Option<&LoopCancellation>,
+        route: &StepRoute,
+    ) -> CoreResult<ModelStepOutput> {
+        if let Ok(mut progress) = route.transport.lock() {
+            *progress = ModelTransport::Building;
+        }
         stream_responses_step(
             &self.config,
             self.image_resolver.as_deref(),
             request,
             on_frame,
             cancel,
+            route,
         )
         .await
     }

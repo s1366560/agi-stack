@@ -34,20 +34,37 @@ pub(super) fn register(host: &ScopedHostApi, engine: Arc<DshCuaEngine>) -> Runti
                         .system_status()
                         .await
                         .map_err(|e| RuntimeError::Other(e.to_string()))?;
-                    let granted = sys.helper_available
-                        && sys.accessibility == Granted
-                        && match env.payload["permission"].as_str() {
-                            Some("screen_recording") => sys.screen_recording == Granted,
-                            Some("accessibility") => true,
-                            _ => false,
-                        };
-                    let mut ready = granted;
-                    if granted && env.payload["confirm"] == true {
-                        let sid = env.payload["session_id"].as_str().unwrap_or_default();
-                        ready = validate_session_id(sid).is_ok()
-                            && eng.recheck_target(sid, &env.payload["target"]).await;
+                    let payload = &env.payload;
+                    let sid = payload["session_id"].as_str().unwrap_or_default();
+                    let confirm = payload["confirm"] == true;
+                    let active = || {
+                        api.is_current()
+                            && eng.device.native_ticket().is_some()
+                            && !eng.device.interactive_paused()
+                    };
+                    if !active()
+                        || !sys.helper_available
+                        || sys.desktop_locked == Some(true)
+                        || validate_session_id(sid).is_err()
+                    {
+                        return Ok(json!({"ready":false}));
                     }
-                    Ok(json!({"ready":ready}))
+                    let target = &payload["target"];
+                    let ready = match payload["permission"].as_str() {
+                        Some("application") => check_application(&eng, sid, target, confirm).await,
+                        Some("screen_recording" | "accessibility") => {
+                            sys.accessibility == Granted
+                                && (payload["permission"] != "screen_recording"
+                                    || sys.screen_recording == Granted)
+                                && if confirm {
+                                    eng.recheck_target(sid, target).await
+                                } else {
+                                    DshCuaEngine::has_permission_target(target)
+                                }
+                        }
+                        _ => false,
+                    };
+                    Ok(json!({"ready":ready && active()}))
                 })
             }),
         )?;
@@ -97,4 +114,33 @@ pub(super) fn register(host: &ScopedHostApi, engine: Arc<DshCuaEngine>) -> Runti
         )?;
     }
     Ok(())
+}
+
+/// Reading a receipt can only check a stored grant. With an explicit resume,
+/// ask the provider to resolve the exact app, without launching it or sending input.
+async fn check_application(eng: &DshCuaEngine, sid: &str, target: &Value, confirm: bool) -> bool {
+    use agistack_adapters_cua::{valid_application_id, CuaAccessOutcome};
+    let Some(id) = target["consent_app"]
+        .as_str()
+        .filter(|id| valid_application_id(id))
+    else {
+        return false;
+    };
+    if !matches!(
+        eng.permissions.check_access(sid, id, &Default::default()),
+        CuaAccessOutcome::Allowed
+    ) {
+        return false;
+    }
+    !confirm
+        || eng
+            .execute(
+                sid,
+                &DshCuaRequest {
+                    method: "getApp".into(),
+                    params: json!({"selector":id}),
+                },
+            )
+            .await
+            .is_ok_and(|app| app["appId"] == id)
 }

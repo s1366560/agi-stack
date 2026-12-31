@@ -253,7 +253,7 @@ impl CompositeToolHost {
         let available: Vec<String> = self
             .list_tools()
             .into_iter()
-            .filter(|name| name != RUN_CODE_TOOL)
+            .filter(|name| name != RUN_CODE_TOOL && name != agistack_core::agent::delivery::TOOL)
             .collect();
         let available_set: BTreeSet<&str> = available.iter().map(String::as_str).collect();
 
@@ -330,7 +330,7 @@ impl CompositeToolHost {
         let outcome = ptc
             .execute(&req, &observed)
             .await
-            .map_err(|e| effects.finish_error(e))?;
+            .map_err(|e| effects.finish_error(receipts.failure(e)))?;
         receipts.supplied(&outcome.tool_records);
         effects.finish()?;
         serde_json::to_string(&outcome).map_err(|e| CoreError::Tool(e.to_string()))
@@ -368,7 +368,7 @@ impl CompositeToolHost {
         let available: Vec<String> = self
             .list_tools()
             .into_iter()
-            .filter(|name| name != RUN_CODE_TOOL)
+            .filter(|name| name != RUN_CODE_TOOL && name != agistack_core::agent::delivery::TOOL)
             .collect();
         let available_set: BTreeSet<&str> = available.iter().map(String::as_str).collect();
         let effective_allowed: Vec<String> = match args.allowed_tools {
@@ -515,10 +515,9 @@ impl CompositeToolHost {
                             )
                             .with_cancel(cancel_owned.as_ref())
                             .with_effects(&tracker);
-                            let result = dispatch
+                            let result = RecordedDispatch(&dispatch, observer)
                                 .invoke_tool(&nested_call_id, &nested_tool, nested_args)
                                 .await;
-                            observer.observe(&nested_call_id, &nested_tool, &result);
                             let record = result.map_err(|e| RuntimeError::Other(e.to_string()))?;
                             serde_json::to_value(&record)
                                 .map_err(|e| RuntimeError::Other(e.to_string()))
@@ -574,10 +573,12 @@ impl CompositeToolHost {
 
         // ALWAYS dispose the ephemeral callback topic before returning.
         drop(callback_guard);
-        let resp = resp_res.map_err(|e| effects.finish_error(e))?;
+        let resp = resp_res.map_err(|e| effects.finish_error(receipts.failure(e)))?;
 
         if let Some(err_msg) = resp.get("error").and_then(Value::as_str) {
-            return Err(effects.finish_error(CoreError::Tool(err_msg.to_string())));
+            return Err(
+                effects.finish_error(receipts.failure(CoreError::Tool(err_msg.to_string())))
+            );
         }
 
         let tool_records: Vec<PtcToolCallRecord> = resp

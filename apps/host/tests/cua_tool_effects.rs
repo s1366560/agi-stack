@@ -160,7 +160,7 @@ async fn rejected_operations_remain_visible_errors_without_stopping_the_turn() {
         (
             "cua",
             json!({"method":"getApp","params":{"selector":"com.example.Demo"}}),
-            "APP_CONSENT_REQUIRED",
+            "CUA_HELPER_UNAVAILABLE",
         ),
         ("cua", json!({"params":{}}), "INVALID_PARAMS"),
         ("cua_run_code", json!({"code":""}), "INVALID_PARAMS"),
@@ -187,6 +187,9 @@ async fn rejected_operations_remain_visible_errors_without_stopping_the_turn() {
             .unwrap()
             .contains(reason));
         let error = result.error.unwrap();
+        if reason == "CUA_HELPER_UNAVAILABLE" {
+            assert_eq!(error.code, reason);
+        }
         assert_eq!(error.effect, Some(ToolEffect::None), "{error:?}");
         assert!(!error.outcome_unknown());
     }

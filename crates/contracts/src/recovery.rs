@@ -102,6 +102,10 @@ pub struct PendingNoticePageDto {
 )]
 pub struct FailureInfo {
     pub code: String,
+    // Preserve the retired machine code when reading an older operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub original_code: Option<String>,
     pub domain: FailureDomain,
     pub severity: FailureSeverity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,6 +192,7 @@ impl FailureInfo {
         actions.push(CopyDiagnostic);
         Self {
             code: code.into(),
+            original_code: None,
             domain,
             severity: FailureSeverity::Error,
             operation_id: None,

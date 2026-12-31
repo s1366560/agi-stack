@@ -307,6 +307,7 @@ impl DynamicEventBusToolStepProvider {
     async fn build_for_session(
         &self,
         session: &SessionLog,
+        turn: u32,
     ) -> CoreResult<(
         Arc<CompositeToolHost>,
         Option<Arc<EventBusToolHost>>,
@@ -317,7 +318,10 @@ impl DynamicEventBusToolStepProvider {
             session.clone(),
             Arc::clone(&self.pipeline),
         )
-        .with_turn_tools(self.allowed_patterns.clone());
+        .with_turn_tools(self.allowed_patterns.clone())
+        .with_provider(Arc::new(
+            agistack_core::agent::delivery::DeliveryTool::for_turn(session, turn),
+        ));
         let mut safe_names = self.concurrency_safe_tools.clone();
 
         let mut event_host_arc = None;
@@ -406,7 +410,7 @@ impl ToolStepProvider for DynamicEventBusToolStepProvider {
     async fn discover_with_cancel(
         &self,
         session: &SessionLog,
-        _turn: u32,
+        turn: u32,
         _step: u32,
         cancel: Option<&LoopCancellation>,
     ) -> CoreResult<Option<ToolStep>> {
@@ -417,7 +421,7 @@ impl ToolStepProvider for DynamicEventBusToolStepProvider {
                 Err(error)
             };
         }
-        let discovery = self.build_for_session(session);
+        let discovery = self.build_for_session(session, turn);
         let (composite, eb_host, step) = match cancel {
             Some(token) => match token.until_cancelled(discovery).await {
                 Some(result) => result?,

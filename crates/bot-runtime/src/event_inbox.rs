@@ -44,12 +44,15 @@ impl Job {
     /// Consume a milestone that arrived during the Observe that just ended.
     /// Runs one follow-up Observe, never one per milestone.
     pub(super) fn follow_up_observe(&mut self) {
-        if !std::mem::take(&mut self.observe_requested) {
-            return;
-        }
+        let urgent = std::mem::take(&mut self.observe_requested);
+        let progress = std::mem::take(&mut self.progress_requested);
         if self.task.state == BotState::WaitingChildren && self.phase == Phase::Idle {
-            self.phase = Phase::Observe;
-            self.due = now();
+            if urgent {
+                self.phase = Phase::Observe;
+                self.due = now();
+            } else if progress {
+                self.schedule_progress();
+            }
         }
     }
 
@@ -94,7 +97,7 @@ impl Account {
     /// Ingest a pushed `BotDomainEvent` from `agistack.bot-agent-bridge` or
     /// `agistack.bot-acp`. Updates child task state durably and wakes the parent
     /// coordinator immediately without waiting for polling.
-    pub(super) fn ingest_bridge_event(&mut self, event: BotDomainEvent) -> bool {
+    pub(super) fn ingest_bridge_event(&mut self, mut event: BotDomainEvent) -> bool {
         let Some(mut child) = self.jobs.remove(&event.task_id) else {
             return false;
         };
@@ -133,6 +136,13 @@ impl Account {
         }
         let parent_id = child.task.parent_task_id.clone();
 
+        if let BotEventPayload::TaskFailed { source_failure, .. } = &mut event.payload {
+            *source_failure = source_failure
+                .take()
+                .filter(|_| child.task.target.starts_with("agent:"))
+                .and_then(BotSourceFailure::sanitized);
+            child.task.source_failure.clone_from(source_failure);
+        }
         match &event.payload {
             BotEventPayload::TaskAccepted { .. } => {
                 if !child.peer_accepted && !child.stopping() {
@@ -246,6 +256,9 @@ impl Account {
             self.save(child);
         }
         let milestone = event.is_progress_milestone();
+        let urgent = matches!(&event.payload, BotEventPayload::TaskInputRequired { .. })
+            || matches!(&event.payload, BotEventPayload::TaskProgress { progress_code: Some(code), .. }
+                if code == PROGRESS_PEER_TOOL_FAILED);
         if event.needs_coordinator_attention() {
             if let Some(parent) = parent_id.as_ref().and_then(|pid| self.jobs.get_mut(pid)) {
                 parent.enqueue_coordinator_event(event);
@@ -253,7 +266,7 @@ impl Account {
         }
         if milestone {
             if let Some(pid) = &parent_id {
-                self.request_observe(pid);
+                self.request_observe(pid, urgent);
             }
         }
         self.sync_mission_tasks(&conv_id);

@@ -9,7 +9,7 @@ import {REPO_ROOT,assertBinaryExists,randomSecret,waitUntil} from './lib/env.mjs
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {findEventsByType,findToolResults,getEventData,startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
-import {allowLoopbackNetworkPolicy} from './lib/phase_mocks.mjs';
+import {allowLoopbackNetworkPolicy,scriptMaxTokensSse} from './lib/phase_mocks.mjs';
 import {packageVersion,signedPackages} from './lib/signed_packages.mjs';
 
 const {chromium,_electron}=createRequire(join(REPO_ROOT,'apps/web/package.json'))('playwright-core');
@@ -132,7 +132,7 @@ test('Chrome reaches the eighth tool directly and still enforces approval',{time
   } finally {await browser.close();}
 });
 
-test('Electron reaches the eighth tool directly and still enforces approval',{timeout:600000},async t=>{
+async function withDesktop(t,exercise) {
   const kit=signedPackages();
   t.after(kit.cleanup);
   const mock=await startMockLlm();
@@ -166,6 +166,12 @@ test('Electron reaches the eighth tool directly and still enforces approval',{ti
       if (!response.ok) throw new Error(path+' '+response.status);
     },{path:root+'/permissions',preset});
     await setPreset('workspace_write');
+    await exercise({page,mock,get,workspaceDir,kit,setPreset});
+  } finally {await app.close();}
+}
+
+test('Electron reaches the eighth tool directly and still enforces approval',{timeout:600000},async t=>{
+  await withDesktop(t,async({page,mock,get,workspaceDir,kit,setPreset})=>{
     await run(page,mock,get,workspaceDir,kit,t);
 
     await t.test('Full access runs bash on step eight without a review or approval',async()=>{
@@ -190,5 +196,61 @@ test('Electron reaches the eighth tool directly and still enforces approval',{ti
       assert.equal(readFileSync(join(workspaceDir,'full-marker'),'utf8'),'once');
       assert.deepEqual(await get(root+'/sessions/'+fullAccess+'/approvals'),[]);
     });
-  } finally {await app.close();}
+  });
+});
+
+test('Electron recovers bounded writes and resumes partial and empty output limits',{timeout:600000},async t=>{
+  await withDesktop(t,async({page,mock,get,workspaceDir})=>{
+    const events=()=>get(root+'/sessions/'+session+'/events');
+    await open(page,session);
+    const send=async text=>{
+      await chat(page).locator('.composer-textarea').fill(text);
+      await chat(page).locator('.composer-send-btn').click();
+    };
+    mock.clearRequests();
+    mock.enqueueScript(scriptMaxTokensSse({text:'Working',truncatedToolCall:{
+      id:'cut',name:'write',partialJson:'{"path":"cut.txt","content":"unsafe',
+    }}));
+    mock.enqueueTurn({toolCalls:[{id:'small',name:'write',arguments:{path:'part.txt',content:'fixture'}}]});
+    mock.enqueueTurn({toolCalls:[{id:'verify',name:'read',arguments:{path:'part.txt'}}]});
+    mock.enqueueScript(({body})=>{
+      const report=body.tools.find(tool=>tool.function?.name==='report_delivery');
+      const evidence=report?.function.parameters.properties.evidence.items.enum;
+      if (!evidence) return {text:'Missing reference list'};
+      return {toolCalls:[{id:'delivery',name:'report_delivery',arguments:{outcome:'delivered',evidence,remaining:''}}]};
+    });
+    mock.enqueueTurn({text:'Verified the small file.'});
+    await send('Write and check the small fixture file.');
+    await waitUntil(async()=>eventsOf(await events(),'turn_end').length===1,{label:'bounded recovery settled'});
+    const after=await events();
+    assert.equal(existsSync(join(workspaceDir,'cut.txt')),false);
+    assert.equal(readFileSync(join(workspaceDir,'part.txt'),'utf8'),'fixture');
+    assert.equal(findToolResults(after,'cut').length,0);
+    assert.equal(findToolResults(after,'small').length,1);
+    assert.equal(findToolResults(after,'verify')[0].is_error,false);
+    assert.equal(audit(after,'model.retry.v1')[0].strategy,'single_bounded_action');
+    assert.equal(audit(after,'model.truncation.v1')[0].usage.completion_tokens,64);
+    assert.equal(audit(after,'delivery.v1')[0].delivery.outcome,'delivered');
+    await chat(page).getByTestId('turn-delivery-1').waitFor();
+    const messages=mock.requests.filter(r=>r.body?.messages);
+    assert.equal(messages.length,5);
+    assert.match(JSON.stringify(messages[1].body.messages),/Recovery after OUTPUT_LIMIT/);
+    assert.doesNotMatch(JSON.stringify(messages[1].body.messages),/cut\.txt/);
+    for (const text of ['A bounded fragment','']) {
+      mock.clearRequests();
+      mock.enqueueScript(scriptMaxTokensSse({text}));
+      mock.enqueueTurn({text:'Only the remaining work '+(text?'A':'B')});
+      await send('Generate a separate answer with a fixed output limit.');
+      const button=chat(page).locator('.turn-resume button').last();
+      await button.waitFor();
+      assert.equal(eventsOf(await events(),'turn_end').at(-1).reason,text?'max_tokens':'error');
+      assert.equal(mock.requests.filter(r=>r.body?.messages).length,1);
+      await button.click();
+      await chat(page).getByText('Only the remaining work '+(text?'A':'B'),{exact:false}).first().waitFor();
+      const attempts=mock.requests.filter(r=>r.body?.messages);
+      assert.equal(attempts.length,2);
+      assert.match(JSON.stringify(attempts[1].body.messages),/OUTPUT_LIMIT/);
+      assert.equal(findToolResults(await events(),'small').length,1);
+    }
+  });
 });

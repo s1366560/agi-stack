@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "20261230-bot-agent-receipts",
+  "summary": "Preserve Agent failure evidence across delegated reviews and bound Bot progress observations.",
+  "changes": [
+    {
+      "plugin_id": "agistack.bot",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Display sanitized Agent causes alongside review failures, merge frequent progress and preserve immediate approvals and terminal notifications. Show effective task capabilities, constrain reselection to authorized candidates and retain scoped evidence on reassignment."
+    },
+    {
+      "plugin_id": "agistack.bot-agent-bridge",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Preserve typed errors and incomplete delivery across live and recovered Agent runs without replaying private work."
+    }
+  ]
+}

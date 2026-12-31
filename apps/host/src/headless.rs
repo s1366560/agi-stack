@@ -25,7 +25,7 @@ fn write_reply(reply: &Value, single: bool, mut output: impl Write) -> std::io::
     }
     let state = match reason {
         "completed" => None,
-        "error" | "aborted" | "refusal" | "max_steps" | "failed" | "cancelled" => {
+        "error" | "aborted" | "refusal" | "max_steps" | "max_tokens" | "failed" | "cancelled" => {
             Some(format!("did not complete ({reason})"))
         }
         "accepted" | "queued" | "running" | "pending" => {
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn terminal_failures_stop_the_batch_and_preserve_single_turn_json() {
-        for reason in ["error", "aborted", "refusal", "max_steps"] {
+        for reason in ["error", "aborted", "refusal", "max_steps", "max_tokens"] {
             let reply = json!({"reason": reason, "session_id": "job-b", "turn": 2,
                 "final_text": "partial response"});
             let mut output = Vec::new();

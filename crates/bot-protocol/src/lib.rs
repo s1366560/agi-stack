@@ -38,6 +38,8 @@ mod memory;
 pub use memory::*;
 mod steer;
 pub use steer::*;
+mod source_failure;
+pub use source_failure::*;
 mod events;
 pub use events::*;
 mod mission;
@@ -242,7 +244,18 @@ dto!(BotWorkspaceChoice {
     pub id: String, pub label: String,
 });
 
+dto!(BotTaskCapabilities {
+    pub direct_tools: u32,
+    pub workspace_tools: Vec<String>,
+    pub delegation_targets: u32,
+    pub workspace_bound: bool,
+});
+
 dto!(BotTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)] pub offered_capabilities: Option<BotTaskCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)] pub source_failure: Option<BotSourceFailure>,
     // Current tool paused by pre-dispatch policy. Earlier steps may have run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)] pub blocked_tool: Option<String>,

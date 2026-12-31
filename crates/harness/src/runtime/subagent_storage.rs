@@ -709,6 +709,7 @@ pub(crate) fn turn_end_reason_str(reason: TurnEndReason) -> &'static str {
         TurnEndReason::Aborted => "aborted",
         TurnEndReason::Error => "error",
         TurnEndReason::MaxSteps => "max_steps",
+        TurnEndReason::MaxTokens => "max_tokens",
         TurnEndReason::Refusal => "refusal",
         TurnEndReason::AwaitingHuman => "awaiting_human",
     }

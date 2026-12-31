@@ -1,4 +1,4 @@
-use crate::{BotApproval, BotFileChange};
+use crate::{BotApproval, BotFileChange, BotSourceFailure};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -90,6 +90,9 @@ pub enum BotEventPayload {
         tokens: u32,
     },
     TaskFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        source_failure: Option<BotSourceFailure>,
         #[serde(default)]
         code: String,
         message: String,
@@ -201,11 +204,16 @@ impl BotDomainEvent {
 
 /// Progress code a bridge attaches when a delegated tool call finished.
 pub const PROGRESS_PEER_TOOL_FINISHED: &str = "peer_tool_finished";
+/// An explicit failed tool result requires immediate coordinator attention.
+pub const PROGRESS_PEER_TOOL_FAILED: &str = "peer_tool_failed";
 /// Progress code a bridge attaches when the peer produced a message.
 pub const PROGRESS_PEER_MESSAGE: &str = "peer_message";
 
 pub fn is_milestone_code(code: &str) -> bool {
-    matches!(code, PROGRESS_PEER_TOOL_FINISHED | PROGRESS_PEER_MESSAGE)
+    matches!(
+        code,
+        PROGRESS_PEER_TOOL_FINISHED | PROGRESS_PEER_MESSAGE | PROGRESS_PEER_TOOL_FAILED
+    )
 }
 
 #[cfg(test)]

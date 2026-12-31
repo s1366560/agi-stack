@@ -39,6 +39,10 @@ pub enum CoreError {
     Llm(String),
     #[error("llm error: {0}")]
     ModelNetwork(crate::agent::session::ModelNetworkError),
+    /// Billable usage from a provider that terminated before a safe reply.
+    /// No tool arguments, partial signatures or provider errors cross this boundary.
+    #[error("llm error: OUTPUT_LIMIT: incomplete generation")]
+    OutputLimit(crate::agent::session::TokenUsage),
     #[error("embedding error: {0}")]
     Embedding(String),
     #[error("rerank error: {0}")]

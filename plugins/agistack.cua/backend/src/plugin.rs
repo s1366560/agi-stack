@@ -417,7 +417,9 @@ impl ZeroPrivilegePlugin for CuaPlugin {
                             .unwrap_or_else(|| env.payload.clone());
                         let req: DshCuaRequest = serde_json::from_value(args)
                             .map_err(|e| env.reject_tool(format!("INVALID_PARAMS: {e}")))?;
-                        let effects = eng.effects();
+                        let effects = eng
+                            .effects()
+                            .with_app_checkpoint(env.caller_auth_method == "session_tool");
                         let listing = if req.method == "listApps" {
                             Listing::select(&api, &env.to_principal()).await?
                         } else {
@@ -478,7 +480,9 @@ impl ZeroPrivilegePlugin for CuaPlugin {
                             args,
                         )
                         .map_err(|e| env.reject_tool(e.to_string()))?;
-                        let effects = eng.effects();
+                        let effects = eng
+                            .effects()
+                            .with_app_checkpoint(env.caller_auth_method == "session_tool");
                         let invoker = Arc::new(EnginePtcInvoker {
                             listing: Listing::select(&api, &env.to_principal()).await?,
                             engine: Arc::clone(&eng),

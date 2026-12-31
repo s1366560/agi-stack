@@ -48,6 +48,7 @@ pub use host::{validate_tool_input, CuaToolEffect, CuaToolHost};
 pub use permission_store::{
     CuaAccessOutcome, CuaAppDescriptor, CuaConsentChoice, CuaPermissionStore,
 };
+pub use permission_target::valid_application_id;
 pub use provider_registry::{
     current_platform_tag, CuaProvider, CuaProviderRegistry, HelperCuaProvider, MockCuaProvider,
 };

@@ -294,6 +294,21 @@ async fn agent_preflight_is_read_only_and_confirm_rejects_a_replaced_target() {
     let (a, b) = tokio::join!(check(true, id), check(true, id));
     assert_eq!(a.unwrap()["ready"], true);
     assert_eq!(b.unwrap()["ready"], true);
+    // Stopping sharing must prevent both kinds of retries, even if the OS
+    // permission and the target still match.
+    for enabled in [false, true] {
+        let response = call_route(
+            &h.kernel,
+            "POST",
+            "/sharing",
+            Some(json!({"enabled":enabled})),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        for confirm in [false, true] {
+            assert_eq!(check(confirm, id).await.unwrap()["ready"], enabled);
+        }
+    }
     h.driver
         .set_permissions(json!({"accessibility":true,"screen":"denied"}));
     assert_eq!(check(true, id).await.unwrap()["ready"], false);

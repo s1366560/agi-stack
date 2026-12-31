@@ -131,6 +131,10 @@ impl Operations {
                 Event::TurnEnd { turn, reason } if target == Some(turn) => {
                     r.status = status(store, reason, false).await?;
                     r.failure = match r.status {
+                        Status::Failed if reason == TurnEndReason::MaxTokens => Some(
+                            FailureInfo::new(FailureDomain::Model, "OUTPUT_LIMIT")
+                                .operation(&r.operation_id),
+                        ),
                         Status::Failed => cause,
                         Status::AwaitingUser if retired_hold => {
                             // A real pending permission on this turn takes precedence

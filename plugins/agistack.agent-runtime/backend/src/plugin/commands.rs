@@ -222,6 +222,9 @@ impl AgentRuntimePlugin {
                             "reason": format_turn_end_reason(res.reason),
                             "final_text": res.final_text,
                         });
+                        if events::private_caller(&env).is_some() && res.delivery.is_some() {
+                            reply["delivery"] = json!(res.delivery);
+                        }
                         if matches!(
                             env.source_plugin.as_str(),
                             "agistack.workflows" | "agistack.orchestration"
@@ -383,12 +386,15 @@ impl AgentRuntimePlugin {
                             .resolve_approval_for_tenant(sid, &owner_tenant, call_id, decision)
                             .await
                             .map_err(|e| map_tenant_write_runtime_error(&e))?;
-                        let reply = json!({
+                        let mut reply = json!({
                             "session_id": sid,
                             "turn": res.turn,
                             "reason": format_turn_end_reason(res.reason),
                             "final_text": res.final_text,
                         });
+                        if events::private_caller(&env).is_some() && res.delivery.is_some() {
+                            reply["delivery"] = json!(res.delivery);
+                        }
                         Ok(reply)
                     })
                 }),

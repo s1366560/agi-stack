@@ -233,6 +233,9 @@ pub struct LoopTurnResult {
     pub steps_executed: u32,
     pub reason: TurnEndReason,
     pub final_text: Option<String>,
+    /// Goal status independent of the stop reason. Empty evidence on an
+    /// unverified result means tools ran without an agent verdict.
+    pub delivery: Option<crate::agent::delivery::Delivery>,
 }
 
 /// Full structured request handed to `SurfaceModelPort::stream_step`.
@@ -275,6 +278,9 @@ impl ModelStepOutput {
 /// Broker state confined to the current request, not an authorization grant.
 #[derive(Default)]
 pub struct StepRoute {
+    /// Per-attempt transport facts only. Never store addresses, request bodies or headers.
+    pub transport: std::sync::Mutex<super::ModelTransport>,
+    pub resolved: std::sync::Mutex<Option<ResolvedModelRoute>>,
     pub target_id: std::sync::Mutex<Option<String>>,
     pub partial_decision: std::sync::atomic::AtomicBool,
     /// Last actual input on the current surface, excluding injected runtime reminders.

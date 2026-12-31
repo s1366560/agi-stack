@@ -112,7 +112,14 @@ pub fn cua_run_output(outcome: PtcOutcome, held: Vec<CuaHeldInput>) -> Value {
         record.arguments = json!({ "method": method });
         record.output = Value::Null;
     }
+    let failed = records.iter().filter(|record| record.is_error).count();
     json!({
+        "execution": {
+            "status": if failed == 0 { "completed" } else { "partial_failure" },
+            "total": records.len(),
+            "failed": failed,
+            "succeeded": records.len() - failed,
+        },
         "output": output,
         "output_truncated": outcome.output_truncated,
         "tool_records": records,

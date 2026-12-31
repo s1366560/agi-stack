@@ -58,6 +58,14 @@ fn tool_result_is_a_milestone_named_by_its_call() {
         )])
         .expect("progress");
     assert_eq!(failed["text"], "Failed tool");
+    assert_eq!(failed["progress_code"], PROGRESS_PEER_TOOL_FAILED);
+    let mixed = t
+        .absorb(&[
+            ev(4, "tool_result", json!({"call_id":"c1","is_error":true})),
+            ev(5, "tool_result", json!({"call_id":"c2","is_error":false})),
+        ])
+        .unwrap();
+    assert_eq!(mixed["progress_code"], PROGRESS_PEER_TOOL_FAILED);
 }
 
 #[test]

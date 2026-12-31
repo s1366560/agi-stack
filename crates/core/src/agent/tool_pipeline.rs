@@ -265,6 +265,7 @@ impl ToolExecutionPipeline {
             let reason = match code {
                 "TOOL_CALL_INTERRUPTED" => "Previous tool call was interrupted.",
                 "TOOL_ALREADY_COMPLETED" => "This action succeeded before resumption. Use the original result and continue without repeating it.",
+                "TOOL_REPLAY_BLOCKED" => "The previous action may have taken effect. This duplicate was not dispatched. Verify the original effect with a read and report any remaining uncertainty before requesting a new operation.",
                 "TOOL_PROVIDER_CHANGED" => "The original tool provider cannot be verified. No action was taken.",
                 "TOOL_CANCELLED" => "Tool execution cancelled before dispatch.",
                 "TOOL_BATCH_SKIPPED" => "Tool batch stopped before dispatch.",
@@ -588,6 +589,13 @@ pub(crate) fn extract_structured_tool_error_code(err_text: &str) -> Option<&'sta
     }
     let prefix = trimmed.split(':').next()?.trim();
     match prefix {
+        "CUA_HELPER_UNAVAILABLE" => Some("CUA_HELPER_UNAVAILABLE"),
+        "WEB_FETCH_FAILED" => Some("WEB_FETCH_FAILED"),
+        "SSRF_DENIED" => Some("SSRF_DENIED"),
+        "SPILL_INVALID_ARGUMENT" => Some("SPILL_INVALID_ARGUMENT"),
+        "PTC_TIMEOUT" => Some("PTC_TIMEOUT"),
+        "PTC_FUEL_EXHAUSTED" => Some("PTC_FUEL_EXHAUSTED"),
+        "PTC_READ_BATCH_LIMIT" => Some("PTC_READ_BATCH_LIMIT"),
         "FS_NOT_OBSERVED" => Some("FS_NOT_OBSERVED"),
         "FS_STALE_VERSION" => Some("FS_STALE_VERSION"),
         "FS_NOT_FOUND" => Some("FS_NOT_FOUND"),

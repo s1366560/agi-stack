@@ -36,8 +36,9 @@ pub struct CuaEffects {
     admission: OnceLock<Option<NativeTicket>>,
     pending: AtomicUsize,
     operation: tokio::sync::OnceCell<tokio::sync::OwnedRwLockReadGuard<()>>,
-    permission: OnceLock<(&'static str, Value)>,
+    pub(crate) permission: OnceLock<(&'static str, Value)>,
     wrote: AtomicBool,
+    pub(crate) pause_for_app: bool,
 }
 
 impl CuaEffects {
@@ -125,14 +126,6 @@ impl DshCuaEngine {
             system_input_blocked: self.permissions.system_input_blocked(),
             max_click_hold_ms: self.max_click_hold_ms,
         }
-    }
-
-    pub fn catalog_entries(&self, plugin_id: &str) -> Vec<Value> {
-        let mut tools = crate::dsh_protocol::catalog_entries(plugin_id, self.validation_policy());
-        if let Some(caps) = self.registry.capabilities() {
-            caps.project(&mut tools);
-        }
-        tools
     }
 
     /// Refresh through a normal audited read on demand. Listing the tools alone
@@ -270,7 +263,7 @@ impl DshCuaEngine {
             .get_or_init(|| self.registry.operations.clone().read_owned())
             .await;
         if let Some(code) = effects.permission_required() {
-            return Err(DshCuaError::new(code, "System permission required").rejected());
+            return Err(DshCuaError::new(code, "Desktop permission required").rejected());
         }
         if crate::method_is_mutating(&req.method)
             && req.method != "releaseHeldInputs"
@@ -294,7 +287,9 @@ impl DshCuaEngine {
             self.execute_once(session_id, req, effects).await
         };
         if let Err(err) = &result {
-            if matches!(
+            if err.code == "APP_CONSENT_REQUIRED" {
+                effects.observe_app_consent(req);
+            } else if matches!(
                 err.code,
                 "CUA_ACCESSIBILITY_REQUIRED" | "CUA_SCREEN_RECORDING_REQUIRED"
             ) {
@@ -317,6 +312,9 @@ impl DshCuaEngine {
             .admission
             .get_or_init(|| self.device.native_ticket());
         let _operation = self.sessions.begin_operation(session_id).await;
+        if let Some(code) = effects.permission_required() {
+            return Err(DshCuaError::new(code, "Desktop permission required").rejected());
+        }
         let _permit = ticket
             .as_ref()
             .and_then(|revision| {
@@ -357,11 +355,13 @@ impl DshCuaEngine {
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            self.ensure_helper_ready()?;
             self.enforce_consent(session_id, &selector, &selector)?;
             if self.registry.capabilities().is_none() {
                 if let Some(value) = provider.initial_capabilities().await? {
                     let caps = crate::capabilities::Capabilities::from_response(&value)?;
-                    self.registry.update_capabilities(&provider, Some(caps));
+                    self.registry
+                        .update_capabilities(&provider, Some(caps), None);
                     self.enforce_consent(session_id, &selector, &selector)?;
                 }
             }
@@ -409,6 +409,9 @@ impl DshCuaEngine {
             (None, None)
         };
 
+        if !matches!(req.method.as_str(), "getHeldInputs" | "releaseHeldInputs") {
+            self.ensure_helper_ready()?;
+        }
         if let Some(caps) = self.registry.capabilities() {
             caps.check(req)?;
         } else if matches!(req.method.as_str(), "getText" | "getInputCapabilities")
@@ -516,7 +519,7 @@ impl DshCuaEngine {
         if req.method == "getCapabilities" {
             let caps = crate::capabilities::Capabilities::from_response(&output)?;
             self.registry
-                .update_capabilities(&provider, Some(caps.clone()));
+                .update_capabilities(&provider, Some(caps.clone()), None);
             if let Some(obj) = output.as_object_mut() {
                 if let Some(names) = caps.methods {
                     obj.insert("methods".into(), json!(names));
