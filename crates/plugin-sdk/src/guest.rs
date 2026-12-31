@@ -17,6 +17,7 @@ use crate::AgiStackPlugin;
 #[doc(hidden)]
 pub use memory::{allocate, deallocate};
 
+#[derive(Clone)]
 pub struct GuestHostApi {
     settings: Value,
     activated: bool,

@@ -88,6 +88,25 @@ fn deadline_ticks(budget: Duration) -> u64 {
     (budget.as_millis() as u64).max(1).div_ceil(EPOCH_TICK_MS)
 }
 
+// Waiting for a model can require several minutes of credential checks
+// and fenced journal renewals. Raise only the callback count, never the
+// wall, fuel or memory budget. Process RPC has its own fixed wire limit.
+pub(super) fn call_limit(local_worker: Option<(&str, &str, bool)>) -> u32 {
+    match local_worker {
+        Some((owner, source, true)) if !owner.is_empty() && owner == source => 2048,
+        _ => MAX_HOST_CALLS,
+    }
+}
+
+#[test]
+fn only_a_live_worker_can_extend_its_own_callback_budget() {
+    assert_eq!(call_limit(None), MAX_HOST_CALLS);
+    assert_eq!(call_limit(Some(("demo", "demo", false))), MAX_HOST_CALLS);
+    assert_eq!(call_limit(Some(("demo", "other", true))), MAX_HOST_CALLS);
+    assert_eq!(call_limit(Some(("", "", true))), MAX_HOST_CALLS);
+    assert_eq!(call_limit(Some(("demo", "demo", true))), 2048);
+}
+
 fn reset(store: &mut Store<State>, limits: WasmModuleLimits) -> Result<()> {
     store.set_fuel(limits.max_fuel)?;
     let budget = limits.wall();
@@ -479,6 +498,17 @@ impl Guest {
         let _epoch_guard = super::host_cache::WasmEpochGuard::acquire();
         reset(&mut self.store, self.limits)?;
         let (ptr, len) = self.write(encode(request)?).await?;
+        if let Some(ImportTarget::Local(ctx)) = &caller {
+            if let agistack_runtime::ResourceOrigin::Event(env) =
+                ctx.journal_caller.resource_origin()
+            {
+                self.store.data_mut().calls_left = call_limit(Some((
+                    ctx.host.plugin_id(),
+                    &env.source_plugin,
+                    ctx.host.has_journal_worker(),
+                )));
+            }
+        }
         self.store.data_mut().caller = caller;
         let result = self
             .invoke

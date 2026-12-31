@@ -2,11 +2,11 @@
 //! only. The dispatcher compares a fresh, subject-bound preview before send.
 use super::{error, text, ROOT};
 use agistack_bot_protocol::{BotAcpFile, BotAcpPaths, BotAcpSelection};
-use agistack_plugin_sdk::native::{PrincipalContext, RuntimeResult, ScopedHostApi};
+use agistack_runtime::{PrincipalContext, RuntimeResult, ScopedHostApi};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-fn rejected() -> agistack_plugin_sdk::native::RuntimeError {
+fn rejected() -> agistack_runtime::RuntimeError {
     error("Selected ACP files unavailable")
 }
 

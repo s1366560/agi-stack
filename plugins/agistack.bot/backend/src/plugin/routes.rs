@@ -2,7 +2,9 @@
 use super::*;
 
 pub(super) fn failure_response(msg: &str) -> PluginHttpResponse {
-    use FailureDomain::*;
+    use agistack_contracts::recovery::FailureDomain::{
+        Client, Coordination, Model, Permission, Storage, Workspace,
+    };
     // Parsing errors may quote user input. Never serialize the raw exception.
     let (status, domain, code) = match msg {
         "worker publication unavailable" => (503, Coordination, "BOT_WORKER_UNAVAILABLE"),
@@ -77,7 +79,7 @@ pub(super) fn failure_response(msg: &str) -> PluginHttpResponse {
         }
         _ => (400, Client, "INVALID_OPERATION"),
     };
-    let failure = FailureInfo::new(domain, code);
+    let failure = agistack_bot_runtime::failure_info(domain, code);
     PluginHttpResponse::json(status, &json!({"error": code, "failure": failure}))
 }
 
@@ -149,7 +151,10 @@ pub(super) async fn handle(
     ports: &Arc<Providers>,
     r: PluginHttpRequest,
 ) -> Result<PluginHttpResponse, String> {
+    #[cfg(not(target_arch = "wasm32"))]
     let c = caller(&r.principal);
+    #[cfg(target_arch = "wasm32")]
+    let c = ports.caller.clone();
     if ports.principal(&c).is_err() {
         return Ok(failure_response("Bot access denied"));
     }
@@ -270,38 +275,69 @@ pub(super) async fn handle(
                 .transpose()
                 .map_err(|_| "invalid cursor")?
                 .unwrap_or(0);
-            let stream_rt = rt.clone();
-            let stream_ports = Arc::clone(ports);
-            let stream_caller = c.clone();
-            let stream_owner = key.clone();
-            let stream = futures::stream::unfold(after, move |cursor| {
-                let rt = stream_rt.clone();
-                let ports = stream_ports.clone();
-                let caller = stream_caller.clone();
-                let owner = stream_owner.clone();
-                async move {
-                    if ports.principal(&caller).is_err() {
-                        return None;
+            #[cfg(target_arch = "wasm32")]
+            {
+                let page = rt.stream_event_page(key, after, 0).await?;
+                ports.principal(&c)?;
+                let cursor = page.revision.max(after);
+                let body = if page.revision == after
+                    && page.messages.is_empty()
+                    && page.tasks.is_empty()
+                {
+                    b": keepalive\n\n".to_vec()
+                } else {
+                    let data = serde_json::to_string(&page).map_err(|_| "invalid snapshot")?;
+                    format!("id: {cursor}\nevent: snapshot\ndata: {data}\n\n").into_bytes()
+                };
+                return Ok(PluginHttpResponse {
+                    status: 200,
+                    headers: [
+                        ("content-type".to_string(), "text/event-stream".to_string()),
+                        ("x-agistack-stream-cursor".to_string(), cursor.to_string()),
+                        ("x-agistack-stream-delay-ms".to_string(), "1000".to_string()),
+                    ]
+                    .into(),
+                    body,
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let stream_rt = rt.clone();
+                let stream_ports = Arc::clone(ports);
+                let stream_caller = c.clone();
+                let stream_owner = key.clone();
+                let stream = futures::stream::unfold(after, move |cursor| {
+                    let rt = stream_rt.clone();
+                    let ports = stream_ports.clone();
+                    let caller = stream_caller.clone();
+                    let owner = stream_owner.clone();
+                    async move {
+                        if ports.principal(&caller).is_err() {
+                            return None;
+                        }
+                        let page = match rt.stream_event_page(&owner, cursor, 15_000).await {
+                            Ok(page) => page,
+                            Err(_) => return None,
+                        };
+                        if ports.principal(&caller).is_err() {
+                            return None;
+                        }
+                        if page.revision == cursor
+                            && page.messages.is_empty()
+                            && page.tasks.is_empty()
+                        {
+                            return Some((Ok(b": keepalive\n\n".to_vec()), cursor));
+                        }
+                        let next_cursor = page.revision.max(cursor);
+                        let data =
+                            serde_json::to_string(&page).unwrap_or_else(|_| "{}".to_string());
+                        let frame = format!("id: {next_cursor}\nevent: snapshot\ndata: {data}\n\n")
+                            .into_bytes();
+                        Some((Ok(frame), next_cursor))
                     }
-                    let page = match rt.stream_event_page(&owner, cursor, 15_000).await {
-                        Ok(page) => page,
-                        Err(_) => return None,
-                    };
-                    if ports.principal(&caller).is_err() {
-                        return None;
-                    }
-                    if page.revision == cursor && page.messages.is_empty() && page.tasks.is_empty()
-                    {
-                        return Some((Ok(b": keepalive\n\n".to_vec()), cursor));
-                    }
-                    let next_cursor = page.revision.max(cursor);
-                    let data = serde_json::to_string(&page).unwrap_or_else(|_| "{}".to_string());
-                    let frame = format!("id: {next_cursor}\nevent: snapshot\ndata: {data}\n\n")
-                        .into_bytes();
-                    Some((Ok(frame), next_cursor))
-                }
-            });
-            return Ok(PluginHttpResponse::sse(Box::pin(stream)));
+                });
+                return Ok(PluginHttpResponse::sse(Box::pin(stream)));
+            }
         }
         "/snapshot" | "/events" => {
             let after = r

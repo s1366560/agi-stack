@@ -305,7 +305,7 @@ impl Runtime {
                 .store
                 .journal_rows(
                     owner,
-                    agistack_runtime::journal::JournalQuery {
+                    crate::journal::JournalQuery {
                         category: MEMORY_JOURNAL_CATEGORY.into(),
                         channel: channel.clone(),
                         item: String::new(),

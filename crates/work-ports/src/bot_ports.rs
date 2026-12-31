@@ -5,12 +5,12 @@ mod read_receipt;
 mod selection;
 use agistack_bot_contracts::ports::{error, mcp_eligible, text, FILE_GRANT, ROOT};
 pub use agistack_bot_contracts::ports::{GENERATE, MCP, MODELS, REFERENCE, WORKSPACE};
-use agistack_plugin_sdk::native::{PrincipalContext, RuntimeResult, ScopedHostApi};
+use agistack_runtime::{PrincipalContext, RuntimeResult, ScopedHostApi};
 pub use changes::{dispatch_acp, preview_acp};
-pub(super) use pipeline::resolve_catalog;
+pub use pipeline::resolve_catalog;
 pub use pipeline::{catalog, catalog_for, checked_catalog, directories, execute, system_folder};
 use serde_json::{json, Value};
-pub(super) fn provider(host: &ScopedHostApi, tenant: &str, topic: &str) -> RuntimeResult<String> {
+pub fn provider(host: &ScopedHostApi, tenant: &str, topic: &str) -> RuntimeResult<String> {
     let capability = match topic {
         GENERATE | MODELS => "capability:llm",
         ROOT | WORKSPACE | REFERENCE => "capability:workspace-tools",
@@ -22,7 +22,7 @@ pub(super) fn provider(host: &ScopedHostApi, tenant: &str, topic: &str) -> Runti
     host.request_provider(tenant, capability, topic)
 }
 
-pub(super) async fn request(
+pub async fn request(
     host: &ScopedHostApi,
     p: &PrincipalContext,
     topic: &str,
@@ -32,7 +32,7 @@ pub(super) async fn request(
     host.events_request_to(p, &owner, topic, input).await
 }
 
-pub(super) fn permission(
+pub fn permission(
     host: &ScopedHostApi,
     p: &PrincipalContext,
     topic: &str,
@@ -62,7 +62,7 @@ pub async fn source_inventory(
 
 /// A managed Bot grant is narrower than the local desktop account's full
 /// workspace list. Never return desktop candidates in that configuration.
-pub(super) async fn workspace_snapshot(
+pub async fn workspace_snapshot(
     host: &ScopedHostApi,
     principal: &PrincipalContext,
     input: Value,

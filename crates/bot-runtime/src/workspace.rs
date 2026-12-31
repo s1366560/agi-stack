@@ -3,7 +3,7 @@
 use super::recovery::check;
 use super::*;
 use agistack_contracts::{
-    recovery::{EffectStatus, FailureDomain, FailureInfo, RecoveryAction},
+    recovery::{EffectStatus, FailureDomain, RecoveryAction},
     SessionWorkspaceBindingDto, SessionWorkspaceFolderDto,
 };
 use std::path::Path;
@@ -310,7 +310,7 @@ impl Account {
     }
 
     pub(super) fn workspace_changed(&mut self, j: &mut Job) {
-        let mut failure = FailureInfo::new(FailureDomain::Workspace, CHANGED)
+        let mut failure = crate::failure_info(FailureDomain::Workspace, CHANGED)
             .operation(j.task.request_id.clone());
         failure.effect = EffectStatus::None;
         failure.actions = vec![RecoveryAction::OpenSettings, RecoveryAction::CopyDiagnostic];

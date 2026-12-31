@@ -76,7 +76,7 @@ impl Runtime {
         self.store
             .journal_rows(
                 key,
-                agistack_runtime::journal::JournalQuery {
+                crate::journal::JournalQuery {
                     category: "summary".into(),
                     channel: channel.into(),
                     through: if before > 0 { before - 1 } else { i64::MAX },

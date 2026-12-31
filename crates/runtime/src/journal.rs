@@ -38,6 +38,7 @@ pub trait ScopedIdentityPort: Send + Sync {
 
 #[derive(Clone, Default)]
 pub(crate) struct JournalPorts {
+    handoffs: publication::handoff::Handoffs,
     storage: Arc<RwLock<Option<Arc<dyn ScopedJournalPort>>>>,
     identity: Arc<RwLock<Option<Arc<dyn ScopedIdentityPort>>>>,
     project_id: Arc<RwLock<Option<String>>>,

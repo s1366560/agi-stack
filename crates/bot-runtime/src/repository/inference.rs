@@ -200,9 +200,15 @@ impl Runtime {
                 // transient admission failures are retried, never a refusal,
                 // lost response, cancellation or unknown provider error.
                 Err(e) if retries < 3 && transient(&e) => {
+                    #[cfg(not(target_arch = "wasm32"))]
                     let jitter = (uuid::Uuid::new_v4().as_u128() % 250) as u64;
+                    #[cfg(target_arch = "wasm32")]
+                    let jitter = u64::from(crate::id().as_bytes()[0]);
                     let wait = (1000_u64 << retries) + jitter;
                     retries += 1;
+                    #[cfg(target_arch = "wasm32")]
+                    crate::guest::retry_after(wait).await?;
+                    #[cfg(not(target_arch = "wasm32"))]
                     tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                     self.authorize_recovery(c, j, &e, retries).await?;
                 }

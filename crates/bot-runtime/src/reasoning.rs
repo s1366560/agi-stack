@@ -439,8 +439,7 @@ impl Account {
         });
         let Some((name, tool)) = selected.filter(|(_, t)| {
             d["arguments"].is_object()
-                && agistack_runtime::validate_json_schema(&t["parameters"], &d["arguments"], "$")
-                    .is_ok()
+                && crate::validate_json_schema(&t["parameters"], &d["arguments"], "$").is_ok()
         }) else {
             // The model proposed an action but no tool has run. Rebuild
             // the contract from the live catalog rather than guessing at a

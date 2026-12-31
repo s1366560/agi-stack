@@ -77,8 +77,8 @@ impl Job {
 
 impl Account {
     fn interrupted_bridge(&mut self, child: &mut Job, code: &str, message: &str, effects: bool) {
-        use agistack_contracts::recovery::{EffectStatus, FailureDomain, FailureInfo};
-        let mut failure = FailureInfo::new(FailureDomain::Coordination, code)
+        use agistack_contracts::recovery::{EffectStatus, FailureDomain};
+        let mut failure = crate::failure_info(FailureDomain::Coordination, code)
             .operation(child.task.request_id.clone());
         if !effects {
             failure.effect = EffectStatus::None;

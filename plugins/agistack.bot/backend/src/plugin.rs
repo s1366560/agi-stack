@@ -1,10 +1,9 @@
 //! Bot plugin. Only this boundary knows the Host, user roles and plugin topics.
-pub mod bot_ports;
+pub use agistack_work_ports::bot_ports;
 mod legacy;
 mod routes;
 use agistack_bot_protocol::*;
 use agistack_bot_runtime::{Caller, MeteringBinding, Owner, Ports, Runtime, Store};
-use agistack_contracts::recovery::{FailureDomain, FailureInfo};
 use agistack_plugin_sdk::native::PluginFactory;
 use agistack_plugin_sdk::native::{
     PluginHttpRequest, PluginHttpResponse, PluginManifestV2, PrincipalContext, RuntimeError,
@@ -45,7 +44,7 @@ pub struct BotFactory(agistack_bot_runtime::Publication);
 
 impl PluginFactory for BotFactory {
     fn manifest(&self) -> PluginManifestV2 {
-        crate::manifest()
+        crate::legacy_manifest()
     }
     fn legacy_guest_contract(&self, _profile: &str, version: &str) -> Option<PluginManifestV2> {
         let is_pre_v2 = matches!(version, "0.2.1" | "0.2.2" | "0.2.3");
@@ -57,7 +56,7 @@ impl PluginFactory for BotFactory {
         if !is_pre_v2 && !is_serial_v2 && !is_v0_3 {
             return None;
         }
-        let mut old = crate::manifest();
+        let mut old = crate::legacy_manifest();
         old.version = version.to_string();
         // Pre-0.4.0 guests lack the 0.4.0 team/mission/memory/console routes and grants.
         old.permissions.required.retain(|grant| {
@@ -484,7 +483,7 @@ impl Ports for Providers {
 #[async_trait]
 impl ZeroPrivilegePlugin for BotFactory {
     fn manifest(&self) -> PluginManifestV2 {
-        crate::manifest()
+        crate::legacy_manifest()
     }
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         let store = Store::new(host.journal(USE)?);

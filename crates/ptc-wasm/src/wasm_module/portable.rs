@@ -1,7 +1,7 @@
 //! Short-lived execution tier for the bounded HTTP ABI while native code
 //! compiles. No WASI, filesystem, ambient identity or direct host access.
 use super::*;
-use crate::process::{Callbacks, HostCall, MAX_GUEST_FRAME_BYTES as FRAME, MAX_HOST_CALLS};
+use crate::process::{Callbacks, HostCall, MAX_GUEST_FRAME_BYTES as FRAME};
 use instance::{check_manifest, encode, process_call, slice, HOST_REQUEST};
 use std::sync::OnceLock;
 use wasmi::{
@@ -343,10 +343,13 @@ impl Instance {
             .invoke
             .call_resumable(&mut self.store, (kind, input.0, input.1))
             .map_err(failed)?;
-        for count in 0..=MAX_HOST_CALLS {
+        // A portable worker has no live in-process scope. Guest metadata
+        // alone must never enable the protected journal callback allowance.
+        let limit = instance::call_limit(None);
+        for count in 0..=limit {
             match self.drive(step).await? {
                 Step::Finished(output) => return self.read_with_calls(output, input, count).await,
-                Step::HostTrap(paused) if count < MAX_HOST_CALLS => {
+                Step::HostTrap(paused) if count < limit => {
                     let reply = callbacks.request(self.callback()?).await?;
                     let (ptr, len) = self.write(encode(&reply)?).await?;
                     let result = (u64::from(ptr) << 32) | u64::from(len);

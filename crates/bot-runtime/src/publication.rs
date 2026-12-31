@@ -2,7 +2,7 @@
 //! can only join matching code. The Host can recover a verified single-node
 //! installation. Re-activating A after B never revives the earlier A ticket.
 use super::*;
-use agistack_runtime::journal::JournalPublication;
+use crate::journal::JournalPublication;
 use tokio::sync::Mutex;
 
 #[derive(Clone)]
@@ -11,6 +11,15 @@ pub struct Publication {
     instance: String,
 }
 
+#[cfg(target_arch = "wasm32")]
+impl Publication {
+    pub(super) fn from_instance(id: &str) -> Self {
+        Self {
+            last: Default::default(),
+            instance: id.into(),
+        }
+    }
+}
 impl Default for Publication {
     fn default() -> Self {
         Self {

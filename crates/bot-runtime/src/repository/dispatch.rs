@@ -153,7 +153,7 @@ impl Runtime {
             sources.extend(try_join_all(reads).await?);
         }
         let cursor = p.cursor.clone();
-        let (packets, sources) = tokio::task::spawn_blocking(move || {
+        let (packets, sources) = crate::blocking(move || {
             packing::pack(&cursor, &sources, &meter, budget, parallel)
                 .map(|packets| (packets, sources))
         })

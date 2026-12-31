@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261231-bot-standalone",
+  "summary": "Deliver Bot request handling, scheduling and conversation policy as Wasm.",
+  "changes": [
+    {
+      "plugin_id": "agistack.bot",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Use authenticated journal workers, scoped tools and cursor-based event streams."
+    }
+  ]
+}

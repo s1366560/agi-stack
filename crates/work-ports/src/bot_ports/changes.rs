@@ -1,6 +1,6 @@
 //! Only the workspace provider opens files. Only an authorized bridge receives a copy.
 use super::{error, text, ROOT};
-use agistack_plugin_sdk::native::{PrincipalContext, RuntimeResult, ScopedHostApi};
+use agistack_runtime::{PrincipalContext, RuntimeResult, ScopedHostApi};
 use serde_json::{json, Value};
 
 const ACP: &str = "bot.acp.v1";

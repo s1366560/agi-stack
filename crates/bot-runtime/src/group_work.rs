@@ -380,6 +380,9 @@ impl Runtime {
             })
             .await?;
         self.notify.notify_one();
+        #[cfg(target_arch = "wasm32")]
+        self.ports.changed(caller, rev).await;
+        #[cfg(not(target_arch = "wasm32"))]
         let _ =
             tokio::time::timeout(Duration::from_millis(200), self.ports.changed(caller, rev)).await;
         Ok(goal)

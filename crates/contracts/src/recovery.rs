@@ -159,6 +159,16 @@ impl FailureInfo {
     /// become the diagnostic payload, including on an unclassified failure.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(domain: FailureDomain, code: &str) -> Self {
+        Self::with_diagnostic_id(domain, code, uuid::Uuid::new_v4())
+    }
+
+    /// A guest can derive a fresh ID from Host entropy while using the same
+    /// public code filtering and recovery actions as native callers.
+    pub fn with_diagnostic_id(
+        domain: FailureDomain,
+        code: &str,
+        diagnostic_id: uuid::Uuid,
+    ) -> Self {
         use RecoveryAction::*;
         let code = if (1..=64).contains(&code.len())
             && code
@@ -198,7 +208,7 @@ impl FailureInfo {
             domain,
             severity: FailureSeverity::Error,
             operation_id: None,
-            diagnostic_id: uuid::Uuid::new_v4().to_string(),
+            diagnostic_id: diagnostic_id.to_string(),
             effect: if updating {
                 EffectStatus::None
             } else {

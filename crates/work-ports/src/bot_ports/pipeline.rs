@@ -7,7 +7,7 @@ use agistack_core::agent::tool_pipeline::{
 };
 use agistack_core::ports::{CoreError, CoreResult, ToolHost};
 use agistack_core::tool_definition::ToolDefinition;
-use agistack_plugin_sdk::native::{EffectState, PrincipalContext, RuntimeResult, ScopedHostApi};
+use agistack_runtime::{EffectState, PrincipalContext, RuntimeResult, ScopedHostApi};
 use agistack_tools_builtin::BuiltinToolsHost;
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -66,7 +66,7 @@ pub async fn checked_catalog(
     resolve_catalog(host, principal, folder, check_terminal, false).await
 }
 
-pub(in crate::plugin) async fn resolve_catalog(
+pub async fn resolve_catalog(
     host: &ScopedHostApi,
     principal: &PrincipalContext,
     folder: &str,

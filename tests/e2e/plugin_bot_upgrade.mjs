@@ -1,6 +1,6 @@
 // Run against a compiled Host. Only the model router and the Bot are installed.
 import assert from 'node:assert/strict';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import {waitUntil} from './lib/env.mjs';
@@ -30,7 +30,7 @@ test('signed Bot changes only new claims and drains old model calls across publi
     const [v1,v2,legacy] = release(kit,'bot',[
       ['backend/src/policy.rs','let system = instruction(observe, direct || report);','$& let system = format!("[V2] {system}");'],
     ],true);
-    host = await startHost(options);
+    host = await startHost({...options,extraArgs:['--local-market-dir',dirname(v1)]});
     let pid = host.child.pid;
     const get = path => host.json('GET',path);
     const post = (path,json={}) => host.json('POST',path,{json});
@@ -116,8 +116,28 @@ test('signed Bot changes only new claims and drains old model calls across publi
     const prior=await create('initial',false,true);
     await send(prior);
     await waitForCall(prior);
-    const initial=await publish(v1);
+    // Only the first transition crosses the native transport. Drain this
+    // plugin, then approve exactly the new worker and resource grants.
+    const denied=await installLocalPluginAndWait(host,v1,{acceptRisk:false});
+    assert.equal(denied.status,'failed');
+    assert.equal(denied.error,'parallel release requires additional permissions');
     await done(prior);
+    const index='agistack-local';
+    await post('/api/v1/plugins/market/indexes/refresh',{index_id:index});
+    const {items}=await get('/api/v1/plugins/market/search?index_id='+index);
+    const spec=items.find(row=>row.id==='agistack.bot')?.install_spec;
+    assert.ok(spec,'expected the signed Bot in the local market');
+    const {update_review:review}=await post('/api/v1/plugins/inspect',{spec});
+    assert.equal(review.plugin_id,'agistack.bot');
+    assert.deepEqual([...review.missing_permissions].sort(),[
+      'event:handle:bot.worker.tick.v1','event:request:bot.worker.tick.v1','event:request:host.journal_worker',
+      'event:request:host.task','event:request:host.tool_access',
+    ]);
+    const upgrade=await post(plugin+'/update',{
+      local_spec:spec,approved_review:review,target_version:review.target_version,
+      expected_sha256:review.expected_sha256,
+    });
+    const initial=await deployed(await host.pollPluginTask(upgrade.id));
     await retry(prior);
     // Observe actual persisted ownership while the model is blocked. Crossing
     // the original deadline proves renewal, not just a short successful RPC.
@@ -139,9 +159,43 @@ test('signed Bot changes only new claims and drains old model calls across publi
       assert.equal((await operation(item)).status,'running');
     };
 
+    // A second frame crosses the guest invocation boundary.
+    const stream = await fetch(host.url+bot+'/stream?after=0',{
+      headers:host.authHeaders(),signal:AbortSignal.timeout(20_000),
+    });
+    assert.equal(stream.status,200);
+    assert.match(stream.headers.get('content-type'),/^text\/event-stream/);
+    const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = '';
+    async function nextSnapshot() {
+      for (;;) {
+        const split = pending.indexOf('\n\n');
+        if (split < 0) {
+          const {value,done} = await reader.read();
+          assert.ok(!done,'Bot stream stopped before the next update');
+          pending += value;
+          continue;
+        }
+        const frame = pending.slice(0,split);
+        pending = pending.slice(split+2);
+        if (frame.startsWith(':')) continue;
+        const [,id,data] = frame.match(/^id: (\d+)\nevent: snapshot\ndata: (.+)$/) || [];
+        const page = JSON.parse(data);
+        assert.equal(page.revision,Number(id));
+        return page;
+      }
+    }
+    let old;
+    try {
+      const first = await nextSnapshot();
+      old = await create('amber',false,true);
+      const second = await nextSnapshot();
+      assert.ok(second.revision>first.revision,'SSE must advance the package cursor');
+    } finally {
+      await reader.cancel();
+    }
     // Drop the response body before decoding the receipt. The operation ID
     // alone must recover the submitted task, including through a new package.
-    const old = await create('amber',false,true);
     const lost = await fetch(host.url+bot+'/messages',{
       method:'POST',headers:{...host.authHeaders(),'Content-Type':'application/json'},
       body:JSON.stringify(old.message),signal:AbortSignal.timeout(15_000),

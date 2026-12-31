@@ -98,7 +98,7 @@ impl Runtime {
                     .await?;
                 let resolved = binding.clone();
                 let catalog = tools.clone();
-                let result = tokio::task::spawn_blocking(move || {
+                let result = crate::blocking(move || {
                     a.assemble_context(
                         &job,
                         &catalog,
