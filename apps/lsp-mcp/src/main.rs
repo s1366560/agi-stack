@@ -122,29 +122,35 @@ impl<'a> LspRouter<'a> {
         self.default_lang.and_then(|lang| self.hosts.get(lang))
     }
 
-    fn resolve_for_call(&mut self, arguments: &Value) -> Option<&LspHost> {
-        if !self.pinned {
-            let raw_file = arguments
-                .get("file_path")
-                .or_else(|| arguments.get("path"))
-                .and_then(Value::as_str);
-            if let Some(file) = raw_file {
-                let file_path = std::path::Path::new(file);
-                if let Some(lang) = discovery::language_for_file(file_path) {
-                    if !self.hosts.contains_key(lang) {
-                        if let Some(cfg) = discovery::select_for_file(self.workspace, file_path) {
-                            if let Ok(h) = LspHost::new(cfg) {
-                                self.hosts.insert(lang.to_owned(), h);
-                            }
-                        }
-                    }
-                    if let Some(h) = self.hosts.get(lang) {
-                        return Some(h);
-                    }
-                }
+    fn resolve_for_call(&mut self, arguments: &Value) -> Result<&LspHost, String> {
+        if self.pinned {
+            return self
+                .default_host()
+                .ok_or_else(|| "configured LSP server unavailable".into());
+        }
+        let file = arguments
+            .get("file_path")
+            .and_then(Value::as_str)
+            .ok_or("file_path is required for LSP")?;
+        let lang = discovery::language_for_file(std::path::Path::new(file))
+            .ok_or("unsupported file type for automatic LSP selection")?;
+        // The server chosen for tools/list is not a fallback for other languages.
+        // Never open a document in the wrong server when its own program is missing.
+        let entry = self.hosts.entry(lang.to_owned());
+        match entry {
+            std::collections::hash_map::Entry::Occupied(host) => Ok(host.into_mut()),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let choice = discovery::select(self.workspace, None, Some(lang));
+                let config = choice.config.ok_or_else(|| {
+                    format!(
+                        "LSP server unavailable for {lang}. Install {} on PATH and reconnect.",
+                        choice.executable
+                    )
+                })?;
+                let host = LspHost::new(config).map_err(|_| "LSP workspace unavailable")?;
+                Ok(slot.insert(host))
             }
         }
-        self.default_lang.and_then(|lang| self.hosts.get(lang))
     }
 }
 
@@ -196,15 +202,18 @@ async fn handle_rpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let Some(host) = router.resolve_for_call(&arguments) else {
-                return json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "isError": true,
-                        "content": [{ "type": "text", "text": "no LSP server configured or detected for workspace" }]
-                    }
-                });
+            let host = match router.resolve_for_call(&arguments) {
+                Ok(host) => host,
+                Err(message) => {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": message }]
+                        }
+                    })
+                }
             };
             let raw_args = arguments.to_string();
             let res: Result<ToolResult, _> = host.call_with_content(name, &raw_args).await;

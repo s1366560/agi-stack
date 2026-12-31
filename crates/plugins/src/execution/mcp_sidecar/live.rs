@@ -10,7 +10,7 @@ const DISCONNECT: &str = "mcp.server.disconnect";
 #[derive(Default)]
 struct Connection {
     program_status: Option<status::SidecarProgramDto>,
-    active_args: Option<Value>,
+    active_bindings: Option<Value>,
     cleanup_registered: bool,
     error: Option<&'static str>,
     // Only a confirmed empty catalog or an already spawned peer closing
@@ -57,7 +57,7 @@ impl PublishedSidecars {
                     held = guard.filter(|prior| {
                         prior.offline
                             && prior.error == current.error
-                            && prior.active_args == current.active_args
+                            && prior.active_bindings == current.active_bindings
                             && prior.workspace == current.workspace
                             && prior.workspace_provider == current.workspace_provider
                     });
@@ -96,6 +96,7 @@ impl PublishedSidecars {
 pub(super) struct LiveSidecar {
     host: ScopedHostApi,
     resolved: ResolvedMcpServer,
+    scoped: bool,
     lease: McpSidecarRequest,
     state: Arc<Mutex<Connection>>,
 }
@@ -134,14 +135,13 @@ impl LiveSidecar {
         target(self) == target(old)
     }
 
-    // The signed program, environment and working directory are never selected by the form.
-    // Re-expand only declared argument bindings from the current settings cell.
+    // Only re-expand manifest-declared bindings. Never accept a command, an
+    // arbitrary environment key or a working directory from the form.
     fn binding(&self) -> Option<&Value> {
         self.host.manifest().runtime.mcp_servers.iter().find(|raw| {
             raw["name"] == self.lease.name
-                && raw["workspace_snapshot"] == true
                 && raw["program"].is_string()
-                && raw["args_from_settings"].is_array()
+                && (raw["args_from_settings"].is_array() || raw["env_from_settings"].is_object())
         })
     }
 
@@ -153,7 +153,13 @@ impl LiveSidecar {
             else {
                 return (config, true);
             };
-            config["args"] = next.config["args"].clone();
+            for key in ["args", "env"] {
+                if let Some(value) = next.config.get(key) {
+                    config[key] = value.clone();
+                } else if let Some(object) = config.as_object_mut() {
+                    object.remove(key);
+                }
+            }
             return (config, next.override_denied);
         }
         (config, self.resolved.override_denied)
@@ -176,6 +182,7 @@ impl LiveSidecar {
                 config: None,
             },
             resolved,
+            scoped,
             state: Default::default(),
         });
         if this.binding().is_some() {
@@ -187,7 +194,7 @@ impl LiveSidecar {
                         if server.host.effects().state() == agistack_runtime::EffectState::Active
                             && !server.host.has_published_replacement()
                         {
-                            server.refresh(true, false).await;
+                            server.refresh(false).await;
                         }
                     });
                 }
@@ -220,18 +227,19 @@ impl LiveSidecar {
                                         || event.topic == "host.plugin.deactivated"
                                 });
                             if workspace || lifecycle {
-                                server.refresh(true, false).await;
+                                server.refresh(false).await;
                             }
                         })
                     }),
                 )?;
             }
         }
-        this.refresh(scoped, replacing).await;
+        this.refresh(replacing).await;
         Ok(this)
     }
 
-    async fn refresh(&self, scoped: bool, replacing: bool) {
+    async fn refresh(&self, replacing: bool) {
+        let scoped = self.scoped;
         let mut state = self.state.lock().await;
         state.offline = false;
         state.program_status = None;
@@ -243,11 +251,11 @@ impl LiveSidecar {
             return;
         }
         if self.binding().is_some() {
-            let args = &config["args"];
+            let bindings = json!([config["args"], config["env"]]);
             if state
-                .active_args
+                .active_bindings
                 .as_ref()
-                .is_some_and(|previous| previous != args)
+                .is_some_and(|previous| previous != &bindings)
             {
                 // Changing arguments must never retarget a live lease. Retire it first, even if
                 // the new executable is unavailable, so the old server cannot answer by mistake.
@@ -256,7 +264,7 @@ impl LiveSidecar {
                     return;
                 }
             }
-            state.active_args = Some(args.clone());
+            state.active_bindings = Some(bindings);
         }
         state.workspace = None;
         state.workspace_provider = None;
@@ -317,6 +325,12 @@ impl LiveSidecar {
                 Some("no_tools")
             }
             Err(agistack_runtime::RuntimeError::Other(s))
+                if s == "MCP desktop browser unavailable" =>
+            {
+                state.offline = true;
+                Some("browser_unavailable")
+            }
+            Err(agistack_runtime::RuntimeError::Other(s))
                 if s == "MCP sidecar closed during handshake" =>
             {
                 state.offline = true;
@@ -349,6 +363,41 @@ impl LiveSidecar {
             state.offline = false;
             state.error = Some("disconnect_denied");
         }
+    }
+
+    /// A retry never accepts a new peer, executable, environment or root.
+    pub(super) fn register_reconnect(self: &Arc<Self>) -> RuntimeResult<()> {
+        let server = self.clone();
+        self.host.routes_register(
+            "POST",
+            "/reconnect",
+            route_handler(move |req| {
+                let server = server.clone();
+                async move {
+                    if server
+                        .host
+                        .check_principal_permission(&req.principal, "agistack.mcp:manage")
+                        .is_err()
+                        || server.host.has_published_replacement()
+                    {
+                        return PluginHttpResponse::error(403, "RECONNECT_DENIED");
+                    }
+                    if !req.query.is_empty()
+                        || !req.body.is_empty()
+                            && !matches!(req.json_value(), Ok(Value::Object(map)) if map.is_empty())
+                    {
+                        return PluginHttpResponse::error(400, "INVALID_OPERATION");
+                    }
+                    let mut status = server.status(&req.principal).await;
+                    if !status.connected && status.retryable {
+                        server.refresh(false).await;
+                        status = server.status(&req.principal).await;
+                    }
+                    PluginHttpResponse::ok_json(&status).with_header("Cache-Control", "no-store")
+                }
+            }),
+        )?;
+        Ok(())
     }
 
     /// Forward only the mounted lease. Never accept a peer name, an actor or
@@ -412,7 +461,8 @@ impl LiveSidecar {
                 let (config, denied) = self.invocation();
                 if denied {
                     error = Some("program_override_denied");
-                } else if state.active_args.as_ref() != Some(&config["args"])
+                } else if state.active_bindings.as_ref()
+                    != Some(&json!([config["args"], config["env"]]))
                     && error != Some("disconnect_denied")
                 {
                     error = Some("reconnecting");

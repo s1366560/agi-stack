@@ -317,6 +317,10 @@ test('signed workspace tools, PTY, MCP sidecars, nested PTC and memory', async t
   assert.equal(failed.servers[0].retryable,true);
   assert.equal(bridge.upgrades.length,0);
   await host.json('PUT','/api/v1/plugins/agistack.browser/config',{json:{config:{bridge_url:bridge.wsUrl,sidecar_bin:''}}});
+  await waitUntil(async () => (await status('browser')).connected, {label:'Browser reconnect after saving settings'});
+  assert.equal(bridge.upgrades.length,1);
+  assert.equal((await post(api+'browser/reconnect',{})).connected,true);
+  assert.equal(bridge.upgrades.length,1,'retry must preserve a healthy browser context');
   await toggle('browser',false);
   await toggle('browser',true);
   for (const id of ['browser','lsp']) {
@@ -327,7 +331,7 @@ test('signed workspace tools, PTY, MCP sidecars, nested PTC and memory', async t
   assert.equal(cuaStatus.mounted,true,JSON.stringify(cuaStatus));
   assert.equal(cuaStatus.mode,'dsh_wasm_service',JSON.stringify(cuaStatus));
   assert.equal((await get(api+'cua/access/system-input')).blocked,true);
-  assert.equal(bridge.upgrades.length,1);
+  assert.equal(bridge.upgrades.length,2,'re-enabling Browser opens one new connection');
   const probe = await writeMockAnnotatedMcpServer(kit.stage);
   const source = readFileSync(probe.scriptPath,'utf8');
   writeFileSync(probe.scriptPath,`if (process.env.AGISTACK_IPC_SECRET || process.env.AGISTACK_BROWSER_BRIDGE_TOKEN) process.exit(1);\n`+source);
@@ -396,12 +400,13 @@ test('signed workspace tools, PTY, MCP sidecars, nested PTC and memory', async t
   const revoke = await host.request('PUT','/api/v1/plugins/agistack.browser/permissions',{
     // Keep the declared routes mountable while withholding connection and input control.
     json:{granted_permissions:[
-      'route:register:/status','route:register:/automation',
+      'route:register:/status','route:register:/automation','route:register:/reconnect',
       'event:request:mcp.server.status','event:request:mcp.server.disconnect',
     ]},
   });
   assert.equal(revoke.status,200,revoke.text);
   assert.equal((await status('browser')).connected,false);
+  assert.equal((await post(api+'browser/reconnect',{})).connected,false);
   assert.ok(!(await get(servers)).some(s=>s.name==='agistack_browser'));
   assert.equal((await post(api+'cua/reset',{})).reset,true);
   for (const id of ['browser','cua','lsp']) await toggle(id,false);

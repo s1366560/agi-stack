@@ -23,6 +23,7 @@ export interface PluginEditorOptions {
 export interface PluginInstalledTabProps extends PluginEditorOptions {
   location?: React.RefObject<InstalledLocation>;
   progress?: RenderTask;
+  renderSidecar?: (id:string) => React.ReactNode;
   plugins: InstalledPluginDto[];
   updates?: PluginUpdateCandidateDto[];
   checkingUpdates?: boolean;
@@ -67,7 +68,7 @@ function sourceLabel(t: PluginTranslate, source: string): string {
 }
 
 export function PluginInstalledTab({
-  location, progress, plugins, updates: candidates = [], checkingUpdates = false, batchState, patchRevision, refreshing,
+  location, progress, renderSidecar, plugins, updates: candidates = [], checkingUpdates = false, batchState, patchRevision, refreshing,
   access, sections = [], onConfigure,
   onToggle,
   onUpdatePermissions,
@@ -262,6 +263,7 @@ export function PluginInstalledTab({
         ))}
         {visible.map((plugin) => {
           const open = plugin.id === expanded;
+          const sidecar = renderSidecar?.(plugin.id);
           const labelId = listId + '-' + encodeURIComponent(plugin.id);
           // Reference the visible action itself so its translation and version stay in sync.
           const labelled = (action: string) => {
@@ -348,6 +350,7 @@ export function PluginInstalledTab({
                   </button>
                 ))}
                 {bundle ? <span className="pill">{t('plugin.installed')}</span> :
+                  sidecar ? <span className="pill">{t('common.enabled')}</span> :
                   <span className={'pill ' + (!plugin.enabled ? '' : plugin.state === 'active' ? 'ok' : 'err')}>
                     {plugin.enabled ? stateLabel(t, plugin.state) : t('common.disabled')}
                   </span>}
@@ -381,6 +384,7 @@ export function PluginInstalledTab({
                   />
                 )}
               </div>
+              {sidecar}
               {open && <div className="plugin-details">
                 <div className="plugin-summary">
                   <strong>{t('settings.overview')}</strong>

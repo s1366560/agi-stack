@@ -52,6 +52,7 @@ required = [
     "event:request:mcp.server.status",
     "event:request:mcp.server.disconnect",
     "route:register:/status",
+    "route:register:/reconnect",
     "event:request:workspace.snapshot",
     "event:subscribe:workspace.switched",
     "event:subscribe:workspace.reload",
@@ -85,6 +86,14 @@ path = "/status"
 auth = "required"
 description = "Inspect LSP MCP sidecar connection status"
 
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/reconnect"
+auth = "required"
+permission = "agistack.mcp:manage"
+description = "Retry the current MCP connection without changing its settings"
+
 [settings]
 placement = "settings"
 scope = "tenant"
@@ -114,6 +123,7 @@ sidecar_bin = ""
 [settings.ui_schema]
 search_keywords = "语言服务器 代码智能 跳转"
 status_path = "/status"
+reconnect_path = "/reconnect"
 
 [settings.ui_schema.translations.zh-CN]
 description = "跳转到定义、查找引用与实现，或查看符号信息。需要 MCP、桌面工作区和语言服务器。"

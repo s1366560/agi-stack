@@ -49,6 +49,7 @@ required = [
     "event:request:mcp.server.automation",
     "event:request:mcp.server.disconnect",
     "route:register:/status",
+    "route:register:/reconnect",
     "route:register:/automation",
     "ui:client_module",
     "ui:slot:rightbar.tab.body",
@@ -85,6 +86,14 @@ auth = "required"
 permission = "agistack.mcp:manage"
 description = "Pause or resume automation across sessions on this target"
 
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/reconnect"
+auth = "required"
+permission = "agistack.mcp:manage"
+description = "Retry the current MCP connection without changing its settings"
+
 [settings]
 placement = "plugin"
 scope = "tenant"
@@ -109,14 +118,15 @@ sidecar_bin = ""
 [settings.ui_schema]
 search_keywords = "浏览器 桥接 地址"
 status_path = "/status"
+reconnect_path = "/reconnect"
 
 [settings.ui_schema.bridge_url]
 label = "Browser bridge address"
-help = "Use the WebSocket address of your trusted browser bridge."
+help = "Desktop starts an isolated browser automatically. Only change this address to use a trusted external bridge."
 
 [settings.ui_schema.bridge_url.translations.zh-CN]
 label = "浏览器桥接地址"
-help = "请填写受信任的浏览器桥接服务提供的 WebSocket 地址。"
+help = "桌面端默认自动启动隔离浏览器。仅在使用受信任的外部桥接服务时修改此地址。"
 
 [settings.ui_schema.sidecar_bin]
 legacy_only = true

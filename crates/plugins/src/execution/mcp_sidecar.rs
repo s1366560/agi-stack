@@ -233,6 +233,15 @@ pub(crate) async fn activate_mcp_servers(
         {
             servers[0].register_control()?;
         }
+        if servers.len() == 1
+            && manifest.routes.iter().any(|route| {
+                route.method == "POST"
+                    && route.path == "/reconnect"
+                    && route.permission.as_deref() == Some("agistack.mcp:manage")
+            })
+        {
+            servers[0].register_reconnect()?;
+        }
         let fallback = plugin_id.to_owned();
         host.routes_register(
             "GET",

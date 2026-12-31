@@ -38,6 +38,7 @@ interface UiFieldMeta {
 }
 
 export interface SchemaSettingsRendererProps {
+  canManageMcp?: boolean;
   routes?: Pick<import('@agistack/plugin-ui-sdk').PluginUiSdk['routes'],'fetch'>;
   drafts?: import('@agistack/plugin-ui-sdk').DraftAccess;
   pluginId: string;
@@ -67,7 +68,7 @@ export interface SchemaSettingsRendererProps {
  * badges with Reset to schema default, and JSON fallback.
  */
 export function SchemaSettingsRenderer({
-  pluginId, drafts, routes,
+  pluginId, drafts, routes, canManageMcp,
   pluginName,
   description,
   scope,
@@ -236,7 +237,9 @@ export function SchemaSettingsRenderer({
           option:fieldMeta(hint.field).option_labels?.[String(hint.equals)] ?? String(hint.equals)})}
       </div>}
       {!readOnly && routes && uiSchema.status_path === '/status' &&
-        <SidecarStatus routes={routes} revision={revision} saving={saving} onNeedsProgram={setNeedsProgram}/>}
+        <SidecarStatus routes={routes} pluginId={pluginId} revision={revision} saving={saving}
+          canReconnect={canManageMcp && !dirty && !verify && uiSchema.reconnect_path === '/reconnect'}
+          onNeedsProgram={setNeedsProgram}/>}
       {!readOnly && offerAdvanced && <button className="btn ghost sm" type="button" aria-expanded={advanced}
         onClick={()=>setAdvanced(prev=>!prev)}>{t('settings.advancedOptions')}</button>}
       <fieldset disabled={saving || readOnly} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>

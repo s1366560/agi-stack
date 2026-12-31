@@ -57,26 +57,46 @@ fn executable(path: &Path) -> bool {
     }
 }
 
-fn locate(program: &str, paths: &[PathBuf]) -> Option<PathBuf> {
+/// The desktop supplies the login shell's PATH. Keep its order, excluding project
+/// directories and relative entries both here and when a server starts its interpreter.
+pub(crate) fn executable_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let (Some(path), Ok(root)) = (std::env::var_os("PATH"), workspace.canonicalize()) else {
+        return Vec::new();
+    };
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute() && !dir.starts_with(workspace))
+        .filter(|dir| dir.canonicalize().is_ok_and(|p| !p.starts_with(&root)))
+        .collect()
+}
+
+fn locate(workspace: &Path, program: &str, paths: &[PathBuf]) -> Option<PathBuf> {
     let path = Path::new(program);
+    // An explicit absolute command is a user choice, never an automatic probe.
     if path.is_absolute() {
         return executable(path).then(|| path.to_path_buf());
     }
-    // Never resolve a relative directory or an empty PATH entry against the open repository.
     if path.file_name()? != path.as_os_str() {
         return None;
     }
+    let root = workspace.canonicalize().ok()?;
+    let available = |candidate: &Path| {
+        executable(candidate)
+            && candidate
+                .canonicalize()
+                .is_ok_and(|p| !p.starts_with(&root))
+    };
     for dir in paths.iter().filter(|dir| dir.is_absolute()) {
-        let candidate = dir.join(program);
-        if executable(&candidate) {
-            return Some(candidate);
-        }
+        // npm creates both a POSIX shell script and a Windows command shim.
         #[cfg(windows)]
         for suffix in ["exe", "cmd"] {
             let file = dir.join(format!("{program}.{suffix}"));
-            if executable(&file) {
+            if available(&file) {
                 return Some(file);
             }
+        }
+        let candidate = dir.join(program);
+        if available(&candidate) {
+            return Some(candidate);
         }
     }
     None
@@ -96,14 +116,11 @@ pub fn language_for_file(path: &Path) -> Option<&'static str> {
 }
 
 pub fn select(workspace: &Path, command: Option<&str>, language: Option<&str>) -> Selection {
-    let paths = std::env::var_os("PATH")
-        .map(|v| std::env::split_paths(&v).collect::<Vec<_>>())
-        .unwrap_or_default();
     resolve(
         workspace,
         command,
         language,
-        &paths,
+        &executable_dirs(workspace),
         std::env::var("AGISTACK_LSP_ARGS").ok().as_deref(),
     )
 }
@@ -157,11 +174,16 @@ fn resolve(
             };
             server
         } else {
+            // Preserve diagnostics for a marked project with a missing server.
+            // In a fresh workspace an installed program is enough to advertise
+            // the shared tool. Actual launches are lazy and routed by file type.
+            let installed = |s: &&Server| locate(workspace, s.program, paths).is_some();
             let mut matching = KNOWN.iter().filter(|s| marked(s));
             let Some(server) = matching
                 .clone()
-                .find(|s| locate(s.program, paths).is_some())
+                .find(installed)
                 .or_else(|| matching.next())
+                .or_else(|| KNOWN.iter().find(installed))
             else {
                 return selection;
             };
@@ -175,7 +197,8 @@ fn resolve(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .into();
-    let Some(path) = locate(program, paths).and_then(|p| p.into_os_string().into_string().ok())
+    let Some(path) =
+        locate(workspace, program, paths).and_then(|p| p.into_os_string().into_string().ok())
     else {
         selection.state = "missing_program";
         return selection;
@@ -211,34 +234,32 @@ mod tests {
     fn mixed_workspace_honors_language_checks_permissions_and_never_guesses_on_failure() {
         use std::{fs, os::unix::fs::PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        for marker in [
-            "Cargo.toml",
-            "package.json",
-            "typescript-language-server",
-            "rust-analyzer",
-        ] {
+        let root = dir.path().join("workspace");
+        let bin = dir.path().join("bin");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&bin).unwrap();
+        for marker in ["Cargo.toml", "package.json"] {
             fs::write(root.join(marker), "").unwrap();
         }
-        let choose = |command, language| resolve(root, command, language, &[root.to_owned()], None);
-        fs::set_permissions(
-            root.join("rust-analyzer"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        for program in ["typescript-language-server", "rust-analyzer"] {
+            fs::write(bin.join(program), "").unwrap();
+        }
+        let choose =
+            |command, language| resolve(&root, command, language, std::slice::from_ref(&bin), None);
+        fs::set_permissions(bin.join("rust-analyzer"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(choose(None, None).language, "rust");
         let missing = choose(None, Some("typescript"));
         assert_eq!(missing.state, "missing_program");
         assert!(missing.config.is_none());
         fs::set_permissions(
-            root.join("typescript-language-server"),
+            bin.join("typescript-language-server"),
             fs::Permissions::from_mode(0o755),
         )
         .unwrap();
         let selected = choose(None, Some("typescript")).config.unwrap();
         assert_eq!(
             Path::new(&selected.command),
-            root.join("typescript-language-server")
+            bin.join("typescript-language-server")
         );
         assert_eq!(selected.language_id, "typescript");
         assert_eq!(selected.args, ["--stdio"]);

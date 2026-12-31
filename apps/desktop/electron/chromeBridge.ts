@@ -1,5 +1,5 @@
 import { accessSync, constants, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { Browser, BrowserContext, CDPSession, Page } from 'playwright-core';
 
 type Params = Record<string, unknown>;
@@ -24,12 +24,17 @@ const PAGE_EVENTS = new Set([
 ]);
 
 export function browserExecutable(): string | undefined {
+  // Only use known installation locations. Never resolve a browser from
+  // the active workspace, PATH or plugin settings.
   const paths = process.platform === 'darwin'
-    ? ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']
+    ? ['Google Chrome', 'Chromium', 'Microsoft Edge']
+        .map(name => `/Applications/${name}.app/Contents/MacOS/${name}`)
     : process.platform === 'win32'
-      ? [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
-        .flatMap(root => root ? [join(root, 'Google', 'Chrome', 'Application', 'chrome.exe')] : [])
-      : ['/opt/google/chrome/chrome', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'];
+      ? ['Google/Chrome/Application/chrome.exe', 'Chromium/Application/chrome.exe', 'Microsoft/Edge/Application/msedge.exe']
+          .flatMap(exe => [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
+            .flatMap(root => root && isAbsolute(root) ? [join(root, exe)] : []))
+      : ['/opt/google/chrome/chrome', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
+          '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge-stable'];
   return paths.find(path => {
     try {
       accessSync(path, constants.X_OK);
@@ -112,7 +117,7 @@ export function createChromeBridge(notify: Notify) {
     const { chromium } = await import('playwright-core');
     if (closed) throw new Error('Bridge closed');
     const executablePath = browserExecutable();
-    if (!executablePath) throw new Error('Google Chrome is not installed');
+    if (!executablePath) throw new Error('A compatible Chromium browser is not installed');
     const launched = await chromium.launch({
       executablePath, headless: true, chromiumSandbox: true, env: {},
       timeout: 15_000, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,

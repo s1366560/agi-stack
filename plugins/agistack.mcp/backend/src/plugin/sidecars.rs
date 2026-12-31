@@ -231,7 +231,7 @@ pub(super) async fn connect(
         let device = configure(&mut cfg, &req, hash)?;
         (
             device,
-            desktop_bridge::configure(host, &req, &mut cfg, hash),
+            desktop_bridge::configure(host, &req, &mut cfg, hash)?,
         )
     };
     let browser = automation::bind(instance, &req, &cfg, isolated_chrome);
@@ -253,7 +253,13 @@ pub(super) async fn connect(
         // modified program, an invalid RPC reply or a handshake timeout.
         let reason = match error {
             agistack_mcp::McpError::Disconnected(message) if message == "MCP connection closed" => {
-                "MCP sidecar closed during handshake"
+                if isolated_chrome
+                    && std::env::var("AGISTACK_DESKTOP_BROWSER_UNAVAILABLE").as_deref() == Ok("1")
+                {
+                    "MCP desktop browser unavailable"
+                } else {
+                    "MCP sidecar closed during handshake"
+                }
             }
             _ => "MCP sidecar handshake failed",
         };

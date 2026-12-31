@@ -3,6 +3,7 @@ import {
   clientPluginRegistry, createPluginUiSdk, disposePluginUiSdk, forSettingsEditor,
   type HostViewContext, type PluginSettingsViewProps, type PluginUiSdk,
 } from '@/host/PluginUiSdk';
+import { principalPermission } from './principalPermission';
 import { settingsModuleUrl } from './settings/catalog';
 import { PluginSdkProvider, type PluginSettingsViewComponent } from '@agistack/plugin-ui-sdk';
 import { IncompatibleUi } from './clientBootGraph';
@@ -295,6 +296,7 @@ function Editor(props: UnifiedSettingsAssemblerProps) {
       key={pinned.instance} pluginId={id} title={section.plugin_name} assetUrl={pinned.assetUrl} sdk={sdk} height={360} />;
     if (!section.schema && !inactive) return status(t('settings.unavailable'));
     return <SchemaSettingsRenderer key={pinned.instance} routes={sdk?.routes} drafts={canManageConfig ? sdk?.drafts : undefined}
+      canManageMcp={principalPermission(props.principal, 'agistack.mcp:manage')}
       pluginId={id} pluginName={section.plugin_name} description={section.description}
       scope={section.scope} schema={section.schema} uiSchema={section.ui_schema}
       secretFields={section.secret_fields} value={value} revision={revision}
