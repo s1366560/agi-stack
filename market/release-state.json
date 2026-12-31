@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "baseline_mode": "verified_plan_digests",
-  "last_release_source_sha": "3a1c26dc9a42d4922ceb325a44a3857e8cd7790b",
-  "generated_from_index_at": "2026-12-31T13:14:24Z",
-  "live_index_sha256": "cc8e03048fde98c95f34e1359412af953e7042e5ec2c9ba5fcee9113db588849",
+  "last_release_source_sha": "cddf2216668685be451c75879d855f1cc80594e1",
+  "generated_from_index_at": "2026-12-31T14:14:37Z",
+  "live_index_sha256": "fd9b06ffd476ad6332aae94c7cead83ac30c9167e5760087f6f2c4ae499937d4",
   "trusted_publisher_key_id": "59bd41e38fbcfd96a988853575e5a3e8",
   "packages": {
     "agistack-plugin-json-tools": {
@@ -425,22 +425,22 @@
     },
     "agistack.llm-router": {
       "kind": "official",
-      "latest_stable_version": "0.4.4",
+      "latest_stable_version": "0.4.5",
       "latest_prerelease_version": null,
       "exported_versions": [
-        "0.4.4"
+        "0.4.5"
       ],
-      "source_sha": "3a1c26dc9a42d4922ceb325a44a3857e8cd7790b",
-      "published_at": "2026-12-31T13:13:44Z",
+      "source_sha": "cddf2216668685be451c75879d855f1cc80594e1",
+      "published_at": "2026-12-31T14:14:36Z",
       "schema_version": "2.1",
       "input_digest": null,
-      "content_digest": "e95bf19cfc4e7f715e05e7402bfd688cfa025004647223134892ef805c38bf41",
+      "content_digest": "092546848537c24fdce195249ec6aa2233b34065fb253aed35cc7a8791091c6d",
       "checksums_sha256": null,
-      "archive_sha256": "574b47bc6a84a05ec64d5c6fefe0cd828301da3345222a1ae7b5a2d2763095f2",
+      "archive_sha256": "82ca99d861f0602262fb343f6211499fdcbd871a786a9c031fe172900ac59b02",
       "signer_key_id": "59bd41e38fbcfd96a988853575e5a3e8",
       "trusted": true,
       "corrupted": false,
-      "release_tag": "agistack.llm-router@0.4.4",
+      "release_tag": "agistack.llm-router@0.4.5",
       "host_api": "^0.2.0",
       "service_contracts": {
         "llm-router": "^0.3.8"
