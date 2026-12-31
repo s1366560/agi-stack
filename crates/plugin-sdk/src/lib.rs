@@ -22,6 +22,25 @@ pub mod guest;
 #[cfg(not(feature = "in-host"))]
 pub use guest::GuestHostApi;
 
+impl GuestHostApi {
+    /// Select a request-bound native operation. Only the host can provide its
+    /// original inputs and caller, and it verifies the selection before use.
+    pub async fn resource_event(&self, port: &str, operation: &str) -> Result<Value, PluginError> {
+        self.events_request(port, serde_json::json!({"operation":operation}))
+            .await
+    }
+
+    pub async fn resource_route(
+        &self,
+        port: &str,
+        operation: &str,
+    ) -> Result<PluginHttpResponse, PluginError> {
+        let response = self.resource_event(port, operation).await?;
+        serde_json::from_value(response)
+            .map_err(|_| PluginError::new("invalid_resource_reply", "invalid resource response"))
+    }
+}
+
 #[doc(hidden)]
 pub fn decode_manifest(source: &str) -> PluginManifestV2 {
     serde_json::from_str(source).expect("validated plugin manifest generated at compile time")

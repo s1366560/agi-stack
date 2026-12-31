@@ -1,0 +1,169 @@
+use super::*;
+use crate::scoped_api::guest::{bind_guest, GuestCallbacks, GuestEventKind};
+use crate::{HostKernel, ZeroPrivilegePlugin};
+use async_trait::async_trait;
+use serde_json::json;
+use std::sync::OnceLock;
+
+const ID: &str = "example.harness";
+const PORT: &str = "host.harness";
+
+#[derive(Default)]
+struct Module(Arc<Guest>);
+
+#[derive(Default)]
+struct Guest(OnceLock<ScopedHostApi>);
+
+#[async_trait]
+impl ZeroPrivilegePlugin for Module {
+    fn manifest(&self) -> PluginManifestV2 {
+        serde_json::from_value(json!({
+            "schema_version":"3.0", "id":ID, "name":"Harness", "version":"1.0.0",
+            "runtime":{"kind":"wasm_module","entry":"backend/plugin.wasm","parallel":true},
+            "delivery":{"abi_major":3,"data_read_min":1,"data_read_max":1,"data_write":1},
+            "permissions":{"required":["event:request:host.harness","llm:use","storage:journal:self",
+                "event:handle:session.run","route:register:/sessions/{id}"]},
+            "events":{"handles":[{"topic":"session.run"}]},
+            "routes":[{"method":"GET","path":"/sessions/{id}","auth":"required"}]
+        })).unwrap()
+    }
+
+    async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+        self.0 .0.set(host.clone()).map_err(|_| denied())?;
+        bind_guest(host, self.0.clone())
+    }
+}
+
+#[async_trait]
+impl GuestCallbacks for Guest {
+    async fn tool(&self, _: &str, _: Value, _: PrincipalContext) -> RuntimeResult<Value> {
+        Err(denied())
+    }
+
+    async fn event(&self, kind: GuestEventKind, env: EventEnvelope) -> RuntimeResult<Value> {
+        if kind == GuestEventKind::PurePolicy {
+            assert_eq!(env.source_plugin, "host");
+            assert_eq!(env.topic, "choose.command");
+            return Ok(json!({"choice": env.payload["name"]}));
+        }
+        let api = self.0.get().unwrap();
+        let caller = env.to_principal();
+        let proof = api.journal_caller_from_event(&env);
+        let call = |operation: &'static str| {
+            api.events_request_with_origin(
+                &caller,
+                PORT,
+                json!({"operation":operation}),
+                proof.resource_origin(),
+            )
+        };
+        assert!(call("session.read").await.is_err());
+        let reply = call("session.execute").await?;
+        assert!(call("session.execute").await.is_err());
+        Ok(reply)
+    }
+}
+
+#[test]
+fn private_operations_use_the_original_request_and_same_generation_policy() {
+    futures::executor::block_on(async {
+        let kernel = HostKernel::new("test");
+        kernel
+            .register_resource_port(
+                ID,
+                PORT,
+                "host_port:harness:v1",
+                &["llm:use", "storage:journal:self"],
+                |host| async move {
+                    host.resource_operations(
+                        |api| {
+                            let scoped = api.clone();
+                            api.events_handle(
+                                "session.run",
+                                Arc::new(move |env| {
+                                    let scoped = scoped.clone();
+                                    Box::pin(async move {
+                                        scoped
+                                            .resource_policy(
+                                                &env.to_principal(),
+                                                "choose.command",
+                                                env.payload,
+                                            )
+                                            .await
+                                    })
+                                }),
+                            )?;
+                            api.routes_register(
+                                "GET",
+                                "/sessions/{id}",
+                                crate::route_handler(|req| async move {
+                                    crate::PluginHttpResponse::ok_json(
+                                        &json!({"id": req.param("id")}),
+                                    )
+                                }),
+                            )?;
+                            Ok(())
+                        },
+                        |method, path| match (method, path) {
+                            ("GET", "/sessions/{id}") => Some("session.read"),
+                            ("EVENT", "session.run") => Some("session.execute"),
+                            _ => None,
+                        },
+                    )
+                },
+            )
+            .unwrap();
+        let module = Arc::new(Module::default());
+        let fiber = kernel
+            .mount_plugin(module.clone(), None, None)
+            .await
+            .unwrap();
+        let api = module.0 .0.get().unwrap();
+        let caller = PrincipalContext::local_desktop();
+        let event = || {
+            EventEnvelope::new(
+                "session.run",
+                "example.caller",
+                &caller,
+                json!({"name":"original"}),
+            )
+        };
+        assert_eq!(
+            kernel.events().request(event()).await.unwrap(),
+            json!({"choice":"original"})
+        );
+        assert!(kernel.routes().list_for_plugin(ID).is_empty());
+        let route = Arc::new(PluginHttpRequest {
+            principal: caller.clone(),
+            method: "GET".into(),
+            plugin_id: ID.into(),
+            relative_path: "/sessions/a".into(),
+            full_path: format!("/api/v1/p/{ID}/sessions/a"),
+            path_params: [("id".into(), "a".into())].into(),
+            trace_id: "test".into(),
+            query: Default::default(),
+            headers: Default::default(),
+            body: Vec::new(),
+        });
+        let op = json!({"operation":"session.read"});
+        assert!(api.events_request(&caller, PORT, op.clone()).await.is_err());
+        let origin = ResourceOrigin::Route(route);
+        let answer = api
+            .events_request_with_origin(&caller, PORT, op.clone(), origin.clone())
+            .await
+            .unwrap();
+        let reply: agistack_plugin_abi::PluginHttpResponse =
+            serde_json::from_value(answer).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body).unwrap(),
+            json!({"id":"a"})
+        );
+        assert!(api
+            .events_request_with_origin(&caller, PORT, op, origin)
+            .await
+            .is_err());
+        kernel.permissions().revoke_plugin_grants(ID);
+        assert!(kernel.events().request(event()).await.is_err());
+        drop(fiber);
+    })
+}
