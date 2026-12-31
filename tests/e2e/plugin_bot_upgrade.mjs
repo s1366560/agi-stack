@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {dirname,join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
-import {waitUntil} from './lib/env.mjs';
+import {DEFAULT_TIMEOUT_MS,waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
@@ -80,8 +80,8 @@ test('signed Bot changes only new claims and drains old model calls across publi
       assert.equal(item.calls[0].aborted,false,item.label+' original model request aborted');
       assert.equal(item.calls[0].v2,item.v2,item.label+' wrong package at model');
     };
-    const waitForCall = async item => {
-      await waitUntil(()=>item.calls.length || unexpected,{timeoutMs:15_000,label:item.label+' model admission'});
+    const waitForCall = async (item,timeoutMs=15_000) => {
+      await waitUntil(()=>item.calls.length || unexpected,{timeoutMs,label:item.label+' model admission'});
       assert.equal(unexpected,0);
       checkCall(item);
       const pending = await operation(item);
@@ -113,9 +113,21 @@ test('signed Bot changes only new claims and drains old model calls across publi
       item.receipt = await send(item);
       await done(item);
     };
+    // Validate a signed candidate before holding a real model call. Compiling
+    // a cold Wasm module can itself outlast that call's production deadline.
+    // Inspection is read-only. We still test unapproved publication below.
+    const inspect = async spec => {
+      const result = await post('/api/v1/plugins/inspect',{spec});
+      assert.equal(result.trusted,true);
+    };
+    await inspect(v1);
     const prior=await create('initial',false,true);
     await send(prior);
-    await waitForCall(prior);
+    // The first model admission builds the tokenizer before issuing any RPC.
+    // Honor an extended E2E deadline for this cold start only.
+    const coldStart = process.env.AGISTACK_E2E_TIMEOUT_MS
+      ? Math.max(15_000,Math.min(DEFAULT_TIMEOUT_MS,60_000)) : undefined;
+    await waitForCall(prior,coldStart);
     // Only the first transition crosses the native transport. Drain this
     // plugin, then approve exactly the new worker and resource grants.
     const denied=await installLocalPluginAndWait(host,v1,{acceptRisk:false});
@@ -139,6 +151,7 @@ test('signed Bot changes only new claims and drains old model calls across publi
     });
     const initial=await deployed(await host.pollPluginTask(upgrade.id));
     await retry(prior);
+    await inspect(v2);
     // Observe actual persisted ownership while the model is blocked. Crossing
     // the original deadline proves renewal, not just a short successful RPC.
     db = new DatabaseSync(join(host.dataDir,'agistack.db'),{readOnly:true});
@@ -148,6 +161,7 @@ test('signed Bot changes only new claims and drains old model calls across publi
       WHERE state.plugin_id='agistack.bot' AND json_extract(job.value,'$.task.task_id')=?`);
     const publication = db.prepare("SELECT rev,body FROM plugin_journal_state WHERE plugin_id='agistack.bot:publication'");
     const firstPublication = publication.get();
+    assert.match(firstPublication.body,/^desktop:[a-f0-9]{64}$/,'worker is bound to the verified artifact');
     const claim = item => query.get(item.receipt.task_id);
     const renewed = async (item,original) => {
       assert.ok(original?.fence && original.due>0);
