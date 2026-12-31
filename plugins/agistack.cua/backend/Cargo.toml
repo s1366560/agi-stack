@@ -10,40 +10,18 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["in-host"]
-in-host = [
-    "dep:agistack-automation-control",
-    "agistack-plugin-sdk/in-host",
-    "dep:agistack-adapters-cua",
-    "dep:agistack-agent-runtime-contracts",
-    "dep:agistack-core",
-    "dep:agistack-contracts",
-    "dep:agistack-cua-contracts",
-    "dep:agistack-ptc-wasm",
-    "dep:agistack-skills-rules-contracts",
-    "dep:async-trait",
-    "dep:base64",
-    "dep:image",
-    "dep:tokio",
-    "dep:uuid",
-]
+in-host = ["agistack-plugin-sdk/in-host", "dep:agistack-desktop-input"]
 
 [dependencies]
-agistack-automation-control = { version = "0.2.0", path = "../../../crates/automation-control", optional = true }
-agistack-adapters-cua = { version = "0.2.0", path = "../../../crates/adapters-cua", optional = true }
-agistack-agent-runtime-contracts = { version = "0.2.0", path = "../../agistack.agent-runtime/contracts", optional = true }
-agistack-contracts = { version = "0.2.0", path = "../../../crates/contracts", optional = true }
-agistack-core = { version = "0.2.0", path = "../../../crates/core", optional = true }
-agistack-cua-contracts = { version = "0.2.0", path = "../contracts", optional = true }
 agistack-plugin-sdk = { version = "0.2.0", path = "../../../crates/plugin-sdk" }
-agistack-ptc-wasm = { version = "0.2.0", path = "../../../crates/ptc-wasm", optional = true }
-agistack-skills-rules-contracts = { version = "0.2.0", path = "../../agistack.skills-rules/contracts", optional = true }
-async-trait = { version = "0.1", optional = true }
-base64 = { version = "0.22", optional = true }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
+agistack-desktop-input = { path = "../../../crates/desktop-input", optional = true, features = ["legacy"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "macros"], optional = true }
-uuid = { version = "1", features = ["v4"], optional = true }
 
-[dev-dependencies]
-agistack-runtime = { version = "0.2.0", path = "../../../crates/runtime" }
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+agistack-automation-control = { version = "0.2.0", path = "../../../crates/automation-control" }
+agistack-adapters-cua = { version = "0.2.0", path = "../../../crates/adapters-cua" }
+agistack-ptc-wasm = { version = "0.2.0", path = "../../../crates/ptc-wasm" }
+async-trait = { version = "0.1" }
+tokio = { version = "1", features = ["rt", "macros"] }
+agistack-runtime = { path = "../../../crates/runtime" }
 tempfile = "3"

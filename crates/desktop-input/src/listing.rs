@@ -12,12 +12,15 @@ impl Listing {
         host: &ScopedHostApi,
         caller: &PrincipalContext,
     ) -> RuntimeResult<Self> {
-        if !host.has_stream_policy() {
+        let order = if host.manifest().delivery.is_some() {
+            host.resource_policy(caller, "cua.list_order", Value::Null)
+                .await?
+        } else if host.has_stream_policy() {
+            host.stream_policy(caller, "cua.list_order", Value::Null)
+                .await?
+        } else {
             return Ok(Self::Provider);
-        }
-        let order = host
-            .stream_policy(caller, "cua.list_order", Value::Null)
-            .await?;
+        };
         match order.as_str() {
             Some("displayName") => Ok(Self::Field("displayName")),
             Some("id") => Ok(Self::Field("id")),

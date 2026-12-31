@@ -21,9 +21,10 @@ use agistack_cua_contracts::{
     TOPIC_CUA_OPERATION_SUBMIT,
 };
 use agistack_plugin_sdk::native::{
-    EventEnvelope, PluginFactory, PluginManifestV2, PrincipalContext, RuntimeError, RuntimeResult,
-    ScopedHostApi, ZeroPrivilegePlugin,
+    EventEnvelope, PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi,
 };
+#[cfg(any(feature = "legacy", test))]
+use agistack_plugin_sdk::native::{PluginFactory, PluginManifestV2, ZeroPrivilegePlugin};
 use agistack_ptc_wasm::WasmtimePtcRuntime;
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -43,6 +44,7 @@ use listing::Listing;
 mod routes;
 #[path = "screenshots.rs"]
 mod screenshots;
+#[cfg(any(feature = "legacy", test))]
 #[path = "skill.rs"]
 mod skill;
 
@@ -207,6 +209,7 @@ impl CuaPlugin {
         }
     }
 
+    #[cfg(any(feature = "legacy", test))]
     pub fn build_manifest() -> PluginManifestV2 {
         let mut manifest = crate::manifest();
         manifest.runtime.parallel = false;
@@ -263,6 +266,7 @@ fn helper_path(settings: &Value, fallback: Option<&str>) -> RuntimeResult<String
     Ok(path.to_string())
 }
 
+#[cfg(any(feature = "legacy", test))]
 #[async_trait]
 impl ZeroPrivilegePlugin for CuaPlugin {
     fn manifest(&self) -> PluginManifestV2 {
@@ -270,32 +274,12 @@ impl ZeroPrivilegePlugin for CuaPlugin {
     }
 
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
-        // The helper and data directory belong to the local desktop user. A
-        // remote profile must not read those grants, spawn processes or publish tools.
+        let engine = self.acquire(host).await?;
+        routes::register_routes(host, engine.clone())?;
         if host.runtime_profile() != "desktop" {
-            let engine = DshCuaEngine::new(
-                Arc::new(CuaProviderRegistry::new()),
-                Arc::new(CuaPermissionStore::in_memory().with_system_input_locked(true)),
-                "",
-            );
-            return routes::register_routes(host, Arc::new(engine));
+            return Ok(());
         }
         let settings = host.settings_get();
-        let max_click_hold_ms = settings
-            .get("max_click_hold_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_MAX_CLICK_HOLD_MS);
-
-        let engine = self
-            .desktop
-            .acquire(self, host, &settings, max_click_hold_ms)
-            .await?;
-
-        engine.device.register_native(engine.clone());
-
-        // 1. Register HTTP routes for Settings & Permission UI.
-        routes::register_routes(host, Arc::clone(&engine))?;
-
         // HarnessRuntime publishes deletion as the authenticated session tool.
         // Neither privileged tool-call fallback nor a conversation alias is valid here.
         let retiring = Arc::clone(&engine);
@@ -397,6 +381,37 @@ impl ZeroPrivilegePlugin for CuaPlugin {
             )?;
         }
 
+        self.operations(host, engine)
+    }
+}
+impl CuaPlugin {
+    async fn acquire(&self, host: &ScopedHostApi) -> RuntimeResult<Arc<DshCuaEngine>> {
+        // The helper and data directory belong to the local desktop user. A
+        // remote profile must not read those grants, spawn processes or publish tools.
+        if host.runtime_profile() != "desktop" {
+            let engine = DshCuaEngine::new(
+                Arc::new(CuaProviderRegistry::new()),
+                Arc::new(CuaPermissionStore::in_memory().with_system_input_locked(true)),
+                "",
+            );
+            return Ok(Arc::new(engine));
+        }
+        let settings = host.settings_get();
+        let max_click_hold_ms = settings
+            .get("max_click_hold_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_MAX_CLICK_HOLD_MS);
+
+        let engine = self
+            .desktop
+            .acquire(self, host, &settings, max_click_hold_ms)
+            .await?;
+
+        engine.device.register_native(engine.clone());
+
+        Ok(engine)
+    }
+    fn operations(&self, host: &ScopedHostApi, engine: Arc<DshCuaEngine>) -> RuntimeResult<()> {
         // 3. Handle `tools.invoke.cua` (raw structured operation).
         {
             let eng = Arc::clone(&engine);
@@ -578,6 +593,9 @@ impl ZeroPrivilegePlugin for CuaPlugin {
     }
 }
 
+#[path = "resource.rs"]
+mod resource;
+
 pub struct CuaFactory {
     desktop: desktop::Desktop,
     permissions_path: PathBuf,
@@ -623,6 +641,7 @@ impl CuaFactory {
     }
 }
 
+#[cfg(any(feature = "legacy", test))]
 pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginManifestV2> {
     // Both 0.4 releases predate the packaged helper and permission checks.
     if !matches!(
@@ -675,6 +694,7 @@ pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginMa
     Some(previous)
 }
 
+#[cfg(any(feature = "legacy", test))]
 impl PluginFactory for CuaFactory {
     fn guest_contract(&self) -> PluginManifestV2 {
         crate::manifest()
@@ -699,88 +719,5 @@ impl PluginFactory for CuaFactory {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use agistack_adapters_cua::{
-        cua_bridge::wrap_cua_program, CuaAppDescriptor, CuaConsentChoice, MockCuaProvider,
-    };
-    use agistack_core::agent::ptc::{PtcQuota, PtcRequest};
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn absolute_helper_setting_takes_precedence_over_environment_fallback() {
-        let dir = std::env::temp_dir();
-        let configured = dir.join("configured");
-        let fallback = dir.join("fallback");
-        assert_eq!(
-            helper_path(&json!({"helper_bin": configured}), fallback.to_str()).unwrap(),
-            configured.to_str().unwrap()
-        );
-        assert_eq!(
-            helper_path(&json!({"helper_bin": "  "}), fallback.to_str()).unwrap(),
-            fallback.to_str().unwrap()
-        );
-        assert!(helper_path(&json!({"helper_bin":"relative"}), fallback.to_str()).is_err());
-        assert!(helper_path(&json!({}), Some("relative")).is_err());
-    }
-    #[tokio::test]
-    async fn cua_run_code_executes_dsh_object_api_inside_quickjs_wasm() {
-        let reg = Arc::new(CuaProviderRegistry::new());
-        let mock = Arc::new(MockCuaProvider::default());
-        reg.register("cua-mock", mock.clone()).unwrap();
-        let perms = Arc::new(CuaPermissionStore::in_memory());
-        perms
-            .record_decision(
-                "sess-ptc",
-                &CuaAppDescriptor {
-                    id: "com.demo.Notes".into(),
-                    app_name: "Notes".into(),
-                    executable_path: None,
-                    icon_target: None,
-                    attributes: BTreeMap::new(),
-                },
-                CuaConsentChoice::SessionOnly,
-            )
-            .unwrap();
-        let engine = Arc::new(DshCuaEngine::new(reg, perms, ""));
-        let ptc = WasmtimePtcRuntime::new();
-
-        let code = r#"
-            const app = await cua.getApp("com.demo.Notes");
-            const wins = await app.getWindows();
-            const win = await app.getWindow(wins[0].windowId);
-            const tree = await win.getAccessibilityTree({ maxDepth: 4 });
-            const clickRes = await win.click("el-1");
-            const shot = await win.getScreenshot();
-            inspect("tree", tree, shot);
-            return { windowId: win.windowId, clicked: clickRes.dispatched };
-        "#;
-
-        let req = PtcRequest {
-            program_id: "test-cua-ptc".into(),
-            source: wrap_cua_program(code),
-            input: Value::Null,
-            allowed_tools: vec![TOOL_CUA.to_string()],
-            quota: PtcQuota::default(),
-        };
-        let invoker = Arc::new(EnginePtcInvoker {
-            listing: Listing::Provider,
-            engine: Arc::clone(&engine),
-            session_id: "sess-ptc".into(),
-            effects: CuaEffects::default(),
-        });
-        let outcome = ptc.execute_with_arc_invoker(&req, invoker).await.unwrap();
-
-        assert_eq!(outcome.output["result"]["windowId"], json!("win-1"));
-        assert_eq!(outcome.output["result"]["clicked"], json!(true));
-        let inspected = outcome.output["inspected"].as_array().unwrap();
-        assert_eq!(inspected.len(), 3);
-        assert_eq!(inspected[0], json!("tree"));
-        assert!(inspected[1].as_str().unwrap().contains("Button \"Submit\""));
-        assert_eq!(inspected[2]["width"], json!(1280));
-        assert!(mock.dispatched_methods().contains(&"click".to_string()));
-        assert!(mock
-            .dispatched_methods()
-            .contains(&"screenshot".to_string()));
-    }
-}
+#[path = "tests.rs"]
+mod tests;

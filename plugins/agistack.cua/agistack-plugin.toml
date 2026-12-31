@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.cua"
 name = "Desktop Computer Use"
 version = "0.5.1"
@@ -19,8 +19,15 @@ projections = []
 host_api = "^0.2.0"
 platforms = ["*"]
 
-[compatibility.service_contracts]
-cua = "^1.1.0"
+required_capabilities = ["host_port:desktop_control:v1"]
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:cua" = 1 }
+requires = { "capability:skills" = 1 }
 
 [runtime]
 parallel = true
@@ -51,7 +58,8 @@ required = [
     "event:publish:cua.operation.prepare",
     "event:subscribe:agent.session.deleted",
     "event:subscribe:host.plugin.activated",
-    "event:request:host.service.cua",
+    "event:request:host.desktop_control",
+    "desktop:control",
     "event:request:skills.register_runtime",
     "event:request:skills.unregister_runtime",
     "route:register:/status",
