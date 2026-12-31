@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-// Read-only CLI entrypoint for AGI Stack plugin version governance:
-//   inventory | deps | snapshot-baseline | precheck | plan
-// Requires zero signing keys and performs zero repository or market mutations.
+// AGI Stack plugin version governance. Publishing credentials are never required.
+// Only release-pr --write pushes a branch and opens a GitHub PR.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -11,6 +10,7 @@ import { loadChangesets, selectReleaseScope } from './changesets.mjs';
 import { detectChanges } from './change-detector.mjs';
 import { auditPluginContractChange } from './contract-audit.mjs';
 import { affectedPluginsForFiles, resolvePluginGraph } from './dependency-graph.mjs';
+import { runReleasePr } from './github-release-pr.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { createMockMarketAdapter } from './mock-market.mjs';
 import { createPayloadProbe } from './payload-probe.mjs';
@@ -38,29 +38,31 @@ const USAGE = `Usage: node scripts/plugin-governance/cli.mjs <command> [options]
   pr-gate            [--root <dir>] [--base-ref <ref>] [--pr-merge] [--changed-files <a,b>] [--mode strict|warn] [--policy <file>]
   snapshot-baseline  [--root <dir>]
   precheck           [--root <dir>] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--format json|markdown] [--strict-no-manual-bump]
-  plan               [--root <dir>] [--only <id,id,...> --published-dir <dir> | --plugin <id> | --release-group <name>] [--published-dir <dir> --candidate-dir <dir> [--only <id,id,...> --published-dir <dir> | --plugin-cli <path>]] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--source-sha <sha>] [--format json|markdown]
+  plan               [--root <dir>] [--only <id,id,...> | --plugin <id> | --release-group <name>] [--published-dir <dir> --candidate-dir <dir> [--plugin-cli <path>]] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--source-sha <sha>] [--format json|markdown]
   apply-plan         [--root <dir>] --plan <file> [--dry-run] [--write]
   verify-plan        [--root <dir>] [--plan <file>] [--baseline <file>] [--allow-resume]
+  release-pr         (--plugin <id> | --release-group <name>) --published-dir <dir> --candidate-dir <dir> [--plugin-cli <path>] [--client-releases <file>] [--dry-run | --write]
   publish-dry-run    [--root <dir>] [--plan <file>] [--baseline <file>] [--client-releases <file>] [--trusted-client-keys <file>]
   (precheck/plan/verify-plan/publish-dry-run/pr-gate/publisher-gate auto-load market/release-state.json if present; never touch live credentials or GitHub)`;
 
-function parseFlags(args) {
+function parseFlags(args, rejectDuplicates = false) {
   const opts = {};
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i];
     if (!tok.startsWith('--')) throw new Error(`Unexpected positional argument: ${tok}`);
     const eq = tok.indexOf('=');
+    const name = tok.slice(2, eq < 0 ? undefined : eq);
+    if (rejectDuplicates && Object.hasOwn(opts, name)) throw new Error('Duplicate option --' + name);
     if (eq > 0) {
-      opts[tok.slice(2, eq)] = tok.slice(eq + 1);
+      opts[name] = tok.slice(eq + 1);
       continue;
     }
-    const key = tok.slice(2);
     const next = args[i + 1];
     if (next !== undefined && !next.startsWith('--')) {
-      opts[key] = next;
+      opts[name] = next;
       i += 1;
     } else {
-      opts[key] = true;
+      opts[name] = true;
     }
   }
   return opts;
@@ -595,7 +597,7 @@ export function runCli(argv) {
     process.stdout.write(`${USAGE}\n`);
     return 0;
   }
-  const opts = parseFlags(rest);
+  const opts = parseFlags(rest, command === 'release-pr');
   const root = opts.root ? path.resolve(String(opts.root)) : process.cwd();
   switch (command) {
     case 'inventory':
@@ -622,6 +624,11 @@ export function runCli(argv) {
       return runPlanMode(root, opts, 'pr-precheck');
     case 'plan':
       return runPlanMode(root, opts, 'plan');
+    case 'release-pr':
+      return runReleasePr(root, opts).then(result => {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        return ['BLOCKED', 'DEFERRED_WAITING_FOR_CLIENT'].includes(result.action) ? 1 : 0;
+      });
     case 'apply-plan':
       return runApplyPlan(root, opts);
     case 'verify-plan':

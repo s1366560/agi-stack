@@ -410,6 +410,24 @@ function deliveryError(manifest) {
   if (manifest.schema_version !== '3.0') return spec ? 'delivery requires schema 3.0' : null;
   if (!isPlainObject(spec) || spec.abi_major !== 3 || manifest.runtime?.parallel !== true
       || manifest.runtime?.kind === 'native_module') return 'expected a parallel guest with delivery ABI 3';
+  if (manifest.ui?.native_companion) return 'v3 native programs must use restricted stdio';
+  if (spec.delegations !== undefined && !isPlainObject(spec.delegations)) return 'invalid delivery.delegations';
+  const peer = id => typeof id === 'string' && /^[a-z0-9][a-z0-9._-]{0,127}$/.test(id)
+    && !id.includes('..') && id !== 'host' && id !== manifest.id;
+  const exact = value => typeof value === 'string' && value.length > 0 && !value.includes('*');
+  for (const [handler, grant] of Object.entries(spec.delegations ?? {})) {
+    const required = manifest.permissions?.required ?? [];
+    if (manifest.runtime.kind !== 'wasm_module' || manifest.runtime.execution !== 'process'
+        || manifest.runtime.activation !== 'on_request'
+        || !manifest.events?.handles?.some(h => h.topic === handler)
+        || !exact(handler) || handler.startsWith('tools.invoke.')
+        || !isPlainObject(grant) || Object.keys(grant).length !== 4 || !peer(grant.source) || !peer(grant.provider)
+        || !manifest.dependencies?.some(dep => (dep.target ?? dep) === grant.provider)
+        || !exact(grant.permission) || !exact(grant.topic) || grant.topic.startsWith('host.')
+        || !required.includes('event:request:' + grant.topic) || !required.includes('storage:journal:self')) {
+      return 'delegated handler requires a declared source, provider, permission and journal';
+    }
+  }
   const mcpError = restrictedMcpError(manifest);
   if (mcpError) return mcpError;
   const uint = n => Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff;

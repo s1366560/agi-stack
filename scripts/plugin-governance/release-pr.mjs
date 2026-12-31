@@ -143,6 +143,9 @@ export function orchestrateReleasePr({
   forceVerifyUnchanged = false,
   pluginId,
   releaseGroup,
+  clientReleases = null,
+  trustedClientKeys = null,
+  hostCompatibilityPolicy = null,
 }) {
   const root = path.resolve(repoRoot);
   const gitAvailable = isGitRepo(root);
@@ -186,10 +189,13 @@ export function orchestrateReleasePr({
     detections,
     mode: 'plan',
     sourceSha: baseSha,
+    clientReleases,
+    trustedClientKeys,
+    hostCompatibilityPolicy,
   });
 
-  if (plan.status === 'BLOCKED') {
-    return { action: 'BLOCKED', plan, closed_prs: [] };
+  if (!['READY', 'NO_CHANGES'].includes(plan.status)) {
+    return { action: plan.status, plan, closed_prs: [] };
   }
 
   if (hasPendingPlan(root, scope, liveBaseline)) {
@@ -197,7 +203,8 @@ export function orchestrateReleasePr({
   }
   const openPrs = prClient?.listOpenReleasePrs?.() ?? [];
   const pending = new Map(openPrs.map(pr => [
-    pr.number, RELEASE_BRANCH_RE.exec(pr.branch)?.index === 0 ? readBranchPlan(root, pr.branch, remote) : null,
+    pr.number, RELEASE_BRANCH_RE.exec(pr.branch)?.index !== 0 ? null
+      : pr.head_sha ? readPlanFromRef(root, pr.head_sha) : readBranchPlan(root, pr.branch, remote),
   ]));
   const conflicts = openPrs.filter(pr => !ownsPendingPr(pr, baseBranch, scope, pending.get(pr.number)));
   if (conflicts.length) {
@@ -300,6 +307,7 @@ export function orchestrateReleasePr({
     runGit(root, ['commit', '-m', `chore(plugins): release plugins (${plan.plan_id})`]);
 
     if (remote) {
+      prClient?.checkBase?.();
       // Strictly plain `git push` (NEVER `--force` or `--force-with-lease`)
       runGit(root, ['push', '-u', remote, branchName]);
       pushed = true;

@@ -55,7 +55,17 @@ node scripts/plugin-governance/cli.mjs plan --base-ref "$BASE_SHA" \
 
 原子发布组使用 `--release-group <name>` 替代 `--plugin <id>`。同一份 changeset 中的无关插件可以分开发。显式分组的成员不可被单独选中。发布组约束版本规划与发布范围。客户端批量安装在同一把队列锁下检查冲突并整体入队，之后逐个提交，后续任务失败不会撤销已经成功的安装。
 
-[发布 PR 编排](../scripts/plugin-governance/release-pr.mjs)的 `orchestrateReleasePr` 接受同样的 `pluginId` 或 `releaseGroup` 选择。相同计划重跑时复用已有 PR。遇到其他范围的待审 PR 会返回 `BLOCK_RELEASE_PR_PENDING`，已合并计划尚未发布则返回 `BLOCK_RELEASE_PLAN_PENDING`。先完成该次发布，再从最新主分支重新规划。此约束保护串行更新的市场状态，不要求重发宿主。
+用[发布 PR 命令](../scripts/plugin-governance/github-release-pr.mjs)预览所选插件的版本、依赖与发布范围。候选包使用与已发布包相同的版本号，以便比较有效载荷。可传 `--client-releases <file>` 指定已验证客户端发布证明的 JSON 数组。
+
+```bash
+node scripts/plugin-governance/cli.mjs release-pr --plugin agistack.bot \
+  --published-dir "$PUBLISHED" --candidate-dir "$CANDIDATES" \
+  --plugin-cli ./target/debug/agistack-plugin
+```
+
+默认只在本地预览。实际创建发布 PR 时，在与官方 `origin/main` 同步且工作区干净的 `main` 上运行同一命令并加 `--write`，需要 Git 推送和 GitHub CLI 创建 PR 的权限。命令核对官方索引签名、账本和已打开的发布 PR，可用 `--release-group <name>` 选择一个发布组。此步骤无需市场签名私钥。
+
+相同计划重跑时复用已有 PR。遇到其他范围的待审 PR 会返回 `BLOCK_RELEASE_PR_PENDING`，已合并计划尚未发布则返回 `BLOCK_RELEASE_PLAN_PENDING`。先完成该次发布，再从最新主分支重新规划。此约束保护串行更新的市场状态，不要求重发宿主。
 
 发布时按平台收齐选中 MCP 插件的全部变体，再签一个归档。若远端已存在同版本发布，流程核对发布者、归档和有效载荷，只复用一致的结果。部分上传后中断时，重跑同一计划补齐缺失项，全部验证通过后再切换索引。GitHub Release 和市场索引属于不同系统，中断时可能已经存在未被索引收录的归档。
 
@@ -113,6 +123,14 @@ node scripts/build-restricted-mcp.mjs "$work/echo" --target linux-x86_64 --insta
 ```
 
 签名和验证沿用单包流程。宿主对每次启动读取的程序字节重新验摘要，只向受限进程提供只读可执行映像和标准输入输出。它没有工作区挂载、网络、环境变量透传或程序路径覆盖，禁止派生进程并限制内存、CPU 时间和响应大小。隔离失败则停止启动。现有需访问浏览器或工作区的 v2 程序仍使用原有契约。
+
+在开启用户命名空间的 Linux 环境里，可用静态探针检查沙箱中的进程、网络、文件和资源限制。
+
+```bash
+work=$(mktemp -d)
+cc -static -s crates/mcp/tests/fixtures/restricted-probe.c -o "$work/probe"
+AGISTACK_RESTRICTED_PROBE="$work/probe" cargo test --locked -p agistack-mcp --lib restricted -- --include-ignored
+```
 
 ### UI 组合
 
@@ -185,4 +203,4 @@ node --test tests/e2e/plugin_workspace_upgrade.mjs tests/e2e/plugin_bot_agent_up
 
 ### 集群数据保留
 
-动态 Cloud 使用 [PG 0021](../crates/storage-pg/migrations/0021_plugin_data_retirement.sql) 与共享凭据库。卸载只撤销本项目和配置实例的授权与配置密钥。仍有其他所有者时保留共享凭据和 KV。最后一个所有者退出后，在同一个事务内撤销共享凭据并登记数据代次。重装和彻底删除都会检查归属、数据版本及副本进度。存在会话、UI 引用、未退役策略、队列任务或过期的删除预览时拒绝删除。PG 路径不使用本地清理重试接口。只读种子部署无权清除共享数据。部署细节见 [Kubernetes 说明](kubernetes-operator.md)。
+动态 Cloud 需要迁移至 [PG 0022](../crates/storage-pg/migrations/0022_plugin_release_fences.sql)，包括 [0021 的数据退役记录](../crates/storage-pg/migrations/0021_plugin_data_retirement.sql) 和共享凭据库。旧队列中缺少安装实例标识的任务需重新发起。卸载只撤销本项目和配置实例的授权与配置密钥。仍有其他所有者时保留共享凭据和 KV。最后一个所有者退出后，在同一个事务内撤销共享凭据并登记数据代次。重装和彻底删除都会检查归属、数据版本及副本进度。存在会话、UI 引用、未退役策略、队列任务或过期的删除预览时拒绝删除。PG 路径不使用本地清理重试接口。只读种子部署无权清除共享数据。部署细节见 [Kubernetes 说明](kubernetes-operator.md)。
