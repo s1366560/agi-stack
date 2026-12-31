@@ -11,23 +11,44 @@ pub(super) fn configure(
     req: &McpSidecarRequest,
     cfg: &mut McpServerConfig,
     hash: Option<&str>,
-) -> bool {
+) -> RuntimeResult<bool> {
     if !host.runtime_profile().eq_ignore_ascii_case("desktop")
-        || hash.is_none()
         || req.plugin_id != "agistack.browser"
         || req.name != "agistack_browser"
         || std::env::var_os("AGISTACK_BROWSER_BRIDGE_URL").is_some()
         || std::env::var_os("AGISTACK_BROWSER_BRIDGE_TOKEN").is_some()
     {
-        return false;
+        return Ok(false);
     }
-    let (Ok(port), Ok(ticket)) = (
-        std::env::var("AGISTACK_DESKTOP_BRIDGE_PORT"),
-        std::env::var("AGISTACK_DESKTOP_BRIDGE_TOKEN"),
-    ) else {
-        return false;
-    };
-    bind(&mut cfg.transport, &port, &ticket)
+    let required = std::env::var("AGISTACK_DESKTOP_BRIDGE_REQUIRED").as_deref() == Ok("1");
+    let credentials = hash.and_then(|_| {
+        Some((
+            std::env::var("AGISTACK_DESKTOP_BRIDGE_PORT").ok()?,
+            std::env::var("AGISTACK_DESKTOP_BRIDGE_TOKEN").ok()?,
+        ))
+    });
+    select_bridge(&mut cfg.transport, credentials.as_ref(), required)
+}
+
+fn select_bridge(
+    transport: &mut McpTransportConfig,
+    credentials: Option<&(String, String)>,
+    required: bool,
+) -> RuntimeResult<bool> {
+    if credentials.is_some_and(|(port, ticket)| bind(transport, port, ticket)) {
+        return Ok(true);
+    }
+    // The packaged app owns the default endpoint. If it failed to start,
+    // do not let an unauthenticated process on the developer port take over.
+    if required
+        && matches!(transport, McpTransportConfig::Stdio {args, env, ..}
+        if args.iter().any(|arg| arg == DEFAULT)
+            || env.get("AGISTACK_BROWSER_BRIDGE_URL").is_some_and(|url| url == DEFAULT)
+            || (args.is_empty() && !env.contains_key("AGISTACK_BROWSER_BRIDGE_URL")))
+    {
+        return Err(RuntimeError::Other("MCP desktop bridge unavailable".into()));
+    }
+    Ok(false)
 }
 
 fn bind(transport: &mut McpTransportConfig, port: &str, ticket: &str) -> bool {
@@ -85,8 +106,17 @@ mod tests {
             env: [("AGISTACK_BROWSER_BRIDGE_URL".to_owned(), url.to_owned())].into(),
             cwd: None,
         };
+        assert!(select_bridge(&mut transport(DEFAULT), None, true).is_err());
+        assert!(select_bridge(
+            &mut transport(DEFAULT),
+            Some(&("0".into(), ticket.clone())),
+            true
+        )
+        .is_err());
+        assert!(!select_bridge(&mut transport(DEFAULT), None, false).unwrap());
+        assert!(!select_bridge(&mut transport("wss://custom.example/ws"), None, true).unwrap());
         let mut cfg = transport(DEFAULT);
-        assert!(bind(&mut cfg, "41501", &ticket));
+        assert!(select_bridge(&mut cfg, Some(&("41501".into(), ticket.clone())), true).unwrap());
         let McpTransportConfig::Stdio { args, env, .. } = cfg else {
             panic!()
         };

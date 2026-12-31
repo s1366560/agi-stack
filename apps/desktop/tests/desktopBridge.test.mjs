@@ -102,6 +102,7 @@ test('desktop respects external settings, opt-out and safe mode and clears inher
         AGISTACK_DESKTOP_BRIDGE_TOKEN: 'stale',
         AGISTACK_DESKTOP_BRIDGE_PORT: '1',
         AGISTACK_DESKTOP_BROWSER_UNAVAILABLE: '1',
+        AGISTACK_DESKTOP_BRIDGE_REQUIRED: '1',
         ...overrides,
       };
       const disableExternalPlugins = Object.keys(overrides).length === 0;
@@ -120,6 +121,7 @@ test('packaged desktop supplies a private bridge and rechecks browser availabili
   assert.ok(server);
   t.after(() => server.close());
   assert.equal(env.AGISTACK_DESKTOP_BROWSER_UNAVAILABLE, '1');
+  assert.equal(env.AGISTACK_DESKTOP_BRIDGE_REQUIRED, '1');
   assert.ok(server.port > 0 && server.port !== 9229);
   assert.equal(env.AGISTACK_DESKTOP_BRIDGE_PORT, String(server.port));
   assert.ok(env.AGISTACK_DESKTOP_BRIDGE_TOKEN === server.token && /^[0-9a-f]{64}$/.test(server.token));

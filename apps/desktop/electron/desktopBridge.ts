@@ -117,12 +117,16 @@ export async function startHostBrowserBridge(
   delete env.AGISTACK_DESKTOP_BRIDGE_TOKEN;
   delete env.AGISTACK_DESKTOP_BRIDGE_PORT;
   delete env.AGISTACK_DESKTOP_BROWSER_UNAVAILABLE;
+  delete env.AGISTACK_DESKTOP_BRIDGE_REQUIRED;
   if (opts.disableExternalPlugins || env.AGISTACK_BROWSER_BRIDGE_URL !== undefined
       || env.AGISTACK_BROWSER_BRIDGE_TOKEN !== undefined
       || env.AGISTACK_DESKTOP_BROWSER_BRIDGE === '0') return null;
   // Preserve dev broker discovery. Packaged installs must never trust an
   // unsolicited listener on 9229. Explicit plugin URLs still take precedence
   // because the host only substitutes these credentials for the default URL.
+  // Set before listen so a bind failure cannot silently route the default
+  // client to an unrelated listener on the development port.
+  if (opts.isPackaged) env.AGISTACK_DESKTOP_BRIDGE_REQUIRED = '1';
   const bridge = await startDesktopBridge(createChromeBridge, opts.isPackaged ? 0 : 9229, available);
   if (bridge) {
     env.AGISTACK_DESKTOP_BRIDGE_TOKEN = bridge.token;
