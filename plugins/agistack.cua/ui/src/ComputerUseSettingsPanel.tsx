@@ -66,6 +66,8 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
   const [sysPerms, setSysPerms] = useState<CuaSystemPermissionStateDto | null>(null);
   const [sysError, setSysError] = useState<string | null>(null);
   const [apps, setApps] = useState<CuaApplicationStateDto | null>(null);
+  const [confirmControl, setConfirmControl] = useState<string>();
+  useEffect(() => { setConfirmControl(undefined); }, [apps?.revision]);
   const [appsError, setAppsError] = useState<string | null>(null);
   const appRead = useRef(0);
   const reads = useRef(0);
@@ -225,14 +227,15 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     setActionError(null);
     try {
       const confirmed = (state:CuaApplicationStateDto) => {
-        const rows = request.decision === 'always_allow' ? state.grants : state.refusals;
+        const rows = request.decision === 'always_deny' ? state.refusals : state.grants;
         return rows.some(row => row.id === request.id && row.decision === request.decision);
       };
       let updated: CuaApplicationStateDto;
       try {
-        updated = await saveApplicationDecision(sdk, request);
+        updated = await saveApplicationDecision(sdk, {...request, revision: apps?.revision});
         if (!confirmed(updated)) throw Error();
       } catch (error) {
+        if (refusal(error) === 'conflict' || refusal(error) === 'cleanup') refreshAll();
         if (refusal(error)) throw error;
         // A lost write acknowledgement is checked with a read only. Never replay consent.
         const state = await fetchSavedApplications(sdk).catch(() => null);
@@ -258,17 +261,31 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     setNotice(null);
     setActionError(null);
     try {
-      if (row.decision === 'always_allow') {
-        await revokeApplicationGrant(sdk, row.id);
+      if (row.decision !== 'always_deny') {
+        await revokeApplicationGrant(sdk, row.id, apps?.revision);
       } else {
-        await retryApplicationApproval(sdk, row.id);
+        await retryApplicationApproval(sdk, row.id, apps?.revision);
       }
       refreshAll();
-    } catch {
-      report('write',true);
-      setActionError(tr('cua.appChangeFailed'));
+    } catch (error) {
+      if (refusal(error) === 'conflict' || refusal(error) === 'cleanup') {
+        refreshAll();
+        setActionError(tr(refusal(error) === 'cleanup' ? 'cua.cleanupWarning' : 'cua.conflict'));
+      } else {
+        report('write',true);
+        setActionError(tr('cua.appChangeFailed'));
+      }
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const changeLevel = async (row: CuaApplicationGrantDto) => {
+    setConfirmControl(undefined);
+    try {
+      await handleDecision({ id: row.id, decision: row.decision === 'always_view' ? 'always_allow' : 'always_view' });
+    } catch (error) {
+      setActionError(tr(refusal(error) === 'cleanup' ? 'cua.cleanupWarning' : refusal(error) === 'conflict' ? 'cua.conflict' : 'cua.appChangeFailed'));
     }
   };
 
@@ -488,7 +505,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
             platform={platform}
             locale={locale}
             busy={busyAction !== null}
-            checked={checked} onDecision={handleDecision}
+            checked={checked} revision={apps.revision} onDecision={handleDecision}
           />
         ) : apps && (
           <p className="cua-muted">{tr('cua.persistenceDesktopOnly')}</p>
@@ -503,7 +520,8 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
             {savedRows.map((row) => {
               const iconKey = row.icon_target ?? row.executable_path ?? '';
               const iconUrl = iconKey ? icons[iconKey] : undefined;
-              const isAllow = row.decision === 'always_allow';
+              const isAllow = row.decision !== 'always_deny';
+              const viewOnly = row.decision === 'always_view';
               return (
                 <li
                   key={row.id}
@@ -529,7 +547,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
                       {isAllow ? (
                         <>
                           <CheckCircle2 size={12} />
-                          <span>{tr('cua.alwaysAllow')}</span>
+                          <span>{tr(viewOnly ? 'cua.alwaysView' : 'cua.alwaysAllow')}</span>
                         </>
                       ) : (
                         <>
@@ -538,6 +556,20 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
                         </>
                       )}
                     </span>
+                    {isAllow && (viewOnly && confirmControl === row.id ? (
+                      <div className="cua-decision-actions" role="group" aria-label={tr('cua.upgrade')}>
+                        <span className="cua-muted">{tr('cua.decisionHint')}</span>
+                        <button type="button" onClick={() => setConfirmControl(undefined)}>{tr('cua.cancel')}</button>
+                        <button type="button" disabled={busyAction !== null} onClick={() => void changeLevel(row)}>
+                          {tr('cua.confirmDecision')}
+                        </button>
+                      </div>
+                    ) : (
+                      <button type="button" disabled={busyAction !== null}
+                        onClick={() => viewOnly ? setConfirmControl(row.id) : void changeLevel(row)}>
+                        {tr(viewOnly ? 'cua.upgrade' : 'cua.downgrade')}
+                      </button>
+                    ))}
                     <button
                       type="button"
                       onClick={() => void handleAskAgain(row)}

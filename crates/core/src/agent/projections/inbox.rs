@@ -89,34 +89,62 @@ pub fn claim_session_step_batch(
     is_turn_start: bool,
     timestamp_ms: u64,
 ) -> CoreResult<Vec<QueuedInput>> {
+    claim_step_batch(session, is_turn_start, false, timestamp_ms)
+}
+
+pub(in crate::agent) fn claim_resumed_step_batch(
+    session: &mut SessionLog,
+    timestamp_ms: u64,
+) -> CoreResult<Vec<QueuedInput>> {
+    claim_step_batch(session, true, true, timestamp_ms)
+}
+
+fn claim_step_batch(
+    session: &mut SessionLog,
+    is_turn_start: bool,
+    continuation: bool,
+    timestamp_ms: u64,
+) -> CoreResult<Vec<QueuedInput>> {
     let snap = fold_session_inbox(session)?;
     let mut batch = Vec::new();
     if is_turn_start && !snap.next_turn.is_empty() {
-        let mut claim_count = snap
-            .next_turn
-            .iter()
-            .take_while(|item| {
-                matches!(item.source, MessageSource::SubagentSettled { .. })
-                    || item.is_subagent_pause_notice()
-            })
-            .count();
-        if claim_count < snap.next_turn.len() {
-            claim_count += 1;
+        // A leased continuation owns only trailing child settlements. Do
+        // not advance a queued user request or a pending child approval.
+        let (start, count) = if continuation {
+            let trailing = snap
+                .next_turn
+                .iter()
+                .rev()
+                .take_while(|item| matches!(item.source, MessageSource::SubagentSettled { .. }))
+                .count();
+            (snap.next_turn.len() - trailing, trailing)
+        } else {
+            let prefix = snap
+                .next_turn
+                .iter()
+                .take_while(|item| {
+                    matches!(item.source, MessageSource::SubagentSettled { .. })
+                        || item.is_subagent_pause_notice()
+                })
+                .count();
+            (0, (prefix + 1).min(snap.next_turn.len()))
+        };
+        if count > 0 {
+            batch.extend(snap.next_turn.into_iter().skip(start).take(count));
+            session.append(
+                SessionEventPayload::InboxSpliced {
+                    target: InboxTarget::NextTurn,
+                    start,
+                    delete_count: count,
+                    inserted: vec![],
+                },
+                timestamp_ms,
+                None,
+                vec![],
+                "",
+                false,
+            )?;
         }
-        batch.extend(snap.next_turn.into_iter().take(claim_count));
-        session.append(
-            SessionEventPayload::InboxSpliced {
-                target: InboxTarget::NextTurn,
-                start: 0,
-                delete_count: claim_count,
-                inserted: vec![],
-            },
-            timestamp_ms,
-            None,
-            vec![],
-            "",
-            false,
-        )?;
     }
     if !snap.next_step.is_empty() {
         let len = snap.next_step.len();

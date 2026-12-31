@@ -29,7 +29,7 @@ pub use types::{
 
 use crate::agent::budget::{CostBudget, CostTracker};
 use crate::agent::projections::{
-    claim_session_step_batch, enqueue_session_input, fold_session_inbox,
+    claim_resumed_step_batch, claim_session_step_batch, enqueue_session_input, fold_session_inbox,
 };
 use crate::agent::session::{
     ContentBlock, EpochHeader, InboxTarget, MessageSource, QueuedInput, SessionEventPayload,
@@ -169,8 +169,11 @@ impl<'a> AgentLoopDriver<'a> {
             // Claim the admitted input even if stop interrupts tool discovery.
             // Otherwise a cancelled message runs when the next turn begins.
             let is_turn_start = step == 1;
-            let batch =
-                claim_session_step_batch(session, is_turn_start && !continuation, self.now_ms())?;
+            let batch = if is_turn_start && continuation {
+                claim_resumed_step_batch(session, self.now_ms())?
+            } else {
+                claim_session_step_batch(session, is_turn_start, self.now_ms())?
+            };
             if cancel.is_some_and(LoopCancellation::is_cancelled) {
                 return self.finish_turn(
                     session,

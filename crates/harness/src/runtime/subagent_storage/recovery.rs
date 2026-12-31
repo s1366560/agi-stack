@@ -1,6 +1,71 @@
 use super::*;
 use agistack_subagent_team_contracts::SPAWN_SUBAGENT_TOOL;
 
+fn terminal_receipt(input: &QueuedInput) -> Option<SubagentSettledEvent> {
+    let MessageSource::SubagentSettled {
+        sender_session_id,
+        summary,
+        stop_reason,
+    } = &input.source
+    else {
+        return None;
+    };
+    let data = input.message_id.strip_prefix("sub-settled-v2:")?;
+    let (id, path, parent_path, failed) =
+        serde_json::from_str::<(String, String, String, bool)>(data).ok()?;
+    if &id != sender_session_id {
+        return None;
+    }
+    Some(SubagentSettledEvent {
+        path,
+        parent_path,
+        failed,
+        child_session_id: id,
+        summary: summary.clone(),
+        stop_reason: stop_reason.clone(),
+    })
+}
+
+/// Restore only a confirmed terminal status for the exact persisted child.
+/// Live state and durable approvals are handled separately. Do not expose a
+/// previous provider's error prose through a history listing.
+pub(in crate::runtime) fn restore_child_outcomes(
+    log: &SessionLog,
+    children: &mut [SubagentRecordSummary],
+) {
+    if children.is_empty() {
+        return;
+    }
+    let mut receipts = std::collections::BTreeMap::new();
+    for event in log.iter_events().skip(log.inherited_event_count() as usize) {
+        let SessionEventPayload::InboxSpliced { inserted, .. } = &event.payload else {
+            continue;
+        };
+        for receipt in inserted.iter().filter_map(terminal_receipt) {
+            receipts
+                .entry(receipt.child_session_id.clone())
+                .and_modify(|prior: &mut Option<SubagentSettledEvent>| {
+                    if prior.as_ref() != Some(&receipt) {
+                        *prior = None;
+                    }
+                })
+                .or_insert(Some(receipt));
+        }
+    }
+    for child in children {
+        if let Some(Some(receipt)) = receipts.remove(&child.child_session_id) {
+            child.status = if receipt.failed {
+                SubagentStatus::Failed
+            } else {
+                SubagentStatus::Settled
+            };
+            child.stop_reason = Some(receipt.stop_reason);
+            child.path = receipt.path;
+            child.parent_path = receipt.parent_path;
+        }
+    }
+}
+
 // Only scan the parent's own history. Forked events do not give a child
 // authority over siblings, and path reuse must not select an arbitrary child.
 pub(super) fn settlement(
@@ -25,32 +90,10 @@ pub(super) fn settlement(
                 found = Some(receipt);
                 continue;
             }
-            let MessageSource::SubagentSettled {
-                sender_session_id,
-                summary,
-                stop_reason,
-            } = &input.source
+            let Some(receipt) = terminal_receipt(input)
+                .filter(|r| r.child_session_id == target || r.path == target)
             else {
                 continue;
-            };
-            let Some(data) = input.message_id.strip_prefix("sub-settled-v2:") else {
-                continue;
-            };
-            let Ok((id, path, parent_path, failed)) =
-                serde_json::from_str::<(String, String, String, bool)>(data)
-            else {
-                continue;
-            };
-            if &id != sender_session_id || (id != target && path != target) {
-                continue;
-            }
-            let receipt = SubagentSettledEvent {
-                path,
-                parent_path,
-                failed,
-                child_session_id: id,
-                summary: summary.clone(),
-                stop_reason: stop_reason.clone(),
             };
             if found.as_ref().is_some_and(|prev| {
                 prev != &receipt
@@ -67,7 +110,7 @@ pub(super) fn settlement(
 }
 
 impl HarnessRuntime {
-    pub(super) async fn parent_history(
+    pub(in crate::runtime) async fn parent_history(
         &self,
         sid: &str,
         tenant: Option<&str>,

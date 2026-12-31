@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { assertBinaryExists, waitUntil } from '../lib/env.mjs';
 import { McpStdioClient } from '../lib/mcp_stdio.mjs';
+import './access.mjs';
+import './search.mjs';
 
 const helper = resolve(process.env.AGISTACK_CUA_TEST_HELPER || 'target/debug/agistack-cua-helper');
 const options = { skip: process.platform !== 'darwin' || !process.env.AGISTACK_CUA_TEST_HELPER };
@@ -14,8 +16,8 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   const mcp = new McpStdioClient({ command: assertBinaryExists('cua-mcp'), args: ['--helper-bin', helper] });
   t.after(() => mcp.close());
   await mcp.initialize();
-  const call = async (code, error) => {
-    const { result } = await mcp.callTool('cua_run_code', { code });
+  const call = async (code, error, timeout_ms) => {
+    const { result } = await mcp.callTool('cua_run_code', { code, timeout_ms });
     const text = result.content[0].text;
     if (error) {
       assert.equal(result.isError, true);
@@ -144,7 +146,11 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   const partial = await call(select + `return await win.getScreenshot(${crop})`);
   assert.equal(partial.width, region.width);
   assert.equal(partial.height, region.height);
-  const ocr = await call(select + `return await win.getText(${crop})`);
+  // The first local Vision call initializes the recognizer in this helper.
+  // Keep every subsequent read and all writes on the unmodified PTC budget.
+  const ocrStart = performance.now();
+  const ocr = await call(select + `return await win.getText(${crop})`, undefined, 30_000);
+  t.diagnostic(`First window OCR (crop): ${Math.round(performance.now() - ocrStart)} ms`);
   assert.equal(ocr.width, shot.width);
   assert.equal(ocr.height, shot.height);
   assert.equal(ocr.truncated, false);
@@ -156,7 +162,9 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
     assert.ok(bounds.width > 0 && bounds.x + bounds.width <= region.x + region.width);
     assert.ok(bounds.height > 0 && bounds.y + bounds.height <= region.y + region.height);
   }
+  const warmStart = performance.now();
   const full = await call(select + 'return await win.getText()');
+  t.diagnostic(`Second window OCR (full): ${Math.round(performance.now() - warmStart)} ms`);
   assert.ok(full.lines.some((line) => line.text.includes('LANTERN')));
   assert.doesNotMatch(JSON.stringify(full), /private-fixture-sentinel|SENSITIVE|data:image|elementId/i);
   for (const operation of [`win.getScreenshot(${crop})`, 'win.getText()']) {
@@ -209,6 +217,9 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
     select + 'return await win.waitForElement({title:"CUA Apply"},{maxElements:1})',
   );
   assert.equal(incomplete.status, 'incomplete');
+  const limited = await call(select + 'return await win.getSnapshot({maxElements:1})');
+  assert.equal(limited.truncated, true);
+  assert.equal(limited.observationStatus, 'limit');
   assert.ok(fields.some((el) => el.title === 'CUA Apply' && el.canPress));
   assert.ok(!fields.some((el) => el.role === 'AXSecureTextField'));
   assert.doesNotMatch(JSON.stringify(fields), /private-fixture-sentinel/);
@@ -529,7 +540,7 @@ test(
     await waitUntil(() => state().text === 'recovered', { label: 'corrected input' });
     // Once a program actually mutated the window it must not automatically replay.
     mock.clearQueue();
-    const interrupted = write + 'throw new Error("after-write");';
+    const interrupted = write.replace('"recovered"', '"verify-once"') + 'throw new Error("after-write");';
     mock.enqueueTurns([
       { toolCalls: [{ id: 'partial-write', name: 'cua_run_code', arguments: { code: interrupted } }] },
       { text: 'unexpected' },
@@ -537,7 +548,12 @@ test(
     const unknown = await send(recovery.session_id,'Simulate failure after write.',[
       ['partial-write','cua_run_code'],
     ]);
+    const unconfirmed = findToolResults(await host.json('GET', path + '/events'), 'partial-write');
+    assert.equal(unconfirmed.length, 1);
+    assert.equal(unconfirmed[0].error?.effect, 'unknown');
+    assert.equal(unconfirmed[0].error?.code, 'CUA_OUTCOME_UNKNOWN');
     assert.equal(unknown.reason, 'error');
+    await waitUntil(() => state().text === 'verify-once', { label: 'single write before the interrupted script' });
     assert.match(await run(press), /fixture-invoked/);
     await waitUntil(() => state().presses === 1, { label: 'native feedback from installed plugin' });
     const handle = (await run(select + 'return app.appHandle')).match(/[0-9a-fA-F-]{36}/)?.[0];

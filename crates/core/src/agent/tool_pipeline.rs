@@ -570,6 +570,38 @@ pub fn serialize_core_error(err: &CoreError) -> String {
     err.to_string()
 }
 
+// Provider diagnostics never authorize a continuation. Only the separately
+// decoded desktop permission envelope carries a trusted target.
+pub(crate) fn desktop_diagnostic(code: &str) -> Option<&'static str> {
+    const CODES: &[&str] = &[
+        "APP_NOT_RUNNING",
+        "APP_NOT_INSTALLED",
+        "APP_AMBIGUOUS",
+        "APP_TARGET_FORBIDDEN",
+        "APP_TARGET_MISMATCH",
+        "DESKTOP_LOCKED",
+        "DESKTOP_UNAVAILABLE",
+        "UNSUPPORTED_OPERATION",
+        "AX_UNAVAILABLE",
+        "INVALID_WINDOW",
+        "AMBIGUOUS_WINDOW",
+        "STALE_WINDOW",
+        "STALE_ELEMENT",
+        "SCREENSHOT_REQUIRED",
+        "AMBIGUOUS_HIT",
+        "NO_FOCUS",
+        "NOT_PRESSABLE",
+        "INVALID_ELEMENT",
+        "INVALID_APP_HANDLE",
+        "APP_ACCESS_DENIED",
+        "APP_NOT_AVAILABLE",
+        "CUA_OUTCOME_UNKNOWN",
+        "NATIVE_HELPER_ERROR",
+        "STALE_SNAPSHOT",
+    ];
+    CODES.iter().copied().find(|c| *c == code)
+}
+
 pub(crate) fn extract_structured_tool_error_code(err_text: &str) -> Option<&'static str> {
     let mut trimmed = err_text.trim();
     loop {
@@ -611,7 +643,7 @@ pub(crate) fn extract_structured_tool_error_code(err_text: &str) -> Option<&'sta
         "PATH_ESCAPE_DENIED" => Some("PATH_ESCAPE_DENIED"),
         "SYMLINK_ESCAPE_DENIED" => Some("SYMLINK_ESCAPE_DENIED"),
         "SYMLINK_WRITE_DENIED" => Some("SYMLINK_WRITE_DENIED"),
-        _ => None,
+        _ => desktop_diagnostic(prefix),
     }
 }
 

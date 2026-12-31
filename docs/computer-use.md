@@ -1,16 +1,29 @@
 # Desktop Computer Use
 
 Install the signed `agistack.cua` plugin on a Desktop version supporting
-the CUA 1.1.0 service contract. The plugin includes the native helper for
+the CUA and Agent Runtime 1.2.0 service contracts for inline review. The plugin includes the native helper for
 macOS, Windows and Linux on x86-64 and ARM64. Desktop verifies the local
 variant and connects over private stdio in the signed-in user's session.
 A mismatch with the `AgiStackComputerUseIPC-4` protocol fails during initialization.
 
 ## Getting started
 
-Enable Computer Use and grant access to the intended running application in
-its settings. The initial system permission check is silent. When an operation
-needs additional access, follow the prompt for that capability.
+Enable Computer Use and describe the task in chat. The local owner sees a
+card for the verified app when a new capability is needed. **View** allows
+inspection. **View and control** also allows input. The decision persists on
+this device for the identified app. Declining an upgrade keeps view access.
+Use the card or Computer Use settings to reduce or revoke saved access.
+Tool approval, application access and OS permission are separate decisions.
+
+Use `cua.getApp(id)` for reading. When the task requires input, request
+`cua.getApp(id, {access: 'control'})` to avoid a second prompt. If the user
+asked to open an installed app, the macOS helper can verify a unique local
+identity and use `launchIfNeeded: true` with control access. Check
+`launchIfNeeded` in the advertised capabilities first. Reuse a running
+instance and read back the intended window and field before editing. A
+missing value does not mean the field is empty. Check for user edits and
+preserve existing content. After an uncertain write, inspect the result
+before deciding the next step. Never replay the whole script to verify it.
 
 For local testing, run `make plugin-local PLUGIN=agistack.cua` followed by
 `make dev-desktop LOCAL_MARKET=1` and install the local package. Both build
@@ -50,14 +63,15 @@ window can expose accessibility actions even when targeted keys and captures
 are unavailable. Changing a Computer Use grant does not grant OpenSky access.
 Its screen sharing controls are described in [OpenSky](opensky.md).
 
-If a tool stops before dispatch because a permission is missing, return to
-the original conversation after granting access. The client can check the
-permission automatically across restarts. Select **Continue** to verify the
-original process, application consent and, when applicable, the selected
-window. A moved or replaced window, expired app permission or unavailable
-target can prevent continuation. Check the target and the recorded progress
-before submitting a new instruction. When delivery was uncertain, check the
-actual result before deciding what to do next.
+When macOS requires a permission, select the system authorization action in
+the original chat. Only that action enables automatic continuation for the
+requesting task. The client checks the permission, unlocked device, original
+process and any selected window again. Returning to the app alone grants
+nothing. Use **Cancel automatic continuation** to stop waiting without
+changing saved access. An expired wait, a restart or an older helper may
+require manual **Continue** after verification. Older signed packages keep
+their settings-based flow. A replaced window or an unconfirmed action may
+require inspecting the recorded result and issuing a fresh instruction.
 
 ## Helper updates
 

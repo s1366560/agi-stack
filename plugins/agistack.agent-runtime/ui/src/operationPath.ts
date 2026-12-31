@@ -35,7 +35,7 @@ export async function latestReceipt(
     const receipt: OperationReceipt = await routes.fetch<OperationReceipt>(
       receiptPath(sessionId, id));
     if (receipt.operation_id !== id || receipt.session_id !== sessionId) throw new Error();
-    if (!receipt.successor_id ||
+    if (receipt.desktop_review || !receipt.successor_id ||
         (receipt.status === 'failed' && receipt.failure?.actions.includes('resume'))) return receipt;
     id = receipt.successor_id;
   }

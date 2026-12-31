@@ -17,7 +17,7 @@ pub(crate) mod first_boot;
 pub(crate) mod install;
 mod instances;
 pub(crate) mod migration;
-mod permissions;
+pub(crate) mod permissions;
 mod provision;
 mod replacement;
 mod restart;

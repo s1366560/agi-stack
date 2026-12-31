@@ -20,7 +20,7 @@ pub(super) fn permission(r: &OperationReceipt) -> Option<(&'static str, &'static
     })
 }
 
-fn target<'a>(log: &'a SessionLog, turn: u32, code: &str) -> Option<&'a Value> {
+pub(super) fn target<'a>(log: &'a SessionLog, turn: u32, code: &str) -> Option<&'a Value> {
     log.iter_events().rev().find_map(|e| match &e.payload {
         Event::ToolResult {
             turn: t,

@@ -8,6 +8,9 @@ pub(crate) struct Capabilities {
     region: bool,
     subtree: bool,
     system_input: bool,
+    pub(crate) launch_if_needed: bool,
+    expected_field: bool,
+    pub(crate) renderer_accessibility: bool,
     needs_ax: bool,
     needs_screen: bool,
 }
@@ -47,6 +50,9 @@ impl Capabilities {
             methods,
             region: value["captureRegion"] == true,
             subtree: value["rootElementId"] == true,
+            launch_if_needed: value["launchIfNeeded"] == true,
+            renderer_accessibility: value["rendererAccessibility"] == true,
+            expected_field: value["expectedField"] == true,
             needs_ax: value["platform"] == "darwin" && value["accessibility"] == false,
             needs_screen: value["platform"] == "darwin" && value["screenRecording"] == false,
             system_input: value["systemInput"] == true,
@@ -92,6 +98,7 @@ impl Capabilities {
             req.method.as_str(),
             "getCapabilities" | "getHeldInputs" | "releaseHeldInputs"
         ) && (!self.supports(&req.method)
+            || req.params.get("expectedField").is_some() && !self.expected_field
             || req.params.get("rootElementId").is_some() && !self.subtree
             || req.params.get("region").is_some() && !self.region
             || matches!(req.method.as_str(), "getText" | "getInputCapabilities")
@@ -125,21 +132,29 @@ impl Capabilities {
             if let Some(method) = props.get_mut("method") {
                 if let Some(methods) = &self.methods {
                     let mut callable = methods.clone();
-                    // Allow one read to reach the permission check. Native
-                    // capabilities still describe only authorized methods.
-                    let blocked = if self.needs_ax {
-                        Some("listWindows")
+                    // Reads with a missing OS grant must reach the same
+                    // permission checkpoint from raw calls and QuickJS.
+                    let blocked: &[&str] = if self.needs_ax {
+                        &["listWindows"]
                     } else if self.needs_screen {
-                        Some("screenshot")
+                        &["screenshot", "getText"]
                     } else {
-                        None
+                        &[]
                     };
-                    if let Some(name) = blocked.filter(|name| !callable.contains(name)) {
-                        callable.push(name);
+                    for &name in blocked {
+                        if !callable.contains(&name) {
+                            callable.push(name);
+                        }
                     }
                     method["enum"] = json!(callable);
                 }
                 if let Some(fields) = props["params"]["properties"].as_object_mut() {
+                    if !self.expected_field {
+                        fields.remove("expectedField");
+                    }
+                    if !self.launch_if_needed {
+                        fields.remove("launchIfNeeded");
+                    }
                     if !self.region {
                         fields.remove("region");
                     }
@@ -154,12 +169,12 @@ impl Capabilities {
             if matches!(tool["name"].as_str(), Some("cua" | "cua_run_code")) {
                 if let Some(methods) = &self.methods {
                     let lead = if tool["name"] == "cua" {
-                        "Use exact appHandle and windowId. Each element operation requires the latest snapshotId and elementId."
+                        "Choose getApp access 'view' (default) for reads or 'control' for actions. Use exact appHandle and windowId. Each element operation requires the latest snapshotId and elementId."
                     } else if self.supports("getState")
                         && self.supports("listWindows")
                         && self.supports("getApp")
                     {
-                        "Fresh QuickJS. Use await cua.getApp(exactId), app.getWindows(), win.getSnapshot() and inspect(...). Read back with win.waitForElement(match). Never repeat an uncertain write."
+                        "Fresh QuickJS. Use await cua.getApp(exactId) for reads or await cua.getApp(exactId, {access:'control'}) for actions, then app.getWindows(), win.getSnapshot() and inspect(...). Read back with win.waitForElement(match). Never repeat an uncertain write."
                     } else {
                         "Fresh QuickJS. Inspect await cua.getCapabilities() before selecting an operation. Only use available methods."
                     };
@@ -208,10 +223,13 @@ pub(crate) fn reference(blocked: bool, hold: u64, caps: Option<&Capabilities>) -
     } else if caps.is_none_or(|c| c.supports("click")) {
         lines.push(format!("The click holdMs limit is {hold}. A bundled macOS click is a single unmodified AXPress. For a pixel click, first get a fresh full screenshot on that same window. Its mapping is single-use and expires after 30 seconds. Absolute pixels or relative:true integers 0..999."));
     }
+    if caps.is_some_and(|c| c.launch_if_needed) {
+        lines.push("When the task requires opening a verified installed app, use await cua.getApp(exactId, {access:'control', launchIfNeeded:true}). Do not retry an unconfirmed launch.".into());
+    }
     let help_by_method = [
         ("listApps", "await cua.listApps() or cua.getState() for running apps, only when discovery is needed."),
         ("findApps", "await cua.findApps(query)"),
-        ("getApp", "const app = await cua.getApp(exactId). A new app.appHandle does not inherit previous observations."),
+        ("getApp", "const app = await cua.getApp(exactId) for viewing, or await cua.getApp(exactId, {access:'control'}) for actions. A new app.appHandle does not inherit previous observations."),
         ("listWindows", "const matches = (await app.getWindows()).filter(w => w.title === title). Require matches.length === 1 before using const win = matches[0]. app.listWindows() is an alias. Or await app.getWindow(windowId)."),
         ("getState", "await win.getSnapshot({maxElements?, maxDepth?, showDiff?}) returns snapshotId, tree, elements and truncated. showDiff requests delta.added, updated and removed against the previous comparable read. Incomplete or incomparable reads return full observations."),
         ("getState", "await win.getElements() returns rows with elementId, role, title?, description?, value?, canSetValue, canPress, selected?. await win.getAccessibilityTree() returns text. Each read replaces IDs for that handle. Never compare truncated field prefixes as full values. On macOS long fields are limited to 256 characters."),

@@ -74,8 +74,12 @@ while True:
         if p["session_id"]=="cua-old" and not held:
             threading.Thread(target=release_old,args=(request["id"],result),daemon=True).start()
             continue
+    elif method=="openSettings":
+        assert p["permission"]=="accessibility"
+        (root/"requested").touch()
+        result=dict(opened=True)
     elif method=="getCapabilities":
-        result=dict(platform="darwin",systemInput=False,accessibility=(root/"authorized").exists(),screenRecording=(root/"drag").exists())
+        result=dict(platform="darwin",desktopLocked=False,systemInput=False,accessibility=(root/"authorized").exists(),screenRecording=(root/"drag").exists())
     elif method=="releaseHeldInputs" and held and p["session_id"]=="cua-old":
         held = False
         action("released")

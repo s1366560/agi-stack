@@ -192,7 +192,7 @@ impl PluginManager {
             .collect())
     }
 
-    fn validate_review(&self, review: &Review, revision: u64) -> Result<(), String> {
+    pub(crate) fn validate_review(&self, review: &Review, revision: u64) -> Result<(), String> {
         let basis = self.review_basis(&review.plugin_id)?;
         if (review.allow_notifications.is_some() && review.notification_granted.is_none())
             || review.current_version != basis.version

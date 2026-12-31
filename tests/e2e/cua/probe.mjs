@@ -26,6 +26,7 @@ export async function fixture(t, source = 'Fixture.swift') {
 <key>CFBundleName</key><string>CUA Probe</string></dict></plist>`,
   );
   execFileSync('swiftc', [join('tests/e2e/cua', source), '-o', bin]);
+  execFileSync('codesign', ['--force', '--sign', '-', '--identifier', id, join(root, 'Probe.app')]);
   child = spawn(bin, [file], {
     env: { HOME: root, PATH: '/usr/bin:/bin' },
     stdio: ['ignore', 'ignore', 'inherit'],

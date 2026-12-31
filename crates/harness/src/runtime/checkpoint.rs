@@ -1,7 +1,10 @@
 use agistack_core::{
     agent::{
         loop_driver::LoopCancellation,
-        session::{SessionEventPayload as Event, SessionHeader, SessionLog, TurnEndReason},
+        session::{
+            MessageSource, SessionEventEnvelope, SessionEventPayload as Event, SessionHeader,
+            SessionLog, TurnEndReason,
+        },
     },
     ports::{CoreError, CoreResult},
 };
@@ -31,6 +34,70 @@ pub struct ResumeCheckpoint<'a> {
 }
 
 impl ResumeCheckpoint<'_> {
+    /// Ignore only additive, typed child settlements. An edit, an approval
+    /// notice or other queued input establishes a different recovery boundary.
+    pub fn model_boundary(session: &SessionLog) -> Option<&Event> {
+        Self::boundary_event(session).map(|event| &event.payload)
+    }
+
+    fn boundary_event(session: &SessionLog) -> Option<&SessionEventEnvelope> {
+        session.iter_events().rev().find(|event| {
+            !matches!(&event.payload, Event::InboxSpliced { delete_count: 0, inserted, .. }
+                if !inserted.is_empty() && inserted.iter().all(|input|
+                    matches!(input.source, MessageSource::SubagentSettled { .. })))
+        })
+    }
+
+    /// Recheck on the leased log. The only supported drift from the reserved
+    /// tail is a suffix of child reports on the same failed model step. A
+    /// permission stop, crash recovery or upgrade retains the exact-tail fence.
+    fn accepts_late_reports(&self, session: &SessionLog) -> bool {
+        if self.upgrade.is_some() || self.tail >= session.next_seq() {
+            return false;
+        }
+        let Some(boundary) = Self::boundary_event(session) else {
+            return false;
+        };
+        let Event::TurnEnd { turn, reason } = boundary.payload else {
+            return false;
+        };
+        if boundary.seq >= self.tail || turn != self.turn {
+            return false;
+        }
+        for event in session
+            .iter_events()
+            .rev()
+            .skip_while(|e| e.seq >= boundary.seq)
+        {
+            match &event.payload {
+                Event::StepEnd { .. } => continue,
+                Event::AssistantMessage {
+                    turn,
+                    step,
+                    interrupted: true,
+                    tool_calls,
+                    ..
+                } if *turn == self.turn && *step == self.step && tool_calls.is_empty() => {
+                    if reason == TurnEndReason::MaxTokens {
+                        return true;
+                    }
+                }
+                Event::AssistantAttempt {
+                    turn,
+                    step,
+                    failure_code: Some(_),
+                    ..
+                } => {
+                    return reason == TurnEndReason::Error
+                        && *turn == self.turn
+                        && *step == self.step
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Reads any [`super::TurnExecutionOverrides`] persisted in the matching parent
     /// `operation.bound.v1` record so resumed turns preserve their original prompt,
     /// tool narrowing, and step cap and pass policy-digest verification.
@@ -67,16 +134,17 @@ impl ResumeCheckpoint<'_> {
     /// malformed batches may contain colliding IDs. Only a skip result for
     /// every call proves that none of those calls reached dispatch.
     pub fn turn_settled(session: &SessionLog, turn: u32, tail: u64) -> bool {
-        if super::stopped_turn::retired_pause(session) {
+        if tail != session.next_seq() || super::stopped_turn::retired_pause(session) {
             return false;
         }
+        let boundary = Self::boundary_event(session).map(|e| e.seq);
         let mut pending = std::collections::BTreeMap::new();
         for ev in session.iter_events() {
             match &ev.payload {
                 Event::TurnEnd { turn: t, reason }
                     if *t == turn
                         && (!matches!(reason, TurnEndReason::Error | TurnEndReason::MaxTokens)
-                            || ev.seq + 1 != tail) =>
+                            || boundary != Some(ev.seq)) =>
                 {
                     return false;
                 }
@@ -157,7 +225,7 @@ impl ResumeCheckpoint<'_> {
         let tail = session.last_event().map(|e| &e.payload);
         let consumed = self.step.saturating_sub(1);
         let eligible = match self.upgrade {
-            None => Self::turn_settled(session, self.turn, self.tail),
+            None => Self::turn_settled(session, self.turn, session.next_seq()),
             Some(id) => {
                 operation.is_some_and(|f| f.message_id == self.parent_message)
                     && matches!(tail,Some(Event::PluginCustom{plugin_id,event_type,payload})
@@ -167,7 +235,7 @@ impl ResumeCheckpoint<'_> {
                     && payload["tail"].as_u64().and_then(|n|n.checked_add(1))==Some(self.tail))
             }
         };
-        if session.next_seq() != self.tail
+        if (session.next_seq() != self.tail && !self.accepts_late_reports(session))
             || previous["message"] != self.parent_message
             || previous["policy"] != policy
             || previous["turn"] != self.turn
@@ -202,6 +270,116 @@ mod tests {
     use agistack_adapters_mem::InMemorySessionPersistence;
     use agistack_core::agent::session::{SurfaceOp, ToolEffect, ToolErrorInfo};
     use std::sync::Arc;
+
+    #[test]
+    fn late_child_receipts_preserve_only_the_original_interrupted_turn() {
+        use agistack_core::{enqueue_session_input, InboxTarget, MessageSource, QueuedInput};
+        let mut log = SessionLog::new("late-children");
+        for payload in [
+            Event::PluginCustom {
+                plugin_id: agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID.into(),
+                event_type: "operation.bound.v1".into(),
+                payload: serde_json::json!({"turn":1,"message":"op-parent","policy":"policy","limit":5}),
+            },
+            Event::TurnStart { turn: 1 },
+            Event::AssistantAttempt {
+                turn: 1,
+                step: 2,
+                failure_code: Some("PROVIDER_FAILURE".into()),
+                diagnostic_id: Some("model-failure".into()),
+                network_error: None,
+                stream: vec![],
+                usage: None,
+            },
+            Event::TurnEnd {
+                turn: 1,
+                reason: TurnEndReason::Error,
+            },
+        ] {
+            log.append(payload, 1, None, vec![], "test", false).unwrap();
+        }
+        let old_tail = log.next_seq();
+        let header: SessionHeader = serde_json::from_value(serde_json::json!({
+            "session_id":"late-children", "format_version":1, "created_at_ms":1, "updated_at_ms":1
+        }))
+        .unwrap();
+        let fence = InputFence {
+            answer_only: false,
+            follow_up: None,
+            operation_attempt: None,
+            sender: None,
+            admission: None,
+            message_id: "op-next",
+            session_created_at_ms: 1,
+            authorized: &|| true,
+        };
+        let reserved = ResumeCheckpoint {
+            parent_message: "op-parent",
+            tail: old_tail,
+            turn: 1,
+            step: 2,
+            revision: 1,
+            upgrade: None,
+        };
+        let remaining = |log: &SessionLog, cancel: &LoopCancellation| {
+            reserved.remaining_steps(log, "policy", &header, Some(&fence), cancel)
+        };
+        for id in ["a", "b", "c"] {
+            enqueue_session_input(
+                &mut log,
+                InboxTarget::NextTurn,
+                QueuedInput {
+                    message_id: format!("sub-settled-v2:[\"{id}\",\"{id}\",\"\",true]"),
+                    content: vec![],
+                    source: MessageSource::SubagentSettled {
+                        sender_session_id: id.into(),
+                        summary: "MODEL_POLICY_UNAVAILABLE".into(),
+                        stop_reason: "error".into(),
+                    },
+                },
+                2,
+            )
+            .unwrap();
+        }
+        assert!(ResumeCheckpoint::turn_settled(&log, 1, log.next_seq()));
+        assert!(!ResumeCheckpoint::turn_settled(&log, 1, old_tail));
+        // The receipt can also arrive after reservation and before the
+        // actor takes its lease. Only the same model failure can continue.
+        assert_eq!(remaining(&log, &LoopCancellation::new()).ok(), Some(4));
+        let cancelled = LoopCancellation::new();
+        cancelled.cancel();
+        assert!(remaining(&log, &cancelled).is_err());
+        for later in [
+            Event::TurnStart { turn: 2 },
+            Event::InboxSpliced {
+                target: InboxTarget::NextTurn,
+                start: 0,
+                delete_count: 1,
+                inserted: vec![],
+            },
+            Event::InboxSpliced {
+                target: InboxTarget::NextTurn,
+                start: 3,
+                delete_count: 0,
+                inserted: vec![QueuedInput {
+                    message_id: "user-message".into(),
+                    content: vec![],
+                    source: MessageSource::User,
+                }],
+            },
+        ] {
+            let mut changed = log.clone();
+            changed
+                .append(later, 3, None, vec![], "test", false)
+                .unwrap();
+            assert!(remaining(&changed, &LoopCancellation::new()).is_err());
+            assert!(!ResumeCheckpoint::turn_settled(
+                &changed,
+                1,
+                changed.next_seq()
+            ));
+        }
+    }
 
     #[test]
     fn resume_accepts_failed_results_but_rejects_missing_or_ambiguous_results() {

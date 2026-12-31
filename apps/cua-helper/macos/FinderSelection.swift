@@ -44,6 +44,7 @@ struct FinderSelection {
     else { throw Failure("stale_element", "Finder item changed. Read getElements() again") }
     let previous = attribute(outline, kAXSelectedRowsAttribute) as? [AXUIElement]
     let alreadySelected = previous?.count == 1 && previous?.first.map { CFEqual($0, row) } == true
+    try DesktopStatus.current.requireReady()
     guard
       AXUIElementSetAttributeValue(outline, kAXSelectedRowsAttribute as CFString, [row] as CFArray)
         == .success,

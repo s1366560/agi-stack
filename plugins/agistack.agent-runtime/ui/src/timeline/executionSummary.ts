@@ -5,6 +5,14 @@ import { scanTopLevelPartialStrings } from './partialJson';
 type Translate = UiSurface['i18n']['t'];
 
 export const executionEn = {
+  'progress.returns': 'Tool results ({count})',
+  'progress.unknown': 'Operations to verify ({count})',
+  'progress.failed': 'Failed or skipped operations ({count})',
+  'progress.children': 'Subagent reports ({count})',
+  'progress.incomplete': 'Unfinished ({count})',
+  'progress.policy': 'Model policy unavailable ({count})',
+  'progress.pending': 'Remaining tasks ({count})',
+  'progress.resume': 'On resume, the agent checks earlier changes before continuing the remaining work.',
   'execution.program': 'Program execution',
   'execution.desktop': 'Computer control',
   'execution.desktopScope': 'Per-app consent',
@@ -30,6 +38,14 @@ export const executionEn = {
   'execution.runnerFailed': 'Sandbox failed to start',
 };
 export const executionZh: Record<keyof typeof executionEn,string> = {
+  'progress.returns': '工具已返回 {count} 次',
+  'progress.unknown': '{count} 项操作结果待核实',
+  'progress.failed': '{count} 项操作失败或跳过',
+  'progress.children': '{count} 条子任务回执',
+  'progress.incomplete': '{count} 项未完成',
+  'progress.policy': '{count} 项受模型策略限制',
+  'progress.pending': '待办 {count} 项',
+  'progress.resume': '继续时，Agent 会先核实已有改动，再处理剩余工作。',
   'execution.program': '程序执行',
   'execution.desktop': '电脑控制',
   'execution.desktopScope': '按应用授权',

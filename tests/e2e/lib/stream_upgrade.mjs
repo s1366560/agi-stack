@@ -87,8 +87,8 @@ export function release(kit,id,edits,legacy,{desktopHelper,firstManifest}={}) {
   }[id];
   let previous=read(manifest).replace('parallel = true\n','').replace(/^version = ".+"$/m,'version = "'+old+'"');
   if (id==='agent-runtime') {
-    previous = previous.replace('agent-runtime = "^1.1.0"', 'agent-runtime = "^1.0.0"')
-      .replace(/^    "event:request:(?:cua\.permission|opensky\.sharing)\.check",\n/gm, '');
+    previous = previous.replace('agent-runtime = "^1.2.0"', 'agent-runtime = "^1.0.0"')
+      .replace(/^    "event:request:(?:cua\.permission\.(?:check|review)|opensky\.sharing\.check)",\n/gm, '');
     // The 0.2.6 signer never granted a dedicated continuation route.
     assert.doesNotMatch(previous, /\/operations\/\{id\}\/resume/);
   }

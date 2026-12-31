@@ -101,6 +101,7 @@ extension VirtualInput {
     try pressButton(button, at: start, target: target, number: map.number, flags: flags)
     for step in 1...8 {
       try await Task.sleep(for: .milliseconds(12))
+      try DesktopStatus.current.requireReady()
       let t = CGFloat(step) / 8
       let point = CGPoint(x: start.x + t * (end.x - start.x), y: start.y + t * (end.y - start.y))
       guard try target.checkedWindow() == map.number, bounds(target.window) == map.frame else {

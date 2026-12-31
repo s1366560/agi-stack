@@ -23,6 +23,7 @@ use crate::ports::{CoreError, CoreResult};
 
 use builtin::BuiltinFoldState;
 
+pub(super) use inbox::claim_resumed_step_batch;
 pub use inbox::{
     claim_session_step_batch, enqueue_session_input, fold_session_inbox, SessionInboxSnapshot,
 };

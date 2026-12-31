@@ -43,16 +43,41 @@ function receipt(outcome:string, remaining:string, turn=1, evidence=[4]) {
   }});
 }
 
-function mount(events:SessionEventDto[], latest=true) {
+function mount(events:SessionEventDto[], latest=true, openSettings?: () => void) {
   const [turn] = assembleTimeline(events);
   const send = vi.fn();
   render(<UiSurfaceProvider value={surface}>
-    <TimelineTurnView turn={turn} isLatestTurn={latest} onRetry={send}/>
+    <TimelineTurnView turn={turn} isLatestTurn={latest} onRetry={send} onOpenModelsSettings={openSettings}/>
   </UiSurfaceProvider>);
   return {turn, send};
 }
 
 afterEach(cleanup);
+
+it('distinguishes a model policy failure from a service failure and prevents blind replay', () => {
+  const settings = vi.fn();
+  const {send} = mount([start,input,tool,result,attempt('MODEL_POLICY_UNAVAILABLE',2,true),partial,error],true,settings);
+  expect(screen.getByText(en['timeline.failure.MODEL_POLICY_UNAVAILABLE'])).toBeInTheDocument();
+  expect(screen.getAllByText('Work so far')).toHaveLength(1);
+  expect(screen.queryByRole('button',{name:'Regenerate'})).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:en['timeline.network.models']}));
+  expect(settings).toHaveBeenCalledOnce();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('keeps a late child receipt on its interrupted parent without showing it as user guidance', () => {
+  const notification = ev(9,{type:'inbox_spliced',data:{
+    target:'next_step',start:0,delete_count:0,inserted:[{
+      message_id:'child-report',content:[{kind:'text',text:'private child message'}],
+      source:{kind:'subagent_settled',sender_session_id:'child',summary:'private',stop_reason:'error'},
+    }],
+  }});
+  const turns = assembleTimeline([start,input,attempt('PROVIDER_FAILURE',2,false),error,notification]);
+  expect(turns).toHaveLength(1);
+  expect(turns[0].status).toBe('failed');
+  expect(turns[0].hasHumanInterruption).toBe(false);
+  expect(JSON.stringify(turns)).not.toContain('private child message');
+});
 
 it.each([
   ['blocked', 'Verify installation', 'Task blocked'],

@@ -3,4 +3,4 @@
 /**
  * Request payload for `POST /access/revoke` and `POST /access/retry-approval`.
  */
-export type CuaApplicationIdRequest = { id: string, };
+export type CuaApplicationIdRequest = { revision?: string, id: string, };

@@ -159,15 +159,14 @@ impl SessionInbox {
             .unwrap_or(false)
     }
 
-    pub fn has_target_for_tenant(&self, target: InboxTarget, active_tenant: Option<&str>) -> bool {
-        self.inner
-            .lock()
-            .map(|g| {
-                g.queue.iter().any(|item| {
-                    item.target == target && tenant_matches(&item.expected_tenant, active_tenant)
-                })
+    pub fn has_next_step(&self, tenant: &str, accepts: impl Fn(&QueuedInput) -> bool) -> bool {
+        self.inner.lock().is_ok_and(|g| {
+            g.queue.iter().any(|item| {
+                item.target == InboxTarget::NextStep
+                    && tenant_matches(&item.expected_tenant, Some(tenant))
+                    && accepts(&item.input)
             })
-            .unwrap_or(false)
+        })
     }
 
     pub fn is_empty(&self) -> bool {

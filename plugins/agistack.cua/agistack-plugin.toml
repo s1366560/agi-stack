@@ -20,7 +20,7 @@ host_api = "^0.2.0"
 platforms = ["*"]
 
 [compatibility.service_contracts]
-cua = "^1.1.0"
+cua = "^1.2.0"
 
 [runtime]
 parallel = true
@@ -44,6 +44,7 @@ required = [
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.cua",
     "event:handle:cua.permission.check",
+    "event:handle:cua.permission.review",
     "event:handle:tools.invoke.cua_run_code",
     "event:handle:tools.invoke.cua_reset",
     "event:handle:tools.invoke.cua_get_api_reference",
@@ -93,6 +94,10 @@ description = "Published when a validated CUA operation is submitted after conse
 [[events.publishes]]
 topic = "cua.operation.prepare"
 description = "Published immediately before a CUA operation executes on the native provider"
+
+[[events.handles]]
+topic = "cua.permission.review"
+description = "Review one local owner decision on a bound Computer Use operation"
 
 [[events.handles]]
 topic = "cua.permission.check"

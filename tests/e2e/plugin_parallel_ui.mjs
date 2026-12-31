@@ -47,7 +47,9 @@ isolation = "sandbox"
 [[ui.slots]]
 slot = "rightbar.tab.body"
 id = "notes"
-title = "Notes ${version}"
+# Keep the slot contract stable on rollback. The signed title and body render
+# the active version independently of this launcher label.
+title = "Notes"
 scope = "session"
 renderer = "client_module"
 entry = "ui/client.mjs"
@@ -170,7 +172,9 @@ async function open(page,v) {
   if (!await sidebar.isVisible()) await chat(page).getByTestId('toggle-rightbar-btn').click();
   await sidebar.getByTestId('rightbar-add-btn').waitFor();
   if (!await sidebar.getByTestId('rightbar-guide').isVisible()) await sidebar.getByTestId('rightbar-add-btn').click();
-  await clickGuestControl(sidebar.getByTestId('rightbar-guide-notes').filter({hasText:'Notes '+v}));
+  await clickGuestControl(sidebar.getByTestId('rightbar-guide-notes').filter({hasText:'Notes'}));
+  // During the deliberate import failure, the retry surface precedes the frame.
+  if (v) await page.locator(bodySelector(v)).waitFor({state:'attached'});
 }
 async function assertPanel(page,v) {
   const panel = body(page,v);
@@ -199,7 +203,7 @@ async function exercise(page,api,update,first,interrupt=false) {
   const modules = '**/plugins/'+id+'/leases/*/modules/*/ui/';
   const failEntry = route=>route.abort('failed');
   if (interrupt) await page.route(modules+'client.mjs',failEntry);
-  await open(page,2);
+  await open(page,interrupt ? undefined : 2);
   if (interrupt) {
     const sidebar = layoutFrame(page).getByTestId('right-sidebar-host');
     const retry = page.locator('[data-host-region=right] [data-slot="rightbar.tab.body"] > button');
@@ -334,9 +338,13 @@ test('Chrome renews independent signed panels across two pages and delayed impor
     await open(b,1);
     await layoutFrame(b).getByTestId('rightbar-tab-notes').waitFor();
     assert.notEqual(await assertPanel(b,1),other);
+    assert.equal(await assertPanel(a,1),ids[0]);
     await b.getByTestId('host-sign-out').click();
+    await b.locator('dialog[open]').getByRole('button', {name:/^(Sign out|退出登录)$/}).click();
     await b.getByTestId('host-login-submit').waitFor();
-    await assertPanel(a,1);
+    // The shared browser context broadcasts sign-out to both tabs.
+    await a.getByTestId('host-login-submit').waitFor();
+    await a.locator(bodySelector(1)).waitFor({state:'detached'});
     await login(a);
     await restored(a,ids);
     await open(a,1);

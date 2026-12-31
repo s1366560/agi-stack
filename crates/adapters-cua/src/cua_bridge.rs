@@ -102,7 +102,16 @@ pub fn cua_run_output(outcome: PtcOutcome, held: Vec<CuaHeldInput>) -> Value {
             );
         }
     }
+    let mut failure_codes = Vec::new();
     for record in &mut records {
+        if record.tool == TOOL_CUA && record.is_error {
+            if let Some(code) = record.output["code"].as_str().filter(|code| {
+                crate::provider_registry::public_failure(code)
+                    && !failure_codes.iter().any(|saved| saved == code)
+            }) {
+                failure_codes.push(code.to_owned());
+            }
+        }
         let method = record
             .arguments
             .get("method")
@@ -113,7 +122,7 @@ pub fn cua_run_output(outcome: PtcOutcome, held: Vec<CuaHeldInput>) -> Value {
         record.output = Value::Null;
     }
     let failed = records.iter().filter(|record| record.is_error).count();
-    json!({
+    let mut result = json!({
         "execution": {
             "status": if failed == 0 { "completed" } else { "partial_failure" },
             "total": records.len(),
@@ -124,7 +133,11 @@ pub fn cua_run_output(outcome: PtcOutcome, held: Vec<CuaHeldInput>) -> Value {
         "output_truncated": outcome.output_truncated,
         "tool_records": records,
         "held_inputs": held,
-    })
+    });
+    if !failure_codes.is_empty() {
+        result["execution"]["failure_codes"] = json!(failure_codes);
+    }
+    result
 }
 
 /// A failed program cannot complete its paired key-up or mouse-up operations.
@@ -199,6 +212,11 @@ function __cuaCreateApi(dispatch) {
   function createSurface(target, capabilities, paramsFor, requireAx, requireKb) {
     function checkMethod(method) {
       const native = method === "waitForElement" ? "getState" : method;
+      // These reads must reach the host permission checkpoint even
+      // when the OS omits them from the helper's list of granted methods.
+      if (capabilities.platform === "darwin" &&
+          ((method === "listWindows" && capabilities.accessibility === false) ||
+           (["getText", "screenshot"].includes(method) && capabilities.screenRecording === false))) return;
       if (Array.isArray(capabilities.methods) && !capabilities.methods.includes(native)) {
         throw new Error("UNSUPPORTED_OPERATION: " + method + " is not supported. Refresh cua.getCapabilities().");
       }
@@ -218,6 +236,19 @@ function __cuaCreateApi(dispatch) {
       return { useSystemInput };
     };
     const elementParams = () => ({ snapshotId: currentSnapshot(target) });
+    const contentGuard = (options) => {
+      const opts = checkedOptions(options, ["expectedField"]);
+      if (opts.expectedField === undefined) return {};
+      if (capabilities.expectedField !== true || !target.windowId) {
+        throw new Error("UNSUPPORTED_OPERATION: cannot guard content in this window");
+      }
+      const field = checkedOptions(opts.expectedField, ["elementId", "value"]);
+      if (typeof field.elementId !== "string" || !field.elementId.trim() ||
+          typeof field.value !== "string") {
+        throw new Error("INVALID_PARAMS: expected a current elementId and complete field value");
+      }
+      return { expectedField: { elementId: field.elementId, value: field.value } };
+    };
 
     const observe = async (options, details) => {
       requireAx();
@@ -248,7 +279,12 @@ function __cuaCreateApi(dispatch) {
         if (!Array.isArray(state.elements)) {
           throw new Error("Structured elements unavailable. Use getAccessibilityTree() for text.");
         }
-        return state.elements;
+        const rows = state.elements.slice();
+        Object.defineProperties(rows, {
+          truncated: { value: state.truncated !== false },
+          observationStatus: { value: state.observationStatus },
+        });
+        return rows;
       },
       async listActions(elementId) {
         requireAx();
@@ -268,13 +304,13 @@ function __cuaCreateApi(dispatch) {
         requireAx();
         return await scopedCall("performAction", { ...elementParams(), elementId, action: "AXSelect" });
       },
-      async invoke(elementId) {
+      async invoke(elementId, options) {
         requireAx();
-        return await scopedCall("invoke", { ...elementParams(), elementId });
+        return await scopedCall("invoke", { ...elementParams(), elementId, ...contentGuard(options) });
       },
-      async setValue(elementId, value) {
+      async setValue(elementId, value, options) {
         requireAx();
-        return await scopedCall("setValue", { ...elementParams(), elementId, value });
+        return await scopedCall("setValue", { ...elementParams(), elementId, value, ...contentGuard(options) });
       },
       async selectText(elementId, text, options) {
         requireAx();
@@ -501,13 +537,24 @@ function __cuaCreateApi(dispatch) {
     async getState() {
       return { apps: await api.listApps(), browsers: [] };
     },
-    async getApp(selector) {
+    async getApp(selector, options) {
       if (typeof selector !== "string" || selector.trim().length === 0) {
         throw new Error("getApp selector must be a non-empty string");
       }
-      const res = await dispatch({ method: "getApp", params: { selector } });
+      const opts = checkedOptions(options, ["access", "launchIfNeeded"]);
+      if (opts.access !== undefined && !["view", "control"].includes(opts.access) ||
+          opts.launchIfNeeded !== undefined && typeof opts.launchIfNeeded !== "boolean" ||
+          opts.launchIfNeeded && opts.access !== "control") {
+        throw new Error("INVALID_PARAMS: choose view or control; launchIfNeeded requires explicit control");
+      }
+      if (opts.launchIfNeeded && (await api.getCapabilities()).launchIfNeeded !== true) {
+        throw new Error("UNSUPPORTED_OPERATION: verified background launch unavailable");
+      }
+      const res = await dispatch({ method: "getApp", params: { selector, ...opts } });
       const caps = await api.getCapabilities();
-      return createApp(res.appHandle, caps);
+      const app = createApp(res.appHandle, caps);
+      if (opts.launchIfNeeded) app.launched = res.launched;
+      return app;
     },
   };
   return api;
@@ -528,6 +575,43 @@ pub fn wrap_cua_program(user_code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caught_failures_keep_only_unique_trusted_codes_without_arguments_or_messages() {
+        use agistack_core::agent::PtcToolCallRecord;
+        let entry = |tool: &str, code: &str, is_error| PtcToolCallRecord {
+            call_id: "fixture".into(),
+            tool: tool.into(),
+            arguments: json!({"method":"invoke","value":"private"}),
+            output: json!({"code":code,"error":"private"}),
+            is_error,
+            result_preview: "private".into(),
+        };
+        let records = vec![
+            entry(TOOL_CUA, "STALE_ELEMENT", true),
+            entry(TOOL_CUA, "STALE_ELEMENT", true),
+            entry(TOOL_CUA, "UNTRUSTED_PRIVATE_DATA", true),
+            entry(TOOL_CUA, "APP_NOT_RUNNING", false),
+            entry("another_tool", "APP_TARGET_FORBIDDEN", true),
+            entry(TOOL_CUA, "SCREENSHOT_REQUIRED", true),
+        ];
+        let result = cua_run_output(
+            PtcOutcome {
+                output: json!(true),
+                output_truncated: false,
+                tool_calls_used: records.len(),
+                fuel_used: 1,
+                tool_records: records,
+                spill_id: None,
+            },
+            vec![],
+        );
+        assert_eq!(
+            result["execution"]["failure_codes"],
+            json!(["STALE_ELEMENT", "SCREENSHOT_REQUIRED"])
+        );
+        assert_eq!(result["execution"]["failed"], 5);
+        assert!(!result.to_string().to_lowercase().contains("private"));
+    }
     #[test]
     fn history_controls_are_desktop_only_and_never_become_script_source() {
         let good = json!({"code":"return null","screenshotHistory":{"release":["fixture-id"],"restore":["other"]}});

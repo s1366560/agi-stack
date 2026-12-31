@@ -83,7 +83,7 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   const {update_review:review}=await post('/api/v1/plugins/inspect',{spec});
   assert.equal(review.plugin_id,agent);
   assert.deepEqual(review.missing_permissions.toSorted(),[
-    'event:request:cua.permission.check','event:request:opensky.sharing.check',
+    'event:request:cua.permission.check','event:request:cua.permission.review','event:request:opensky.sharing.check',
   ]);
   const update=await post('/api/v1/plugins/'+agent+'/update',{
     local_spec:spec,approved_review:review,target_version:review.target_version,

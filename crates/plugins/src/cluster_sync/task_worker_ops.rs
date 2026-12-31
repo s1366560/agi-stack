@@ -1,8 +1,10 @@
 //! Cluster task operations for `Rollback`, `Uninstall` (Engineering Call #1 safe shared
 //! KV/secret cleanup), and single-replica first-boot `Bootstrap`.
 
-use serde_json::json;
+use agistack_runtime::manifest::PERM_UI_NOTIFY;
+use serde_json::{json, Value};
 
+use super::control_plane::package_declares_notifications;
 use super::now_millis;
 use super::task_worker::MAX_COMMIT_RETRIES;
 use crate::agipkg;
@@ -10,6 +12,7 @@ use crate::cluster_backend::{
     ClusterArtifactGcState, ClusterBootstrapStatus, ClusterCommitOutcome, ClusterDesiredMutation,
     ClusterDesiredPackageRecord, ClusterDesiredRowRecord, ClusterRowSource, ClusterTaskRecord,
 };
+use crate::lifecycle::permissions::declares_notifications;
 use crate::manager::PluginManager;
 
 impl PluginManager {
@@ -97,6 +100,33 @@ impl PluginManager {
                 );
             }
 
+            // A rollback never creates notification consent. Only carry an
+            // explicit grant across two releases which both declare it.
+            let mut upsert_rows = Vec::new();
+            let retain_notifications = declares_notifications(&verified.manifest)
+                && package_declares_notifications(rt, pkg).await?;
+            if !retain_notifications {
+                for mut row in snap
+                    .rows
+                    .into_iter()
+                    .filter(|row| row.plugin_id == *plugin_id)
+                {
+                    let Some(grants) = row
+                        .granted_permissions_json
+                        .as_mut()
+                        .and_then(Value::as_array_mut)
+                    else {
+                        continue;
+                    };
+                    let count = grants.len();
+                    grants.retain(|p| p != PERM_UI_NOTIFY);
+                    if grants.len() != count {
+                        row.updated_at_ms = now_millis();
+                        upsert_rows.push(row);
+                    }
+                }
+            }
+
             // Swap current <-> previous at a NEW monotonic `desired_revision + 1`!
             let swapped = ClusterDesiredPackageRecord {
                 plugin_id: pkg.plugin_id.clone(),
@@ -116,6 +146,7 @@ impl PluginManager {
                 expected_desired_revision: snap.head.desired_revision,
                 artifact_gc_grace_ms: rt.backend.config.artifact_gc_grace_ms,
                 upsert_packages: vec![swapped],
+                upsert_rows,
                 ..Default::default()
             };
             match rt.backend.state.commit_desired_mutation(&mutation).await? {

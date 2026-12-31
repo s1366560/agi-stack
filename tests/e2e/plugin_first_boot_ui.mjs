@@ -96,6 +96,10 @@ test('Plugin diagnostics switch languages in place and retain the original audit
   await host.json('PUT', path, {
     auth: adminAuth, json: indexes.filter(index => index.kind === 'builtin'),
   });
+  // Fresh profiles hide diagnostics until an issue occurs or the owner opts in.
+  await page.getByTestId('nav-host:settings').click();
+  await page.getByTestId('settings-developer-mode-toggle').check();
+  await page.keyboard.press('Escape');
   await page.getByRole('tab', { name: 'Indexes, Logs & Diagnostics' }).click();
   await page.getByText(/Updated market indexes/).waitFor();
   await page.getByLabel('Index name').fill('团队索引');

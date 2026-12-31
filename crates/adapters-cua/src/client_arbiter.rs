@@ -19,7 +19,7 @@ pub(super) fn is_physical_input_method(method: &str) -> bool {
     }
     matches!(
         method,
-        "perform_action" | "activate_app" | "launch_app" | "clipboard_write"
+        "getOrLaunchApp" | "perform_action" | "activate_app" | "launch_app" | "clipboard_write"
     )
 }
 

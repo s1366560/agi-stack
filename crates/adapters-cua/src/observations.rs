@@ -32,24 +32,48 @@ impl DshCuaEngine {
             .as_object()
             .ok_or_else(|| DshCuaError::new("INVALID_PARAMS", "expected match"))?;
         let mut delay = Duration::from_millis(50);
+        let mut transient = None;
+        let mut retries = 0;
         while Instant::now() < deadline {
             let Ok(result) = timeout_at(deadline, self.execute_once(session, &read, effects)).await
             else {
                 break;
             };
             let state = result?;
-            if let Some(result) = match_element(&state, selector) {
-                return Ok(result);
+            transient = match match_element(&state, selector) {
+                Some(result)
+                    if retries < 2
+                        && matches!(
+                            result["observationStatus"].as_str(),
+                            Some("refreshing" | "not_exposed")
+                        ) =>
+                {
+                    retries += 1;
+                    Some(result)
+                }
+                Some(result) => return Ok(result),
+                None => None,
+            };
+            if Instant::now() >= deadline {
+                break;
             }
             sleep_until(deadline.min(Instant::now() + delay)).await;
             delay = (delay * 2).min(Duration::from_millis(250));
         }
-        Ok(json!({"status":"timeout"}))
+        Ok(transient.unwrap_or_else(|| json!({"status":"timeout"})))
     }
 }
 
 fn match_element(state: &Value, selector: &serde_json::Map<String, Value>) -> Option<Value> {
     let incomplete = || Some(json!({"status":"incomplete"}));
+    if let Some(status) = state.get("observationStatus") {
+        return match status.as_str() {
+            Some(kind @ ("refreshing" | "not_exposed" | "limit")) => {
+                Some(json!({"status":"incomplete","observationStatus":kind}))
+            }
+            _ => incomplete(),
+        };
+    }
     let Some(elements) = state["elements"].as_array() else {
         return incomplete();
     };
@@ -108,7 +132,10 @@ impl Baseline {
         params: &Value,
         state: &mut Value,
     ) -> Option<Self> {
-        if state["truncated"] != false || params.get("rootElementId").is_some() {
+        if state["truncated"] != false
+            || state.get("observationStatus").is_some()
+            || params.get("rootElementId").is_some()
+        {
             return None;
         }
         let elements = state["elements"].as_array()?;
@@ -217,6 +244,40 @@ impl Baseline {
 mod tests {
     use super::*;
     use crate::validate_dsh_request;
+
+    #[test]
+    fn a_partial_or_unexposed_desktop_must_not_confirm_an_empty_search() {
+        let selector = json!({"role":"AXTextField","value":""});
+        let selector = selector.as_object().unwrap();
+        let mut snapshot = json!({"truncated":false,"snapshotId":"current",
+            "elements":[{"elementId":"one","role":"AXTextField","value":""}]});
+        assert_eq!(
+            match_element(&snapshot, selector).unwrap()["status"],
+            "matched"
+        );
+        for status in ["refreshing", "not_exposed", "limit"] {
+            snapshot["observationStatus"] = json!(status);
+            assert_eq!(
+                match_element(&snapshot, selector).unwrap(),
+                json!({"status":"incomplete","observationStatus":status})
+            );
+            assert!(Baseline::project(None, &json!({}), &mut snapshot).is_none());
+        }
+        snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("observationStatus");
+        snapshot["elements"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("value");
+        assert_eq!(match_element(&snapshot, selector), None);
+        snapshot["elements"][0]["valueTruncated"] = json!(true);
+        assert_eq!(
+            match_element(&snapshot, selector).unwrap()["status"],
+            "incomplete"
+        );
+    }
 
     #[test]
     fn wait_never_returns_protected_or_ambiguous_native_references() {

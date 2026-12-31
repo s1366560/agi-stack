@@ -142,6 +142,26 @@ async fn run(state: &ServerState, code: &str) -> Value {
 }
 
 #[tokio::test]
+async fn caught_read_errors_publish_only_structured_codes() {
+    let (state, _) = mock_server();
+    let result = run(
+        &state,
+        r#"
+        try {
+            await tools.cua({method:"listWindows",params:{appHandle:"expired-private-id"}});
+        } catch (_) {}
+    "#,
+    )
+    .await;
+    assert_eq!(result["execution"]["status"], "partial_failure");
+    assert_eq!(
+        result["execution"]["failure_codes"],
+        json!(["INVALID_APP_HANDLE"])
+    );
+    assert!(!result.to_string().contains("expired-private-id"));
+}
+
+#[tokio::test]
 async fn element_ids_are_scoped_to_the_observed_window_or_app() {
     let (state, mock) = mock_server();
     let result = run(

@@ -166,3 +166,86 @@ async fn desktop_permission_waits_across_restart_and_deduplicates_resume() {
         kernel.dispose().await;
     }
 }
+
+#[tokio::test]
+async fn desktop_system_review_is_explicit_session_bound_and_resumes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("agent.db");
+    let principal = PrincipalContext::local_desktop();
+    let counters = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let model = Arc::new(DesktopModel(AtomicUsize::new(0)));
+    let (kernel, _pm, rt, sqlite, _factory) =
+        boot_stack(dir.path(), &db, model.clone(), false, "desktop", None).await;
+    kernel.attach_journal_port(Arc::new(sqlite.journal()));
+    kernel.attach_identity_port(Arc::new(DesktopOwner));
+    rt.register_dynamic_tool_provider("fixture", Arc::new(DesktopTools(counters.clone())));
+    let permissions = Arc::new(AtomicUsize::new(0));
+    let questions = Arc::new(AtomicUsize::new(0));
+    let effects = agistack_runtime::EffectStack::new();
+    let state = permissions.clone();
+    kernel
+        .events()
+        .handle(
+            "agistack.cua",
+            "cua.permission.check",
+            Arc::new(move |_| {
+                let ready = state.load(Ordering::SeqCst) > 0;
+                Box::pin(async move { Ok(json!({"ready":ready})) })
+            }),
+            &effects,
+        )
+        .unwrap();
+    let requests = questions.clone();
+    let state = permissions.clone();
+    kernel.events().handle("agistack.cua", "cua.permission.review", Arc::new(move |env| {
+        assert_eq!(env.payload["target"]["app"], "org.test.App");
+        assert_eq!(env.payload["session_id"], "demo");
+        let active=state.load(Ordering::SeqCst)>0;
+        if env.payload["action"]=="request_system" {requests.fetch_add(1,Ordering::SeqCst);}
+        Box::pin(async move {Ok(json!({"application_name":"Fixture","application_id":"org.test.App",
+          "access":"view","granted":"view","revision":"a","state":if active {"allowed"} else {"system"}}))})
+    }),&effects).unwrap();
+    submit(&kernel, &principal, "capture").await;
+    let (_, paused) = lookup(&kernel, &principal).await;
+    assert_eq!(paused["desktop_review"]["state"], "system", "{paused}");
+    assert_eq!(questions.load(Ordering::SeqCst), 0);
+    let post = |action: &str, sid: &str, nonce: &str| {
+        call_route(
+            &kernel,
+            AGENT_RUNTIME_PLUGIN_ID,
+            "POST",
+            "/operations/op123/review",
+            BTreeMap::from([("action".into(), "desktop".into())]),
+            principal.clone(),
+            Some(
+                json!({"session_id":sid,"expected_revision":paused["revision"],"request_id":nonce,
+            "permission_revision":if action=="cancel_auto" {"wait:request"} else {"a"},"action":action}),
+            ),
+        )
+    };
+    assert_ne!(post("request_system", "other", "bad").await.0, 200);
+    assert_ne!(post("allow", "demo", "wrong").await.0, 200);
+    assert_eq!(post("request_system", "demo", "request").await.0, 200);
+    assert_eq!(post("request_system", "demo", "request").await.0, 200);
+    assert_eq!(questions.load(Ordering::SeqCst), 1);
+    assert_eq!(post("cancel_auto", "demo", "cancel").await.0, 200);
+    permissions.store(1, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert_eq!(counters[1].load(Ordering::SeqCst), 0);
+    permissions.store(0, Ordering::SeqCst);
+    assert_ne!(post("request_system", "demo", "request").await.0, 200);
+    assert_eq!(post("request_system", "demo", "again").await.0, 200);
+    assert_ne!(post("cancel_auto", "demo", "cancel").await.0, 200);
+    assert_eq!(questions.load(Ordering::SeqCst), 2);
+    permissions.store(1, Ordering::SeqCst);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while counters[1].load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(counters[0].load(Ordering::SeqCst), 1);
+    assert_eq!(counters[1].load(Ordering::SeqCst), 1);
+    kernel.dispose().await;
+}

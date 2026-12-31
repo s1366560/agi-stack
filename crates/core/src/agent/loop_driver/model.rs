@@ -303,7 +303,13 @@ impl AgentLoopDriver<'_> {
             let signal = RetrySignal::from_error(&err, &code);
             let is_truncated_call =
                 matches!(code.as_str(), "OUTPUT_LIMIT" | "INCOMPLETE_TOOL_CALL");
-            if partial && !err.is_cancelled() && !is_truncated_call {
+            // Even with visible draft text a policy denial is terminal. A
+            // generic partial response would expose a paid continuation.
+            if partial
+                && !err.is_cancelled()
+                && !is_truncated_call
+                && code != "MODEL_POLICY_UNAVAILABLE"
+            {
                 code = "PARTIAL_RESPONSE".into();
             }
             if is_truncated_call {

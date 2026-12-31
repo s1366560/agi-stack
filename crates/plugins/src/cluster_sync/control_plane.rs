@@ -6,15 +6,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agistack_runtime::{
-    collect_secret_field_names, redact_value, validate_json_schema, FiberState,
+    collect_secret_field_names, manifest::PERM_UI_NOTIFY, redact_value, validate_json_schema,
+    FiberState, PluginManifestV2,
 };
 use serde_json::{json, Map, Value};
 
 use super::now_millis;
 use super::reconciler::build_patch_from_snapshot;
 use crate::cluster_backend::{
-    ClusterCommitOutcome, ClusterDesiredMutation, ClusterDesiredRowRecord, ClusterDesiredSnapshot,
-    ClusterRowSource, ClusterSyncHintKind, ERR_REVISION_CONFLICT,
+    ClusterCommitOutcome, ClusterDesiredMutation, ClusterDesiredPackageRecord,
+    ClusterDesiredRowRecord, ClusterDesiredSnapshot, ClusterRowSource, ClusterSyncHintKind,
+    ERR_REVISION_CONFLICT,
 };
 use crate::config::commit::CONFLICT;
 use crate::config::patch::PluginPatchOverride;
@@ -23,8 +25,27 @@ use crate::config::settings::{preserve_explicit, remove_json_path, CONFIG_SECRET
 use crate::fiber_bridge::{
     PluginConfigUpdateResult, PluginPermissionsUpdateResult, PluginToggleResult,
 };
+use crate::lifecycle::permissions::{declares_notifications, invalid_grant};
 use crate::manager::{PluginManager, PluginRowChange, PluginRowOp};
 use crate::manifest::CompatibilityState;
+
+// The local replica may still serve a previous version. Only the package
+// pinned by the desired revision can authorize a persistent notification grant.
+pub(super) async fn package_declares_notifications(
+    rt: &super::ClusterPluginRuntime,
+    pkg: &ClusterDesiredPackageRecord,
+) -> Result<bool, String> {
+    let artifact = rt
+        .backend
+        .state
+        .get_artifact(&pkg.current_archive_sha256)
+        .await?;
+    Ok(artifact
+        .and_then(|a| serde_json::from_value::<PluginManifestV2>(a.manifest_json).ok())
+        .is_some_and(|m| {
+            m.id == pkg.plugin_id && m.version == pkg.current_version && declares_notifications(&m)
+        }))
+}
 
 fn row_from_snapshot(
     snap: &ClusterDesiredSnapshot,
@@ -58,6 +79,37 @@ fn check_expected_rev(snap: &ClusterDesiredSnapshot, expected: Option<u64>) -> R
 }
 
 impl PluginManager {
+    async fn cluster_invalid_grant(
+        &self,
+        snap: &ClusterDesiredSnapshot,
+        id: &str,
+        grants: &[String],
+    ) -> Result<Option<usize>, String> {
+        let manifest = self
+            .manifest_for(id)
+            .ok_or_else(|| format!("plugin '{id}' not found"))?;
+        if let Some(index) = invalid_grant(&manifest, grants) {
+            return Ok(Some(index));
+        }
+        let Some(index) = grants.iter().position(|p| p == PERM_UI_NOTIFY) else {
+            return Ok(None);
+        };
+        let row = snap.rows.iter().find(|r| r.row_id == id);
+        let package_id = row.map_or(id, |r| r.plugin_id.as_str());
+        let declared = if let Some(pkg) = snap.packages.iter().find(|p| p.plugin_id == package_id) {
+            let rt = self
+                .cluster_runtime()
+                .ok_or("cluster backend unavailable")?;
+            package_declares_notifications(&rt, pkg).await?
+        } else {
+            // Native plugins have no cluster artifact. Never treat a disk
+            // package removed by a peer as a native plugin.
+            !row.is_some_and(|r| r.source == ClusterRowSource::Installed)
+                && self.disk_package_for(id).is_none()
+        };
+        Ok((!declared).then_some(index))
+    }
+
     pub(crate) async fn cluster_load_snapshot(&self) -> Result<ClusterDesiredSnapshot, String> {
         let rt = self
             .cluster_runtime()
@@ -219,6 +271,28 @@ impl PluginManager {
         self.ensure_writes_allowed()?;
         let snap = self.cluster_load_snapshot().await?;
         check_expected_rev(&snap, Some(expected_patch_revision))?;
+
+        // Check every grant before starting any Vault writes for this batch.
+        for ch in &changes {
+            let Some(grants) = &ch.granted_permissions else {
+                continue;
+            };
+            let id = match ch.op {
+                PluginRowOp::Insert => ch
+                    .plugin_id
+                    .as_deref()
+                    .ok_or("plugin_manager/invalid_instance_row")?,
+                PluginRowOp::Patch => &ch.row_id,
+                PluginRowOp::Remove => continue,
+            };
+            if self
+                .cluster_invalid_grant(&snap, id, grants)
+                .await?
+                .is_some()
+            {
+                return Err("plugin_manager/undeclared_grant".into());
+            }
+        }
 
         let mut staged_patch = build_patch_from_snapshot(&snap);
         let mut upsert_rows = Vec::new();
@@ -612,18 +686,10 @@ impl PluginManager {
         let snap = self.cluster_load_snapshot().await?;
         check_expected_rev(&snap, expected_patch_revision)?;
 
-        let manifest = self
-            .manifest_for(plugin_id)
-            .ok_or_else(|| format!("plugin '{plugin_id}' not found"))?;
-        let allowed = &manifest.permissions;
-        if let Some(idx) = grants.iter().position(|g| {
-            g.is_empty()
-                || !allowed
-                    .required
-                    .iter()
-                    .chain(&allowed.optional)
-                    .any(|decl| agistack_runtime::permission_matches(decl, g))
-        }) {
+        if let Some(idx) = self
+            .cluster_invalid_grant(&snap, plugin_id, &grants)
+            .await?
+        {
             return Err(format!("plugin_manager/undeclared_grant/{idx}"));
         }
 

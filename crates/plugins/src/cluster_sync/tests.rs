@@ -14,6 +14,9 @@ use crate::agipkg;
 use crate::cluster_backend::*;
 use crate::fiber_bridge::PluginUpdateRequest;
 
+#[path = "tests_notifications.rs"]
+mod notifications;
+
 #[tokio::test]
 async fn cluster_grants_survive_repeated_sync_and_reload_dependents_on_real_change() {
     let tmp = tempfile::tempdir().unwrap();

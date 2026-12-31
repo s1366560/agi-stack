@@ -6,6 +6,31 @@ Computer Use 插件后，宿主会校验并加载包内助手。本地开发可�
 窗口截图、Vision 文字识别和坐标操作还需要屏幕录制权限。助手在发送事件前检查
 `CGPreflightPostEventAccess()`。查询能力不会弹出授权对话框。
 
+## 选择应用与恢复观察
+
+只需查看时，使用 `await cua.getApp(id)`。需要操作时，首次选择就传
+`{access:"control"}`。用户明确要求打开应用且 `caps.launchIfNeeded` 为真时，
+可以传 `{access:"control", launchIfNeeded:true}`。只有经过本机授权并验证签名身份的
+目标可以启动。助手复用唯一运行实例，或请求系统在后台打开唯一的安装项。
+若返回 `launch_unconfirmed`，只读查询运行状态，避免重复启动。
+
+只有 `desktopLocked` 为 `false` 才能确认当前用户的桌面可用。锁屏、用户切换或
+无法核实控制台时，暂停操作，仍可查询状态和释放已按下的输入。已明确申请操作授权的
+Electron 目标只有一个窗口且缺少内容树时，助手可请求该进程提供辅助功能树。
+这项请求不修改 macOS 授权。
+
+使用 `win.getSnapshot()` 检查 `truncated` 和 `observationStatus`。
+`limit` 表示达到遍历上限，可以选取最新快照的 `rootElementId` 读取局部子树。
+`refreshing` 表示读取不完整，`not_exposed` 表示未发现 Electron 内容树。
+`win.waitForElement()` 会在原时限内对这两种情况最多追加两次只读检查。
+每次读取都会更新控件标识。
+
+已有算式或草稿应优先保留。确需覆盖时，先说明影响并取得这一次的确认。
+支持 `caps.expectedField` 时，可通过 `win.invoke(buttonId, {expectedField})`
+或 `win.setValue(inputId, text, {expectedField})` 检查同一窗口内的相关字段。
+`expectedField` 包含最新快照中的 `elementId` 和已核实的完整字符串 `value`。
+缺少值无法证明内容为空。字段变化后，助手拒绝写入。写入后还应独立核对界面上的结果。
+
 ## 在已授权的窗口内操作
 
 先读取 `win.getInputCapabilities()`。它返回当前窗口可以尝试的指针、键盘、截图和浮层操作。

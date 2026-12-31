@@ -26,6 +26,7 @@ pub(super) fn model_code(code: &str) -> bool {
             | "INSUFFICIENT_QUOTA"
             | "RATE_LIMITED"
             | "AUTH_ERROR"
+            | "MODEL_POLICY_UNAVAILABLE"
             | "EMPTY_RESPONSE"
             | "CONTEXT_WINDOW_EXCEEDED"
             | "IMAGE_OFFLOAD_REQUIRED"

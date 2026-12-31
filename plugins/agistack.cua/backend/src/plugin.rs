@@ -37,6 +37,8 @@ mod control;
 mod desktop;
 #[path = "listing.rs"]
 mod listing;
+#[path = "review.rs"]
+mod review;
 use listing::Listing;
 
 #[path = "routes.rs"]
@@ -91,6 +93,7 @@ struct EnginePtcInvoker {
     engine: Arc<DshCuaEngine>,
     session_id: String,
     effects: CuaEffects,
+    last_rejection: std::sync::Mutex<Option<(&'static str, String)>>,
 }
 
 // A program can pause after a confirmed write. Do not return a no-effect
@@ -106,7 +109,7 @@ fn permission_pause(effects: &CuaEffects) -> Option<Value> {
 
 fn operation_error(env: &EventEnvelope, effects: &CuaEffects, message: String) -> RuntimeError {
     if effects.may_have_written() {
-        RuntimeError::Other(message)
+        RuntimeError::Other(format!("CUA_OUTCOME_UNKNOWN: {message}"))
     } else {
         env.reject_tool(message)
     }
@@ -133,6 +136,7 @@ impl PtcToolInvoker for EnginePtcInvoker {
             .await
         {
             Ok(result) => {
+                *self.last_rejection.lock().expect("diagnostic") = None;
                 let result = self.listing.apply(&req.method, result);
                 let preview = result.to_string();
                 Ok(PtcToolCallRecord {
@@ -146,13 +150,16 @@ impl PtcToolInvoker for EnginePtcInvoker {
             }
             Err(err) => {
                 let msg = err.to_string();
+                let preview: String = msg.chars().take(200).collect();
+                *self.last_rejection.lock().expect("diagnostic") =
+                    Some((err.code, preview.clone()));
                 Ok(PtcToolCallRecord {
                     call_id: call_id.to_string(),
                     tool: tool.to_string(),
                     arguments,
-                    output: json!({ "error": msg }),
+                    output: json!({ "error": msg, "code": err.code }),
                     is_error: true,
-                    result_preview: msg.chars().take(200).collect(),
+                    result_preview: preview,
                 })
             }
         }
@@ -488,6 +495,7 @@ impl ZeroPrivilegePlugin for CuaPlugin {
                             engine: Arc::clone(&eng),
                             session_id: session_id.clone(),
                             effects,
+                            last_rejection: Default::default(),
                         });
                         let result = ptc.execute_with_arc_invoker(&req, invoker.clone()).await;
                         // A script can catch a helper error or exit while a write
@@ -523,9 +531,20 @@ impl ZeroPrivilegePlugin for CuaPlugin {
                             }
                             Err(err) => {
                                 let cleanup = eng.sessions.needs_input_cleanup(&session_id);
-                                let message = cua_run_failure(&eng, &session_id, err).await;
+                                let mut message = cua_run_failure(&eng, &session_id, err).await;
+                                // Preserve a propagated native rejection. A caught failure followed
+                                // by an unrelated script error, timeout or budget limit is separate.
+                                if let Some((code, preview)) =
+                                    invoker.last_rejection.lock().expect("diagnostic").as_ref()
+                                {
+                                    if message.contains(preview) && !message.starts_with(code) {
+                                        message = format!("{code}: {message}");
+                                    }
+                                }
                                 if cleanup {
-                                    Err(RuntimeError::Other(message))
+                                    Err(RuntimeError::Other(format!(
+                                        "CUA_OUTCOME_UNKNOWN: {message}"
+                                    )))
                                 } else {
                                     Err(operation_error(&env, &invoker.effects, message))
                                 }
@@ -634,14 +653,18 @@ pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginMa
     let mut previous = crate::manifest();
     previous.version = version.into();
     previous.runtime.desktop_helper = None;
-    previous
-        .events
-        .handles
-        .retain(|e| e.topic != "cua.permission.check");
-    previous
-        .permissions
-        .required
-        .retain(|s| s != "event:handle:cua.permission.check");
+    previous.events.handles.retain(|e| {
+        !matches!(
+            e.topic.as_str(),
+            "cua.permission.check" | "cua.permission.review"
+        )
+    });
+    previous.permissions.required.retain(|s| {
+        !matches!(
+            s.as_str(),
+            "event:handle:cua.permission.check" | "event:handle:cua.permission.review"
+        )
+    });
     if matches!(version, "0.4.0" | "0.4.1") {
         return Some(previous);
     }
@@ -699,88 +722,5 @@ impl PluginFactory for CuaFactory {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use agistack_adapters_cua::{
-        cua_bridge::wrap_cua_program, CuaAppDescriptor, CuaConsentChoice, MockCuaProvider,
-    };
-    use agistack_core::agent::ptc::{PtcQuota, PtcRequest};
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn absolute_helper_setting_takes_precedence_over_environment_fallback() {
-        let dir = std::env::temp_dir();
-        let configured = dir.join("configured");
-        let fallback = dir.join("fallback");
-        assert_eq!(
-            helper_path(&json!({"helper_bin": configured}), fallback.to_str()).unwrap(),
-            configured.to_str().unwrap()
-        );
-        assert_eq!(
-            helper_path(&json!({"helper_bin": "  "}), fallback.to_str()).unwrap(),
-            fallback.to_str().unwrap()
-        );
-        assert!(helper_path(&json!({"helper_bin":"relative"}), fallback.to_str()).is_err());
-        assert!(helper_path(&json!({}), Some("relative")).is_err());
-    }
-    #[tokio::test]
-    async fn cua_run_code_executes_dsh_object_api_inside_quickjs_wasm() {
-        let reg = Arc::new(CuaProviderRegistry::new());
-        let mock = Arc::new(MockCuaProvider::default());
-        reg.register("cua-mock", mock.clone()).unwrap();
-        let perms = Arc::new(CuaPermissionStore::in_memory());
-        perms
-            .record_decision(
-                "sess-ptc",
-                &CuaAppDescriptor {
-                    id: "com.demo.Notes".into(),
-                    app_name: "Notes".into(),
-                    executable_path: None,
-                    icon_target: None,
-                    attributes: BTreeMap::new(),
-                },
-                CuaConsentChoice::SessionOnly,
-            )
-            .unwrap();
-        let engine = Arc::new(DshCuaEngine::new(reg, perms, ""));
-        let ptc = WasmtimePtcRuntime::new();
-
-        let code = r#"
-            const app = await cua.getApp("com.demo.Notes");
-            const wins = await app.getWindows();
-            const win = await app.getWindow(wins[0].windowId);
-            const tree = await win.getAccessibilityTree({ maxDepth: 4 });
-            const clickRes = await win.click("el-1");
-            const shot = await win.getScreenshot();
-            inspect("tree", tree, shot);
-            return { windowId: win.windowId, clicked: clickRes.dispatched };
-        "#;
-
-        let req = PtcRequest {
-            program_id: "test-cua-ptc".into(),
-            source: wrap_cua_program(code),
-            input: Value::Null,
-            allowed_tools: vec![TOOL_CUA.to_string()],
-            quota: PtcQuota::default(),
-        };
-        let invoker = Arc::new(EnginePtcInvoker {
-            listing: Listing::Provider,
-            engine: Arc::clone(&engine),
-            session_id: "sess-ptc".into(),
-            effects: CuaEffects::default(),
-        });
-        let outcome = ptc.execute_with_arc_invoker(&req, invoker).await.unwrap();
-
-        assert_eq!(outcome.output["result"]["windowId"], json!("win-1"));
-        assert_eq!(outcome.output["result"]["clicked"], json!(true));
-        let inspected = outcome.output["inspected"].as_array().unwrap();
-        assert_eq!(inspected.len(), 3);
-        assert_eq!(inspected[0], json!("tree"));
-        assert!(inspected[1].as_str().unwrap().contains("Button \"Submit\""));
-        assert_eq!(inspected[2]["width"], json!(1280));
-        assert!(mock.dispatched_methods().contains(&"click".to_string()));
-        assert!(mock
-            .dispatched_methods()
-            .contains(&"screenshot".to_string()));
-    }
-}
+#[path = "plugin_tests.rs"]
+mod tests;

@@ -127,6 +127,20 @@ export class PluginTaskWatch {
   // result. Only observe may register a still-running job, after checking finished.
   submitted = (tasks: PluginTaskDto[]) => this.observe(tasks, false);
 
+  // A live stream covers the local host. A cluster worker may finish a task
+  // on another replica, so follow its durable queue until the change is synced.
+  private needsClusterRead() {
+    return this.pendingConvergence.size > 0 || (this.clusterMode && this.active.size > 0);
+  }
+
+  private scheduleNextRead() {
+    if (this.needsClusterRead()) {
+      this.schedule?.(1500);
+    } else if (this.active.size && !this.sseLive) {
+      this.schedule?.(this.sseEnabled ? 5000 : 1500);
+    }
+  }
+
   applyEvent = (task: PluginTaskDto) => {
     if (!this.progress.applyEvent(task)) return;
     this.revision++;
@@ -136,11 +150,7 @@ export class PluginTaskWatch {
     }
     this.syncRestarts([task]);
     this.reconcileTaskStates([task], false, effectiveSync);
-    if (this.pendingConvergence.size) {
-      this.schedule?.(1500);
-    } else if (this.active.size && !this.sseLive) {
-      this.schedule?.(this.sseEnabled ? 5000 : 1500);
-    }
+    this.scheduleNextRead();
   };
 
   // The queue has bounded history. Follow completed tasks while the profile
@@ -322,11 +332,7 @@ export class PluginTaskWatch {
         if (this.failed.delete(id)) this.panel.resolve('task:' + id, 'removed');
       }
     }
-    if (this.pendingConvergence.size) {
-      this.schedule?.(1500);
-    } else if (this.active.size && !this.sseLive) {
-      this.schedule?.(this.sseEnabled ? 5000 : 1500);
-    }
+    this.scheduleNextRead();
   };
 
   start = (canInspectHostEvents = false) => {
@@ -354,13 +360,7 @@ export class PluginTaskWatch {
         }
       } finally {
         busy = false;
-        if (alive && revision !== this.revision) {
-          if (this.pendingConvergence.size) {
-            schedule(1500);
-          } else if (this.active.size && !this.sseLive) {
-            schedule(this.sseEnabled ? 5000 : 1500);
-          }
-        }
+        if (alive && revision !== this.revision) this.scheduleNextRead();
       }
     };
     const unsubEvents = canInspectHostEvents
@@ -372,19 +372,16 @@ export class PluginTaskWatch {
       : undefined;
     const unsubStatus = canInspectHostEvents
       ? hostEventStream.onStatus((connected) => {
-          if (!alive) return;
-          const wasLive = this.sseLive;
+          if (!alive || connected === this.sseLive) return;
           this.sseLive = connected;
           if (connected) {
             clearTimeout(timer);
-            if (!wasLive) void read();
-          } else if (this.active.size) {
-            schedule(5000);
-          }
+            void read();
+          } else this.scheduleNextRead();
         })
       : undefined;
     const refresh = () => {
-      if (!this.sseLive) schedule(150);
+      if (!this.sseLive || this.needsClusterRead()) schedule(150);
     };
     window.addEventListener('online', refresh);
     document.addEventListener('visibilitychange', refresh);

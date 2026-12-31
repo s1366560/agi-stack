@@ -571,13 +571,17 @@ impl HarnessRuntime {
         if super::stopped_turn::retired_pause(&session) {
             return;
         }
-        let has_in_mem_next_step = live_slot
-            .inbox
-            .has_target_for_tenant(InboxTarget::NextStep, Some(&resolved_tenant));
-        let has_persisted_next_step = fold_session_inbox(&session)
-            .map(|s| !s.next_step.is_empty())
-            .unwrap_or(false);
-        if !has_in_mem_next_step && !has_persisted_next_step {
+        // A late child report alone cannot authorize another model call
+        // after a stop, even if a second child is still in the actor inbox.
+        let stopped = matches!(super::ResumeCheckpoint::model_boundary(&session),
+            Some(SessionEventPayload::TurnEnd { reason, .. })
+                if *reason != agistack_core::TurnEndReason::Completed);
+        let wakes = |item: &QueuedInput| {
+            !stopped || !matches!(item.source, MessageSource::SubagentSettled { .. })
+        };
+        if !live_slot.inbox.has_next_step(&resolved_tenant, wakes)
+            && !fold_session_inbox(&session).is_ok_and(|queue| queue.next_step.iter().any(wakes))
+        {
             return;
         }
 
