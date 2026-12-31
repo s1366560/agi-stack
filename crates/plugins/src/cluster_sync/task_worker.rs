@@ -154,7 +154,9 @@ impl PluginManager {
         let outcome = tokio::select! {
             biased;
             _ = wait_lease_lost => TaskOutcome::LeasePreempted,
-            res = self.execute_claimed_cluster_task(&task, &rt) => TaskOutcome::Finished(res),
+            // Lifecycle validation and replica catch-up both own large
+            // manifests. Keep their futures off the caller's stack.
+            res = Box::pin(self.execute_claimed_cluster_task(&task, &rt)) => TaskOutcome::Finished(res),
         };
         let _ = stop_tx.send(());
         let _ = renewer.await;
@@ -210,7 +212,7 @@ impl PluginManager {
                     summary,
                 )
                 .await;
-                let _ = self.reconcile_from_cluster_once().await;
+                let _ = Box::pin(self.reconcile_from_cluster_once()).await;
                 let snap = rt.readiness_snapshot();
                 self.notify_cluster_hint(
                     target_rev,
@@ -259,7 +261,7 @@ impl PluginManager {
                         )
                         .await
                     {
-                        let _ = self.reconcile_from_cluster_once().await;
+                        let _ = Box::pin(self.reconcile_from_cluster_once()).await;
                         self.notify_cluster_hint(
                             updated_head.desired_revision,
                             updated_head.trust_generation.max(1),
@@ -580,6 +582,15 @@ impl PluginManager {
                 }
             }
             let existing_pkg = snap.packages.iter().find(|p| p.plugin_id == plugin_id);
+            if is_update
+                && !existing_pkg.is_some_and(|pkg| {
+                    task.request_json["expected_installation"] == pkg.installation_id
+                        && task.request_json["expected_release"].as_i64()
+                            == Some(pkg.parallel_revision)
+                })
+            {
+                return Err("plugin_manager/retirement_conflict".into());
+            }
             let mut replacement = None;
             if let Some(old) = existing_pkg {
                 // [I4] Enforce downgrade & idempotent up-to-date guards matching local install.rs.
@@ -627,8 +638,6 @@ impl PluginManager {
                 );
                 self.check_cluster_parallel_slots(old, &payload.manifest, &payload.dir_sha256)
                     .await?;
-            } else if reviewed {
-                return Err("cluster update changed, review again".into());
             }
 
             let activate = self.reserve_and_upload_artifact(&payload, rt).await?;
@@ -638,7 +647,9 @@ impl PluginManager {
                     Some(old.current_dir_sha256.clone()),
                     Some(old.current_version.clone()),
                     old.installation_id.clone(),
-                    old.parallel_revision + 1,
+                    old.parallel_revision
+                        .checked_add(1)
+                        .ok_or("release revision overflow")?,
                 ),
                 Some(old) => (
                     old.previous_archive_sha256.clone(),
@@ -651,7 +662,7 @@ impl PluginManager {
                     None,
                     None,
                     None,
-                    format!("inst-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                    format!("inst-{}", uuid::Uuid::new_v4().simple()),
                     1,
                 ),
             };

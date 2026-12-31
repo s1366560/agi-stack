@@ -82,6 +82,31 @@ async fn pg_live_retirement_fences_replicas_reinstalls_and_explicit_deletion() {
     first.commit_desired_mutation(&uninstall(1)).await.unwrap();
     assert_eq!(count().await.unwrap(), 1);
     assert!(first.list_retired_data().await.unwrap().is_empty());
+    // While the second project still owns this plugin, reclaiming the
+    // first installation must respect that project's signer and data.
+    seed_active_artifact(&first, &id, "1.0.0", SHA_2, SHA_2).await;
+    for (signer, write_version, expected) in [
+        ("other-key", 1, "retained_data_owner_mismatch"),
+        ("official-key", 2, "retained_data_incompatible"),
+    ] {
+        sqlx::query(
+            "UPDATE plugin_artifacts
+             SET signer_key_id=$3, manifest_json=jsonb_set(manifest_json,'{delivery}',$4)
+             WHERE project_id=$1 AND archive_sha256=$2",
+        )
+        .bind(&first.project_id)
+        .bind(SHA_2)
+        .bind(signer)
+        .bind(json!({"data_read_min":1,"data_read_max":2,"data_write":write_version}))
+        .execute(&first.pool)
+        .await
+        .unwrap();
+        let err = first
+            .commit_desired_mutation(&install(2, SHA_2))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
     assert!(
         sqlx::query(secret)
             .bind(format!("tenant:default:plugin:{id}:{scoped}"))
@@ -206,6 +231,10 @@ async fn pg_live_retirement_fences_replicas_reinstalls_and_explicit_deletion() {
         .await
         .unwrap();
     assert!(last.list_retired_data().await.unwrap().is_empty());
+    assert_eq!(
+        last.get_desired_snapshot().await.unwrap().unwrap().packages[0].parallel_revision,
+        2
+    );
     last.commit_desired_mutation(&uninstall(3)).await.unwrap();
     last.upsert_replica_state(&heartbeat(4)).await.unwrap();
     assert!(!last
@@ -229,6 +258,17 @@ async fn pg_live_retirement_fences_replicas_reinstalls_and_explicit_deletion() {
         .commit_desired_mutation(&install(2, SHA_1))
         .await
         .unwrap();
+    // Explicit KV deletion must not resurrect stale release tokens.
+    assert_eq!(
+        first
+            .get_desired_snapshot()
+            .await
+            .unwrap()
+            .unwrap()
+            .packages[0]
+            .parallel_revision,
+        2
+    );
     sqlx::query(write)
         .bind("default")
         .bind(&id)

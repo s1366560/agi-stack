@@ -16,9 +16,9 @@ impl PluginManager {
         let all = self.all_known_manifests();
         let registry = self.kernel.context().plugin_registry();
         let ledger = self.ledger.read().ok().map(|l| l.clone());
-        let archive_map = self
+        let mounted = self
             .cluster_runtime()
-            .and_then(|rt| rt.local_archive_cache.read().ok().map(|m| m.clone()))
+            .and_then(|rt| rt.mounted_packages.read().ok().map(|m| m.clone()))
             .unwrap_or_default();
 
         for (row_id, manifest, is_disk) in all {
@@ -42,7 +42,7 @@ impl PluginManager {
             } else {
                 None
             };
-            let archive_sha256 = archive_map.get(&pkg_id).cloned();
+            let archive_sha256 = mounted.get(&pkg_id).map(|p| &p.archive_sha256);
             let generation = ledger
                 .as_ref()
                 .and_then(|l| l.parallel.get(&pkg_id))

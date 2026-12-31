@@ -21,7 +21,9 @@ impl PluginManager {
         let expected_release = task
             .request_json
             .get("expected_release")
-            .and_then(|v| v.as_i64());
+            .and_then(|v| v.as_i64())
+            .filter(|revision| *revision > 0)
+            .ok_or("invalid rollback revision")?;
 
         for _attempt in 0..MAX_COMMIT_RETRIES {
             let snap = self.cluster_load_snapshot().await?;
@@ -30,13 +32,13 @@ impl PluginManager {
                 .iter()
                 .find(|p| p.plugin_id == *plugin_id)
                 .ok_or_else(|| format!("plugin '{plugin_id}' is not installed"))?;
-            if let Some(exp_rel) = expected_release {
-                if exp_rel > 0 && pkg.parallel_revision != exp_rel {
-                    return Err(format!(
-                        "rollback release mismatch for '{plugin_id}': expected {exp_rel}, current {}",
-                        pkg.parallel_revision
-                    ));
-                }
+            if task.request_json["expected_installation"] != pkg.installation_id
+                || pkg.parallel_revision != expected_release
+            {
+                return Err(format!(
+                    "rollback release mismatch for '{plugin_id}': expected {expected_release}, current {}",
+                    pkg.parallel_revision
+                ));
             }
             let (Some(prev_arch), Some(prev_dir), Some(prev_ver)) = (
                 pkg.previous_archive_sha256.clone(),
@@ -130,7 +132,10 @@ impl PluginManager {
             let swapped = ClusterDesiredPackageRecord {
                 plugin_id: pkg.plugin_id.clone(),
                 installation_id: pkg.installation_id.clone(),
-                parallel_revision: pkg.parallel_revision + 1,
+                parallel_revision: pkg
+                    .parallel_revision
+                    .checked_add(1)
+                    .ok_or("release revision overflow")?,
                 current_archive_sha256: prev_arch,
                 current_dir_sha256: prev_dir,
                 current_version: prev_ver.clone(),
@@ -200,6 +205,11 @@ impl PluginManager {
             let Some(pkg) = snap.packages.iter().find(|p| p.plugin_id == *plugin_id) else {
                 return Err(format!("plugin '{plugin_id}' is not installed"));
             };
+            if task.request_json["expected_installation"] != pkg.installation_id
+                || task.request_json["expected_release"].as_i64() != Some(pkg.parallel_revision)
+            {
+                return Err("plugin_manager/retirement_conflict".into());
+            }
             if snap
                 .rows
                 .iter()
@@ -329,10 +339,7 @@ impl PluginManager {
             let pid = payload.manifest.id.clone();
             upsert_packages.push(ClusterDesiredPackageRecord {
                 plugin_id: pid.clone(),
-                installation_id: format!(
-                    "inst-{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..12]
-                ),
+                installation_id: format!("inst-{}", uuid::Uuid::new_v4().simple()),
                 parallel_revision: 1,
                 current_archive_sha256: payload.archive_sha256,
                 current_dir_sha256: payload.dir_sha256,

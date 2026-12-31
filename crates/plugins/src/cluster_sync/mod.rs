@@ -61,6 +61,13 @@ pub fn extract_package(bytes: &[u8], dest: &std::path::Path, portable: bool) -> 
     crate::agipkg::extract(bytes, dest, portable)
 }
 
+#[derive(Clone)]
+struct MountedPackage {
+    installation: String,
+    dir_sha256: String,
+    archive_sha256: String,
+}
+
 /// Runtime coordinator attached to a [`PluginManager`] when running in Cloud multi-replica mode.
 pub struct ClusterPluginRuntime {
     pub(crate) backend: Arc<ClusterPluginBackend>,
@@ -71,8 +78,8 @@ pub struct ClusterPluginRuntime {
     pub(crate) reconcile_lock: tokio::sync::Mutex<()>,
     pub(crate) shutdown: watch::Sender<bool>,
     pub(crate) catchup_total: AtomicU64,
-    /// Maps `plugin_id -> archive_sha256` currently materialized on this Pod's `emptyDir`.
-    pub(crate) local_archive_cache: RwLock<BTreeMap<String, String>>,
+    /// Last successfully reconciled identities, including single-version packages.
+    mounted_packages: RwLock<BTreeMap<String, MountedPackage>>,
     /// Default plugins requested at Cloud boot (used only by single-replica first-boot bootstrap).
     pub(crate) boot_default_plugins: RwLock<Vec<String>>,
 }
@@ -89,7 +96,7 @@ impl ClusterPluginRuntime {
             reconcile_lock: tokio::sync::Mutex::new(()),
             shutdown,
             catchup_total: AtomicU64::new(0),
-            local_archive_cache: RwLock::new(BTreeMap::new()),
+            mounted_packages: RwLock::new(BTreeMap::new()),
             boot_default_plugins: RwLock::new(Vec::new()),
         })
     }

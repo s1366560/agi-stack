@@ -164,16 +164,16 @@ The cluster controller records the token in `status.acknowledgedResumeToken`, cl
 
 Control runtime plugin mutations per cluster via `AgiStackCluster.spec.plugins.managementMode` (injected into Host pods as `AGISTACK_PLUGIN_MANAGEMENT_MODE`):
 
-- **`Dynamic` (default)**: Platform `superadmin` users can install, upgrade, rollback, toggle, configure, and uninstall signed plugins via the Host API/Web UI. Desired state persists in PostgreSQL (`0021+`) and immutable `.agipkg` artifacts persist in S3, converging across all replicas via `LISTEN`/`NOTIFY` plus periodic reconciliation.
+- **`Dynamic` (default)**: Platform `superadmin` users can install, upgrade, rollback, toggle, configure, and uninstall signed plugins via the Host API/Web UI. Desired state persists in PostgreSQL (`0022+`) and immutable `.agipkg` artifacts persist in S3, converging across all replicas via `LISTEN`/`NOTIFY` plus periodic reconciliation.
 - **`DeclarativeOnly`**: Locks the cluster against runtime plugin mutations. All mutating plugin endpoints return HTTP `403` with `code: "PLUGIN_MANAGEMENT_DECLARATIVE_ONLY"` (even for `superadmin`), and the Web Plugin Hub displays a read-only governance banner with write buttons paused. Replicas continue to bootstrap and synchronize verified seed/desired state strictly before `/ready` returns `200`.
 
 ### Retaining and deleting data for managed plugins
 
-Run the migration Job through `0021_plugin_data_retirement.sql` before deploying the new Host. Complete the Host rollout before performing uninstalls to prevent older workers from using their previous cleanup procedure. Configure the same `AGISTACK_VAULT_MASTER_KEY` and `AGISTACK_REQUIRE_SHARED_VAULT=1` on every replica. A worker with a pod-local Vault cannot revoke credentials across replicas and rejects managed uninstalls.
+Run the migration Job through `0022_plugin_release_fences.sql` before deploying the new Host. Drain pending update, rollback and uninstall tasks before the rollout. New workers reject older requests that lack an installation ID or release revision. Resubmit any rejected requests after checking the installed version. Complete the Host rollout before performing uninstalls to prevent older workers from using their previous cleanup procedure. Configure the same `AGISTACK_VAULT_MASTER_KEY` and `AGISTACK_REQUIRE_SHARED_VAULT=1` on every replica. A worker with a pod-local Vault cannot revoke credentials across replicas and rejects managed uninstalls.
 
-In `Dynamic` mode, uninstall removes the desired package, grants, and configuration for this profile. PostgreSQL revokes the profile's scoped credentials in the same transaction. Shared credentials stay available while another project, profile, or seed owns the plugin. When its last owner leaves, PostgreSQL removes those credentials and records a new retirement generation. Business KV remains in place. Revoke externally issued credentials at their provider as needed.
+In `Dynamic` mode, uninstall removes the desired package, grants, and configuration for this profile. PostgreSQL revokes the profile's scoped credentials in the same transaction. Shared credentials stay available while another project, profile, or seed owns the plugin. Dynamic installations sharing this namespace must use the same publisher and be able to read each other’s data versions. When its last owner leaves, PostgreSQL removes those credentials and records a new retirement generation. Business KV remains in place. Revoke externally issued credentials at their provider as needed.
 
-A live replica still reporting the plugin or lagging behind its retirement revision delays data deletion and reinstallation. After convergence, a trusted package in the same project and profile can reclaim retained KV when the signer matches and the package can read the recorded data version.
+A live replica still reporting the plugin or lagging behind its retirement revision delays data deletion and reinstallation. A reinstall receives a new installation ID and a release revision above the retired pair, even after permanent KV deletion. After convergence, a trusted package in the same project and profile can reclaim retained KV when the signer matches and the package can read the recorded data version.
 
 Permanent deletion requires a platform `superadmin` with both `host:plugins:manage` and `host:permissions:manage`. The operation affects **every tenant sharing this database**.
 
@@ -193,7 +193,7 @@ By default, fresh pods bootstrap signed plugins before `GET /ready` returns `200
 
 The operator mounts the seed directory read-only at `/var/lib/agistack/seed-plugins` and sets `AGISTACK_SEED_PLUGINS_DIR` so every replica boots deterministically from identical verified packages.
 
-Before rolling out the Host, run the migration Job from the target image. Pods with `AGISTACK_SKIP_AUTO_MIGRATE=1` require PostgreSQL migration `0021` or later. Each replica verifies the publisher and package locally. Fresh installations of the same signed bootstrap package in one project then share an installation ID through PostgreSQL. A browser can acquire a UI lease on one replica and fetch its modules on another without sticky sessions.
+Before rolling out the Host, run the migration Job from the target image. Pods with `AGISTACK_SKIP_AUTO_MIGRATE=1` require PostgreSQL migration `0022` or later. Each replica verifies the publisher and package locally. Fresh installations of the same signed bootstrap package in one project then share an installation ID through PostgreSQL. A browser can acquire a UI lease on one replica and fetch its modules on another without sticky sessions.
 
 Keep the signed packages identical across replicas. After rolling out fresh pods, reopen panels with leases issued by older installations. Existing installations on persistent volumes retain their local IDs.
 

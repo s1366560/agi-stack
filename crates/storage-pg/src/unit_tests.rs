@@ -645,7 +645,7 @@ async fn multi_replica_stores_enforce_offline_validation_and_fast_path_guards() 
 
 #[test]
 fn migration_0018_hardening_invariants_and_min_version() {
-    assert_eq!(crate::MIN_REQUIRED_MIGRATION_VERSION, 21);
+    assert_eq!(crate::MIN_REQUIRED_MIGRATION_VERSION, 22);
     let sql = crate::MIGRATION_0018_SQL;
     for expected in [
         "ALTER TABLE client_ui_leases",
@@ -679,6 +679,10 @@ fn migration_0018_hardening_invariants_and_min_version() {
     assert!(
         migrator.migrations.iter().any(|m| m.version == 21),
         "embedded migrator must include plugin retirement"
+    );
+    assert!(
+        migrator.migrations.iter().any(|m| m.version == 22),
+        "embedded migrator must include release revision fences"
     );
     let sql_20 = crate::MIGRATION_0020_SQL;
     for forbidden in ["DROP TABLE", "DROP COLUMN", "TRUNCATE", "NOT NULL"] {

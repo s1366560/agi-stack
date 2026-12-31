@@ -127,6 +127,20 @@ fn data_version(manifest: &Value, field: &str) -> CoreResult<i64> {
         .ok_or_else(conflict)
 }
 
+fn ensure_readable(manifest: &Value, write_version: i64) -> CoreResult<()> {
+    let reads = data_version(manifest, "data_read_min")?..=data_version(manifest, "data_read_max")?;
+    if !reads.contains(&write_version) {
+        return Err(CoreError::Plan(
+            "plugin_manager/retained_data_incompatible".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn owner_mismatch() -> CoreError {
+    CoreError::Plan("plugin_manager/retained_data_owner_mismatch".into())
+}
+
 impl PgPluginRegistryStore {
     /// Called with all touched plugin namespace locks acquired in ID order.
     pub(super) async fn prepare_retirement(
@@ -229,40 +243,61 @@ impl PgPluginRegistryStore {
         pkg: &PluginDesiredPackageRecord,
     ) -> CoreResult<()> {
         let id = &pkg.plugin_id;
-        if let Some(row) = retired(tx, id).await? {
-            if !drained(tx, &row).await? {
+        let retirement = retired(tx, id).await?;
+        if let Some(row) = &retirement {
+            if !drained(tx, row).await? {
                 return Err(conflict());
             }
-            if !row.purged {
-                let (signer, manifest): (Option<String>, Value) = sqlx::query_as(
-                    "SELECT signer_key_id, manifest_json FROM plugin_artifacts
-                     WHERE project_id=$1 AND plugin_id=$2 AND archive_sha256=$3
-                       AND package_trust_json @> '{\"trusted\":true}'::jsonb",
-                )
-                .bind(&self.project_id)
-                .bind(id)
-                .bind(&pkg.current_archive_sha256)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(storage)?
-                .ok_or_else(conflict)?;
+        }
+        // The final owner's departure is the only one that creates a
+        // retirement. Until then, another project's live package still
+        // owns the database-wide KV namespace. A first install (or a
+        // reinstall) cannot silently replace its publisher or data format.
+        let peers: Vec<(Option<String>, Value)> = sqlx::query_as(
+            "SELECT CASE WHEN a.package_trust_json @> jsonb_build_object('trusted',true)
+                          AND a.plugin_id = p.plugin_id THEN a.signer_key_id END, a.manifest_json
+             FROM plugin_desired_packages p JOIN plugin_artifacts a
+               ON a.project_id=p.project_id AND a.archive_sha256=p.current_archive_sha256
+             WHERE p.plugin_id=$1 AND (p.project_id,p.profile_name)<>($2,$3)",
+        )
+        .bind(id)
+        .bind(&self.project_id)
+        .bind(&self.profile_name)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(storage)?;
+        let retained = retirement.as_ref().filter(|row| !row.purged);
+        if retained.is_some() || !peers.is_empty() {
+            let (signer, manifest): (String, Value) = sqlx::query_as(
+                "SELECT signer_key_id, manifest_json FROM plugin_artifacts
+                 WHERE project_id=$1 AND plugin_id=$2 AND archive_sha256=$3
+                   AND signer_key_id IS NOT NULL AND package_trust_json @> jsonb_build_object('trusted',true)",
+            )
+            .bind(&self.project_id)
+            .bind(id)
+            .bind(&pkg.current_archive_sha256)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(storage)?
+            .ok_or_else(owner_mismatch)?;
+            if let Some(row) = retained {
                 if row.project_id != self.project_id
                     || row.profile_name != self.profile_name
-                    || signer.is_none()
-                    || signer != row.signer_key_id
+                    || row.signer_key_id.as_ref() != Some(&signer)
                 {
-                    return Err(CoreError::Plan(
-                        "plugin_manager/retained_data_owner_mismatch".into(),
-                    ));
+                    return Err(owner_mismatch());
                 }
-                let readable = data_version(&manifest, "data_read_min")?
-                    ..=data_version(&manifest, "data_read_max")?;
-                if !readable.contains(&row.data_write) {
-                    return Err(CoreError::Plan(
-                        "plugin_manager/retained_data_incompatible".into(),
-                    ));
-                }
+                ensure_readable(&manifest, row.data_write)?;
             }
+            for (key, other) in peers {
+                if key.as_ref() != Some(&signer) {
+                    return Err(owner_mismatch());
+                }
+                ensure_readable(&manifest, data_version(&other, "data_write")?)?;
+                ensure_readable(&other, data_version(&manifest, "data_write")?)?;
+            }
+        }
+        if retirement.is_some() {
             sqlx::query("DELETE FROM plugin_data_retirements WHERE plugin_id=$1")
                 .bind(id)
                 .execute(&mut **tx)

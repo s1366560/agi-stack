@@ -83,7 +83,7 @@ impl PluginManager {
             .map_err(|_| STALE)?
             .flatten();
         if review.is_some() && self.patch_revision()? != snap.head.desired_revision as u64 {
-            self.reconcile_from_cluster_once().await?;
+            Box::pin(self.reconcile_from_cluster_once()).await?;
         }
         let _lock = self.lock_profile().await?;
         let mut approved = Vec::new();

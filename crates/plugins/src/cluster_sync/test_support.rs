@@ -12,6 +12,7 @@ struct MockStateInner {
     head: ClusterHeadRecord,
     artifacts: BTreeMap<String, ClusterArtifactRecord>,
     packages: BTreeMap<String, ClusterDesiredPackageRecord>,
+    retired_revisions: BTreeMap<String, i64>,
     rows: BTreeMap<String, ClusterDesiredRowRecord>,
     publishers: BTreeMap<String, ClusterTrustedPublisherRecord>,
     indexes: BTreeMap<String, ClusterMarketIndexRecord>,
@@ -51,6 +52,7 @@ impl MockStateStore {
                 },
                 artifacts: BTreeMap::new(),
                 packages: BTreeMap::new(),
+                retired_revisions: BTreeMap::new(),
                 rows: BTreeMap::new(),
                 publishers: BTreeMap::new(),
                 indexes: BTreeMap::new(),
@@ -249,10 +251,17 @@ impl PluginClusterStateStore for MockStateStore {
             art.gc_after_ms = None;
         }
         for pkg in &m.upsert_packages {
-            g.packages.insert(pkg.plugin_id.clone(), pkg.clone());
+            let mut pkg = pkg.clone();
+            if let Some(last) = g.retired_revisions.get(&pkg.plugin_id) {
+                pkg.parallel_revision = pkg.parallel_revision.max(last + 1);
+            }
+            g.packages.insert(pkg.plugin_id.clone(), pkg);
         }
         for pid in &m.delete_packages {
-            g.packages.remove(pid);
+            if let Some(pkg) = g.packages.remove(pid) {
+                g.retired_revisions
+                    .insert(pid.clone(), pkg.parallel_revision);
+            }
         }
         for row in &m.upsert_rows {
             g.rows.insert(row.row_id.clone(), row.clone());

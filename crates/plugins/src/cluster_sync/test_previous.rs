@@ -65,13 +65,39 @@ impl Fixture {
             manifest.runtime.parallel = parallel;
             manifest.assets.ui_dir = Some("ui".into());
             let archive = sign_test_manifest(dir, &manifest, version, &key);
-            writer
-                .enqueue_install_cluster(
-                    install_req(archive.display().to_string()),
-                    crate::ClusterInstallOptions::default(),
-                )
-                .await
-                .unwrap();
+            let spec = archive.display().to_string();
+            if signer == "second" {
+                // Crossing a trust boundary needs a signed preview, even
+                // when both keys are trusted by the same cluster.
+                writer.reconcile_from_cluster_once().await.unwrap();
+                let review = writer
+                    .inspect_spec(&spec)
+                    .await
+                    .unwrap()
+                    .update_review
+                    .unwrap();
+                assert_ne!(review.previous_signer_key_id, review.signer_key_id);
+                writer
+                    .enqueue_update_cluster(
+                        ID,
+                        crate::fiber_bridge::PluginUpdateRequest {
+                            local_spec: Some(spec),
+                            expected_sha256: Some(review.expected_sha256.clone()),
+                            ..Default::default()
+                        },
+                        crate::ClusterUpdateOptions {
+                            review: Some(review),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                writer
+                    .enqueue_install_cluster(install_req(spec), Default::default())
+                    .await
+                    .unwrap();
+            }
             assert!(writer.run_cluster_task_once().await.unwrap());
             assert_eq!(writer.manifest_for(ID).unwrap().version, version);
         }

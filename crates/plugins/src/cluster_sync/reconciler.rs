@@ -349,13 +349,20 @@ impl PluginManager {
     ) -> Result<(), String> {
         let mut next_packages: BTreeMap<String, InstalledPackageState> = BTreeMap::new();
         let mut next_ledger = InstalledVersionsLedger::default();
-        let mut next_archive_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut next_mounted = BTreeMap::new();
         let mut prev_dir_shas: BTreeMap<String, String> = BTreeMap::new();
         let mut pending_swaps = Vec::new();
 
-        if let Ok(ledger) = self.ledger.read() {
-            for (pid, rec) in &ledger.packages {
-                prev_dir_shas.insert(pid.clone(), rec.sha256.clone());
+        // A lagging pod can miss an entire uninstall and reinstall. Equal
+        // bytes do not permit reusing the old activation, grants or settings.
+        // The projected ledger may already reflect a failed mount attempt.
+        if let Ok(mounted) = rt.mounted_packages.read() {
+            for pkg in &snap.packages {
+                if let Some(old) = mounted.get(&pkg.plugin_id) {
+                    if old.installation == pkg.installation_id {
+                        prev_dir_shas.insert(pkg.plugin_id.clone(), old.dir_sha256.clone());
+                    }
+                }
             }
         }
 
@@ -373,7 +380,14 @@ impl PluginManager {
                 if let Some(swap) = staged.pending_swap {
                     pending_swaps.push(swap);
                 }
-                next_archive_map.insert(pkg.plugin_id.clone(), pkg.current_archive_sha256.clone());
+                next_mounted.insert(
+                    pkg.plugin_id.clone(),
+                    super::MountedPackage {
+                        installation: pkg.installation_id.clone(),
+                        dir_sha256: pkg.current_dir_sha256.clone(),
+                        archive_sha256: pkg.current_archive_sha256.clone(),
+                    },
+                );
             }
         }
 
@@ -424,9 +438,6 @@ impl PluginManager {
             return Err(err);
         }
         let published = staged.map(|batch| (self.post_commit.reserve(), batch.commit()));
-        if let Ok(mut cache) = rt.local_archive_cache.write() {
-            *cache = next_archive_map;
-        }
 
         let result = self
             .reconcile_mounted_rows(
@@ -439,6 +450,9 @@ impl PluginManager {
             )
             .await;
         if result.is_ok() {
+            if let Ok(mut mounted) = rt.mounted_packages.write() {
+                *mounted = next_mounted;
+            }
             for drain in drains {
                 drain.commit();
             }
@@ -534,9 +548,16 @@ impl PluginManager {
                         .unload_plugin(&id, true)
                         .await
                         .map_err(|e| e.to_string())?;
+                    let replaced = dir_changed && !prev_dir_shas.contains_key(&pkg_id);
+                    if replaced {
+                        // Other pods may already be serving the new installation.
+                        let _ = self.revoke_prior_ui_installations(&pkg_id);
+                    }
                     for retired in unloaded {
                         self.kernel.events().revoke_executions(&retired);
-                        let _ = self.revoke_ui_leases(&retired);
+                        if !replaced {
+                            let _ = self.revoke_ui_leases(&retired);
+                        }
                     }
                 }
             }

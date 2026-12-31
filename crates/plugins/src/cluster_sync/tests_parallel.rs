@@ -238,13 +238,203 @@ async fn cluster_replacement_requires_the_review_of_the_signed_directory() {
             expected == PluginTaskStatus::Done
         );
     }
-    let rollback = writer.rollback_review(id, 2).unwrap();
+    let reviewed_revision = writer.parallel_release(id).await.unwrap().revision;
+    assert_eq!(reviewed_revision, 2, "the first installation starts at one");
+    let rollback = writer.rollback_review(id, reviewed_revision).unwrap();
     let task = writer
-        .enqueue_rollback_cluster(id, 2, Some(rollback), None)
+        .enqueue_rollback_cluster(id, reviewed_revision, Some(rollback), None)
         .await
         .unwrap();
     assert!(writer.run_cluster_task_once().await.unwrap());
     let done = writer.get_task_cluster(&task.id).await.unwrap().unwrap();
     assert_eq!(done.status, PluginTaskStatus::Done, "{:?}", done.error);
     assert!(writer.kernel.permissions().plugin_grants(id).is_empty());
+
+    // The legacy rollback API carries a revision but no installation ID.
+    // A delayed request from before uninstall must not target the new pair.
+    let original = writer.parallel_installation(id).unwrap();
+    writer.enqueue_uninstall_cluster(id, None).await.unwrap();
+    assert!(writer.run_cluster_task_once().await.unwrap());
+    writer
+        .enqueue_install_cluster(install_req(old.display().to_string()), Default::default())
+        .await
+        .unwrap();
+    assert!(writer.run_cluster_task_once().await.unwrap());
+    assert_ne!(writer.parallel_installation(id).unwrap(), original);
+    manifest.version = "1.2.0".into();
+    manifest.permissions.required.clear();
+    let after = sign_test_manifest(tmp.path(), &manifest, "after", &key);
+    writer
+        .enqueue_update_cluster(
+            id,
+            crate::fiber_bridge::PluginUpdateRequest {
+                local_spec: Some(after.display().to_string()),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(writer.run_cluster_task_once().await.unwrap());
+    let revision = writer.parallel_release(id).await.unwrap().revision;
+    assert_eq!(revision, 5);
+    for invalid in [0, u64::MAX] {
+        assert!(writer
+            .enqueue_rollback_cluster(id, invalid, None, None)
+            .await
+            .is_err());
+    }
+    let stale = writer
+        .enqueue_rollback_cluster(id, reviewed_revision, None, None)
+        .await
+        .unwrap();
+    assert!(writer.run_cluster_task_once().await.unwrap());
+    let task = writer.get_task_cluster(&stale.id).await.unwrap().unwrap();
+    assert_eq!(task.status, PluginTaskStatus::Failed);
+    assert_eq!(writer.manifest_for(id).unwrap().version, "1.2.0");
+    writer
+        .enqueue_rollback_cluster(id, revision, None, None)
+        .await
+        .unwrap();
+    assert!(writer.run_cluster_task_once().await.unwrap());
+    assert_eq!(writer.manifest_for(id).unwrap().version, "1.0.0");
+}
+
+#[tokio::test]
+async fn queued_cluster_update_cannot_resurrect_or_replace_a_retired_installation() {
+    use crate::cluster_backend::{ClusterCommitOutcome, ClusterDesiredMutation};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (writer, key, _) = signed_writer(tmp.path()).await;
+    let id = "test.retiring";
+    let signed = |version: &str| {
+        let manifest: PluginManifestV2 = serde_json::from_value(json!({
+            "schema_version":"2.1", "id":id, "name":"Retire", "version":version,
+            "runtime":{"kind":"declarative","parallel":true}, "assets":{"ui_dir":"ui"}
+        }))
+        .unwrap();
+        sign_test_manifest(tmp.path(), &manifest, version, &key)
+            .display()
+            .to_string()
+    };
+    let first = signed("1.0.0");
+    let next = signed("1.0.1");
+    let runtime = writer.cluster_runtime().unwrap();
+    let state = &runtime.backend.state;
+    for reinstall in [false, true] {
+        writer
+            .enqueue_install_cluster(install_req(first.clone()), Default::default())
+            .await
+            .unwrap();
+        assert!(writer.run_cluster_task_once().await.unwrap());
+        let update = writer
+            .enqueue_update_cluster(
+                id,
+                crate::fiber_bridge::PluginUpdateRequest {
+                    local_spec: Some(next.clone()),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        // Another controller changed the desired state after the request
+        // was captured. A CAS retry must keep the original installation ID.
+        let desired = writer.cluster_load_snapshot().await.unwrap();
+        let head = state
+            .commit_desired_mutation(&ClusterDesiredMutation {
+                expected_desired_revision: desired.head.desired_revision,
+                delete_packages: vec![id.into()],
+                delete_rows: vec![id.into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ClusterCommitOutcome::Committed(head) = head else {
+            panic!("retirement failed")
+        };
+        if reinstall {
+            let mut pkg = desired.packages[0].clone();
+            pkg.installation_id = "different-installation".into();
+            let result = state
+                .commit_desired_mutation(&ClusterDesiredMutation {
+                    expected_desired_revision: head.desired_revision,
+                    upsert_packages: vec![pkg],
+                    upsert_rows: desired.rows,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(matches!(result, ClusterCommitOutcome::Committed(_)));
+        }
+        assert!(writer.run_cluster_task_once().await.unwrap());
+        let task = writer.get_task_cluster(&update.id).await.unwrap().unwrap();
+        assert_eq!(task.status, PluginTaskStatus::Failed);
+        assert!(task.error.unwrap().contains("retirement_conflict"));
+        let packages = writer.cluster_load_snapshot().await.unwrap().packages;
+        assert_eq!(packages.len(), usize::from(reinstall));
+        if reinstall {
+            assert_eq!(packages[0].current_version, "1.0.0");
+        }
+    }
+}
+
+#[tokio::test]
+async fn lagging_replica_remounts_identical_bytes_only_on_reinstall() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = tmp.path().join("pub.key");
+    agipkg::keygen(&key).unwrap();
+    let state = MockStateStore::new("proj-test", "cloud");
+    let blobs = Arc::new(MockBlobStore::default());
+    let replica = |id: &str| {
+        make_cluster_manager(
+            &tmp.path().join(id),
+            id,
+            state.clone(),
+            blobs.clone(),
+            MockSyncBroker::new(),
+            Arc::new(InMemKvAndSecrets::default()),
+        )
+    };
+    let writer = replica("writer");
+    let peer = replica("peer");
+    let publisher = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    writer
+        .add_trusted_publisher_cluster(&publisher, None)
+        .await
+        .unwrap();
+    let registry = peer.runtime().plugin_registry();
+    for (id, parallel) in [("test.serial", false), ("test.parallel", true)] {
+        let manifest: PluginManifestV2 = serde_json::from_value(json!({
+            "schema_version":"2.1", "id":id, "name":"Same bytes", "version":"1.0.0",
+            "runtime":{"kind":"declarative","parallel":parallel}, "assets":{"ui_dir":"ui"}
+        }))
+        .unwrap();
+        let archive = sign_test_manifest(tmp.path(), &manifest, id, &key);
+        let install = async || {
+            let task = writer
+                .enqueue_install_cluster(
+                    install_req(archive.display().to_string()),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            assert!(writer.run_cluster_task_once().await.unwrap());
+            let done = writer.get_task_cluster(&task.id).await.unwrap().unwrap();
+            assert_eq!(done.status, PluginTaskStatus::Done, "{:?}", done.error);
+        };
+        install().await;
+        peer.reconcile_from_cluster_once().await.unwrap();
+        let before = registry.active_generation(id).unwrap();
+        writer.enqueue_uninstall_cluster(id, None).await.unwrap();
+        assert!(writer.run_cluster_task_once().await.unwrap());
+        // The pod was offline throughout the old installation's retirement.
+        install().await;
+        peer.reconcile_from_cluster_once().await.unwrap();
+        let after = registry.active_generation(id).unwrap();
+        assert_ne!(before, after);
+        peer.reconcile_from_cluster_once().await.unwrap();
+        assert_eq!(registry.active_generation(id).unwrap(), after);
+    }
 }
