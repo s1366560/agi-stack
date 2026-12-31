@@ -8,7 +8,7 @@ import {waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
+import {signedPackages,releaseTimeout} from './lib/signed_packages.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 
 const target = 'agent:default';
@@ -18,7 +18,7 @@ const control = '/api/v1/plugins/'+bridge;
 const marker = 'Agent V2: ';
 
 test('agent bridge keeps private turns and typed approvals separate during publication and rollback',
-  {timeout:600000}, async t => {
+  {timeout:releaseTimeout(600_000,5)}, async t => {
     const kit = signedPackages();
     const mock = await startMockLlm();
     let host;

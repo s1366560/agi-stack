@@ -7,14 +7,14 @@ import {waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
+import {signedPackages,releaseTimeout} from './lib/signed_packages.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 
 const bot = '/api/v1/p/agistack.bot';
 const plugin = '/api/v1/plugins/agistack.bot';
 
 test('signed Bot changes only new claims and drains old model calls across publication and rollback',
-  {timeout:600_000},async t=>{
+  {timeout:releaseTimeout(600_000,3)},async t=>{
     const kit = signedPackages();
     const mock = await startMockLlm();
     const work = [];

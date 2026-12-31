@@ -10,7 +10,7 @@ import {assertBinaryExists,REPO_ROOT,waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
+import {signedPackages,releaseTimeout} from './lib/signed_packages.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 
 const {_electron}=createRequire(join(REPO_ROOT,'apps/web/package.json'))('playwright-core');
@@ -19,7 +19,7 @@ const api='/api/v1/p/agistack.bot';
 const admin='/api/v1/plugins';
 
 test('Electron retains the Bot draft and running call while new submissions switch releases',
-  {timeout:600000},async t=>{
+  {timeout:releaseTimeout(600_000,2)},async t=>{
     const kit=signedPackages();
     const mock=await startMockLlm();
     const held=Promise.withResolvers();

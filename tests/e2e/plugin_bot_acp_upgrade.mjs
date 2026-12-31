@@ -8,7 +8,7 @@ import {waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
+import {signedPackages,releaseTimeout} from './lib/signed_packages.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 
 // The same real peer serves both releases. Reuse the RPC id across processes
@@ -56,7 +56,7 @@ const alive = pid => {
 };
 
 test('signed ACP keeps original channels, fences duplicate decisions and never restarts an uncertain prompt',
-  {timeout:600_000, skip:process.platform === 'win32'}, async t => {
+  {timeout:releaseTimeout(600_000,3), skip:process.platform === 'win32'}, async t => {
     const kit = signedPackages();
     const mock = await startMockLlm();
     let host;
