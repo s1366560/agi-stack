@@ -13,3 +13,8 @@ export function principalPermission(principal: PrincipalDto | null, required: st
   if (isPlatformPrincipal(principal)) return true;
   return principal.permissions.some(p => p === required || (p.endsWith('*') && required.startsWith(p.slice(0,-1))));
 }
+
+export function canPreviewDelivery(principal: PrincipalDto | null) {
+  return principalPermission(principal, 'agistack.deliverables:read') &&
+    principalPermission(principal, 'agistack.agent-runtime:read');
+}

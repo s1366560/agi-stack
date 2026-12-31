@@ -23,6 +23,10 @@ impl PluginManager {
         self: &Arc<Self>,
         features: Vec<Feature>,
     ) -> Result<PluginTaskSnapshot, String> {
+        self.ensure_writes_allowed()?;
+        if self.external_plugins_disabled() {
+            return Err("external plugins disabled".into());
+        }
         let owner = plugin_owner(&features.first().ok_or("empty product")?.id).to_owned();
         if features
             .iter()
@@ -139,6 +143,7 @@ impl PluginManager {
         ctx: &TaskContext,
         features: Vec<Feature>,
     ) -> Result<TaskCompletion, String> {
+        self.ensure_writes_allowed()?;
         let serial = self.lock_profile().await?;
         let mut tx = self.begin_patch(None)?;
         let mut next = self
@@ -252,6 +257,31 @@ impl PluginManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declarative_only_rejects_product_before_enqueuing() {
+        use crate::cluster_backend::{PluginManagementMode, ERR_DECLARATIVE_ONLY};
+        let dir = tempfile::tempdir().unwrap();
+        let manager = PluginManager::new(
+            "cloud",
+            dir.path(),
+            agistack_runtime::HostKernel::new("cloud"),
+            Arc::new(agistack_ptc_wasm::WasmtimePtcRuntime::new()),
+        );
+        manager.set_management_mode(PluginManagementMode::DeclarativeOnly);
+        let features = ["agistack.plan-todo", "agistack.subagent-team"]
+            .into_iter()
+            .map(|id| Feature {
+                id: id.to_owned(),
+                spec: format!("{id}.agipkg"),
+                digest: String::new(),
+            })
+            .collect();
+        assert_eq!(
+            manager.enqueue_product(features).unwrap_err(),
+            ERR_DECLARATIVE_ONLY
+        );
+    }
 
     #[test]
     fn aborted_product_removes_only_newly_staged_artifacts() {

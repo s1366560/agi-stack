@@ -36,6 +36,7 @@ const ids = [
   'agistack.rightbar',
   'agistack.dev-workspace',
   'agistack.skills-rules',
+  'agistack.deliverables',
 ];
 const document = {
   schema_version: 2,
@@ -127,7 +128,7 @@ test('inspection, requested package, source and signer must all agree without ov
   }
 });
 
-test('the empty public Desktop installs only the seven trusted defaults and then CUA', () => {
+test('the empty public Desktop installs only the eight trusted defaults and then CUA', () => {
   const entries = publicEntries(document, version);
   const packages = Object.fromEntries(
     ids.map((id) => [

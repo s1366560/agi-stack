@@ -1,4 +1,4 @@
-import { principalPermission } from '@/host/principalPermission';
+import { canPreviewDelivery, principalPermission } from '@/host/principalPermission';
 import { MarkdownBody as Markdown } from '@agistack/ui-primitives';
 import type { PluginScope, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { PrincipalDto } from '@/generated/PrincipalDto';
@@ -135,7 +135,8 @@ export function createUiServices(pluginId: string, opts: {
           || (opts.notificationGeneration && opts.generation !== opts.notificationGeneration)) return false;
       return principalPermission(opts.getPrincipal(), pluginId + ':read');
     }
-    if (name === 'delivery.preview') return !!opts.sources?.preview && !!sessionSource && active(PLUGIN_IDS.DELIVERABLES)
+    if (name === 'delivery.preview') return !!opts.sources?.preview && !!sessionSource && canPreviewDelivery(opts.getPrincipal())
+      && active(PLUGIN_IDS.DELIVERABLES) && active(PLUGIN_IDS.AGENT_RUNTIME)
       && (pluginId === PLUGIN_IDS.DELIVERABLES || pluginId === 'agistack.workflows');
     if (pluginId === PLUGIN_IDS.PLAN_TODO && name === 'plan.open') return !!opts.readNavigation?.();
     if ((pluginId === PLUGIN_IDS.DELIVERABLES || pluginId === PLUGIN_IDS.PLAN_TODO || pluginId === PLUGIN_IDS.DEV_WORKSPACE)

@@ -117,3 +117,30 @@ it('limits review coordination to the active authorized plugin, session and work
   expect(page.commands.available('file.review')).toBe(false);
   [page,tab,other].forEach(disposePluginUiSdk);
 });
+
+it.each(['agistack.workflows', 'agistack.deliverables'])(
+  'limits %s preview requests to the current authorized delivery and session', async owner => {
+    useSessionStore.getState().setActiveSession('s');
+    const preview = vi.fn();
+    const active = ['agistack.workflows', 'agistack.deliverables', 'agistack.agent-runtime'];
+    const permissions = active.map(id => id + ':read');
+    const sdk = createPluginUiSdk(owner, {
+      sources: {session: activeSession, preview}, navigate: vi.fn(), notify: vi.fn(),
+      getActivePlugins: () => active,
+      getPrincipal: () => ({
+        tenant_id: 'tenant', user_id: 'user', email: '', role: 'member', auth_method: 'jwt', permissions,
+      }),
+    });
+    const open = (session = 's', id = 'result') => sdk.commands.execute('delivery.preview', {session, id});
+    await open();
+    expect(preview).toHaveBeenCalledExactlyOnceWith('s', 'result');
+    await expect(open('other')).rejects.toThrow('Inactive delivery scope');
+    await expect(open('s', '../other')).rejects.toThrow('Inactive delivery scope');
+    useSessionStore.getState().setActiveSession('another');
+    await expect(open()).rejects.toThrow('Inactive delivery scope');
+    permissions.splice(1, 1);
+    await expect(open('another')).rejects.toThrow('Command unavailable');
+    expect(preview).toHaveBeenCalledOnce();
+    disposePluginUiSdk(sdk);
+  },
+);

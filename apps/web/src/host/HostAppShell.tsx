@@ -1,5 +1,5 @@
 import { focusSurface } from './frame/focus';
-import { principalPermission } from './principalPermission';
+import { canPreviewDelivery, principalPermission } from './principalPermission';
 import { IncompatibleUi } from './clientBootGraph';
 import { PausedPlugin } from './PausedPlugin';
 import { PluginSurface } from './PluginSurface';
@@ -386,8 +386,9 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     closePalette:useCallback(()=>setPaletteOpen(false),[]),
   });
 
-  const sources = useMemo(()=>({...composition.sources,preview:bindings.deliverables ? preview : undefined}),
-    [composition.sources,bindings.deliverables,preview]);
+  const canPreview = !!bindings.deliverables && canPreviewDelivery(principal);
+  const sources = useMemo(()=>({...composition.sources, preview:canPreview ? preview : undefined}),
+    [composition.sources,canPreview,preview]);
   const makeSdk = useHostPluginSdk(assembly.active_plugins, principal, setActiveViewId, showNotice,
     refreshAssembly, assembly.plugin_generations, sources, read, composition.pages,
     composition.bindings.messages, notices, composition.bindings.viewPages, [
@@ -700,7 +701,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
             onRefreshAssembly={refreshAssembly}
           />}
         </FirstBootSetup>
-        {activeScopeKey && resultId && bindings.deliverables && !settingsOpen && !overlay && !rightIsFullscreen && <DeliveryPreview
+        {activeScopeKey && resultId && canPreview && !settingsOpen && !overlay && !rightIsFullscreen && <DeliveryPreview
           key={JSON.stringify([grants,activeScopeKey,resultId,makeSdk('agistack.deliverables').execution?.id,makeSdk('agistack.agent-runtime').execution?.id])}
           session={activeScopeKey} id={resultId} close={closePreview}
           sdk={makeSdk('agistack.deliverables')} agent={makeSdk('agistack.agent-runtime')} />}

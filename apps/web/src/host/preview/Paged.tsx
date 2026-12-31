@@ -1,10 +1,12 @@
+import { useI18n } from '@/i18n/localeRuntime';
 /// <reference types="vite/client" />
 import { useEffect, useRef, useState } from 'react';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 import pdfUrl from 'pdfjs-dist/build/pdf.min.mjs?url';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
-export default function Paged({blob,zh,fail}:{blob:Blob;zh:boolean;fail:()=>void}) {
+export default function Paged({blob,fail}:{blob:Blob;fail:()=>void}) {
+  const { t } = useI18n();
   const [doc,setDoc]=useState<PDFDocumentProxy>();
   const [number,go]=useState(1);
   const [zoom,scale]=useState(1);
@@ -56,17 +58,17 @@ export default function Paged({blob,zh,fail}:{blob:Blob;zh:boolean;fail:()=>void
   return <div className="result-view">
     <div className="result-controls">
       {doc && doc.numPages>1 && <>
-        <button className="btn ghost sm" disabled={number===1} onClick={()=>go(number-1)}>{zh?'上一页':'Previous'}</button>
+        <button className="btn ghost sm" disabled={number===1} onClick={()=>go(number-1)}>{t('deliveryPreview.previous')}</button>
         <span aria-live="polite">{number} / {doc.numPages}</span>
-        <button className="btn ghost sm" disabled={number===doc.numPages} onClick={()=>go(number+1)}>{zh?'下一页':'Next'}</button>
+        <button className="btn ghost sm" disabled={number===doc.numPages} onClick={()=>go(number+1)}>{t('deliveryPreview.next')}</button>
       </>}
-      <button className="btn ghost sm" aria-label={zh?'缩小':'Zoom out'} disabled={zoom<=0.5} onClick={()=>scale(zoom-0.25)}>−</button>
-      <button className="btn ghost sm" onClick={()=>scale(1)}>{zh?'适合宽度':'Fit width'}</button>
-      <button className="btn ghost sm" aria-label={zh?'放大':'Zoom in'} disabled={zoom>=3} onClick={()=>scale(zoom+0.25)}>+</button>
+      <button className="btn ghost sm" aria-label={t('deliveryPreview.zoomOut')} disabled={zoom<=0.5} onClick={()=>scale(zoom-0.25)}>−</button>
+      <button className="btn ghost sm" onClick={()=>scale(1)}>{t('deliveryPreview.fitWidth')}</button>
+      <button className="btn ghost sm" aria-label={t('deliveryPreview.zoomIn')} disabled={zoom>=3} onClick={()=>scale(zoom+0.25)}>+</button>
     </div>
     <div ref={panel} className="result-scroll" tabIndex={0}>
-      {!ready && <span role="status">{zh?'正在排版…':'Rendering…'}</span>}
-      <canvas ref={canvas} style={{visibility:ready?'visible':'hidden'}} aria-label={(zh?'第 '+number+' 页':'Page '+number)}/>
+      {!ready && <span role="status">{t('deliveryPreview.rendering')}</span>}
+      <canvas ref={canvas} style={{visibility:ready?'visible':'hidden'}} aria-label={t('deliveryPreview.pageNumber', { number })}/>
     </div>
   </div>;
 }

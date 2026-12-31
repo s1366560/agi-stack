@@ -31,7 +31,8 @@ function Image({blob,name,fail}:{blob:Blob;name:string;fail:()=>void}) {
   return <img alt={name} onError={fail} src={url} style={{maxWidth:'100%'}}/>;
 }
 
-function Body({card,agent,zh,fail,loading}:{card:DeliverableDto;agent:PluginUiSdk;zh:boolean;fail:()=>void;loading:string}) {
+function Body({card,agent,fail,loading}:{card:DeliverableDto;agent:PluginUiSdk;fail:()=>void;loading:string}) {
+  const { t } = useI18n();
   const file=card.attachment;
   const format=viewer(card,file?.filename);
   const [blob,setBlob]=useState<Blob>();
@@ -53,14 +54,14 @@ function Body({card,agent,zh,fail,loading}:{card:DeliverableDto;agent:PluginUiSd
     void load().catch(()=>{if(!job.signal.aborted) fail();});
     return ()=>job.abort();
   },[file,agent,format,fail,card.session_id]);
-  if (format==='download') return <p>{zh?'此格式暂不支持预览，可下载原件。':'Preview unavailable for this format. Download the original to view it.'}</p>;
-  if (blob && (format==='office'||format==='pdf')) return <Paged blob={blob} zh={zh} fail={fail}/>;
+  if (format==='download') return <p>{t('deliveryPreview.unsupported')}</p>;
+  if (blob && (format==='office'||format==='pdf')) return <Paged blob={blob} fail={fail}/>;
   if (blob && format==='image') return <Image name={card.title} blob={blob} fail={fail}/>;
-  if (blob && format==='xlsx') return <Spreadsheet data={blob} zh={zh} fail={fail}/>;
+  if (blob && format==='xlsx') return <Spreadsheet data={blob} fail={fail}/>;
   if (text===undefined) return <p role="status">{loading}</p>;
-  if (format==='csv') return <Spreadsheet data={text} zh={zh} fail={fail}/>;
+  if (format==='csv') return <Spreadsheet data={text} fail={fail}/>;
   if (format==='markdown') return <MarkdownBody text={text} allowImages={false}/>;
-  if (format==='html') return <WebPage html={text} zh={zh}/>;
+  if (format==='html') return <WebPage html={text}/>;
   return <pre>{text}</pre>;
 }
 
@@ -71,15 +72,14 @@ export function DeliveryPreview(props:Props) {
 
 // Mount per version and lease. Never retain a previous result on fetch failure.
 function Preview({session,id,sdk,agent,close,retry}:Props & {retry:()=>void}) {
-  const {locale}=useI18n();
-  const zh=locale.startsWith('zh');
+  const { t } = useI18n();
   const [card,setCard]=useState<DeliverableDto>();
   const [failed,setFailed]=useState(false);
   const [download,setDownload]=useState<'busy'|'error'>();
   const [fail]=useState(()=>()=>setFailed(true));
   const job=useRef<AbortController | null>(null);
   const button=useRef<HTMLButtonElement>(null);
-  const loading=zh?'正在准备预览…':'Preparing preview…';
+  const loading=t('deliveryPreview.preparing');
   const exit=useRef(close);
   exit.current=close;
   useLayoutEffect(()=>{
@@ -128,33 +128,33 @@ function Preview({session,id,sdk,agent,close,retry}:Props & {retry:()=>void}) {
     } catch { if (!signal.aborted) setDownload('error'); }
   }
   const file=card?.attachment;
-  return <aside className="result-panel" aria-label={zh?'成果预览':'Result preview'}>
+  return <aside className="result-panel" aria-label={t('deliveryPreview.title')}>
     <header>
       <div style={{flex:1,minWidth:0}}>
-        <strong>{card?.title ?? (zh?'成果预览':'Result preview')}</strong>
-        {file && <small>{file.filename} · {zh?'交付时的版本':'Delivered version'}</small>}
+        <strong>{card?.title ?? t('deliveryPreview.title')}</strong>
+        {file && <small>{file.filename} · {t('deliveryPreview.version')}</small>}
       </div>
       {card && (file || card.content) && <button type="button" className="btn secondary sm"
         disabled={download==='busy'} onClick={()=>void downloadFile(card)}>
-        {download==='busy' ? (zh?'正在下载…':'Downloading…') : download==='error' ? (zh?'重试下载':'Retry download')
-          : file ? (zh?'下载原件':'Download original') : (zh?'保存内容':'Save content')}
+        {download==='busy' ? t('deliveryPreview.downloading') : download==='error' ? t('deliveryPreview.retryDownload')
+          : file ? t('deliveryPreview.download') : t('deliveryPreview.save')}
       </button>}
-      <button type="button" ref={button} className="btn ghost sm" onClick={close} aria-label={zh?'关闭预览':'Close preview'}><X size={16}/></button>
+      <button type="button" ref={button} className="btn ghost sm" onClick={close} aria-label={t('deliveryPreview.close')}><X size={16}/></button>
     </header>
     {card?.path && <div className="result-path">
       <code>{card.path}</code>
-      {!file && <small>{zh?'此记录未保存文件快照':'No file snapshot was saved'}</small>}
+      {!file && <small>{t('deliveryPreview.noSnapshot')}</small>}
       {sdk.scope.getSnapshot().folderCount===1 && sdk.commands.available('workspace.openFile') &&
         <button className="btn ghost sm" onClick={()=>void sdk.commands.execute('workspace.openFile',{path:card.path})
-          .then(close,()=>sdk.ui.notify(zh?'当前文件无法打开':'Current file unavailable'))}>{zh?'打开当前文件':'Open current file'}</button>}
+          .then(close,()=>sdk.ui.notify(t('deliveryPreview.fileUnavailable')))}>{t('deliveryPreview.openCurrent')}</button>}
     </div>}
     <div className="result-content">
-      {file && card.content && <details><summary>{zh?'交付说明':'Delivery notes'}</summary><pre>{card.content}</pre></details>}
-      {failed ? <div role="alert"><p>{card ? (zh?'预览未能生成，可重试或下载原件。':'Preview unavailable. Retry or download the original.')
-        : (zh?'找不到这份成果，或当前账号无权查看。':'Result missing or access unavailable.')}</p>
-        <button className="btn secondary" onClick={retry}>{zh?'重试':'Retry'}</button></div>
+      {file && card.content && <details><summary>{t('deliveryPreview.notes')}</summary><pre>{card.content}</pre></details>}
+      {failed ? <div role="alert"><p>{card ? t('deliveryPreview.failed')
+        : t('deliveryPreview.missing')}</p>
+        <button className="btn secondary" onClick={retry}>{t('deliveryPreview.retry')}</button></div>
         : <ViewerBoundary fail={fail}><Suspense fallback={<p role="status">{loading}</p>}>
-          {card ? <Body card={card} agent={agent} zh={zh} fail={fail} loading={loading}/> : <p role="status">{loading}</p>}
+          {card ? <Body card={card} agent={agent} fail={fail} loading={loading}/> : <p role="status">{loading}</p>}
         </Suspense></ViewerBoundary>}
     </div>
   </aside>;

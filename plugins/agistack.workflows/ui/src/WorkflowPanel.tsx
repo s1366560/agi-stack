@@ -70,14 +70,19 @@ function GateOutput({
     return <>{tr('workflows.checkStepRecord')}</>;
   }
   if (step.kind !== 'approval_gate') {
-    if (step.status==='completed' && step.output.trimStart().startsWith('{') && sdk.commands?.available('delivery.preview')) {
+    if (step.status === 'completed' && step.output.trimStart().startsWith('{') &&
+        sdk.commands?.available('delivery.preview')) {
       try {
-        const item=JSON.parse(step.output);
-        if (item?.session_id===session && typeof item.title==='string' && typeof item.kind==='string' &&
-            typeof item.content==='string' && typeof item.id==='string' && /^[\w-]{1,128}$/.test(item.id)) {
-          const zh=sdk.scope.getSnapshot().locale.startsWith('zh');
-          return <button className="btn sm" type="button" onClick={()=>void sdk.commands.execute('delivery.preview',{session,id:item.id})
-            .catch(()=>sdk.ui.notify(zh?'成果暂不可用':'Result unavailable'))}>{zh?'查看':'View'} · {item.title}</button>;
+        const item = JSON.parse(step.output);
+        if (item?.session_id === session && typeof item.title === 'string' && typeof item.kind === 'string' &&
+            typeof item.content === 'string' && typeof item.id === 'string' && /^[\w-]{1,128}$/.test(item.id)) {
+          return (
+            <button className="btn sm" type="button" onClick={() => void sdk.commands
+              .execute('delivery.preview', { session, id: item.id })
+              .catch(() => sdk.ui.notify(tr('workflows.resultUnavailable')))}>
+              {tr('workflows.viewDetails')} · {item.title}
+            </button>
+          );
         }
       } catch { /* A step may return ordinary, unstructured output. */ }
     }

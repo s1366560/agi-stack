@@ -194,7 +194,7 @@ export function WorkspaceStatusBar({
         <span>{connectionLabel}</span>
       </span>
 
-      {sessionId && (selected || hasSelector) && <span
+      {sessionId && hasSelector && <span
         className="pill workspace-status-pill"
         data-testid="workspace-execution-target"
         data-target-mode={resolvedTarget.mode}

@@ -59,7 +59,7 @@ it('does not read an attachment from another session or show its notes',async()=
 });
 
 it('can undo a denial for one domain without retrying a request or granting access',()=>{
-  const {container}=render(<WebPage html="" zh={false}/>);
+  const {container}=render(<WebPage html=""/>);
   const source=container.querySelector('iframe')!.contentWindow;
   const request=vi.fn();
   vi.stubGlobal('fetch',request);

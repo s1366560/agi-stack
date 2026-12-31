@@ -1,3 +1,4 @@
+import { useI18n } from '@/i18n/localeRuntime';
 import { useEffect, useRef, useState } from 'react';
 import { permittedTarget } from './webAccess';
 
@@ -24,7 +25,8 @@ export async function readPublic(url:URL,signal:AbortSignal) {
     body:reader ? await new Blob(chunks).arrayBuffer() : null};
 }
 
-export default function WebPage({html,zh}:{html:string;zh:boolean}) {
+export default function WebPage({html}:{html:string}) {
+  const { t } = useI18n();
   const frame=useRef<HTMLIFrameElement>(null);
   const permits=useRef(new Map<string,AbortController>());
   const denied=useRef(new Set<string>());
@@ -91,26 +93,25 @@ export default function WebPage({html,zh}:{html:string;zh:boolean}) {
     setBlocked([...denied.current]);
   }
   return <div className="result-view">
-    <small>{zh?'此页仅可向获准的域名发送无凭据的 HTTPS GET 请求。关闭预览后授权失效。':
-      'Only anonymous HTTPS GET requests to approved domains are allowed. Access ends on close.'}</small>
+    <small>{t('deliveryPreview.page.policy')}</small>
     {requests.map(origin=><div key={origin} className="result-controls">
-      <span>{zh?'允许此页向该站点发送数据并读取响应？':'Allow this page to send data to and read from this site?'}</span>
+      <span>{t('deliveryPreview.page.prompt')}</span>
       <strong dir="ltr">{origin}</strong>
-      <button type="button" className="btn secondary sm" onClick={()=>decide(origin,true)}>{zh?'仅此页允许':'Allow for this page'}</button>
-      <button type="button" className="btn ghost sm" onClick={()=>decide(origin,false)}>{zh?'拒绝':'Deny'}</button>
+      <button type="button" className="btn secondary sm" onClick={()=>decide(origin,true)}>{t('deliveryPreview.page.allow')}</button>
+      <button type="button" className="btn ghost sm" onClick={()=>decide(origin,false)}>{t('deliveryPreview.page.deny')}</button>
     </div>)}
     {allowed.map(origin=><div key={origin} className="result-controls">
-      <strong dir="ltr">{origin}</strong><button type="button" className="btn ghost sm" onClick={()=>decide(origin,false)}>{zh?'撤销访问':'Revoke access'}</button>
+      <strong dir="ltr">{origin}</strong><button type="button" className="btn ghost sm" onClick={()=>decide(origin,false)}>{t('deliveryPreview.page.revoke')}</button>
     </div>)}
     {blocked.map(origin=><div key={origin} className="result-controls">
-      <strong dir="ltr">{origin}</strong><small>{zh?'访问已阻止':'Access blocked'}</small>
+      <strong dir="ltr">{origin}</strong><small>{t('deliveryPreview.page.blocked')}</small>
       <button type="button" className="btn ghost sm" onClick={()=>{
         denied.current.delete(origin);
         setBlocked([...denied.current]);
-      }}>{zh?'下次再询问':'Ask again next time'}</button>
+      }}>{t('deliveryPreview.page.askAgain')}</button>
     </div>)}
-    {problem && <small role="status">{zh?'部分请求不可用。目标站点需允许跨域读取。':'Some requests failed. The site must allow cross-origin reads.'}</small>}
-    <iframe title={zh?'交互网页':'Interactive page'} sandbox="allow-scripts" referrerPolicy="no-referrer" ref={frame}
+    {problem && <small role="status">{t('deliveryPreview.page.failed')}</small>}
+    <iframe title={t('deliveryPreview.page.title')} sandbox="allow-scripts" referrerPolicy="no-referrer" ref={frame}
       src="/delivery-frame.html" onLoad={()=>frame.current?.contentWindow?.postMessage({html},'*')}/>
   </div>;
 }
