@@ -116,9 +116,9 @@
 
 本次 [Lite 接口](https://harness-hub-harness-leaderboard.hf.space/api/lite)有 13 个社区项目和 3 个参照行。Clippi 的 69.25% 是三个模型配置的平均解题率，未加入成本权重。Lite 每题只试一次，无法估计新参评项目的三次全过率。
 
-**AGI Stack 的接入进度。** [评测原型](../evals/README.md)已接入签名插件、Headless 会话、模型计量、脱敏 ATIF 和断网 Harbor 任务。当前使用六道内部合成题，工具限于文件操作。Pi 与 OpenCode 对照、公开题库全量实验和社区参评仍待开展。以下为原始接入建议。
+**AGI Stack 的接入进度。** [评测原型](../evals/README.md)最初使用六道内部合成题，接入签名插件、Headless 会话、模型计量、脱敏 ATIF 和断网 Harbor 任务。评测中心现已支持四套行业子集共 55 题，首批真实模型结果见 [AGI Stack 与 Pi 的阶段对照](../evals/industry-pi-control.md)。OpenCode 对照、公开题库全量实验和社区参评仍待开展。以下为原始接入建议。
 
-1. 复用 [Headless 入口](../apps/host/src/headless.rs#L12)，每次独立工作区、数据目录和会话。准备版本固定的签名插件，先确认真实工具可用。[本地示例](../scripts/headless.mjs)只显式安装两个包，不能直接代表完整编程能力。出现暂停时保留原因和轨迹，不能只读取标准输出判分。
+1. 复用 [Headless 入口](../apps/host/src/headless.rs#L64)，每次独立工作区、数据目录和会话。准备版本固定的签名插件，先确认真实工具可用。[本地示例](../scripts/headless.mjs)只显式安装两个包，不能直接代表完整编程能力。出现暂停时保留原因和轨迹，不能只读取标准输出判分。
 2. 对照[社区清单示例](https://huggingface.co/spaces/harness-hub/harness-leaderboard/blob/4fe4ebfdb23497808bc002429071e2c4bba62981/community/clippi/manifest.json)声明安装、版本、非交互入口、模型、推理档与轨迹。通过[允许回环推理服务的配置](../plugins/agistack.llm-router/backend/src/plugin/policy.rs#L26)连接计量代理，核实实际模型请求。记录主任务、子任务和监督调用，检查是否有不同模型参与。使用 [ATIF 或可转换的日志](https://huggingface.co/spaces/harness-hub/harness-leaderboard/blob/4fe4ebfdb23497808bc002429071e2c4bba62981/hlb/community.py#L46)还原每次尝试。
 3. [Headless 默认配置](../profiles/headless.yaml)关闭工具网络，单工具超时 60 秒。提前验证沙箱内访问范围、命令时限与审批行为，保留安全约束。若网络或依赖不满足题目条件，单列内部实验，不宣称复现公开排名。
 4. 首轮把 Pi、OpenCode 和 AGI Stack 作为对照，固定同一模型做终端与仓库题。分别报告榜单规则下的结果和相同费用上限的结果。将工具输出、压缩、重试、子任务逐项做受控实验，另用保留任务验证。记忆、跨日交接、权限与桌面交付仍需产品专项题。
