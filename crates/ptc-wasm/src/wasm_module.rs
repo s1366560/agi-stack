@@ -73,6 +73,7 @@ pub(super) fn map_guest_event_error(
         return match g.code.as_str() {
             // Only propagate stable error classes, never arbitrary guest text.
             "not_found" => RuntimeError::Other("not found".into()),
+            "resource_unavailable" => RuntimeError::Other("plugin resource unavailable".into()),
             "protocol_error" => RuntimeError::Other("protocol error".into()),
             "conflict" => RuntimeError::Other(
                 "conflict: operation identifier reused with different arguments".into(),

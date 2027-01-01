@@ -97,6 +97,8 @@ impl AgiStackPlugin for CuaGuest {
 
             _ => return Ok(Value::Null),
         };
-        host.resource_event(PORT, op).await
+        host.resource_event(PORT, op)
+            .await
+            .map_err(crate::policy::tool_error)
     }
 }
