@@ -1,6 +1,7 @@
 //! Real session log and journal, deterministic model and simulated OS checks.
 use super::*;
 use agistack_core::{
+    agent::session::{ContentBlock, DerivedRole},
     ports::{CoreError, CoreResult, ToolHost},
     DerivedModelMessage, EpochHeader, ModelStepOutput, StopReason, ToolCallSpec,
 };
@@ -53,6 +54,24 @@ impl SurfaceModelPort for DesktopModel {
     ) -> CoreResult<ModelStepOutput> {
         let mut out = LocalEchoModel.generate_step(header, msgs).await?;
         let turn = self.0.fetch_add(1, Ordering::SeqCst);
+        let resumed = msgs.iter().any(|msg| {
+            msg.role == DerivedRole::System
+                && msg.content.iter().any(|block| {
+                    matches!(block, ContentBlock::Text { text }
+                        if text.contains("Desktop permission rechecked")
+                            && text.contains("CUA_SCREEN_RECORDING_REQUIRED"))
+                })
+        });
+        assert_eq!(resumed, turn == 1, "only the first resumed request");
+        let updated_receipt = msgs.iter().any(|msg| {
+            msg.role == DerivedRole::Tool && msg.is_error && msg.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text } if text.contains("Desktop permission rechecked"))
+            })
+        });
+        assert_eq!(
+            updated_receipt, resumed,
+            "the blocked tool needs the update too"
+        );
         let tools = match turn {
             0 => ["fixture_first", "fixture_await", "fixture_last"].as_slice(),
             1 => ["fixture_first", "fixture_last"].as_slice(),

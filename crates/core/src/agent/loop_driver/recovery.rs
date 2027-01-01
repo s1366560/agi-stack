@@ -134,23 +134,24 @@ impl ReplayIndex {
                         if calls[&key].is_empty() {
                             calls.remove(&key);
                         }
-                        // A native desktop permission challenge can report work
-                        // already completed before the missing permission.
+                        // A permission stop can follow a partial write. Fence
+                        // the script without claiming the whole call succeeded.
                         let desktop_progress =
                             error.as_ref().is_some_and(|e| e.desktop_permission())
                                 && meta
                                     .as_ref()
                                     .is_some_and(|m| m["desktop_permission"]["progress"] == true);
                         if lineage.contains(&u64::from(*turn))
-                            && error.as_ref().is_some_and(|e| e.outcome_unknown())
+                            && (desktop_progress
+                                || error.as_ref().is_some_and(|e| e.outcome_unknown()))
                         {
                             index.uncertain.insert(
                                 canonical_call_fingerprint(name, arguments),
                                 provider.unwrap_or_default().into(),
                             );
                         }
-                        if ((!is_error || desktop_progress) && lineage.contains(&u64::from(*turn)))
-                            || (!is_error && verified.remove(&key))
+                        if !is_error
+                            && (lineage.contains(&u64::from(*turn)) || verified.remove(&key))
                         {
                             index.completed.insert(
                                 canonical_call_fingerprint(name, arguments),
@@ -512,11 +513,14 @@ fn desktop_resume_only_suppresses_confirmed_progress_in_its_own_operation() {
         payload: json!({"turn":2,"parent":{"turn":1}}),
     });
     let index = ReplayIndex::build(&log, 2);
-    assert_eq!(index.completed.len(), 1);
+    assert!(index.completed.is_empty());
     assert!(index
-        .completed
+        .uncertain
         .contains_key(&canonical_call_fingerprint("changed", "{}")));
-    assert!(ReplayIndex::build(&log, 3).completed.is_empty());
+    assert!(!index
+        .uncertain
+        .contains_key(&canonical_call_fingerprint("blocked", "{}")));
+    assert!(ReplayIndex::build(&log, 3).uncertain.is_empty());
 }
 
 #[test]

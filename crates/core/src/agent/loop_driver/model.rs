@@ -51,6 +51,7 @@ pub(super) struct ModelStep<'a> {
     pub header_generation: &'a mut u64,
     pub final_text: &'a mut Option<String>,
     pub repair: &'a mut Option<String>,
+    pub desktop_resume: Option<&'a super::turn_context::DesktopResume>,
     pub tracker: &'a mut super::CostTracker,
     pub turn_started_ms: u64,
 }
@@ -128,6 +129,7 @@ impl AgentLoopDriver<'_> {
             header_generation,
             final_text,
             repair,
+            desktop_resume,
             tracker,
             turn_started_ms,
         } = scope;
@@ -178,6 +180,7 @@ impl AgentLoopDriver<'_> {
                 &mut derived,
                 header,
                 repair.as_deref(),
+                desktop_resume,
                 turn,
                 tracker.near_limits(
                     self.max_steps_per_turn,
