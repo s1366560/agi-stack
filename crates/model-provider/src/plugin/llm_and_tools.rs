@@ -424,7 +424,7 @@ impl Provider {
                         let target = EndpointKey::for_model(
                             &catalog,
                             &provider_norm,
-                            &model,
+                            &m,
                             base_url.as_deref(),
                         );
                         if target.save(&h, key).await.is_err() {

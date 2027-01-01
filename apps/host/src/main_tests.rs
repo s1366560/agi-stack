@@ -461,3 +461,42 @@ fn tool_permissions_distinguish_a_missing_preset_from_invalid_data() {
     }
     assert_eq!(super::initial_tool_permission(Some(&json!(null))), ReadOnly);
 }
+
+#[test]
+fn legacy_sqlite_remote_provider_without_a_model_stays_unpinned_until_router_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("settings.db")).unwrap();
+    let state = store.state();
+    let load = || legacy_model_settings(load_legacy_settings_map(&state).get("llm"));
+    assert_eq!(
+        load(),
+        ("local".to_owned(), "echo".to_owned(), String::new())
+    );
+
+    state
+        .save_setting("llm", r#"{"provider":"deepseek"}"#, 1)
+        .unwrap();
+    assert_eq!(
+        load(),
+        ("deepseek".to_owned(), String::new(), String::new())
+    );
+    state
+        .save_setting(
+            "llm",
+            r#"{"provider":"ollama","model":" ","base_url":"http://localhost:11434"}"#,
+            2,
+        )
+        .unwrap();
+    assert_eq!(
+        load(),
+        (
+            "ollama".to_owned(),
+            String::new(),
+            "http://localhost:11434".to_owned()
+        )
+    );
+    state
+        .save_setting("llm", r#"{"provider":"deepseek","model":"pinned"}"#, 3)
+        .unwrap();
+    assert_eq!(load().1, "pinned");
+}

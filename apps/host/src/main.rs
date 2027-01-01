@@ -408,24 +408,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     let boot_catalog = models_registry.snapshot();
     let llm_allow_loopback = !cli.profile.as_str().eq_ignore_ascii_case("cloud");
     let _ = &vault;
-    let llm_legacy = legacy.get("llm");
-    let provider_name = llm_legacy
-        .and_then(|v| v.get("provider"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("local")
-        .to_string();
-    let model_name = llm_legacy
-        .and_then(|v| v.get("model"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("echo")
-        .to_string();
-    let initial_base_url = llm_legacy
-        .and_then(|v| v.get("base_url"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let (provider_name, model_name, initial_base_url) = legacy_model_settings(legacy.get("llm"));
     let model_port: Arc<dyn agistack_core::agent::loop_driver::SurfaceModelPort> =
         Arc::new(agistack_llm::echo::LocalEchoModel);
     let enable_llm_intel = false;
@@ -786,6 +769,29 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         .is_some_and(desktop_watchdog::ParentDeathWatchdog::is_triggered);
     cloud_bootstrap::dispose_kernel_bounded(cli.profile, watchdog_triggered, &kernel).await;
     Ok(())
+}
+
+// Keep an absent remote model unpinned. Only the local boot adapter uses
+// echo. The admitted router package supplies defaults for providers.
+fn legacy_model_settings(settings: Option<&Value>) -> (String, String, String) {
+    let field = |name: &str| {
+        settings
+            .and_then(|v| v.get(name))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let provider = field("provider").unwrap_or("local");
+    let fallback = if provider.eq_ignore_ascii_case("local") {
+        "echo"
+    } else {
+        ""
+    };
+    (
+        provider.into(),
+        field("model").unwrap_or(fallback).into(),
+        field("base_url").unwrap_or_default().into(),
+    )
 }
 
 #[cfg(test)]
