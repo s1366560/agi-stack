@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { AUTOMATIONS, COMPONENTS, checkAutomationRelease } from './automation-bundle.mjs';
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import { VERDICT } from './change-detector.mjs';
 import { remainingChangeset, selectOnlyScope } from './changesets.mjs';
 import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
@@ -587,14 +587,7 @@ export function buildReleasePlan({
   }
 
   const unselected = items.filter(item => item.action === 'deferred_not_selected');
-  if (items.some(item => item.plugin_id === AUTOMATIONS && item.action === 'publish')) {
-    for (const id of COMPONENTS) {
-      if (!plannedVersions.get(id)) blockers.push({ code: 'BLOCK_MISSING_PUBLISHED_RELEASE', plugin_id: id,
-        message: `Cannot bundle ${AUTOMATIONS} without a published or staged release of ${id}` });
-    }
-  }
   for (const item of unselected) deferredPluginIds.add(item.plugin_id);
-  if (inventory.byId.has(AUTOMATIONS)) blockers.push(...checkAutomationRelease(items));
   blockers.push(...checkReleaseDependencies(inventory, plannedVersions, deferredPluginIds, baseline, items));
 
   items.sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));

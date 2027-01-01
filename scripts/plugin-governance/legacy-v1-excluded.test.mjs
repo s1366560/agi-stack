@@ -373,12 +373,19 @@ test('automations can land before a compatible signed desktop ships, but cannot 
   const policy = read('host-compatibility.json');
   assert.ok(policy.legacy_v1_excluded.includes(AUTOMATIONS));
   const releaseState = { ...previous, packages: Object.fromEntries(COMPONENTS.map(id => [id, previous.packages[id]])) };
-  const check = (client, plan = false) => {
-    const releasePlan = { schema_version: 1, items: [{ action: 'publish', plugin_id: AUTOMATIONS, to_version: envelope.version }] };
+  const components = COMPONENTS.map(id => {
+    const { latest_stable_version: version, archive_sha256: sha256, signer_key_id } = previous.packages[id];
+    return { id, version, versions: [{ version, sha256, signer_key_id, dependencies: [], provides: [] }] };
+  });
+  const check = (client, plan = false, packages = components) => {
+    const releasePlan = { schema_version: 1, items: [
+      { action: 'publish', plugin_id: AUTOMATIONS, to_version: envelope.version },
+      ...components.map(({ id, version }) => ({ action: 'reuse', plugin_id: id, to_version: version })),
+    ] };
     releasePlan.plan_sha256 = computePlanSha256(releasePlan);
     return evaluatePublisherGate({
       inventory, releaseState, releasePlan: plan ? releasePlan : null,
-      v2Index: { version: 2, packages: [] },
+      v2Index: { version: 2, packages },
       policy: { host_releases: [DESKTOP_020_BASELINE], legacy_v1_excluded: policy.legacy_v1_excluded },
       clientReleases: [client.release], trustedClientKeys: client.trustedKeys,
     });
@@ -390,6 +397,7 @@ test('automations can land before a compatible signed desktop ships, but cannot 
   assert.deepEqual(unplanned.new_releases, []);
   assert.ok(check(older, true).blockers.some(b => b.code === 'BLOCK_CLIENT_CONTRACT_UNSATISFIED'));
   const current = makeSignedDesktopRelease({ capabilities: [AUTOMATIONS_CAPABILITY] });
+  assert.ok(check(current, true, []).blockers.some(b => b.code === 'BLOCK_MISSING_PUBLISHED_RELEASE'));
   const planned = check(current, true);
   assert.equal(planned.status, 'READY', JSON.stringify(planned.blockers));
   assert.deepEqual(planned.new_releases, [AUTOMATIONS + '@' + envelope.version]);

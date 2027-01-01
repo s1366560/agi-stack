@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkReleaseDependencies } from './release-dependencies.mjs';
+import { checkReleaseDependencies, unavailableCatalogConsumers } from './release-dependencies.mjs';
 import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
 
 function fixture() {
@@ -71,4 +71,32 @@ test('capability protocol major is independent from package SemVer and cannot be
   assert.deepEqual(evaluate(null), ['provider', 'consumer']);
   const provider = { release_tag: 'provider@1.0.0', delivery: { provides: { 'capability:tools': 2 } } };
   assert.deepEqual(evaluate({ packages: { provider } }), ['provider']);
+});
+
+
+test('only dependency chains with an acyclic installation order can serve new consumers', () => {
+  const { inventory, versions } = fixture();
+  versions.set('provider', '2.0.0');
+  const provider = inventory.byId.get('provider');
+  provider.dependencies.push({ target: 'consumer' });
+  const check = () => checkReleaseDependencies(inventory, versions, new Set()).map(i => i.plugin_id).sort();
+  assert.deepEqual(check(), ['consumer', 'event-client', 'provider']);
+  provider.dependencies[0].optional = true;
+  assert.deepEqual(check(), []);
+  provider.dependencies[0].optional = false;
+  const other = { id: 'other', manifest: { provides: ['capability:tools'] }, dependencies: [] };
+  inventory.byId.set('other', other);
+  versions.set('other', '2.0.1');
+  assert.deepEqual(check(), []);
+  versions.set('other', '1.0.0');
+  assert.deepEqual(check(), ['consumer', 'event-client', 'provider']);
+});
+
+test('the signed index rejects self cycles, multi-hop cycles and mandatory downstreams, leaving optional consumers usable', () => {
+  const asset = (id, target, optional = false) => ({ id, version: '1.0.0', versions: [{
+    version: '1.0.0', dependencies: [{ target, optional }], provides: ['capability:' + id],
+  }] });
+  const index = { packages: [asset('a', 'capability:b'), asset('b', 'c'), asset('c', 'a'),
+    asset('direct', 'direct'), asset('downstream', 'a'), asset('optional', 'a', true)] };
+  assert.deepEqual([...unavailableCatalogConsumers(index).keys()].sort(), ['a', 'b', 'c', 'direct', 'downstream']);
 });

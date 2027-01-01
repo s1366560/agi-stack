@@ -3,7 +3,6 @@
 // against market/release-plan.json and live trusted published baselines without
 // proposing or allocating another version bump.
 import { isDeferred } from './changesets.mjs';
-import { AUTOMATIONS, checkAutomationRelease } from './automation-bundle.mjs';
 import { checkReleaseDependencies } from './release-dependencies.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -488,7 +487,6 @@ export function verifyReleasePlan({
   const deferredIds = new Set(
     plan.items.filter(isDeferred).map((item) => item.plugin_id),
   );
-  if (inventory.byId.has(AUTOMATIONS)) issues.push(...checkAutomationRelease(plan.items));
   issues.push(...checkReleaseDependencies(inventory, targetVersions, deferredIds, liveBaseline, plan.items));
 
   const status = classifyIssuesStatus(issues);

@@ -1,6 +1,7 @@
 // Resolve dependencies against the versions that will actually ship. The same
 // rules apply before and after the release transaction, including client deferral.
 import { join } from 'node:path';
+import { AUTOMATIONS, checkAutomationRelease } from './automation-bundle.mjs';
 import { hiddenRelease, indexMarketPolicy, readMarketPolicy } from './market-policy.mjs';
 import { isPrerelease, maxSemver, trySatisfiesRange, validateSemverRange } from './semver.mjs';
 
@@ -79,15 +80,14 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
   const version = id => (view?.shipping ?? versions).get(id);
   const retained = view?.retained ?? deferredIds;
   const providers = indexProviders(inventory, version, retained, baseline);
-  // A retained provider may itself rely on a withdrawn archive. Follow
-  // signed edges to a fixed point before accepting any new consumer.
-  const unavailable = new Set();
-  if (view) {
-    const signed = new Set([...retained].filter(id => baseline?.packages?.[id]?.dependency_metadata?.[version(id)]));
-    for (const id of unusableProviders(providers, new Map(view.shipping), signed).keys()) unavailable.add(id);
-  }
+  // A legacy archive's fallback edges must participate in the same closure
+  // as signed edges. Only the changed releases and their reverse constraints
+  // are reported, so an emergency withdrawal cannot block unrelated releases.
+  const unavailable = unusableProviders(providers, view?.shipping ?? versions);
   const usable = id => unavailable.has(id) ? null : version(id);
-  const issues = [];
+  const issues = view && inventory.byId.has(AUTOMATIONS)
+    ? checkAutomationRelease(items, baseline, view, inventory.trustedPublisherKeyIds, unavailable)
+    : [];
   for (const { id } of inventory.officialPlugins) {
     const plugin = providers.plugins.get(id);
     if (retained.has(id) && !version(id)) continue;
@@ -130,40 +130,49 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
 }
 
 // Validate the signed projection without consulting unreleased workspace
-// manifests. Remove unavailable providers transitively for the download page.
+// manifests. A legacy asset with unknown edges cannot prove that a new
+// consumer is installable. It must first be re-indexed from the signed archive.
 export function unavailableCatalogConsumers(index, targets = []) {
   const preferred = new Map(targets.map(({ id, version }) => [id, version]));
   const versions = new Map();
   const byId = new Map();
+  const opaque = new Set();
   for (const pkg of index.packages) {
     const version = preferred.get(pkg.id) ?? pkg.version;
     const asset = pkg.versions.find(v => v.version === version);
     if (!asset) continue;
+    if (!Array.isArray(asset.dependencies) || !Array.isArray(asset.provides)) opaque.add(pkg.id);
     versions.set(pkg.id, version);
     byId.set(pkg.id, { id: pkg.id, manifest: asset, dependencies: asset.dependencies ?? [] });
   }
   const providers = indexProviders({ byId }, id => versions.get(id), new Set());
-  return unusableProviders(providers, versions, byId.keys());
+  return unusableProviders(providers, versions, opaque);
 }
 
-function unusableProviders(providers, versions, ids) {
-  const checked = [...ids];
-  const version = id => versions.get(id);
-  const unavailable = new Map();
+// Construct the least set with a valid installation order. Removing only
+// missing edges leaves mutual providers supporting one another indefinitely.
+// Optional edges impose no installation requirement. A capability may be
+// satisfied by any compatible provider that has already entered the set.
+function unusableProviders(providers, versions, opaque = new Set()) {
+  const available = new Map();
+  const missing = new Map();
+  const version = id => available.get(id);
   let changed;
   do {
     changed = false;
-    for (const id of checked) {
-      if (!version(id)) continue;
-      const plugin = providers.plugins.get(id);
-      const missing = plugin.dependencies.find(dep => !dep.optional
+    for (const [id, selected] of versions) {
+      if (!selected || available.has(id)) continue;
+      const dependencies = providers.plugins.get(id)?.dependencies ?? [];
+      const blocker = dependencies.find(dep => !dep.optional
         && !compatibleProviders(providers, dep, version, id).length);
-      if (missing) {
-        versions.delete(id);
-        unavailable.set(id, missing.target);
+      if (blocker) {
+        missing.set(id, blocker.target);
+      } else if (!opaque.has(id)) {
+        missing.delete(id);
+        available.set(id, selected);
         changed = true;
       }
     }
   } while (changed);
-  return unavailable;
+  return missing;
 }

@@ -3,7 +3,6 @@
 // Updates agistack-plugin.toml, backend/Cargo.toml, ui/package.json, Cargo.lock,
 // optional consumer dependency version_range overrides, removes consumed changesets,
 // and writes market/release-plan.json with full rollback on any I/O failure.
-import { AUTOMATIONS, checkAutomationRelease } from './automation-bundle.mjs';
 import { checkReleaseDependencies } from './release-dependencies.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -224,8 +223,6 @@ function stageTransaction({ repoRoot, plan, inventory, planPath }) {
   );
   const statePath = path.join(repoRoot, 'market/release-state.json');
   const retained = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
-  const [envelopeError] = activeInventory.byId.has(AUTOMATIONS) ? checkAutomationRelease(plan.items) : [];
-  if (envelopeError) throw new Error(`Transaction rejected: ${envelopeError.message}`);
   const [dependencyError] = checkReleaseDependencies(activeInventory, plannedVersions, deferredIds, retained, plan.items);
   if (dependencyError) throw new Error(`Transaction rejected: ${dependencyError.message}`);
 

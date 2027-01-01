@@ -2,6 +2,8 @@
 // same deterministic payload probe fixture as release-scope.test.mjs.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { checkDualIndexPublication } from '../check-market-publication.mjs';
@@ -26,7 +28,7 @@ const policy = {
     capabilities: ['execution:process'], service_contracts: {} }],
 };
 
-function fixture(t, { range = '=0.3.13', previous = false, selected = [bot] } = {}) {
+function fixture(t, { range = '=0.3.13', previous = false, selected = [bot], snapshot = true } = {}) {
   const ws = createSyntheticWorkspace(t, { includeCurated: false, botDepRange: range });
   const kp = makeSigner();
   const signed = index => {
@@ -38,7 +40,7 @@ function fixture(t, { range = '=0.3.13', previous = false, selected = [bot] } = 
   old.host_releases = policy.host_releases;
   const inventory = () => loadWorkspaceInventory(ws.root);
   const plugins = inventory().byId;
-  for (const pkg of old.packages) {
+  if (snapshot) for (const pkg of old.packages) {
     for (const asset of pkg.versions) {
       asset.provides = [];
       asset.dependencies = plugins.get(pkg.id).dependencies;
@@ -78,7 +80,11 @@ function fixture(t, { range = '=0.3.13', previous = false, selected = [bot] } = 
     releaseState: ledger, releasePlan: proposal, policy, clientReleases: [], trustedClientKeys: {} });
   const dispatch = (index = live) => evaluatePublishDispatch({ repoRoot: ws.root, githubReleases, ...signed(index),
     requireV2Signature: true, requirePayload: true, hostCompatibilityPolicy: policy });
-  return { old, live, setPolicy, plan, apply, gate, dispatch, ledger, marketPolicy, kp };
+  function requireProvider(id, target) {
+    appendFileSync(join(ws.root, 'plugins', id, 'agistack-plugin.toml'),
+      '\n[[dependencies]]\ntarget = "' + target + '"\noptional = false\n');
+  }
+  return { old, live, setPolicy, plan, apply, gate, dispatch, ledger, marketPolicy, kp, requireProvider };
 }
 
 test('a revoked sole provider cannot satisfy a new release at plan, apply, gate or live dispatch', t => {
@@ -139,3 +145,46 @@ for (const [name, options] of [
     if (options.selected?.includes(agent)) assert.equal(result.publish_targets[0].version, '0.3.14');
   });
 }
+
+
+for (const snapshot of [true, false]) {
+  test('a withdrawn transitive provider blocks dependent releases with signed snapshots = ' + snapshot, t => {
+    const fx = fixture(t, { selected: [lsp], snapshot });
+    fx.requireProvider(lsp, bot);
+    const proposal = fx.plan();
+    assert.equal(proposal.status, 'READY');
+    const blocked = issue => issue.plugin_id === lsp && issue.code === 'BLOCK_MISSING_DEPENDENCY';
+    fx.setPolicy(true);
+    assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(blocked));
+    assert.throws(() => fx.apply(proposal), /missing provider/);
+    fx.setPolicy(false);
+    fx.apply(proposal);
+    assert.equal(fx.dispatch(fx.old).status, 'READY');
+    assert.ok(fx.gate(proposal).blockers.some(blocked));
+    fx.setPolicy(true);
+    assert.ok(fx.dispatch().blockers.some(blocked));
+  });
+}
+
+test('a scoped provider update cannot introduce a mandatory cycle through a retained consumer', t => {
+  const fx = fixture(t, { selected: [agent], range: '^0.3.0' });
+  fx.requireProvider(agent, bot);
+  assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(issue =>
+    issue.plugin_id === agent && issue.code === 'BLOCK_MISSING_DEPENDENCY'));
+});
+
+test('a new signed release cannot rely on a provider with missing dependency metadata', t => {
+  const { live: v3, ledger, marketPolicy } = fixture(t, { snapshot: false });
+  const pkg = v3.packages.find(p => p.id === lsp);
+  pkg.version = '0.3.12';
+  const base = pkg.versions[0];
+  pkg.versions.unshift({ ...base, version: pkg.version, sha256: 'd'.repeat(64),
+    dependencies: [{ target: bot }], provides: [],
+    download_url: base.download_url.replaceAll(base.version, pkg.version) });
+  const v2 = { ...v3, version: 2, schema_version: 2 };
+  delete v2.release_policy;
+  const v1 = { ...v2, version: 1 };
+  delete v1.schema_version;
+  assert.throws(() => checkDualIndexPublication({ v1, v2, v3, policy,
+    releases: v3.packages, marketPolicy, releaseState: ledger }), /requires unavailable provider/);
+});

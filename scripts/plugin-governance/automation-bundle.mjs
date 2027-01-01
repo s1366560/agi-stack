@@ -6,11 +6,30 @@ export const COMPONENTS = ['agistack.orchestration', 'agistack.workflows'];
 
 // Reject an old or partial plan even if it was created before the client
 // readiness pass learned to defer a component together with the envelope.
-export function checkAutomationRelease(items) {
-  const publishing = new Set(items.filter(item => item.action === 'publish').map(item => item.plugin_id));
-  if (publishing.has(AUTOMATIONS) || !COMPONENTS.some(id => publishing.has(id))) return [];
-  return [{ code: 'BLOCK_MISSING_AUTOMATION_ENVELOPE', plugin_id: AUTOMATIONS,
-    message: `A component release must regenerate ${AUTOMATIONS}` }];
+export function checkAutomationRelease(items, baseline, view, trustedKeyIds, unavailable) {
+  if (!view.published.has(AUTOMATIONS)) {
+    if (!COMPONENTS.some(id => view.published.has(id))) return [];
+    return [{ code: 'BLOCK_MISSING_AUTOMATION_ENVELOPE', plugin_id: AUTOMATIONS,
+      message: `A component release must regenerate ${AUTOMATIONS}` }];
+  }
+  // A component is embedded by exact version, not by a range. Never silently
+  // substitute an older visible version when a selected member was withdrawn.
+  const packages = baseline?.visiblePackages ?? baseline?.packages;
+  const issues = [];
+  for (const id of COMPONENTS) {
+    const item = items.find(i => i.plugin_id === id);
+    if (item?.action === 'publish' && item.to_version) continue;
+    const version = item?.to_version;
+    const pkg = packages?.[id];
+    const active = pkg?.validated_version ?? pkg?.latest_stable_version ?? pkg?.latest_prerelease_version;
+    const digest = pkg?.version_digests?.[version] ?? (version === active ? pkg?.archive_sha256 : null);
+    if (version && view.shipping.get(id) === version && !unavailable.has(id)
+        && pkg?.trusted === true && !pkg.corrupted && trustedKeyIds?.includes(pkg.signer_key_id)
+        && /^[a-f0-9]{64}$/.test(digest ?? '')) continue;
+    issues.push({ code: 'BLOCK_MISSING_PUBLISHED_RELEASE', plugin_id: id,
+      message: `Cannot bundle ${AUTOMATIONS} without a visible, trusted, installable archive for ${id}@${version ?? 'unknown'}` });
+  }
+  return issues;
 }
 
 export function automationArchiveDigest(verifiedIndex, id, version) {

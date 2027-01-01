@@ -11,6 +11,7 @@ import { archiveFixtureArgs, createSyntheticWorkspace } from './fixtures.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { DISPATCH_MODE, evaluatePublishDispatch } from './publish-dispatch.mjs';
 import { buildReleaseStateFromLiveIndex } from './release-state.mjs';
+import { evaluatePublisherGate } from './publisher-gate.mjs';
 import { applyReleasePlanTransaction } from './tx-sync.mjs';
 import { computePlanSha256 } from './version-planner.mjs';
 
@@ -155,6 +156,27 @@ test('client deferral of the envelope preserves the component until the publishe
   assert.equal(waiting.deferred_changesets[0].id, 'wf');
   const plan = planFor([...caps, required(AUTOMATIONS)]);
   assert.equal(plan.status, 'READY');
+  const inventory = loadWorkspaceInventory(fx.root);
+  const manifest = path.join(fx.root, 'plugins', changed, 'agistack-plugin.toml');
+  const before = readFileSync(manifest, 'utf8');
+  const rejected = issue => issue.code === 'BLOCK_MISSING_PUBLISHED_RELEASE' && issue.plugin_id === reused;
+  for (const withdrawal of ['revoked', 'withdrawn', 'retired']) {
+    const marketPolicy = { schema_version: 1, releases: [{ plugin_id: reused, version: '1.0.0',
+      archive_sha256: state.packages[reused].archive_sha256, state: withdrawal, reason: 'component unavailable' }] };
+    fx.write('plugins/market-policy.json', JSON.stringify(marketPolicy));
+    assert.throws(() => planFor([...caps, required(AUTOMATIONS)]),
+      error => JSON.parse(error.stdout).blockers.some(rejected));
+    assert.throws(() => applyReleasePlanTransaction({ repoRoot: fx.root, plan, inventory }),
+      /Cannot bundle/);
+    assert.equal(readFileSync(manifest, 'utf8'), before);
+    assert.equal(JSON.parse(readFileSync(path.join(fx.root, '.changesets/wf.json'))).id, 'wf');
+    fx.write('plugins/market-policy.json', JSON.stringify({ schema_version: 1, releases: [] }));
+    const index = { ...live, version: 3, schema_version: 3, release_policy: marketPolicy,
+      packages: live.packages.filter(pkg => pkg.id !== reused) };
+    const gate = evaluatePublisherGate({ inventory, v2Index: index, releaseState: state, releasePlan: plan,
+      policy, clientReleases: [], trustedClientKeys: {} });
+    assert.ok(gate.blockers.some(rejected), JSON.stringify(gate.blockers));
+  }
   const partial = structuredClone(plan);
   partial.items.find(item => item.plugin_id === AUTOMATIONS).action = 'deferred_waiting_for_client';
   partial.plan_sha256 = computePlanSha256(partial);
