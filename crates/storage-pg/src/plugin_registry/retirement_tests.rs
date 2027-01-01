@@ -130,9 +130,9 @@ async fn pg_live_retirement_fences_replicas_reinstalls_and_explicit_deletion() {
     assert!(last.list_retired_data().await.unwrap().is_empty());
     assert_eq!(last.get_head().await.unwrap().unwrap().desired_revision, 1);
 
-    let heartbeat = |revision| UpsertReplicaStateInput {
-        replica_id: "pod".into(),
-        boot_id: "boot".into(),
+    let heartbeat = |pod: &str, revision| UpsertReplicaStateInput {
+        replica_id: pod.into(),
+        boot_id: format!("boot-{pod}"),
         host_version: "1".into(),
         applied_revision: revision,
         applied_trust_generation: 0,
@@ -143,8 +143,15 @@ async fn pg_live_retirement_fences_replicas_reinstalls_and_explicit_deletion() {
         heartbeat_at_ms: 0,
         lease_expires_at_ms: 60_000,
     };
-    last.upsert_replica_state(&heartbeat(1)).await.unwrap();
+    for pod in ["writer", "peer"] {
+        last.upsert_replica_state(&heartbeat(pod, 1)).await.unwrap();
+    }
     last.commit_desired_mutation(&uninstall(1)).await.unwrap();
+    // The writer has already acknowledged the uninstall, but the live peer
+    // still holds the old projection. Neither deletion nor reclaim may pass.
+    last.upsert_replica_state(&heartbeat("writer", 2))
+        .await
+        .unwrap();
     assert_eq!(count().await.unwrap(), 0);
     assert!(sqlx::query(write)
         .bind("late")
@@ -168,7 +175,9 @@ async fn pg_live_retirement_fences_replicas_reinstalls_and_explicit_deletion() {
         .commit_desired_mutation(&install(2, SHA_1))
         .await
         .is_err());
-    last.upsert_replica_state(&heartbeat(2)).await.unwrap();
+    last.upsert_replica_state(&heartbeat("peer", 2))
+        .await
+        .unwrap();
     let mut tx = last.pool.begin().await.unwrap();
     assert!(matches!(
         artifacts::lock_active_artifacts_for_admission(&mut tx, &last.project_id, &[(&id, SHA_1)])
@@ -247,8 +256,23 @@ async fn pg_live_retirement_fences_replicas_reinstalls_and_explicit_deletion() {
         last.get_desired_snapshot().await.unwrap().unwrap().packages[0].parallel_revision,
         2
     );
+    for pod in ["writer", "peer"] {
+        last.upsert_replica_state(&heartbeat(pod, 3)).await.unwrap();
+    }
     last.commit_desired_mutation(&uninstall(3)).await.unwrap();
-    last.upsert_replica_state(&heartbeat(4)).await.unwrap();
+    // Invert the acknowledgement order on the next generation.
+    last.upsert_replica_state(&heartbeat("peer", 4))
+        .await
+        .unwrap();
+    let pending = last.list_retired_data().await.unwrap().remove(0);
+    assert_eq!(pending.counts, None);
+    assert!(!last
+        .delete_retired_data(&id, &pending.generation, 2, 2)
+        .await
+        .unwrap());
+    last.upsert_replica_state(&heartbeat("writer", 4))
+        .await
+        .unwrap();
     assert!(!last
         .delete_retired_data(&id, &generation, 2, 2)
         .await
