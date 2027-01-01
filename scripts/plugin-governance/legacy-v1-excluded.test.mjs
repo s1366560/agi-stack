@@ -374,11 +374,11 @@ test('automations can land before a compatible signed desktop ships, but cannot 
   assert.ok(policy.legacy_v1_excluded.includes(AUTOMATIONS));
   const releaseState = { ...previous, packages: Object.fromEntries(COMPONENTS.map(id => [id, previous.packages[id]])) };
   const check = (client, plan = false) => {
-    const releasePlan = { schema_version: 1, items: [{ action: 'publish', plugin_id: AUTOMATIONS }] };
+    const releasePlan = { schema_version: 1, items: [{ action: 'publish', plugin_id: AUTOMATIONS, to_version: envelope.version }] };
     releasePlan.plan_sha256 = computePlanSha256(releasePlan);
     return evaluatePublisherGate({
       inventory, releaseState, releasePlan: plan ? releasePlan : null,
-      v2Index: { packages: [] },
+      v2Index: { version: 2, packages: [] },
       policy: { host_releases: [DESKTOP_020_BASELINE], legacy_v1_excluded: policy.legacy_v1_excluded },
       clientReleases: [client.release], trustedClientKeys: client.trustedKeys,
     });

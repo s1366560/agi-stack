@@ -15,7 +15,7 @@ export function publicManifest(id, text) {
 method = "POST"
 path = "${path}"
 auth = "required"
-permission = "agistack.${id}:read"
+permission = "agistack.${id}:${id === 'agent-runtime' ? 'write' : 'read'}"
 request_schema = { x-agistack-public-input = { body = ["public_count"], query = ["public_unit"], headers = ["accept-language"] } }
 `;
 }
