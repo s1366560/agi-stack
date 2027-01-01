@@ -2,7 +2,6 @@
 //! availability. A separate, opt-in model call can select one of those actions.
 use super::{policy, workspace, HarnessResources};
 use agistack_contracts::session::{StarterOptionsDto, StarterRequest};
-use agistack_harness::guards::PermissionPreset;
 use agistack_plugin_sdk::native::{
     route_handler, PluginHttpResponse, RuntimeResult, ScopedHostApi,
 };
@@ -159,15 +158,15 @@ async fn starter_options(
         return PluginHttpResponse::error(409, "model unavailable");
     }
     let tools = rt.starter_tools(caller, session).await;
-    let authorized: Vec<_> = ["list", "bash", "memory_search"]
-        .into_iter()
-        .filter(|&name| name != "bash" || rt.permission_preset() != PermissionPreset::ReadOnly)
-        .filter(|&name| preset.permits_tool(name) && tools.iter().any(|tool| tool.name == name))
+    let authorized: Vec<_> = tools
+        .iter()
+        .map(String::as_str)
+        .filter(|&name| preset.permits_tool(name))
         .collect();
     // Probe only public build markers in the authorized primary directory.
     // A policy can use those facts, never arbitrary filenames or file contents.
     let mut markers = Vec::new();
-    if authorized.contains(&"bash") {
+    if !authorized.is_empty() {
         for file in ["Cargo.toml", "package.json"] {
             if tokio::fs::symlink_metadata(Path::new(&primary.path).join(file))
                 .await

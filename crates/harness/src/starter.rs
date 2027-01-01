@@ -6,6 +6,7 @@ use agistack_core::{
         loop_driver::ModelStepRequest,
         session::{ContentBlock, DerivedModelMessage, DerivedRole, EpochHeader, ToolCallSpec},
     },
+    ports::ToolHost,
     tool_definition::ToolDefinition,
 };
 use serde::Deserialize;
@@ -58,21 +59,29 @@ impl HarnessRuntime {
         &self,
         caller: &agistack_runtime::PrincipalContext,
         session: Option<&str>,
-    ) -> Vec<ToolDefinition> {
+    ) -> Vec<String> {
         let Some(bus) = self.event_bus.clone() else {
             return Vec::new();
         };
         let scope = session
             .map(str::to_owned)
             .unwrap_or_else(|| format!("draft-{}", uuid::Uuid::new_v4()));
-        crate::event_bridge::EventBusToolHost::discover_with_spawn_allowed(
+        let tools = crate::event_bridge::EventBusToolHost::discover_with_spawn_allowed(
             scope,
             bus,
             caller.clone(),
             false,
         )
-        .await
-        .discovered_definitions()
+        .await;
+        let read_only = self.permission_preset() == crate::guards::PermissionPreset::ReadOnly;
+        tools
+            .list_tools()
+            .into_iter()
+            .filter(|name| {
+                let risk = tools.tool_risk(name);
+                !read_only || (!risk.mutating && !risk.elevated)
+            })
+            .collect()
     }
 
     pub async fn recommend_starter(
