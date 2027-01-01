@@ -69,7 +69,6 @@ impl agistack_llm::policy::ModelPolicy for BoundPolicy {
         operation: &str,
         input: serde_json::Value,
     ) -> agistack_core::ports::CoreResult<serde_json::Value> {
-        let caller = agistack_plugin_sdk::native::PrincipalContext::system();
         let denied = || {
             agistack_core::ports::CoreError::Llm(
                 "MODEL_POLICY_UNAVAILABLE: model policy rejected the operation".into(),
@@ -79,8 +78,9 @@ impl agistack_llm::policy::ModelPolicy for BoundPolicy {
             .require_execution_capability("llm:use")
             .map_err(|_| denied())?;
         let response = if self.0.manifest().delivery.is_some() {
-            self.0.resource_policy(&caller, operation, input).await
+            self.0.execution_resource_policy(operation, input).await
         } else {
+            let caller = agistack_plugin_sdk::native::PrincipalContext::system();
             self.0.stream_policy(&caller, operation, input).await
         }
         .map_err(|_| denied())?;

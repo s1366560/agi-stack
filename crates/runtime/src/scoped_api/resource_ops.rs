@@ -184,6 +184,22 @@ impl ScopedHostApi {
         }))
     }
 
+    /// A host resource may have an admitted session turn but no public user
+    /// principal. Authorize its import-free callback in the admitted tenant
+    /// without projecting session identifiers or user metadata to the guest.
+    pub async fn execution_resource_policy(&self, op: &str, input: Value) -> RuntimeResult<Value> {
+        let mut caller = PrincipalContext::system();
+        if let Some(tenant) = self
+            .kernel
+            .events()
+            .execution_tenant()
+            .or_else(|| self.scope().tenant_id().map(str::to_owned))
+        {
+            caller.tenant_id = tenant;
+        }
+        self.resource_policy(&caller, op, input).await
+    }
+
     /// Evaluate a pure decision in the same generation, with no host imports.
     /// The private API never discovers a newer release by logical package ID.
     pub async fn resource_policy(

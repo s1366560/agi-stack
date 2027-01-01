@@ -392,3 +392,70 @@ fn staged_policy_inspects_grants_without_enabling_desktop_input() {
         assert!(choose().await.is_err());
     });
 }
+
+#[test]
+fn retired_policy_uses_the_admitted_session_tenant_even_without_a_public_principal() {
+    futures::executor::block_on(async {
+        let kernel = HostKernel::new("test");
+        let initial = Arc::new(OnceLock::new());
+        let saved = initial.clone();
+        kernel
+            .register_resource_port(
+                ID,
+                PORT,
+                "host_port:harness:v1",
+                &["llm:use"],
+                move |host| {
+                    let saved = saved.clone();
+                    async move {
+                        saved.get_or_init(|| host.clone());
+                        host.resource_operations(|_| Ok(()), |_, _| None)
+                    }
+                },
+            )
+            .unwrap();
+        let _old = kernel
+            .mount_plugin(Arc::new(Module::default()), None, None)
+            .await
+            .unwrap();
+        let host = initial.get().unwrap();
+        let mut principal = PrincipalContext::anonymous("acme");
+        principal.user_id = "session:turn".into();
+        principal.role = "member".into();
+        principal.auth_method = "session_tool".into();
+        let scope = crate::ScopePath::for_session("acme", "turn");
+        let turn = kernel
+            .events()
+            .bind_session_turn(&scope, &principal)
+            .unwrap();
+        let draft = kernel.defer_lifecycle([ID]).unwrap();
+        draft.preserve_executions(ID).unwrap();
+        draft
+            .view()
+            .run(async {
+                kernel.unload_plugin(ID, false).await.unwrap();
+                kernel
+                    .mount_plugin(Arc::new(Module::default()), None, None)
+                    .await
+                    .unwrap();
+            })
+            .await;
+        draft.commit().await;
+        let choose = || host.execution_resource_policy("choose.command", json!({"name":"old"}));
+        assert!(choose().await.is_err());
+        turn.run(async {
+            assert!(host.execution_principal().is_none());
+            host.require_execution_capability("llm:use").unwrap();
+            assert!(host
+                .resource_policy(
+                    &PrincipalContext::system(),
+                    "choose.command",
+                    json!({"name":"old"})
+                )
+                .await
+                .is_err());
+            assert_eq!(choose().await.unwrap(), json!({"choice":"old"}));
+        })
+        .await;
+    });
+}
