@@ -441,6 +441,7 @@ export function planCiImpact({
         file === 'scripts/plugin-programs.mjs'
         || file === 'scripts/plugin-programs.test.mjs'
         || file === 'scripts/lib/plugin-programs.test.mjs'
+        || file === 'scripts/plugin-governance/restricted-mcp.mjs'
       ) {
         runMarketPrograms = true;
       }

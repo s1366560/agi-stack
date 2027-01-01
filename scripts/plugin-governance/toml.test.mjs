@@ -33,7 +33,10 @@ test('parseToml parses inline manifests and real agistack-plugin.toml files with
   const browserToml = parseToml(readFileSync(path.join(REPO_ROOT, 'plugins/agistack.browser/agistack-plugin.toml'), 'utf8'));
   assert.equal(browserToml.id, 'agistack.browser');
   assert.ok(parseSemver(browserToml.version));
-  assert.match(browserToml.schema_version, /^2\.\d+$/);
+  assert.equal(browserToml.schema_version, '3.0');
+  assert.equal(browserToml.delivery.abi_major, 3);
+  assert.equal(browserToml.runtime.mcp_servers[0].desktop_profile, 'browser');
+  assert.ok(browserToml.compatibility.required_capabilities.includes('host_port:desktop_stdio:v1'));
   assert.equal(browserToml.runtime.kind, 'mcp');
   assert.equal(browserToml.runtime.parallel, true);
   assert.equal(browserToml.runtime.mcp_servers[0].program, 'agistack-browser-mcp');
