@@ -217,7 +217,9 @@ test('signed Browser and LSP keep active calls on their original process and tar
     assert.match(restored,/\bone\b/);
     assert.doesNotMatch(restored,/\btwo\b/);
     writeFileSync(join(target.second,'main.c'),'malformed');
-    assert.match(await turn('malformed',definition,true),/protocol error/i);
+    const malformed = await turn('malformed',definition,true);
+    assert.match(malformed,/protocol error/i);
+    assert.doesNotMatch(malformed,/response missing result|wasm guest event failed/i);
     await configure('lsp',{command:target.marker('no-language-server')});
     assert.equal((await status('lsp')).error,'no_tools');
   });

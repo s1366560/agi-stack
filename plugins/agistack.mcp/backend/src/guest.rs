@@ -100,13 +100,9 @@ impl AgiStackPlugin for McpGuest {
                     "mcp.call",
                     json!({"name":&topic["tools.invoke.".len()..],"arguments":args}),
                 )?;
-                let mut value = request(host, "invoke").await.map_err(|err| {
-                    if err.message.contains("MCP protocol error (") {
-                        PluginError::new("protocol_error", "MCP protocol error")
-                    } else {
-                        err
-                    }
-                })?;
+                let mut value = request(host, "invoke")
+                    .await
+                    .map_err(|err| crate::policy::invocation_error(topic, err))?;
                 let output = policy("mcp.result", json!({"parts":value["parts"].take()}))?;
                 let mut response = json!({"output":output});
                 if value["media"].as_array().is_some_and(|m| !m.is_empty()) {
