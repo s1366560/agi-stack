@@ -49,9 +49,15 @@ export function patchSource(stage, id) {
   const method = base.routes?.length ? 'handle_route' : 'activate';
   const entry = new RegExp('async fn ' + method + '\\([^{]+\\{');
   // Guests without HTTP surfaces must still execute their new activation.
+  // Evals intentionally never sees query strings or request headers. Its
+  // disposable catalog handler can instead demonstrate the new behavior
+  // through the existing, read-authorized route without changing that rule.
+  const probe = id === 'evals'
+    ? 'req.method == "GET" && req.relative_path == "/catalog" && req.query.is_empty()'
+    : `req.query.get("${probeKey}").map(String::as_str) == Some("1")`;
   const code = method === 'activate'
     ? 'assert_eq!(Self::manifest().version, "' + version + '");'
-    : `if req.query.get("${probeKey}").map(String::as_str) == Some("1") {
+    : `if ${probe} {
         return Ok(agistack_plugin_sdk::PluginHttpResponse {
             status: 200, headers: Default::default(),
             body: b"${base.id}@${version}".to_vec()
