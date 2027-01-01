@@ -334,9 +334,10 @@ impl PluginManager {
             unavailable_optional: missing.clone(),
         };
         let legacy = prior.is_none() && current.is_some();
-        if prior.is_some() {
-            if let Some(old) = self.disk_package_for(id) {
-                let before = &old.manifest;
+        // A serial adapter has no parallel ledger row. Its first migration
+        // must still pass the same contract checks before publication.
+        if prior.is_some() || cutover {
+            if let Some(before) = predecessor.as_ref().map(|p| &p.manifest).or(repair) {
                 let restoring = rollback && previous.is_some_and(|saved| saved.sha256 == sha256);
                 let mode = classify_replacement(before, &manifest, approved, restoring)?;
                 match mode {
@@ -451,7 +452,7 @@ impl PluginManager {
                 .kernel
                 .active_manifest(id)
                 .is_some_and(|old| can_drain_legacy(&old, &manifest, approved));
-        let retain = release.previous.is_some() || prior.is_some() || drain_legacy;
+        let retain = cutover || release.previous.is_some() || prior.is_some() || drain_legacy;
         next.retired.remove(id);
         next.parallel.insert(id.clone(), release);
         next.packages.insert(id.clone(), record);

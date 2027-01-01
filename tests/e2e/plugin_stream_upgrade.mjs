@@ -78,7 +78,7 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   const index='agistack-local';
   await post('/api/v1/plugins/market/indexes/refresh',{index_id:index});
   const {items}=await get('/api/v1/plugins/market/search?index_id='+index);
-  async function migrate(id,grants) {
+  async function migrate(id,grants,whileDraining) {
     const spec=items.find(row=>row.id===id)?.install_spec;
     assert.ok(spec,'expected signed '+id+' in the isolated local market');
     const {update_review:review}=await post('/api/v1/plugins/inspect',{spec});
@@ -88,19 +88,30 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
       local_spec:spec,approved_review:review,target_version:review.target_version,
       expected_sha256:review.expected_sha256,
     });
+    if(whileDraining) await whileDraining(update.id);
     const applied=await host.pollPluginTask(update.id);
     assert.equal(applied.status,'done',applied.error);
     assert.equal(applied.needs_restart,false);
     assert.equal(host.child.pid,pid);
   }
-  // Both first-time transitions replace native authority. Finish the old
-  // model stream before swapping the two providers one at a time.
-  legacy.finish();
-  await delta(legacy.ws,'legacy-b');
-  await ended(legacy.ws);
-  await waitUntil(async()=> (await get(api+'/operations/op-legacy?session_id=legacy')).status==='completed',
-    {label:'legacy receipt',timeoutMs:5000});
-  await migrate(router,['event:request:host.model_provider']);
+  // A model stream bypasses the router's HTTP handlers. Keep it in flight
+  // while the approved update closes router admission. Agent stays available.
+  await migrate(router,['event:request:host.model_provider'],async taskId=>{
+    const task=()=>get('/api/v1/plugins/tasks/'+taskId);
+    const draining=await waitUntil(async()=>{
+      const t=await task();
+      return t.stage==='draining'||['done','failed','cancelled'].includes(t.status) ? t : null;
+    },{label:'router drain',timeoutMs:30000});
+    assert.equal(draining.stage,'draining',draining.error);
+    const operation=()=>get(api+'/operations/op-legacy?session_id=legacy');
+    assert.equal((await operation()).status,'running');
+    assert.equal((await task()).stage,'draining','migration passed a live model stream');
+    legacy.finish();
+    await delta(legacy.ws,'legacy-b');
+    await ended(legacy.ws);
+    await waitUntil(async()=> (await operation()).status==='completed',
+      {label:'legacy receipt',timeoutMs:5000});
+  });
   await migrate(agent,['event:request:host.harness','event:request:cua.permission.check',
     'event:request:cua.permission.review','event:request:opensky.sharing.check']);
   const ports={[agent]:'harness',[router]:'model_provider'};

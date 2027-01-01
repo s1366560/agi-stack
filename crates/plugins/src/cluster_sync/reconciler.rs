@@ -292,12 +292,21 @@ impl PluginManager {
             let row_disabled = row_entry.is_some_and(|r| !r.enabled);
             let multi_instance_removed = fid != backing_pkg && row_entry.is_none();
 
-            if self.cluster_grants_narrowed(next_patch, &fid)
-                || pkg_removed
+            let revoked = pkg_removed
                 || pkg_untrusted
                 || pkg_safe_mode_blocked
                 || row_disabled
-                || multi_instance_removed
+                || multi_instance_removed;
+            if revoked
+                || (self.cluster_grants_narrowed(next_patch, &fid)
+                    && !self
+                        .pending_adapter_replacement(
+                            snap,
+                            next_patch,
+                            &fid,
+                            mounted_pkg_signers.get(&fid).and_then(|s| s.as_deref()),
+                        )
+                        .await)
             {
                 let retired = self
                     .kernel
@@ -391,7 +400,9 @@ impl PluginManager {
         // Acquire profile lock first, then commit deferred non-parallel directory swaps and
         // atomically swap local patch + ledger + packages projection.
         let serial = self.lock_profile().await?;
-        let drains = self.drain_cluster_migrations(&next_packages).await?;
+        let drains = self
+            .drain_cluster_migrations(&next_packages, &next_ledger, &prev_dir_shas, &next_patch)
+            .await?;
         for swap in pending_swaps {
             self.commit_non_parallel_swap(swap)?;
         }
@@ -424,6 +435,7 @@ impl PluginManager {
                 &next_ledger,
                 &next_packages,
                 &mut prev_dir_shas,
+                &drains,
             )
             .await?;
         if let Err(err) =
@@ -435,6 +447,11 @@ impl PluginManager {
             return Err(err);
         }
         let published = staged.map(|batch| (self.post_commit.reserve(), batch.commit()));
+        // The old rows are now permanently retired. A later error mounting an
+        // unrelated package must never reopen their admission gates.
+        for drain in drains.into_values() {
+            drain.commit();
+        }
 
         let result = self
             .reconcile_mounted_rows(
@@ -449,9 +466,6 @@ impl PluginManager {
         if result.is_ok() {
             if let Ok(mut mounted) = rt.mounted_packages.write() {
                 *mounted = next_mounted;
-            }
-            for drain in drains {
-                drain.commit();
             }
         }
         drop(serial);

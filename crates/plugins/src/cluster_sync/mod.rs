@@ -23,6 +23,8 @@ mod test_support_mocks;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_cutover;
+#[cfg(test)]
 mod tests_install_review;
 #[cfg(test)]
 mod tests_parallel;

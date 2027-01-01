@@ -74,7 +74,10 @@ impl PluginManager {
         let synced = self.cluster_readiness().is_none_or(|r| {
             r.boot_synced && !r.degraded && r.applied_revision == r.desired_revision
         });
-        let complete = synced
+        // Safe mode deliberately omits external packages from the cluster
+        // projection. An empty local ledger cannot attest to the durable slots.
+        let complete = !self.external_plugins_disabled()
+            && synced
             && slots
                 .iter()
                 .chain(&mounted)

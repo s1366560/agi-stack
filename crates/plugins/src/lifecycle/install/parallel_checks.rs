@@ -116,11 +116,20 @@ pub(crate) fn adapter_cutover(before: &PluginManifestV2, next: &PluginManifestV2
 
 // Keep the signed UI contract pinned on forward and reverse cutover.
 // Only accept an alias already present in the published service lineage.
-fn compatible_cutover_ui(
+fn compatible_cutover_contract(
     adapter: &PluginManifestV2,
     standalone: &PluginManifestV2,
     approved: &[&str],
 ) -> bool {
+    if adapter.settings != standalone.settings
+        || adapter.projections != standalone.projections
+        || !adapter
+            .provides
+            .iter()
+            .all(|target| standalone.provides.contains(target))
+    {
+        return false;
+    }
     compatible_ui_upgrade(&adapter.ui, &standalone.ui, approved)
         || (standalone.delivery.is_some()
             && standalone.ui.sandboxed()
@@ -143,7 +152,7 @@ pub(super) fn stream_to_standalone_transition(
         && !stream_service(next)
         && !agistack_runtime::session_module(before)
         && !agistack_runtime::session_module(next)
-        && compatible_cutover_ui(before, next, approved)
+        && compatible_cutover_contract(before, next, approved)
         && additive_routes(&before.routes, &next.routes)
         && additive_events(&before.events, &next.events)
         && requests_generic_host_port(next)
@@ -168,7 +177,7 @@ pub(super) fn standalone_to_stream_rollback(
         && service_name(next).is_ok()
         && !agistack_runtime::session_module(before)
         && !agistack_runtime::session_module(next)
-        && compatible_cutover_ui(next, before, &["ui:view"])
+        && compatible_cutover_contract(next, before, &["ui:view"])
         && additive_routes(&next.routes, &before.routes)
         && additive_events(&next.events, &before.events)
         && all_new_required_approved(before, next, approved)

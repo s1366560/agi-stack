@@ -455,7 +455,22 @@ pub struct HostModelMetadata {
 #[derive(Clone)]
 pub struct HostModelBinding {
     pub metadata: HostModelMetadata,
+    pub(crate) admissions: crate::upgrade::Admissions,
     handle: Arc<dyn Any + Send + Sync>,
+}
+
+/// A model selected for one turn. The provider owns the admission gate even
+/// when a different plugin is handling the transport or executing tools.
+pub struct AdmittedModel<T> {
+    pub(crate) handle: Arc<T>,
+    pub(crate) _invocation: crate::upgrade::Invocation,
+}
+
+impl<T> std::ops::Deref for AdmittedModel<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.handle
+    }
 }
 
 impl std::fmt::Debug for HostModelBinding {
@@ -476,6 +491,7 @@ impl HostModelBinding {
         handle: Arc<T>,
     ) -> Self {
         Self {
+            admissions: Default::default(),
             metadata: HostModelMetadata {
                 owner_plugin: owner_plugin.into(),
                 provider: provider.into(),

@@ -7,8 +7,8 @@ use crate::{HostEventBus, RuntimeError, RuntimeResult};
 use futures::channel::oneshot;
 
 mod drain;
-pub(crate) use drain::Admissions;
 pub use drain::PluginDrain;
+pub(crate) use drain::{Admissions, Invocation};
 
 #[cfg(test)]
 mod tests;

@@ -279,3 +279,53 @@ async fn skipped_service_with_contract_range_mismatch_preserves_reviewed_repair_
     assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
     assert_eq!(pm.kernel().active_manifest(ID).unwrap(), new);
 }
+
+#[tokio::test]
+async fn serial_adapter_rejects_a_reviewed_incompatible_first_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut old = paired_manifest(SERVICE);
+    old.runtime.parallel = false;
+    let original = Notes {
+        contract: old.clone(),
+        activations: Default::default(),
+    };
+    let pm = original.manager(root);
+    let key = publisher(root, &pm);
+    let install = pm.enqueue_install(package(root, &old, &key)).unwrap();
+    let done = pm.tasks().wait_for(&install.id, 10000).await.unwrap();
+    assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
+    let activation = pm.kernel().execution_activation(ID).unwrap();
+
+    let mut next = paired_manifest("event:request:host.task");
+    next.version = "1.1.0".into();
+    next.schema_version = "3.0".into();
+    next.delivery = Some(
+        serde_json::from_value(serde_json::json!({
+            "abi_major":3,"data_read_min":1,"data_read_max":1,"data_write":1
+        }))
+        .unwrap(),
+    );
+    next.settings.defaults = serde_json::json!({"changed":true});
+    let candidate = package(root, &next, &key);
+    let preview = pm.inspect_spec(&candidate.spec).await.unwrap();
+    let request = PluginUpdateRequest {
+        expected_sha256: preview.package_sha256,
+        ..Default::default()
+    };
+    let approved = pm
+        .enqueue_confirmed_update(ID, request, preview.update_review.unwrap())
+        .unwrap();
+    let denied = pm.tasks().wait_for(&approved.id, 10000).await.unwrap();
+    assert_eq!(denied.status, PluginTaskStatus::Failed, "{denied:?}");
+    assert!(
+        denied
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("stream interface"),
+        "{denied:?}"
+    );
+    assert_eq!(pm.kernel().execution_activation(ID), Some(activation));
+    assert_eq!(pm.kernel().active_manifest(ID).unwrap(), old);
+}

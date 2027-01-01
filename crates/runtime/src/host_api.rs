@@ -345,7 +345,7 @@ impl HostKernel {
     pub(crate) fn set_active_model(
         &self,
         effects: &crate::effect::EffectStack,
-        binding: HostModelBinding,
+        mut binding: HostModelBinding,
     ) -> RuntimeResult<()> {
         let mut guard = self
             .active_model
@@ -357,6 +357,7 @@ impl HostKernel {
                 binding.metadata.owner_plugin
             )));
         }
+        binding.admissions = effects.admissions.clone();
         *guard = Some(binding);
         Ok(())
     }
@@ -386,7 +387,7 @@ impl HostKernel {
     /// consult live authority, even while an older stream is draining.
     pub fn execution_model_handle<T: Send + Sync + 'static>(
         &self,
-    ) -> Option<(HostModelMetadata, Arc<T>)> {
+    ) -> Option<(HostModelMetadata, crate::host_ports::AdmittedModel<T>)> {
         if self.scope != ScopePath::Global {
             return None;
         }
@@ -398,8 +399,11 @@ impl HostKernel {
         self.permissions
             .check_plugin_capability(&binding.metadata.owner_plugin, &tenant, "llm:bind")
             .ok()?;
-        let handle = binding.downcast::<T>()?;
-        Some((binding.metadata, handle))
+        let model = crate::host_ports::AdmittedModel {
+            handle: binding.downcast::<T>()?,
+            _invocation: binding.admissions.enter().ok()?,
+        };
+        Some((binding.metadata, model))
     }
 
     /// Clear the active model binding if it is owned by `plugin_id`.

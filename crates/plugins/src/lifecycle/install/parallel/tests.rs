@@ -82,6 +82,25 @@ fn signed_serial_services_take_the_drain_path_on_first_v3_release() {
         Ok(ReplacementMode::StreamToStandalone)
     );
     assert!(!adapter_cutover(&new, &new));
+    for field in ["routes", "settings", "projections"] {
+        let mut incompatible = old.clone();
+        match field {
+            "routes" => {
+                incompatible.routes =
+                    serde_json::from_value(json!([{"method":"GET","path":"/notes"}])).unwrap()
+            }
+            "settings" => incompatible.settings.defaults = json!({"enabled":true}),
+            _ => {
+                incompatible.projections =
+                    serde_json::from_value(json!([{"id":"notes","event_types":["notes.added"]}]))
+                        .unwrap()
+            }
+        }
+        assert!(
+            classify_replacement(&incompatible, &new, &[grant], false).is_err(),
+            "{field}"
+        );
+    }
 }
 
 #[test]

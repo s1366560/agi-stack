@@ -5,11 +5,14 @@ use std::time::Duration;
 
 use agistack_runtime::{permission_matches, upgrade::PluginDrain, PluginManifestV2};
 
+use super::parallel::canonical_grants;
 use super::reconciler::build_patch_from_snapshot;
 use crate::agipkg::PackageTrust;
 use crate::cluster_backend::{
-    ClusterDesiredPackageRecord, ClusterDesiredRowRecord, ClusterDesiredSnapshot, ClusterTaskRecord,
+    ClusterArtifactGcState, ClusterDesiredPackageRecord, ClusterDesiredRowRecord,
+    ClusterDesiredSnapshot, ClusterTaskRecord,
 };
+use crate::config::patch::ProfilePatchFile;
 use crate::fiber_bridge::{InstalledPackageState, PluginUpdateReviewDto};
 use crate::lifecycle::install::{
     delivery::validate_data_transition,
@@ -131,9 +134,11 @@ impl PluginManager {
                         .into(),
                 );
             }
-            classify_replacement(&before, manifest, &approved, binding.is_none())?;
         } else if art.signer_key_id != trust.signer_key_id && review.is_none() {
             return Err("publisher change requires review".into());
+        }
+        if cutover || before.runtime.parallel {
+            classify_replacement(&before, manifest, &approved, binding.is_none())?;
         }
         if manifest.delivery.is_some() || before.delivery.is_some() {
             validate_consumers(&before, manifest, &self.kernel.active_manifests())?;
@@ -171,29 +176,132 @@ impl PluginManager {
         Ok(row)
     }
 
-    /// Each replica closes admission only on the exact activation being
-    /// replaced. A failed staging attempt drops the guards and reopens it.
+    /// The worker has already committed the approved grants and authenticated
+    /// manifest to desired state. A service migration drops its adapter grants
+    /// as part of publication. Only defer that precise change, never a separate
+    /// withdrawal of consent, disable, publisher revocation or reinstall.
+    pub(super) async fn pending_adapter_replacement(
+        &self,
+        snap: &ClusterDesiredSnapshot,
+        patch: &ProfilePatchFile,
+        id: &str,
+        signer: Option<&str>,
+    ) -> bool {
+        let Some(pkg) = snap.packages.iter().find(|p| p.plugin_id == id) else {
+            return false;
+        };
+        let Some(rt) = self.cluster_runtime() else {
+            return false;
+        };
+        let same_install = rt.mounted_packages.read().ok().is_some_and(|rows| {
+            rows.get(id).is_some_and(|old| {
+                old.installation == pkg.installation_id && old.dir_sha256 != pkg.current_dir_sha256
+            })
+        });
+        if !same_install || signer.is_none() || self.has_instances(id) {
+            return false;
+        }
+        let Some(before) = self.kernel.active_manifest(id) else {
+            return false;
+        };
+        let Ok(Some(art)) = rt
+            .backend
+            .state
+            .get_artifact(&pkg.current_archive_sha256)
+            .await
+        else {
+            return false;
+        };
+        if art.gc_state != ClusterArtifactGcState::Active
+            || art.signer_key_id.as_deref() != signer
+            || art.plugin_id != id
+            || art.archive_sha256 != pkg.current_archive_sha256
+            || art.dir_sha256 != pkg.current_dir_sha256
+            || art.version != pkg.current_version
+        {
+            return false;
+        }
+        let Ok(next) = serde_json::from_value::<PluginManifestV2>(art.manifest_json) else {
+            return false;
+        };
+        if next.id != id
+            || next.version != pkg.current_version
+            || !adapter_cutover(&before, &next)
+            || validate_data_transition(&before, &next).is_err()
+        {
+            return false;
+        }
+        let grants = canonical_grants(patch, id, &next);
+        let approved: Vec<_> = next
+            .permissions
+            .required
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if classify_replacement(&before, &next, &approved, true).is_err() {
+            return false;
+        }
+        let mut expected = replacement_grants(
+            &next,
+            Some(&before),
+            self.kernel.permissions().plugin_grants(id),
+            &approved,
+            None,
+        );
+        expected.sort_unstable();
+        expected == grants
+    }
+
+    /// Recheck each locally verified pair. Lagging replicas can skip one or
+    /// more intermediate releases, including the first adapter migration.
     pub(super) async fn drain_cluster_migrations(
         &self,
         packages: &BTreeMap<String, InstalledPackageState>,
-    ) -> Result<Vec<PluginDrain>, String> {
-        let mut guards = Vec::new();
+        ledger: &crate::log_store::InstalledVersionsLedger,
+        mounted: &BTreeMap<String, String>,
+        patch: &ProfilePatchFile,
+    ) -> Result<BTreeMap<String, PluginDrain>, String> {
+        let mut guards = BTreeMap::new();
         for (id, pkg) in packages {
             let Some(before) = self.kernel.active_manifest(id) else {
+                continue;
+            };
+            let Some(digest) = mounted.get(id) else {
+                // A different installation cannot inherit the old authority.
                 continue;
             };
             validate_data_transition(&before, &pkg.manifest)?;
             if !adapter_cutover(&before, &pkg.manifest) {
                 continue;
             }
-            if self.has_instances(id) || self.kernel.has_retired_executions(id) {
+            let old_signer = self.ledger.read().ok().and_then(|old| {
+                let record = old.packages.get(id)?;
+                (record.sha256 == *digest).then_some(())?;
+                record.package_trust.as_ref()?.signer_key_id.clone()
+            });
+            let current = ledger.packages.get(id).ok_or(STALE)?;
+            let signer = current
+                .package_trust
+                .as_ref()
+                .and_then(|t| t.signer_key_id.as_ref());
+            if signer.is_none() || old_signer.as_ref() != signer {
+                return Err("adapter migration requires the same trusted publisher".into());
+            }
+            let grants = canonical_grants(patch, id, &pkg.manifest);
+            let approved: Vec<_> = grants.iter().map(String::as_str).collect();
+            classify_replacement(&before, &pkg.manifest, &approved, true)?;
+            self.validate_parallel_candidate(&pkg.manifest)?;
+            if self.has_instances(id)
+                || self.kernel.has_retired_executions(id)
+                || self.has_ui_references(id, digest)
+            {
                 return Err("plugin_manager/parallel_slots_busy".into());
             }
             let guard = tokio::time::timeout(Duration::from_secs(30), self.kernel.drain_plugin(id))
                 .await
                 .map_err(|_| "plugin_manager/parallel_slots_busy: active calls")?
                 .map_err(|err| err.to_string())?;
-            guards.push(guard);
+            guards.insert(id.clone(), guard);
         }
         Ok(guards)
     }

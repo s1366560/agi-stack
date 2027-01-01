@@ -11,7 +11,7 @@ use crate::lifecycle::permissions::declares_notifications;
 use crate::manager::PluginManager;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(super) struct InstallIntent {
     pub(super) enabled: bool,

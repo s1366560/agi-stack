@@ -775,3 +775,24 @@ fn activation_selection_is_pinned_even_after_a_discarded_draft() {
 
 #[path = "provider_tests.rs"]
 mod provider_tests;
+
+#[test]
+fn model_stream_holds_owner_drain_and_cancel_reopens_it() {
+    use futures::FutureExt;
+    futures::executor::block_on(async {
+        let host = HostKernel::new("test");
+        host.mount_plugin(Arc::new(ModelBinderPlugin { grant_bind: true }), None, None)
+            .await
+            .unwrap();
+        let resolve = || host.execution_model_handle::<DummyModelHandle>();
+        let live = resolve().unwrap();
+        let mut draining = Box::pin(host.drain_plugin("demo.binder"));
+        assert!(draining.as_mut().now_or_never().is_none());
+        assert!(resolve().is_none());
+        drop(draining);
+        assert!(resolve().is_some());
+        drop(live);
+        host.drain_plugin("demo.binder").await.unwrap().commit();
+        assert!(resolve().is_none());
+    });
+}

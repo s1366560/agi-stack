@@ -2,7 +2,8 @@
 //! The old projection stays visible until the replacement draft is ready.
 use std::collections::BTreeMap;
 
-use agistack_runtime::{host_api::LifecycleBatch, PluginManifestV2};
+use crate::lifecycle::install::parallel::parallel_checks::{classify_replacement, ReplacementMode};
+use agistack_runtime::{host_api::LifecycleBatch, upgrade::PluginDrain, PluginManifestV2};
 
 use crate::cluster_backend::ClusterDesiredPackageRecord;
 use crate::config::patch::ProfilePatchFile;
@@ -42,9 +43,8 @@ impl PluginManager {
         })
     }
 
-    /// Only retain an already active generation when it becomes the verified
-    /// previous slot of the same installation, with unchanged authority. All
-    /// other changes still go through the regular revoke-and-remount path.
+    /// Stage drained adapter changes and compatible upgrades together.
+    /// Only compatible previous slots may retain their old executions.
     pub(super) async fn stage_cluster_parallel(
         &self,
         old_patch: &ProfilePatchFile,
@@ -52,9 +52,29 @@ impl PluginManager {
         next_ledger: &InstalledVersionsLedger,
         packages: &BTreeMap<String, InstalledPackageState>,
         mounted_shas: &mut BTreeMap<String, String>,
+        drains: &BTreeMap<String, PluginDrain>,
     ) -> Result<Option<LifecycleBatch>, String> {
         let mut changes = Vec::new();
+        for id in drains.keys() {
+            // The old service may predate parallel installs and have no slot.
+            let pkg = packages.get(id).ok_or("missing drained release")?;
+            let current = next_ledger
+                .packages
+                .get(id)
+                .ok_or("missing drained record")?;
+            if !next_ledger.parallel.contains_key(id)
+                || !next_patch.is_enabled(id, self.is_default_enabled(id))
+            {
+                return Err("drained release must be enabled and parallel".into());
+            }
+            let grants = canonical_grants(next_patch, id, &pkg.manifest);
+            changes.push((pkg, grants));
+            mounted_shas.insert(id.clone(), current.sha256.clone());
+        }
         for (id, release) in &next_ledger.parallel {
+            if drains.contains_key(id) {
+                continue;
+            }
             let (Some(previous), Some(current), Some(pkg)) = (
                 release.previous.as_ref(),
                 next_ledger.packages.get(id),
@@ -91,13 +111,23 @@ impl PluginManager {
             {
                 continue;
             }
-            let Some(mut before) = self.disk_package_for(id) else {
+            let Some(before) = self.kernel.active_manifest(id) else {
                 continue;
             };
-            before.manifest.version.clone_from(&pkg.manifest.version);
             let grants = canonical_grants(next_patch, id, &pkg.manifest);
-            if before.manifest != pkg.manifest
-                || self.kernel.permissions().plugin_grants(id) != grants
+            let approved: Vec<_> = grants.iter().map(String::as_str).collect();
+            let next = &pkg.manifest;
+            if before.runtime.kind != next.runtime.kind
+                || before.settings != next.settings
+                || before.projections != next.projections
+                || !self
+                    .kernel
+                    .permissions()
+                    .plugin_grants(id)
+                    .iter()
+                    .all(|g| grants.contains(g))
+                || classify_replacement(&before, next, &approved, false)
+                    != Ok(ReplacementMode::Normal)
             {
                 continue;
             }
@@ -117,7 +147,9 @@ impl PluginManager {
             .run(async {
                 for (pkg, grants) in changes {
                     let id = &pkg.manifest.id;
-                    batch.preserve_executions(id).map_err(|e| e.to_string())?;
+                    if !drains.contains_key(id) {
+                        batch.preserve_executions(id).map_err(|e| e.to_string())?;
+                    }
                     if self
                         .runtime()
                         .plugin_registry()
@@ -130,7 +162,10 @@ impl PluginManager {
                             .map_err(|e| e.to_string())?;
                     } else {
                         batch
-                            .retire_provider(&pkg.manifest)
+                            .retire_provider_with_drains(
+                                &pkg.manifest,
+                                drains.get(id).map_or(&[], std::slice::from_ref),
+                            )
                             .map_err(|e| e.to_string())?;
                     }
                     self.mount_installed_package(pkg, Some(grants), true)

@@ -353,8 +353,8 @@ impl PluginManager {
                 self.collect_unselected(id, Some(&item.sha256));
                 return Err(GROUP_BUSY.into());
             }
-            if prior.is_some() {
-                if let Some(old) = self.disk_package_for(id) {
+            if prior.is_some() || cutover {
+                if let Some(old) = &predecessor {
                     let mode =
                         classify_replacement(&old.manifest, &item.manifest, &approved, false)?;
                     if matches!(mode, ReplacementMode::StreamToStandalone)
@@ -385,7 +385,7 @@ impl PluginManager {
                 },
                 unavailable_optional: Vec::new(),
             };
-            let retain = release.previous.is_some() || prior.is_some();
+            let retain = cutover || release.previous.is_some() || prior.is_some();
             let mut retiring: Vec<String> = evicted.map(|r| r.sha256.clone()).into_iter().collect();
             if let Some(old) = release.previous.as_ref() {
                 let retained = self

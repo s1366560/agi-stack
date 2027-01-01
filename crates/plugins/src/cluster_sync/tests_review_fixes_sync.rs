@@ -159,6 +159,7 @@ async fn i4_seeded_version_pin_mismatched_update_downgrade_and_safe_mode() {
     pod.reconcile_from_cluster_once().await.unwrap();
     assert!(!pod.runtime().plugin_registry().is_active("test.upg"));
     assert!(pod.runtime().plugin_registry().is_active("native.row"));
+    assert_eq!(pod.adapter_usage().await.unwrap()["complete"], false);
 }
 
 struct FlakyFirstSubscribeBroker {

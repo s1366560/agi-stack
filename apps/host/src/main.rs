@@ -19,6 +19,7 @@ mod host_ports_wiring;
 mod identity_adapter;
 mod logging;
 mod memory_graph_port;
+mod model_stream;
 #[cfg(test)]
 use agistack_llm::echo as mock_model;
 mod otel;
@@ -484,11 +485,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_model_stream({
         let kernel = kernel.clone();
-        move || {
-            let (meta, selected) = kernel
-                .execution_model_handle::<agistack_llm_router_contracts::BoundModelHandle>()?;
-            Some((meta, selected.0.clone()))
-        }
+        move || model_stream::resolve(&kernel)
     })
     .with_fs_factory(Arc::new(|ws| {
         Arc::new(agistack_tools_builtin::LocalFileSystemAdapter::new(ws))
