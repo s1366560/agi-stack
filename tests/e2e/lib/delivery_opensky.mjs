@@ -13,9 +13,16 @@ export function patchOpensky(root) {
   const source = readFileSync(path, 'utf8');
   assert.equal(source.split(original).length, 2, 'one control preference in the signed guest');
   writeFileSync(path, source.replace(original, updated));
+  const compiler = join(root, 'policy', 'compiler.rs');
+  const code = readFileSync(compiler, 'utf8');
+  const marker = 'let trimmed = line.trim();';
+  assert.equal(code.split(marker).length, 2, 'single workflow DSL entry');
+  writeFileSync(compiler, code.replace(marker, marker +
+    '\n    let trimmed = if trimmed == "pause 1" { "wait 1" } else { trimmed };'));
 }
 
 export async function verifyOpensky(host, patched, auth) {
+  await verifyWorkflows(host, patched, auth);
   const path = '/api/v1/p/agistack.skills-rules/skills/opensky-desktop';
   const expected = patched ? updated : original;
   // Published callbacks may still be registering the new runtime skill.
@@ -32,5 +39,44 @@ export async function verifyOpensky(host, patched, auth) {
     assert.ok([200, 404].includes(reply.status), 'runtime skill returned HTTP ' + reply.status);
     assert.ok(Date.now() < deadline, 'expected the current Opensky control preference: ' + expected);
     await delay(200);
+  }
+}
+
+// The patch accepts a new spelling of an existing action. Exercise the
+// production CRUD path, including rollback and persistence, without replaying
+// any desktop input or giving the package additional permissions.
+const saved = new WeakMap();
+async function verifyWorkflows(host, patched, auth) {
+  const path = '/api/v1/p/agistack.opensky/workflows';
+  async function write(method, url, json, accepted) {
+    const response = await host.request(method, url, {auth, json});
+    assert.equal(response.status, accepted ? 200 : 400, method + ' ' + url);
+    const data = JSON.parse(response.text);
+    if (!accepted) assert.equal(data.error, 'INVALID_WORKFLOW');
+    return data;
+  }
+  if (!patched && saved.has(host)) {
+    const previous = saved.get(host);
+    assert.deepEqual(await host.json('GET', path + '/' + previous.id, {auth}), previous);
+  }
+  const name = '流'.repeat(27);
+  const base = await write('POST', path, {name, lines:['wait 1']}, true);
+  assert.equal(base.name, name);
+  assert.equal(base.steps[0].duration_ms, 1);
+  await write('POST', path, {name:'流'.repeat(81), lines:['wait 1']}, false);
+  const created = await write('POST', path, {name:'timer', lines:['pause 1']}, patched);
+  const url = path + '/' + base.id;
+  const edited = await write('PUT', url, {name:'edited timer', lines:['pause 1']}, patched);
+  const stored = await host.json('GET', url, {auth});
+  assert.deepEqual(stored, patched ? edited : base);
+  const listing = await host.json('GET', path, {auth});
+  assert.deepEqual(listing.filter(item => item.id === stored.id), [stored]);
+  if (patched) {
+    assert.equal(edited.version, base.version + 1);
+    assert.equal(edited.name, 'edited timer');
+    for (const record of [created, edited]) {
+      assert.deepEqual(record.steps, [{action:'wait', duration_ms:1, raw_line:'wait 1'}]);
+    }
+    saved.set(host, stored);
   }
 }

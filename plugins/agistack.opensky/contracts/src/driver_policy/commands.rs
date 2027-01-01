@@ -10,14 +10,14 @@ use super::PolicyError;
 
 mod local;
 
-pub(crate) use local::is_allowlisted_open_target;
+pub use local::is_allowlisted_open_target;
 pub use local::parse_protocol_command;
 
 pub const MAX_BATCH_SIZE: usize = 16;
 pub(super) const MAX_TEXT_CHARS: usize = 5_000;
 const MAX_EFFECT_CHARS: usize = 512;
-pub(super) const MAX_LABEL_CHARS: usize = 500;
-pub(super) const MAX_SCROLL_DELTA: i32 = 3_000;
+pub const MAX_LABEL_CHARS: usize = 500;
+pub const MAX_SCROLL_DELTA: i32 = 3_000;
 const MAX_WAIT_MS: u64 = 15_000;
 pub(super) const MAX_URL_BYTES: usize = 4_096;
 pub(super) const MAX_BADGE_NUMBER: u32 = 48;
@@ -215,7 +215,7 @@ fn is_valid_single_key(token: &str) -> bool {
     )
 }
 
-pub(crate) fn is_valid_chord(chord: &str) -> bool {
+pub fn is_valid_chord(chord: &str) -> bool {
     let parts: Vec<&str> = chord.split('+').collect();
     if parts.is_empty() || parts.len() > 5 {
         return false;

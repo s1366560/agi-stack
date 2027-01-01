@@ -1,6 +1,6 @@
 //! Pure Wasm32-clean Opensky policy engine: closed desktop batch validation,
 //! strict explicit `/` protocol parsing, deterministic structural risk floors
-//! with bidi/hidden-character escaping, workflow placeholder compilation/binding,
+//! with bidi/hidden-character escaping, workflow placeholder binding,
 //! and non-overlapping numbered badge layout.
 
 use std::fmt;
@@ -21,7 +21,7 @@ pub use risk::{
     classify_risk, escape_hidden_chars, higher_risk_cost, structural_risk_floor, RiskContext,
     RiskCost, RiskVerdict, StructuralRiskFloor,
 };
-pub use workflows::{bind_workflow_placeholders, compile_workflow_step};
+pub use workflows::bind_workflow_placeholders;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]

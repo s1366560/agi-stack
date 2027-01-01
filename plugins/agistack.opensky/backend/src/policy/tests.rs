@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use super::*;
 
 mod regressions;
+mod workflow_edits;
 
 pub(super) fn action(kind: &str, effect: &str) -> DesktopActionDto {
     DesktopActionDto {

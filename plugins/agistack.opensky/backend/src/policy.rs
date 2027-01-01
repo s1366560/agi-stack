@@ -1,14 +1,17 @@
 //! Versioned policy implementation for the desktop assistant guest.
 pub use agistack_opensky_contracts::driver_policy::{
-    badges, bind_workflow_placeholders, classify_risk, commands, compile_workflow_step,
-    escape_hidden_chars, higher_risk_cost, layout_numbered_badges, normalize_shortcut,
-    parse_protocol_command, risk, structural_risk_floor, validate_desktop_batch, workflows,
-    BrowserCommand, ControlRect, LearningCommand, LocalCommand, NumberedBadge, PolicyError,
-    RiskContext, RiskCost, RiskVerdict, StructuralRiskFloor, ValidatedBatch, MAX_BATCH_SIZE,
-    MAX_NUMBERED_BADGES,
+    badges, bind_workflow_placeholders, classify_risk, commands, escape_hidden_chars,
+    higher_risk_cost, layout_numbered_badges, normalize_shortcut, parse_protocol_command, risk,
+    structural_risk_floor, validate_desktop_batch, workflows, BrowserCommand, ControlRect,
+    LearningCommand, LocalCommand, NumberedBadge, PolicyError, RiskContext, RiskCost, RiskVerdict,
+    StructuralRiskFloor, ValidatedBatch, MAX_BATCH_SIZE, MAX_NUMBERED_BADGES,
 };
 use agistack_opensky_contracts::{DesktopActionDto, OpenskyWorkflowStepDto};
 use serde_json::{json, Value};
+mod compiler;
+mod steps;
+mod workflow;
+pub use compiler::compile_workflow_step;
 mod catalog;
 #[cfg(test)]
 mod tests;
@@ -75,6 +78,19 @@ pub fn dispatch(operation: &str, input: Value) -> Option<Value> {
                 serde_json::to_value(classify_risk(&action, &ctx)).ok()
             }
         }
+        "opensky.workflow_edit" => {
+            serde_json::to_value(workflow::edit(serde_json::from_value(input).ok()?)).ok()
+        }
+        "opensky.workflow_order" | "opensky.workflow_select" => {
+            let items: Vec<agistack_opensky_contracts::resource::WorkflowRef> =
+                serde_json::from_value(input.get("items")?.clone()).ok()?;
+            if operation == "opensky.workflow_order" {
+                serde_json::to_value(workflow::order(&items)).ok()
+            } else {
+                serde_json::to_value(workflow::select(input["target"].as_str()?, &items)).ok()
+            }
+        }
+        "opensky.lesson" => serde_json::to_value(workflow::lesson(input["name"].as_str()?)).ok(),
         "opensky.compile_workflow_step" => {
             let line = input.get("line")?.as_str()?;
             let allow_states = input

@@ -24,7 +24,7 @@ use crate::guard::{execute_batch, BatchExecutionRequest};
 use crate::learning;
 use crate::plugin::OpenskyState;
 use crate::policy::{escape_hidden_chars, ControlRect, LearningCommand, LocalCommand};
-use crate::workflows::{find_saved_workflow, run_workflow, WorkflowError};
+use crate::workflows::{find_saved_workflow, run_checked, WorkflowError};
 
 fn empty_action(action: &str) -> DesktopActionDto {
     DesktopActionDto {
@@ -445,7 +445,8 @@ async fn execute_local_command(
                             .into(),
                     ));
                 }
-                let dto = learning::start_lesson(state, &principal.tenant_id, &name)
+                let dto = learning::start_lesson(state, principal, &name)
+                    .await
                     .map_err(|e| (crate::workflows::workflow_error_json(&e).0, e.to_string()))?;
                 Ok(local_ok(
                     command_id,
@@ -458,8 +459,9 @@ async fn execute_local_command(
                 ))
             }
             LearningCommand::Review => {
-                let dto =
-                    learning::review_lesson(state, &principal.tenant_id).map_err(|e| (400, e))?;
+                let dto = learning::review_lesson(state, principal)
+                    .await
+                    .map_err(|e| (400, e))?;
                 Ok(local_ok(
                     command_id,
                     "completed",
@@ -494,7 +496,7 @@ async fn execute_local_command(
                     WorkflowError::Invalid(_) => (400, e.to_string()),
                     WorkflowError::Storage(_) => (500, e.to_string()),
                 })?;
-            let run = run_workflow(
+            let run = run_checked(
                 state,
                 principal,
                 &wf.id,
@@ -504,9 +506,10 @@ async fn execute_local_command(
                     window_only: req.window_only,
                     ..Default::default()
                 },
+                Some(&wf),
             )
             .await
-            .map_err(|e| (400, e.to_string()))?;
+            .map_err(|e| (crate::workflows::workflow_error_json(&e).0, e.to_string()))?;
             Ok(local_ok(
                 command_id,
                 &run.status,

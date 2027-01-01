@@ -34,7 +34,7 @@ pub(crate) const ALLOWED_FOLDERS: &[&str] =
     &["desktop", "downloads", "documents", "pictures", "videos"];
 
 /// Returns `true` when `target` is an exact ASCII allowlisted app or folder token.
-pub(crate) fn is_allowlisted_open_target(target: &str) -> bool {
+pub fn is_allowlisted_open_target(target: &str) -> bool {
     ALLOWED_APPS.contains(&target) || ALLOWED_FOLDERS.contains(&target)
 }
 

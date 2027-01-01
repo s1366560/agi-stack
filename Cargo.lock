@@ -542,6 +542,7 @@ dependencies = [
  "agistack-llm",
  "agistack-llm-router-contracts",
  "agistack-opensky-contracts",
+ "agistack-opensky-plugin",
  "agistack-plugin-sdk",
  "agistack-runtime",
  "agistack-skills-rules-contracts",

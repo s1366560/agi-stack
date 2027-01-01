@@ -1,4 +1,5 @@
-//! KV-persisted Opensky desktop workflow CRUD, step compilation, and command matching.
+//! Tenant-scoped workflow persistence and execution authority.
+//! The admitted package compiles and orders edits and resolves user references.
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,10 +11,12 @@ use serde_json::{json, Value};
 
 pub(crate) mod checkpoint;
 mod runner;
+pub(crate) use runner::run_checked;
 pub use runner::run_workflow;
 
 use crate::plugin::OpenskyState;
-use crate::policy::compile_workflow_step;
+use crate::policies::session;
+use agistack_opensky_contracts::resource::{WorkflowDraft, WorkflowRef, WorkflowSelection};
 
 const WORKFLOW_KEY_PREFIX: &str = "opensky:workflow:";
 const MAX_WORKFLOW_STEPS: usize = 64;
@@ -39,7 +42,7 @@ impl fmt::Display for WorkflowError {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct CreateWorkflowInput {
     pub name: String,
     #[serde(default)]
@@ -50,7 +53,7 @@ pub struct CreateWorkflowInput {
     pub steps: Option<Vec<OpenskyWorkflowStepDto>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct UpdateWorkflowInput {
     #[serde(default)]
     pub name: Option<String>,
@@ -88,374 +91,92 @@ fn sanitize_workflow_id(raw: &str) -> Result<String, WorkflowError> {
     Ok(trimmed.to_string())
 }
 
-fn slugify_name(name: &str) -> String {
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    for ch in name.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !slug.is_empty() {
-            slug.push('-');
-            prev_dash = true;
+// Enforce the driver's closed action vocabulary and hard resource bounds
+// independently of the guest DSL, on new writes and before replay of old data.
+fn validate_program(steps: &[OpenskyWorkflowStepDto]) -> Result<(), WorkflowError> {
+    use crate::policy::commands::{is_allowlisted_open_target, is_valid_chord, MAX_SCROLL_DELTA};
+    use crate::policy::workflows::MAX_LINE_CHARS;
+    let invalid = || WorkflowError::Invalid("workflow exceeds desktop execution bounds".into());
+    if !(1..=MAX_WORKFLOW_STEPS).contains(&steps.len()) {
+        return Err(invalid());
+    }
+    for step in steps {
+        let text = step.text.as_deref().unwrap_or_default();
+        if step.duration_ms.is_some_and(|ms| ms > 15_000)
+            || step.raw_line.chars().count() > MAX_LINE_CHARS
+            || text.chars().count() > MAX_LINE_CHARS
+            || [step.x, step.y]
+                .into_iter()
+                .flatten()
+                .any(|n| !(0.0..=1000.0).contains(&n))
+            || !match step.action.as_str() {
+                "open" => is_allowlisted_open_target(text),
+                "press" => is_valid_chord(text),
+                "scroll" => step
+                    .dy
+                    .is_some_and(|n| n != 0 && (-MAX_SCROLL_DELTA..=MAX_SCROLL_DELTA).contains(&n)),
+                "click" | "expect" | "wait_for" | "type" | "label" => !text.trim().is_empty(),
+                "wait" => true,
+                _ => false,
+            }
+        {
+            return Err(invalid());
         }
-    }
-    let trimmed = slug.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        format!("wf-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
-    } else {
-        trimmed.chars().take(48).collect()
-    }
-}
-
-fn is_valid_placeholder_ident(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 32
-        && bytes[0].is_ascii_alphabetic()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-}
-
-fn reject_extra_fields(has_extra: bool, action: &str) -> Result<(), WorkflowError> {
-    if has_extra {
-        return Err(WorkflowError::Invalid(format!(
-            "workflow step '{action}' contains unsupported fields"
-        )));
     }
     Ok(())
 }
 
-fn validate_structured_workflow_step(
-    step: OpenskyWorkflowStepDto,
-) -> Result<OpenskyWorkflowStepDto, WorkflowError> {
-    const MAX_STEP_TEXT_CHARS: usize = 5_000;
-    const MAX_WAIT_MS: u64 = 15_000;
-    const VALID_CONDITIONS: &[&str] = &[
-        "selected",
-        "unselected",
-        "checked",
-        "unchecked",
-        "expanded",
-        "collapsed",
-    ];
-
-    if let Some(ref p) = step.placeholder {
-        if !is_valid_placeholder_ident(p) {
-            return Err(WorkflowError::Invalid(format!(
-                "invalid workflow placeholder identifier '{p}'"
-            )));
-        }
+async fn edit(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+    input: Value,
+) -> Result<WorkflowDraft, WorkflowError> {
+    let result: Result<WorkflowDraft, String> =
+        session(state, principal, "opensky.workflow_edit", input)
+            .await
+            .map_err(WorkflowError::Execution)?;
+    let draft = result.map_err(WorkflowError::Invalid)?;
+    if let Some(program) = &draft.program {
+        validate_program(&program.steps)?;
     }
-    if let Some(ref text) = step.text {
-        if text.chars().count() > MAX_STEP_TEXT_CHARS {
-            return Err(WorkflowError::Invalid(
-                "workflow step text exceeds 5000 characters".into(),
-            ));
-        }
-        if text.contains('\n') || text.contains('\r') {
-            return Err(WorkflowError::Invalid(
-                "workflow step text must not contain newlines".into(),
-            ));
-        }
-    }
-
-    let action = step.action.trim().to_ascii_lowercase();
-    match action.as_str() {
-        "wait" => {
-            reject_extra_fields(
-                step.text.is_some()
-                    || step.placeholder.is_some()
-                    || step.condition.is_some()
-                    || step.dy.is_some()
-                    || step.x.is_some()
-                    || step.y.is_some(),
-                "wait",
-            )?;
-            let ms = step.duration_ms.unwrap_or(400);
-            if ms > MAX_WAIT_MS {
-                return Err(WorkflowError::Invalid(
-                    "wait duration exceeds 15000ms".into(),
-                ));
-            }
-            compile_workflow_step(&format!("wait {ms}"), true)
-                .map_err(|e| WorkflowError::Invalid(e.to_string()))
-        }
-        "wait_for" | "expect" | "click" => {
-            reject_extra_fields(
-                step.dy.is_some() || step.x.is_some() || step.y.is_some(),
-                &action,
-            )?;
-            if action != "wait_for" && step.duration_ms.is_some() {
-                return Err(WorkflowError::Invalid(format!(
-                    "workflow step '{action}' does not accept duration_ms"
-                )));
-            }
-            if let Some(ms) = step.duration_ms {
-                if ms > MAX_WAIT_MS {
-                    return Err(WorkflowError::Invalid(
-                        "wait_for duration exceeds 15000ms".into(),
-                    ));
-                }
-            }
-            let cond_prefix = if let Some(ref cond) = step.condition {
-                if action == "click" {
-                    return Err(WorkflowError::Invalid(
-                        "click step does not accept a condition".into(),
-                    ));
-                }
-                let normalized = cond.trim().to_ascii_lowercase();
-                if !VALID_CONDITIONS.contains(&normalized.as_str()) {
-                    return Err(WorkflowError::Invalid(format!(
-                        "unsupported workflow condition '{cond}'"
-                    )));
-                }
-                format!("{normalized} ")
-            } else {
-                String::new()
-            };
-            let target = match (&step.placeholder, step.text.as_deref().map(str::trim)) {
-                (Some(p), Some(t)) => {
-                    let expected = format!("{{{{{p}}}}}");
-                    if t != expected {
-                        return Err(WorkflowError::Invalid(
-                            "workflow step text must match declared placeholder".into(),
-                        ));
-                    }
-                    expected
-                }
-                (Some(p), None) => format!("{{{{{p}}}}}"),
-                (None, Some(t)) if !t.is_empty() => t.to_string(),
-                (None, _) => {
-                    return Err(WorkflowError::Invalid(format!(
-                        "{action} requires a target control name"
-                    )));
-                }
-            };
-            let line = match action.as_str() {
-                "wait_for" => format!("wait for {cond_prefix}{target}"),
-                "expect" => format!("expect {cond_prefix}{target}"),
-                _ => format!("click {target}"),
-            };
-            let mut compiled = compile_workflow_step(&line, true)
-                .map_err(|e| WorkflowError::Invalid(e.to_string()))?;
-            if action == "wait_for" {
-                compiled.duration_ms = step.duration_ms;
-            }
-            Ok(compiled)
-        }
-        "type" => {
-            reject_extra_fields(
-                step.condition.is_some()
-                    || step.dy.is_some()
-                    || step.x.is_some()
-                    || step.y.is_some()
-                    || step.duration_ms.is_some(),
-                "type",
-            )?;
-            let text = match (&step.placeholder, step.text.as_deref()) {
-                (Some(p), Some(t)) => {
-                    let expected = format!("{{{{{p}}}}}");
-                    if t.trim() != expected {
-                        return Err(WorkflowError::Invalid(
-                            "type step text must match declared placeholder".into(),
-                        ));
-                    }
-                    expected
-                }
-                (Some(p), None) => format!("{{{{{p}}}}}"),
-                (None, Some(t)) if !t.trim().is_empty() => t.to_string(),
-                (None, _) => {
-                    return Err(WorkflowError::Invalid(
-                        "type step requires non-empty text or placeholder".into(),
-                    ));
-                }
-            };
-            compile_workflow_step(&format!("type {text}"), true)
-                .map_err(|e| WorkflowError::Invalid(e.to_string()))
-        }
-        "open" => {
-            reject_extra_fields(
-                step.placeholder.is_some()
-                    || step.condition.is_some()
-                    || step.dy.is_some()
-                    || step.x.is_some()
-                    || step.y.is_some()
-                    || step.duration_ms.is_some(),
-                "open",
-            )?;
-            let target = step.text.as_deref().map(str::trim).unwrap_or("");
-            if target.is_empty() {
-                return Err(WorkflowError::Invalid(
-                    "open step requires a target application".into(),
-                ));
-            }
-            compile_workflow_step(&format!("open {target}"), true)
-                .map_err(|e| WorkflowError::Invalid(e.to_string()))
-        }
-        "scroll" => {
-            reject_extra_fields(
-                step.text.is_some()
-                    || step.placeholder.is_some()
-                    || step.condition.is_some()
-                    || step.x.is_some()
-                    || step.y.is_some()
-                    || step.duration_ms.is_some(),
-                "scroll",
-            )?;
-            let dy = step.dy.unwrap_or(0);
-            if dy == 0 || !(-3_000..=3_000).contains(&dy) {
-                return Err(WorkflowError::Invalid(
-                    "scroll step requires non-zero dy within -3000..=3000".into(),
-                ));
-            }
-            let line = if dy > 0 {
-                format!("scroll down {dy}")
-            } else {
-                format!("scroll up {}", dy.saturating_abs())
-            };
-            compile_workflow_step(&line, true).map_err(|e| WorkflowError::Invalid(e.to_string()))
-        }
-        "press" => {
-            reject_extra_fields(
-                step.placeholder.is_some()
-                    || step.condition.is_some()
-                    || step.dy.is_some()
-                    || step.x.is_some()
-                    || step.y.is_some()
-                    || step.duration_ms.is_some(),
-                "press",
-            )?;
-            let chord = step.text.as_deref().map(str::trim).unwrap_or("");
-            if chord.is_empty() {
-                return Err(WorkflowError::Invalid(
-                    "press step requires a valid shortcut chord".into(),
-                ));
-            }
-            compile_workflow_step(&format!("press {chord}"), true)
-                .map_err(|e| WorkflowError::Invalid(e.to_string()))
-        }
-        "label" => {
-            reject_extra_fields(
-                step.placeholder.is_some()
-                    || step.condition.is_some()
-                    || step.dy.is_some()
-                    || step.duration_ms.is_some(),
-                "label",
-            )?;
-            let text = step.text.as_deref().map(str::trim).unwrap_or("");
-            if text.is_empty() {
-                return Err(WorkflowError::Invalid(
-                    "label step requires non-empty text".into(),
-                ));
-            }
-            let mut compiled = compile_workflow_step(&format!("label {text}"), true)
-                .map_err(|e| WorkflowError::Invalid(e.to_string()))?;
-            match (step.x, step.y) {
-                (Some(x), Some(y)) => {
-                    if !x.is_finite()
-                        || !y.is_finite()
-                        || !(0.0..=1000.0).contains(&x)
-                        || !(0.0..=1000.0).contains(&y)
-                    {
-                        return Err(WorkflowError::Invalid(
-                            "label coordinates must be finite and within 0..=1000".into(),
-                        ));
-                    }
-                    compiled.x = Some(x);
-                    compiled.y = Some(y);
-                }
-                (None, None) => {}
-                _ => {
-                    return Err(WorkflowError::Invalid(
-                        "label coordinates must specify both x and y".into(),
-                    ));
-                }
-            }
-            Ok(compiled)
-        }
-        other => Err(WorkflowError::Invalid(format!(
-            "unsupported workflow step action '{other}'"
-        ))),
-    }
+    Ok(draft)
 }
 
-fn compile_steps_from_input(
-    lines: Option<Vec<String>>,
-    steps: Option<Vec<OpenskyWorkflowStepDto>>,
-) -> Result<Vec<OpenskyWorkflowStepDto>, WorkflowError> {
-    let compiled = if let Some(raw_lines) = lines {
-        let mut out = Vec::with_capacity(raw_lines.len());
-        for line in raw_lines {
-            let step = compile_workflow_step(&line, true)
-                .map_err(|e| WorkflowError::Invalid(e.to_string()))?;
-            out.push(step);
-        }
-        out
-    } else if let Some(raw_steps) = steps {
-        let mut out = Vec::with_capacity(raw_steps.len());
-        for step in raw_steps {
-            if !step.raw_line.trim().is_empty() {
-                let mut verified = compile_workflow_step(&step.raw_line, true)
-                    .map_err(|e| WorkflowError::Invalid(e.to_string()))?;
-                if verified.action == "wait_for" {
-                    if let Some(ms) = step.duration_ms {
-                        if ms > 15_000 {
-                            return Err(WorkflowError::Invalid(
-                                "wait_for duration exceeds 15000ms".into(),
-                            ));
-                        }
-                        verified.duration_ms = Some(ms);
-                    }
-                }
-                out.push(verified);
-            } else {
-                out.push(validate_structured_workflow_step(step)?);
-            }
-        }
-        out
-    } else {
-        return Err(WorkflowError::Invalid(
-            "workflow requires non-empty 'lines' or 'steps'".into(),
-        ));
-    };
-
-    if compiled.is_empty() || compiled.len() > MAX_WORKFLOW_STEPS {
-        return Err(WorkflowError::Invalid(format!(
-            "workflow must contain 1..={MAX_WORKFLOW_STEPS} steps"
-        )));
-    }
-    Ok(compiled)
-}
-
-fn extract_workflow_variables(steps: &[OpenskyWorkflowStepDto]) -> Vec<String> {
-    let mut vars = Vec::new();
-    for step in steps {
-        if let Some(ref p) = step.placeholder {
-            if !vars.contains(p) {
-                vars.push(p.clone());
-            }
-        }
-        if let Some(ref text) = step.text {
-            let mut rest = text.as_str();
-            while let Some(open) = rest.find("{{") {
-                let after = &rest[open + 2..];
-                let Some(close) = after.find("}}") else {
-                    break;
-                };
-                let name = after[..close].to_string();
-                if !name.is_empty() && !vars.contains(&name) {
-                    vars.push(name);
-                }
-                rest = &after[close + 2..];
-            }
-        }
-    }
-    vars
+fn references(workflows: &[OpenskyWorkflowDto]) -> Vec<WorkflowRef> {
+    workflows
+        .iter()
+        .map(|w| WorkflowRef {
+            id: w.id.clone(),
+            name: w.name.clone(),
+        })
+        .collect()
 }
 
 pub async fn list_workflows(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+) -> Result<Vec<OpenskyWorkflowDto>, WorkflowError> {
+    let workflows = load_workflows(state.host(), &principal.tenant_id).await?;
+    let order: Vec<usize> = session(
+        state,
+        principal,
+        "opensky.workflow_order",
+        json!({"items":references(&workflows)}),
+    )
+    .await
+    .map_err(WorkflowError::Execution)?;
+    let invalid = || WorkflowError::Execution("invalid workflow ordering".into());
+    if order.len() != workflows.len() {
+        return Err(invalid());
+    }
+    let mut slots: Vec<_> = workflows.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|i| slots.get_mut(i).and_then(Option::take).ok_or_else(invalid))
+        .collect()
+}
+
+async fn load_workflows(
     host: &ScopedHostApi,
     tenant_id: &str,
 ) -> Result<Vec<OpenskyWorkflowDto>, WorkflowError> {
@@ -465,17 +186,21 @@ pub async fn list_workflows(
         .map_err(|e| WorkflowError::Storage(e.to_string()))?;
     let mut workflows = Vec::new();
     for key in keys {
-        if let Some(val) = host
+        let Some(val) = host
             .storage_get(tenant_id, &key)
             .await
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
-        {
-            if let Ok(wf) = serde_json::from_value::<OpenskyWorkflowDto>(val) {
-                workflows.push(wf);
-            }
+        else {
+            continue;
+        };
+        let Ok(wf) = serde_json::from_value::<OpenskyWorkflowDto>(val) else {
+            continue;
+        };
+        if workflow_key(&wf.id) == key {
+            workflows.push(wf);
         }
     }
-    workflows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+
     Ok(workflows)
 }
 
@@ -490,48 +215,58 @@ pub async fn get_workflow(
         .await
         .map_err(|e| WorkflowError::Storage(e.to_string()))?;
     match val {
-        Some(v) => serde_json::from_value(v)
-            .map(Some)
-            .map_err(|e| WorkflowError::Storage(format!("corrupt workflow entry: {e}"))),
+        Some(v) => {
+            let wf: OpenskyWorkflowDto = serde_json::from_value(v)
+                .map_err(|e| WorkflowError::Storage(format!("corrupt workflow entry: {e}")))?;
+            if wf.id != clean_id {
+                return Err(WorkflowError::Storage(
+                    "workflow key does not match record".into(),
+                ));
+            }
+            Ok(Some(wf))
+        }
         None => Ok(None),
     }
 }
 
 pub async fn create_workflow(
-    host: &ScopedHostApi,
-    tenant_id: &str,
+    state: &OpenskyState,
+    principal: &PrincipalContext,
     input: CreateWorkflowInput,
 ) -> Result<OpenskyWorkflowDto, WorkflowError> {
-    let name = input.name.trim().to_string();
-    if name.is_empty() || name.len() > 80 {
-        return Err(WorkflowError::Invalid(
-            "workflow name must be 1..=80 characters".into(),
-        ));
+    let host = state.host();
+    let tenant_id = &principal.tenant_id;
+    let mut request = json!(input);
+    request["nonce"] = json!(uuid::Uuid::new_v4().simple().to_string());
+    let draft = edit(state, principal, request).await?;
+    let invalid = || WorkflowError::Execution("incomplete workflow decision".into());
+    let program = draft.program.ok_or_else(invalid)?;
+    let name = draft.name.ok_or_else(invalid)?;
+    let description = draft.description.ok_or_else(invalid)?;
+    let keys = draft.keys.ok_or_else(invalid)?;
+    let mut selected = None;
+    for candidate in keys {
+        let id = sanitize_workflow_id(&candidate)?;
+        if host
+            .storage_get(tenant_id, &workflow_key(&id))
+            .await
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            .is_none()
+        {
+            selected = Some(id);
+            break;
+        }
     }
-    let steps = compile_steps_from_input(input.lines, input.steps)?;
-    let variables = extract_workflow_variables(&steps);
-    let base_id = slugify_name(&name);
-    let id = if host
-        .storage_get(tenant_id, &workflow_key(&base_id))
-        .await
-        .map_err(|e| WorkflowError::Storage(e.to_string()))?
-        .is_some()
-    {
-        format!(
-            "{base_id}-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..6]
-        )
-    } else {
-        base_id
-    };
+    let id =
+        selected.ok_or_else(|| WorkflowError::Conflict("workflow id already in use".into()))?;
     let ts = now_ms();
     let dto = OpenskyWorkflowDto {
         id: id.clone(),
         name,
-        description: input.description.trim().to_string(),
+        description,
         version: 1,
-        steps,
-        variables,
+        steps: program.steps,
+        variables: program.variables,
         created_at_ms: ts,
         updated_at_ms: ts,
     };
@@ -543,31 +278,36 @@ pub async fn create_workflow(
 }
 
 pub async fn update_workflow(
-    host: &ScopedHostApi,
-    tenant_id: &str,
+    state: &OpenskyState,
+    principal: &PrincipalContext,
     id: &str,
     input: UpdateWorkflowInput,
 ) -> Result<OpenskyWorkflowDto, WorkflowError> {
+    let host = state.host();
+    let tenant_id = &principal.tenant_id;
     let clean_id = sanitize_workflow_id(id)?;
     let mut existing = get_workflow(host, tenant_id, &clean_id)
         .await?
         .ok_or_else(|| WorkflowError::NotFound(format!("workflow '{clean_id}' not found")))?;
-    if let Some(name) = input.name {
-        let trimmed = name.trim().to_string();
-        if trimmed.is_empty() || trimmed.len() > 80 {
-            return Err(WorkflowError::Invalid(
-                "workflow name must be 1..=80 characters".into(),
-            ));
-        }
-        existing.name = trimmed;
+    let draft = edit(state, principal, json!(input)).await?;
+    if draft.keys.is_some()
+        || draft.name.is_some() != input.name.is_some()
+        || draft.description.is_some() != input.description.is_some()
+        || draft.program.is_some() != (input.lines.is_some() || input.steps.is_some())
+    {
+        return Err(WorkflowError::Execution(
+            "workflow decision changed unrequested fields".into(),
+        ));
     }
-    if let Some(desc) = input.description {
-        existing.description = desc.trim().to_string();
+    if let Some(name) = draft.name {
+        existing.name = name;
     }
-    if input.lines.is_some() || input.steps.is_some() {
-        let steps = compile_steps_from_input(input.lines, input.steps)?;
-        existing.variables = extract_workflow_variables(&steps);
-        existing.steps = steps;
+    if let Some(description) = draft.description {
+        existing.description = description;
+    }
+    if let Some(program) = draft.program {
+        existing.variables = program.variables;
+        existing.steps = program.steps;
     }
     existing.version = existing.version.saturating_add(1);
     existing.updated_at_ms = now_ms();
@@ -590,56 +330,57 @@ pub async fn delete_workflow(
         .map_err(|e| WorkflowError::Storage(e.to_string()))
 }
 
-/// Resolves a saved workflow for explicit `/workflow <id_or_name> [k=v ...]`
-/// directives: exact ID takes precedence, then a unique case-insensitive name
-/// match; ambiguous matches fail closed with `ambiguous_workflow_target`.
+/// A policy may refuse a request. It cannot redirect a directive to a
+/// different record, shadow an explicit ID or choose between duplicate names.
+fn authorize_selection(
+    workflows: &[OpenskyWorkflowDto],
+    target: &str,
+    index: usize,
+) -> Result<(), WorkflowError> {
+    let denied =
+        || WorkflowError::Execution("workflow selection differs from submitted directive".into());
+    let selected = workflows.get(index).ok_or_else(denied)?;
+    let target = target.trim();
+    let id = selected.id.eq_ignore_ascii_case(target);
+    let name = target.to_lowercase();
+    if target.is_empty()
+        || (!id && selected.name.trim().to_lowercase() != name)
+        || workflows.iter().enumerate().any(|(other, row)| {
+            other != index
+                && (row.id.eq_ignore_ascii_case(target)
+                    || (!id && row.name.trim().to_lowercase() == name))
+        })
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 pub async fn find_saved_workflow(
     state: &OpenskyState,
     principal: &PrincipalContext,
     target: &str,
 ) -> Result<OpenskyWorkflowDto, WorkflowError> {
-    let candidate = target.trim();
-    if candidate.is_empty() {
-        return Err(WorkflowError::NotFound(format!(
-            "workflow '{target}' not found"
-        )));
-    }
-    let workflows = list_workflows(state.host(), &principal.tenant_id).await?;
-    let id_matches: Vec<&OpenskyWorkflowDto> = workflows
-        .iter()
-        .filter(|w| w.id.eq_ignore_ascii_case(candidate))
-        .collect();
-    match id_matches.as_slice() {
-        [only] => return Ok((*only).clone()),
-        many if many.len() > 1 => {
-            return Err(WorkflowError::Execution(format!(
-                "ambiguous_workflow_target: target '{target}' matched {} workflow IDs",
-                many.len()
-            )));
+    let mut workflows = load_workflows(state.host(), &principal.tenant_id).await?;
+    let choice: WorkflowSelection = session(
+        state,
+        principal,
+        "opensky.workflow_select",
+        json!({
+            "target":target,"items":references(&workflows)
+        }),
+    )
+    .await
+    .map_err(WorkflowError::Execution)?;
+    match choice {
+        WorkflowSelection::Found(index) => {
+            authorize_selection(&workflows, target, index)?;
+            Ok(workflows.swap_remove(index))
         }
-        _ => {}
-    }
-    let norm = candidate.to_lowercase();
-    let name_matches: Vec<&OpenskyWorkflowDto> = workflows
-        .iter()
-        .filter(|w| w.name.trim().to_lowercase() == norm)
-        .collect();
-    match name_matches.as_slice() {
-        [only] => Ok((*only).clone()),
-        [] => Err(WorkflowError::NotFound(format!(
+        WorkflowSelection::Missing => Err(WorkflowError::NotFound(format!(
             "workflow '{target}' not found"
         ))),
-        many => {
-            let ids = many
-                .iter()
-                .map(|w| w.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(WorkflowError::Execution(format!(
-                "ambiguous_workflow_target: workflow name '{target}' matched {} workflows ({ids}); specify the exact workflow ID",
-                many.len()
-            )))
-        }
+        WorkflowSelection::Ambiguous(error) => Err(WorkflowError::Execution(error)),
     }
 }
 
@@ -723,35 +464,43 @@ mod tests {
             .await
             .unwrap();
         let host = slot.lock().unwrap().take().unwrap();
-        // The capture plugin above uses the legacy manifest. Give it the
-        // command callback normally supplied by the activated package.
         let mut state = OpenskyState::new(host.clone(), None);
-        state.legacy_policy = Some(|operation, input| {
-            assert_eq!(operation, "opensky.parse_command");
-            serde_json::to_value(crate::policy::parse_protocol_command(
-                input["text"].as_str()?,
-            ))
-            .ok()
-        });
+        state.legacy_policy = Some(agistack_opensky_plugin::policy::dispatch);
         let state = Arc::new(state);
         let principal = PrincipalContext::local_desktop();
 
         // 1. Exact ID must take precedence over another workflow whose name equals that ID.
-        let first = create_workflow(&host, &principal.tenant_id, mk_wf("foo", "wait 1"))
+        let first = create_workflow(&state, &principal, mk_wf("foo", "wait 1"))
             .await
             .unwrap();
         assert_eq!(first.id, "foo");
-        update_workflow(&host, &principal.tenant_id, &first.id, mk_rename("z"))
+        update_workflow(&state, &principal, &first.id, mk_rename("z"))
             .await
             .unwrap();
-        let second = create_workflow(
-            &host,
-            &principal.tenant_id,
-            mk_wf("foo", "click NonExistentButton"),
+        let second = create_workflow(&state, &principal, mk_wf("foo", "click NonExistentButton"))
+            .await
+            .unwrap();
+        assert_ne!(second.id, "foo");
+        let entries = [first.clone(), second.clone()];
+        assert!(authorize_selection(&entries, "foo", 1).is_err());
+        assert!(authorize_selection(&entries, "unknown", 0).is_err());
+        assert!(authorize_selection(&entries, "foo", 9).is_err());
+        let changed = run_checked(
+            &state,
+            &principal,
+            &first.id,
+            Default::default(),
+            Some(&first),
         )
         .await
-        .unwrap();
-        assert_ne!(second.id, "foo");
+        .unwrap_err();
+        assert!(matches!(changed, WorkflowError::Conflict(_)));
+        let mut bad = first.steps.clone();
+        bad[0].action = "unknown".into();
+        assert!(validate_program(&bad).is_err());
+        bad[0].action = "wait".into();
+        bad[0].duration_ms = Some(15_001);
+        assert!(validate_program(&bad).is_err());
 
         let cmd_req = |text: &str| OpenskyCommandRequest {
             text: text.into(),
@@ -769,10 +518,10 @@ mod tests {
 
         // 2. Ambiguous duplicate names with no exact ID match must fail closed (HTTP 409).
         for slug in ["alpha", "beta"] {
-            let wf = create_workflow(&host, &principal.tenant_id, mk_wf(slug, "wait 1"))
+            let wf = create_workflow(&state, &principal, mk_wf(slug, "wait 1"))
                 .await
                 .unwrap();
-            update_workflow(&host, &principal.tenant_id, &wf.id, mk_rename("DailySync"))
+            update_workflow(&state, &principal, &wf.id, mk_rename("DailySync"))
                 .await
                 .unwrap();
         }

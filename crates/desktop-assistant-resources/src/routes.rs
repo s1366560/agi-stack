@@ -348,14 +348,14 @@ fn register_core_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Runti
 
 fn register_workflow_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> RuntimeResult<()> {
     {
-        let api = host.clone();
+        let st = Arc::clone(&state);
         host.routes_register(
             "GET",
             "/workflows",
             route_handler(move |req: PluginHttpRequest| {
-                let api = api.clone();
+                let st = Arc::clone(&st);
                 async move {
-                    match list_workflows(&api, &req.principal.tenant_id).await {
+                    match list_workflows(&st, &req.principal).await {
                         Ok(list) => PluginHttpResponse::ok_json(&list),
                         Err(e) => {
                             let (status, val) = workflow_error_json(&e);
@@ -385,7 +385,7 @@ fn register_workflow_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
                         Err(e) => return err_resp(400, "INVALID_BODY", &e),
                     };
                     let _write = st.workflow_write(&req.principal.tenant_id).await;
-                    match create_workflow(&api, &req.principal.tenant_id, input).await {
+                    match create_workflow(&st, &req.principal, input).await {
                         Ok(wf) => PluginHttpResponse::ok_json(&wf),
                         Err(e) => {
                             let (status, val) = workflow_error_json(&e);
@@ -442,7 +442,7 @@ fn register_workflow_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
                         Err(e) => return err_resp(400, "INVALID_BODY", &e),
                     };
                     let _write = st.workflow_write(&req.principal.tenant_id).await;
-                    match update_workflow(&api, &req.principal.tenant_id, &id, input).await {
+                    match update_workflow(&st, &req.principal, &id, input).await {
                         Ok(wf) => PluginHttpResponse::ok_json(&wf),
                         Err(e) => {
                             let (status, val) = workflow_error_json(&e);
@@ -570,7 +570,7 @@ fn register_learning_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
                         Ok(v) => v,
                         Err(e) => return err_resp(400, "INVALID_BODY", &e),
                     };
-                    match learning::start_lesson(&st, &req.principal.tenant_id, &body.name) {
+                    match learning::start_lesson(&st, &req.principal, &body.name).await {
                         Ok(dto) => {
                             st.sync_hotkeys_now().await;
                             PluginHttpResponse::ok_json(&dto)
@@ -593,7 +593,7 @@ fn register_learning_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
             route_handler(move |req: PluginHttpRequest| {
                 let st = Arc::clone(&st);
                 async move {
-                    match learning::review_lesson(&st, &req.principal.tenant_id) {
+                    match learning::review_lesson(&st, &req.principal).await {
                         Ok(dto) => PluginHttpResponse::ok_json(&dto),
                         Err(e) => err_resp(404, "NO_ACTIVE_LESSON", &e),
                     }
@@ -624,7 +624,6 @@ fn register_learning_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
                     };
                     match learning::save_lesson(
                         &st,
-                        &api,
                         &req.principal,
                         body.name,
                         body.lines,

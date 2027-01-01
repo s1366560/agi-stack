@@ -6,14 +6,13 @@
 
 use std::time::{Duration, Instant};
 
-use agistack_opensky_contracts::{
-    DesktopActionDto, OpenskyLessonDto, OpenskyWorkflowDto, OpenskyWorkflowStepDto,
-};
-use agistack_runtime::{PrincipalContext, ScopedHostApi};
+use agistack_opensky_contracts::{DesktopActionDto, OpenskyLessonDto, OpenskyWorkflowDto};
+use agistack_runtime::PrincipalContext;
+use serde_json::json;
 
 use crate::guard::verify::clean_name;
 use crate::plugin::OpenskyState;
-use crate::policy::{compile_workflow_step, normalize_shortcut};
+use crate::policy::normalize_shortcut;
 use crate::workflows::{create_workflow, CreateWorkflowInput, WorkflowError};
 
 pub const LESSON_TTL: Duration = Duration::from_secs(300);
@@ -83,32 +82,25 @@ pub fn inactive_lesson_dto() -> OpenskyLessonDto {
     }
 }
 
-pub fn validate_lesson_slug(raw: &str) -> Result<String, String> {
-    let slug = raw
-        .trim()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-");
-    let valid = !slug.is_empty()
-        && slug.len() <= 48
-        && slug.as_bytes()[0].is_ascii_lowercase()
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if valid {
-        Ok(slug)
-    } else {
-        Err("workflow name must be 1..=48 lowercase alphanumeric/hyphen characters starting with a letter".into())
-    }
+async fn lesson_details(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+    name: &str,
+) -> Result<(String, String), WorkflowError> {
+    let result: Result<(String, String), String> =
+        crate::policies::session(state, principal, "opensky.lesson", json!({"name":name}))
+            .await
+            .map_err(WorkflowError::Execution)?;
+    result.map_err(WorkflowError::Invalid)
 }
 
-pub fn start_lesson(
+pub async fn start_lesson(
     state: &OpenskyState,
-    tenant_id: &str,
+    principal: &PrincipalContext,
     raw_name: &str,
 ) -> Result<OpenskyLessonDto, WorkflowError> {
-    let slug = validate_lesson_slug(raw_name).map_err(WorkflowError::Invalid)?;
+    let tenant_id = &principal.tenant_id;
+    let (slug, _) = lesson_details(state, principal, raw_name).await?;
     let dto = state.start_lesson_inner(tenant_id, slug).ok_or_else(|| {
         WorkflowError::Conflict(
             "Review, save or discard the active lesson before starting another".into(),
@@ -133,25 +125,30 @@ pub async fn cancel_lesson(
     Ok(inactive_lesson_dto())
 }
 
-pub fn review_lesson(state: &OpenskyState, tenant_id: &str) -> Result<OpenskyLessonDto, String> {
-    let Some(lesson) = state.active_lesson_snapshot(tenant_id) else {
+pub async fn review_lesson(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+) -> Result<OpenskyLessonDto, String> {
+    let Some(lesson) = state.active_lesson_snapshot(&principal.tenant_id) else {
         return Err("no active workflow learning lesson (or 5-minute TTL expired)".into());
     };
     let mut dto = lesson.to_dto();
-    let mut compiled_ok = true;
-    for line in &dto.steps {
-        if compile_workflow_step(line, true).is_err() {
-            compiled_ok = false;
-            break;
-        }
+    if !dto.steps.is_empty() {
+        let decision: Result<agistack_opensky_contracts::resource::WorkflowDraft, String> =
+            crate::policies::session(
+                state,
+                principal,
+                "opensky.workflow_edit",
+                json!({"lines":dto.steps}),
+            )
+            .await?;
+        dto.failed |= decision.is_err();
     }
-    dto.failed = dto.failed || !compiled_ok;
     Ok(dto)
 }
 
 pub async fn save_lesson(
     state: &OpenskyState,
-    host: &ScopedHostApi,
     principal: &PrincipalContext,
     override_name: Option<String>,
     override_lines: Option<Vec<String>>,
@@ -171,38 +168,23 @@ pub async fn save_lesson(
             "Learning draft changed since review".into(),
         ));
     }
-    let final_name = match override_name {
-        Some(n) if !n.trim().is_empty() => {
-            validate_lesson_slug(&n).map_err(WorkflowError::Invalid)?
-        }
-        _ => lesson.name.clone(),
-    };
+    let name = override_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&lesson.name);
+    let (name, description) = lesson_details(state, principal, name).await?;
     let lines = override_lines.unwrap_or(lesson.steps);
-    if lines.is_empty() {
-        return Err(WorkflowError::Invalid(
-            "cannot save an empty workflow lesson".into(),
-        ));
-    }
-
-    let mut compiled_steps: Vec<OpenskyWorkflowStepDto> = Vec::with_capacity(lines.len());
-    for line in &lines {
-        let step =
-            compile_workflow_step(line, true).map_err(|e| WorkflowError::Invalid(e.to_string()))?;
-        compiled_steps.push(step);
-    }
-
     let saved = create_workflow(
-        host,
-        &principal.tenant_id,
+        state,
+        principal,
         CreateWorkflowInput {
-            name: final_name,
-            description: "Learned from sanitized desktop workflow session".into(),
-            lines: None,
-            steps: Some(compiled_steps),
+            name,
+            description,
+            lines: Some(lines),
+            steps: None,
         },
     )
     .await?;
-
     // A newly recorded step or a fresh draft after stop must survive a late KV write.
     state.clear_lesson_inner(&principal.tenant_id, Some(&lesson.revision));
     state.broadcast_status_for_tenant(&principal.tenant_id);
@@ -326,9 +308,9 @@ pub fn record_sanitized_action(
         };
 
         if let Some(line) = maybe_line {
-            if compile_workflow_step(&line, true).is_ok() {
-                lesson.steps.push(line);
-            }
+            // Preserve only the sanitized trace. The admitted policy compiles
+            // the complete draft on review and again on an authorized save.
+            lesson.steps.push(line);
         }
     });
 }
@@ -337,7 +319,7 @@ pub fn record_sanitized_action(
 pub fn record_open_target(state: &OpenskyState, tenant_id: &str, target: &str) {
     let line = format!("open {}", target.trim().to_ascii_lowercase());
     state.record_lesson_step(tenant_id, |lesson| {
-        if lesson.steps.len() < MAX_LESSON_STEPS && compile_workflow_step(&line, true).is_ok() {
+        if lesson.steps.len() < MAX_LESSON_STEPS {
             lesson.steps.push(line);
         }
     });

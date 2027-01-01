@@ -137,6 +137,16 @@ pub async fn run_workflow(
     id: &str,
     req: OpenskyWorkflowRunRequest,
 ) -> Result<WorkflowRunResult, WorkflowError> {
+    run_checked(state, principal, id, req, None).await
+}
+
+pub(crate) async fn run_checked(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+    id: &str,
+    req: OpenskyWorkflowRunRequest,
+    selected: Option<&agistack_opensky_contracts::OpenskyWorkflowDto>,
+) -> Result<WorkflowRunResult, WorkflowError> {
     let host = state.host();
     if host.runtime_profile() != "desktop" {
         return Err(WorkflowError::Execution(
@@ -167,6 +177,12 @@ pub async fn run_workflow(
         .await?
         .ok_or_else(|| WorkflowError::NotFound(format!("workflow '{id}' not found")))?;
 
+    if selected.is_some_and(|prior| prior != &wf) {
+        return Err(WorkflowError::Conflict(
+            "Workflow changed during selection".into(),
+        ));
+    }
+    super::validate_program(&wf.steps)?;
     let authorized = bind_workflow_placeholders(&wf.steps, &req.variables)
         .map_err(|e| WorkflowError::Invalid(e.to_string()))?;
 
@@ -616,7 +632,8 @@ mod tests {
             .await
             .unwrap();
         let host = slot.lock().unwrap().take().unwrap();
-        let state = OpenskyState::new(host.clone(), None);
+        let mut state = OpenskyState::new(host.clone(), None);
+        state.legacy_policy = Some(agistack_opensky_plugin::policy::dispatch);
         let principal = PrincipalContext::local_desktop();
 
         let mk = |id: &str, name: &str, x: f64| DesktopControlNode {
@@ -637,8 +654,8 @@ mod tests {
         };
 
         let wf = crate::workflows::create_workflow(
-            &host,
-            &principal.tenant_id,
+            &state,
+            &principal,
             crate::workflows::CreateWorkflowInput {
                 name: "click-save".into(),
                 description: "Click Save button".into(),

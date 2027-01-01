@@ -68,3 +68,35 @@ pub struct StepSchedule {
     pub wait_ms: u64,
     pub poll_ms: u64,
 }
+
+/// Pure decisions. The caller owns the storage key, tenancy, revision,
+/// timestamps and execution authority. A patch can only edit submitted fields.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowDraft {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub program: Option<WorkflowProgram>,
+    pub keys: Option<[String; 2]>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowProgram {
+    pub steps: Vec<crate::OpenskyWorkflowStepDto>,
+    pub variables: Vec<String>,
+}
+
+/// Only metadata is needed to order and resolve workflow references.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct WorkflowRef {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub enum WorkflowSelection {
+    Found(usize),
+    Missing,
+    Ambiguous(String),
+}
