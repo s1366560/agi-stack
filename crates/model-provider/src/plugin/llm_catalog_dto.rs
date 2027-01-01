@@ -150,7 +150,8 @@ pub async fn build_provider_summary_via_host(
         needs_api_key,
         needs_base_url,
         model_count: provider.models.len(),
-        default_model_id: provider.default_model_id(),
+        // Filled by the mounted policy after visibility filtering.
+        default_model_id: None,
         configured,
         key_source,
         env_var_matched,

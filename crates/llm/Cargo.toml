@@ -6,6 +6,9 @@ version.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+legacy-routing = []
+
 [dependencies]
 agistack-core = { path = "../core" }
 serde.workspace = true

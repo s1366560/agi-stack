@@ -102,7 +102,7 @@ pub fn register_llm_config_routes(
 
                     let (ref resolved_provider, ref resolved_model, _, intel) = resolved.selection;
                     let target =
-                        EndpointKey::for_model(&catalog, &canonical, model_override, base_override);
+                        EndpointKey::for_model(&catalog, &canonical, resolved_model, base_override);
                     let key = fresh_key.filter(|_| needs_vault_save);
                     let key_saved = key.is_some();
 

@@ -1,5 +1,6 @@
 //! Native model router. The host injects the catalog and image resolver.
 mod binding;
+#[cfg(feature = "legacy")]
 pub mod bootstrap;
 mod bot_ports;
 mod catalog;
@@ -13,12 +14,13 @@ pub mod llm_secrets;
 mod policy;
 pub mod realtime;
 mod replica;
+mod routing;
 #[cfg(any(feature = "legacy", test))]
 pub use llm_and_tools::{LlmRouterFactory, Provider as LlmRouterPlugin};
 pub use llm_and_tools::{Provider, LLM_PLUGIN_ID};
-pub use policy::{
-    llm_allow_loopback_for_profile, ordered_catalog_provider_ids, PRIORITY_PROVIDERS,
-};
+pub use policy::llm_allow_loopback_for_profile;
+#[cfg(feature = "legacy")]
+pub use policy::{ordered_catalog_provider_ids, PRIORITY_PROVIDERS};
 pub type ModelSelection = (
     String,
     String,

@@ -12,6 +12,13 @@ pub struct Page {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Row {
+    Binding {
+        provider: String,
+        model: String,
+        active: bool,
+        chat: bool,
+        tool_call: bool,
+    },
     Provider {
         id: String,
         name: String,

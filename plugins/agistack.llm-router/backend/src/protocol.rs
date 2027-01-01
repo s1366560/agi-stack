@@ -8,6 +8,9 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 pub fn process(operation: &str, input: Value) -> Result<Value> {
     match operation {
+        "model.defaults" | "model.auto" | "model.router" | "model.order" => {
+            super::routing::decide(operation, input)
+        }
         "model.catalog" => {
             let page = serde_json::from_value(input).map_err(|_| "invalid catalog page")?;
             serde_json::to_value(super::catalog::select(page))

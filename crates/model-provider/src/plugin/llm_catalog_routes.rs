@@ -20,7 +20,6 @@ use crate::plugin::llm_secrets::{
     build_model_from_settings_via_host, resolve_provider_api_key_via_host,
     resolve_provider_config_for_probe_via_host, HostModelBuildContext,
 };
-use crate::plugin::ordered_catalog_provider_ids;
 use crate::plugin::realtime::register_realtime_routes;
 
 pub(crate) fn require_cloud_superadmin(
@@ -255,7 +254,7 @@ pub fn register_llm_routes(
                         d_c.active_selection();
 
                     let mut providers = Vec::new();
-                    for pid in ordered_catalog_provider_ids(&catalog) {
+                    for pid in super::routing::catalog_ids(&h, &catalog) {
                         let Some(prov) = catalog.provider(&pid) else {
                             continue;
                         };
@@ -320,7 +319,7 @@ pub fn register_llm_routes(
                         return PluginHttpResponse::error(503, "catalog policy unavailable");
                     };
 
-                    let provider_dto = build_provider_summary_via_host(
+                    let mut provider_dto = build_provider_summary_via_host(
                         provider,
                         &sync.base_url,
                         &active_provider,
@@ -330,6 +329,12 @@ pub fn register_llm_routes(
                         &h,
                     )
                     .await;
+                    let Ok(default) =
+                        super::routing::default_model(&h, &catalog, &provider.id).await
+                    else {
+                        return PluginHttpResponse::error(503, "model policy unavailable");
+                    };
+                    provider_dto.default_model_id = default;
                     let model_dtos: Vec<ModelsDevModelDto> = models
                         .into_iter()
                         .map(|m| build_model_dto(&provider.id, m, &sync.base_url))

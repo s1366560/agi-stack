@@ -15,9 +15,11 @@ pub(super) async fn providers(
 ) -> Option<Vec<ModelsDevProviderSummaryDto>> {
     #[cfg(any(feature = "legacy", test))]
     if host.manifest().delivery.is_none() {
-        return Some(super::legacy_catalog::providers(req, catalog, rows));
+        let mut rows = super::legacy_catalog::providers(req, catalog, rows);
+        apply_defaults(host, catalog, &mut rows).await?;
+        return Some(rows);
     }
-    select(host, req, rows, |p| Row::Provider {
+    let mut rows = select(host, req, rows, |p| Row::Provider {
         id: p.id.clone(),
         name: p.name.clone(),
         env: p.env.clone(),
@@ -31,7 +33,24 @@ pub(super) async fn providers(
             .map(|m| (m.id.clone(), m.name.clone()))
             .collect(),
     })
-    .await
+    .await?;
+    apply_defaults(host, catalog, &mut rows).await?;
+    Some(rows)
+}
+
+async fn apply_defaults(
+    host: &ScopedHostApi,
+    catalog: &ModelsDevCatalog,
+    rows: &mut [ModelsDevProviderSummaryDto],
+) -> Option<()> {
+    let ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+    let defaults = super::routing::defaults(host, catalog, &ids, false)
+        .await
+        .ok()?;
+    for (row, mut choices) in rows.iter_mut().zip(defaults) {
+        row.default_model_id = choices.pop();
+    }
+    Some(())
 }
 
 pub(super) async fn models<'a>(
@@ -94,6 +113,16 @@ async fn select<T>(
     rows: Vec<T>,
     project: impl Fn(&T) -> Row,
 ) -> Option<Vec<T>> {
+    rank(host, &req.principal, &req.query, rows, project).await
+}
+
+pub(super) async fn rank<T>(
+    host: &ScopedHostApi,
+    principal: &agistack_runtime::PrincipalContext,
+    query: &std::collections::BTreeMap<String, String>,
+    rows: Vec<T>,
+    project: impl Fn(&T) -> Row,
+) -> Option<Vec<T>> {
     let mut ranked = Ranked::new();
     let mut input = rows.into_iter().map(Some).collect::<Vec<_>>();
     let mut remaining = input.as_mut_slice();
@@ -111,15 +140,11 @@ async fn select<T>(
         }
         let (batch, tail) = remaining.split_at_mut(rows.len());
         let page = Page {
-            query: req.query.clone(),
+            query: query.clone(),
             rows,
         };
         let response = host
-            .resource_policy(
-                &req.principal,
-                "model.catalog",
-                serde_json::to_value(page).ok()?,
-            )
+            .resource_policy(principal, "model.catalog", serde_json::to_value(page).ok()?)
             .await
             .ok()?;
         ranked.merge(batch, serde_json::from_value(response).ok()?)?;

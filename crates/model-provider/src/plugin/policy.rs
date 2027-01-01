@@ -1,5 +1,7 @@
+#[cfg(feature = "legacy")]
 use agistack_llm::ModelsDevCatalog;
 
+#[cfg(feature = "legacy")]
 pub const PRIORITY_PROVIDERS: &[&str] = &[
     "anthropic",
     "openai",
@@ -35,6 +37,7 @@ pub fn llm_allow_loopback_for_profile(profile: &str) -> bool {
     )
 }
 
+#[cfg(feature = "legacy")]
 pub fn ordered_catalog_provider_ids(catalog: &ModelsDevCatalog) -> Vec<String> {
     let mut out = Vec::with_capacity(catalog.providers.len());
     for &pid in PRIORITY_PROVIDERS {
@@ -48,4 +51,38 @@ pub fn ordered_catalog_provider_ids(catalog: &ModelsDevCatalog) -> Vec<String> {
         }
     }
     out
+}
+
+// Frozen behavior for bootstrapping v2 service bindings only.
+#[cfg(feature = "legacy")]
+pub(super) fn legacy_default(
+    id: &str,
+    provider: Option<&agistack_llm::ModelsDevProvider>,
+) -> Option<String> {
+    provider
+        .and_then(|p| p.default_model_id())
+        .or_else(|| match id {
+            "ollama" => Some("llama3.2".into()),
+            "openai_compatible" => Some("default".into()),
+            "openai_responses" => Some("gpt-4.1".into()),
+            _ => None,
+        })
+}
+
+#[cfg(feature = "legacy")]
+pub(super) fn legacy_plan(count: usize) -> agistack_llm::wire::routing::RouterPlan {
+    use agistack_llm::wire::routing::{RouterPlan, RoutingPrompt};
+    RouterPlan {
+        router: 0,
+        fallback: 0,
+        targets: (0..count).collect(),
+        max_tokens: 256,
+        prompt: RoutingPrompt {
+            system: "You are a model routing agent. Call `route_request` once with the best target_id and a brief rationale.".into(),
+            tool_description: "Select the most appropriate model target from the eligible set and explain why.".into(),
+            targets_label: "Eligible targets:".into(),
+            message_label: "Latest user message:".into(),
+            snippet_chars: 500,
+        },
+    }
 }

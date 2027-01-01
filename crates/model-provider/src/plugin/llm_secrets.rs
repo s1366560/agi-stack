@@ -4,15 +4,14 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use agistack_core::agent::loop_driver::SurfaceModelPort;
-use agistack_core::agent::session::EpochHeader;
+use super::routing;
 use agistack_llm::{
-    build_surface_model_with_media, find_env_key_for_provider, AutoBroker, ImageBlobResolver,
+    build_surface_model_with_media, find_env_key_for_provider, ImageBlobResolver,
     LlmProviderConfig, ModelTarget, ModelTargetMeta, ModelsDevCatalog, ModelsDevModel,
 };
 use agistack_plugin_sdk::native::{RuntimeResult, ScopedHostApi};
 
-use crate::plugin::{ordered_catalog_provider_ids, ModelSelection};
+use crate::plugin::ModelSelection;
 use agistack_llm::echo::LocalEchoModel;
 
 pub const LLM_SECRET_TENANT: &str = "default";
@@ -45,6 +44,9 @@ pub fn provider_secret_key(provider_id: &str) -> String {
 #[async_trait::async_trait]
 pub trait ProviderKeys: Send + Sync {
     async fn provider_key(&self, key: &str) -> Option<String>;
+    fn decision_policy(&self) -> Option<Arc<dyn agistack_llm::policy::ModelPolicy>> {
+        None
+    }
     fn bind_policy(&self, cfg: LlmProviderConfig) -> LlmProviderConfig {
         cfg
     }
@@ -91,6 +93,10 @@ impl agistack_llm::policy::ModelPolicy for BoundPolicy {
 
 #[async_trait::async_trait]
 impl ProviderKeys for ScopedHostApi {
+    fn decision_policy(&self) -> Option<Arc<dyn agistack_llm::policy::ModelPolicy>> {
+        self.manifest().delivery.as_ref()?;
+        Some(Arc::new(BoundPolicy(self.clone())))
+    }
     fn bind_policy(&self, cfg: LlmProviderConfig) -> LlmProviderConfig {
         if self.has_stream_policy() || self.manifest().delivery.is_some() {
             cfg.with_policy(Arc::new(BoundPolicy(self.clone())))
@@ -187,7 +193,7 @@ pub(super) async fn list_vault_providers(
     host: &dyn ProviderKeys,
     catalog: &ModelsDevCatalog,
 ) -> Vec<String> {
-    let mut ids = ordered_catalog_provider_ids(catalog);
+    let mut ids = routing::catalog_ids(host, catalog);
     for extra in ["openai_compatible", "openai_responses"] {
         if !catalog.providers.contains_key(extra) {
             ids.push(extra.to_owned());
@@ -202,7 +208,7 @@ pub(super) async fn list_vault_providers(
             }
         }
     }
-    saved
+    routing::order(host, saved).await
 }
 
 impl EndpointKey {
@@ -229,12 +235,7 @@ impl EndpointKey {
                         let Some(prov) = catalog.provider(&provider) else {
                             return Some(raw.to_owned());
                         };
-                        let id = if model.trim().is_empty() {
-                            prov.default_model_id()
-                        } else {
-                            Some(model.trim().to_owned())
-                        };
-                        let meta = id.as_deref().and_then(|id| prov.models.get(id));
+                        let meta = prov.models.get(model.trim());
                         let resolved = prov
                             .resolve_endpoint(meta, Some(raw))
                             .map(|ep| ep.base_url)
@@ -306,7 +307,7 @@ pub async fn list_configured_providers_via_host(
     catalog: &ModelsDevCatalog,
 ) -> Vec<String> {
     let mut configured = Vec::new();
-    for id in ordered_catalog_provider_ids(catalog) {
+    for id in routing::catalog_ids(host, catalog) {
         if let Some(prov) = catalog.provider(&id) {
             if prov.is_runtime_supported()
                 && resolve_provider_api_key_via_host(host, &prov.id, catalog)
@@ -317,7 +318,7 @@ pub async fn list_configured_providers_via_host(
             }
         }
     }
-    configured
+    routing::order(host, configured).await
 }
 
 pub struct HostModelBuildContext<'a> {
@@ -436,16 +437,25 @@ async fn resolve_provider_config_via_host_inner(
     let fresh_key = supplied_api_key
         .map(str::trim)
         .filter(|k| !k.is_empty() && *k != "[REDACTED]");
-    let model_opt = (!model_override.trim().is_empty()).then_some(model_override.trim());
+    let model = if model_override.trim().is_empty() {
+        routing::default_model(
+            host,
+            catalog,
+            &ModelsDevCatalog::canonical_provider_id(&provider_norm),
+        )
+        .await?
+        .ok_or_else(|| format!("provider '{provider_norm}' has no default model"))?
+    } else {
+        model_override.trim().to_owned()
+    };
     let custom_base = base_url_override.map(str::trim).filter(|s| !s.is_empty());
 
     if provider_norm == "ollama" {
-        let model = model_opt.unwrap_or("llama3.2").to_string();
         let cfg = LlmProviderConfig::ollama(base_url_override, &model)
             .with_allow_loopback(flags.allow_loopback);
         return Ok((cfg, "ollama".into(), model, None));
     }
-    let target = EndpointKey::for_model(catalog, &provider_norm, model_override, custom_base);
+    let target = EndpointKey::for_model(catalog, &provider_norm, &model, custom_base);
     let key = if let Some(k) = fresh_key {
         k.to_string()
     } else if flags.allow_stored_key_on_custom_base || target.custom.is_none() {
@@ -462,7 +472,6 @@ async fn resolve_provider_config_via_host_inner(
         "openai_compatible" => {
             let base = custom_base
                 .ok_or_else(|| "openai_compatible provider requires base_url".to_string())?;
-            let model = model_opt.unwrap_or("default").to_string();
             let cfg = LlmProviderConfig::openai_compatible(base, key, &model)
                 .with_allow_loopback(flags.allow_loopback);
             Ok((cfg, "openai_compatible".into(), model, None))
@@ -476,10 +485,6 @@ async fn resolve_provider_config_via_host_inner(
                 );
             }
             let openai_prov = catalog.provider("openai");
-            let model = model_opt
-                .map(str::to_string)
-                .or_else(|| openai_prov.and_then(|p| p.default_model_id()))
-                .unwrap_or_else(|| "gpt-4.1".into());
             let model_meta = openai_prov.and_then(|p| p.models.get(&model).cloned());
             let effective_base = custom_base.unwrap_or(DEFAULT_BASE);
             let mut cfg = LlmProviderConfig::openai_responses(key, &model)
@@ -498,7 +503,7 @@ async fn resolve_provider_config_via_host_inner(
             let prov = catalog
                 .provider(&provider_norm)
                 .ok_or_else(|| format!("unsupported provider '{provider_norm}'"))?;
-            let resolved = prov.build_provider_config(key, model_opt, base_url_override)?;
+            let resolved = prov.build_provider_config(key, Some(&model), base_url_override)?;
             Ok((
                 resolved.config.with_allow_loopback(flags.allow_loopback),
                 resolved.provider_id,
@@ -516,7 +521,7 @@ async fn build_auto_broker_via_host(
     allow_loopback: bool,
 ) -> Result<ModelSelection, String> {
     let mut targets = Vec::new();
-    for pid in ordered_catalog_provider_ids(catalog) {
+    for pid in routing::catalog_ids(host, catalog) {
         let Some(prov) = catalog.provider(&pid) else {
             continue;
         };
@@ -527,61 +532,53 @@ async fn build_auto_broker_via_host(
         else {
             continue;
         };
-        let Ok(resolved) = prov.build_provider_config(key, None, None) else {
-            continue;
-        };
-        let supports_vision = resolved
-            .model_meta
-            .as_ref()
-            .is_some_and(ModelsDevModel::supports_vision);
-        let supports_tools = resolved
-            .model_meta
-            .as_ref()
-            .map(|m| m.tool_call)
-            .unwrap_or(true);
-        let max_context_tokens = resolved
-            .model_meta
-            .as_ref()
-            .map(ModelsDevModel::context_limit)
-            .filter(|&c| c > 0)
-            .unwrap_or(128_000);
-        let description = resolved
-            .model_meta
-            .as_ref()
-            .and_then(|m| m.description.clone())
-            .unwrap_or_else(|| format!("{} {}", resolved.provider_name, resolved.model_name));
-        let cfg = resolved.config.with_allow_loopback(allow_loopback);
-        if let Ok(port) =
-            build_surface_model_with_media(host.bind_policy(cfg), image_resolver.clone())
-        {
-            targets.push(ModelTarget {
-                meta: ModelTargetMeta {
-                    id: format!("{}:{}", resolved.provider_id, resolved.model_id),
-                    provider: resolved.provider_id,
-                    model: resolved.model_id,
-                    description,
-                    supports_vision,
-                    supports_tools,
-                    max_context_tokens,
-                },
-                port,
-            });
+        let choices = routing::defaults(host, catalog, &[&pid], true).await?;
+        for id in choices.into_iter().flatten() {
+            let Ok(resolved) = prov.build_provider_config(key.clone(), Some(&id), None) else {
+                continue;
+            };
+            let supports_vision = resolved
+                .model_meta
+                .as_ref()
+                .is_some_and(ModelsDevModel::supports_vision);
+            let supports_tools = resolved
+                .model_meta
+                .as_ref()
+                .map(|m| m.tool_call)
+                .unwrap_or(true);
+            let max_context_tokens = resolved
+                .model_meta
+                .as_ref()
+                .map(ModelsDevModel::context_limit)
+                .filter(|&c| c > 0)
+                .unwrap_or(128_000);
+            let description = resolved
+                .model_meta
+                .as_ref()
+                .and_then(|m| m.description.clone())
+                .unwrap_or_else(|| format!("{} {}", resolved.provider_name, resolved.model_name));
+            let cfg = resolved.config.with_allow_loopback(allow_loopback);
+            if let Ok(port) =
+                build_surface_model_with_media(host.bind_policy(cfg), image_resolver.clone())
+            {
+                targets.push(ModelTarget {
+                    meta: ModelTargetMeta {
+                        id: format!("{}:{}", resolved.provider_id, resolved.model_id),
+                        provider: resolved.provider_id,
+                        model: resolved.model_id,
+                        description,
+                        supports_vision,
+                        supports_tools,
+                        max_context_tokens,
+                    },
+                    port,
+                });
+            }
         }
     }
     if targets.is_empty() {
         return Err("auto broker requires at least one configured LLM provider key".into());
     }
-    let default_id = targets[0].meta.id.clone();
-    let router_port: Arc<dyn SurfaceModelPort> = Arc::clone(&targets[0].port);
-    let router_header = EpochHeader {
-        provider: targets[0].meta.provider.clone(),
-        model: targets[0].meta.model.clone(),
-        reasoning_effort: None,
-        max_tokens: Some(256),
-        tool_names: vec!["route_request".into()],
-    };
-    let broker = AutoBroker::new(targets, default_id)
-        .map_err(|e| e.to_string())?
-        .with_router_agent(router_port, router_header);
+    let broker = routing::broker(host, targets).await?;
     Ok(("auto".into(), "auto-broker".into(), Arc::new(broker), true))
 }

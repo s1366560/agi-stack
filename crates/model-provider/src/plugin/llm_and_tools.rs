@@ -94,7 +94,7 @@ impl ZeroPrivilegePlugin for Provider {
 
 impl Provider {
     pub fn register(self, kernel: &agistack_runtime::HostKernel) -> RuntimeResult<()> {
-        kernel.register_resource_port(
+        kernel.register_policy_resource_port(
             LLM_PLUGIN_ID,
             "host.model_provider",
             agistack_runtime::manifest::resource_ports::CAP_MODEL_PROVIDER,

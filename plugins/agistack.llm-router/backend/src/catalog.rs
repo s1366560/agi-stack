@@ -30,6 +30,23 @@ pub(super) fn select(page: Page) -> Selection {
     let mut rows = Vec::new();
     for (index, row) in page.rows.into_iter().enumerate() {
         let key = match row {
+            Row::Binding {
+                provider,
+                model,
+                active,
+                chat,
+                tool_call,
+            } => {
+                if provider == "local" || !(active || chat && tool_call) {
+                    continue;
+                }
+                vec![
+                    preferred(active),
+                    Key::Number(super::routing::priority(&provider) as u64),
+                    Key::Text(provider),
+                    Key::Text(model),
+                ]
+            }
             Row::Provider {
                 id,
                 name,
@@ -48,10 +65,7 @@ pub(super) fn select(page: Page) -> Selection {
                 {
                     continue;
                 }
-                let priority = PRIORITY
-                    .iter()
-                    .position(|v| *v == id)
-                    .unwrap_or(PRIORITY.len());
+                let priority = super::routing::priority(&id);
                 vec![
                     preferred(active),
                     preferred(configured),
@@ -141,7 +155,7 @@ pub(super) fn select(page: Page) -> Selection {
     Selection { rows, limit }
 }
 
-const PRIORITY: &[&str] = &[
+pub(super) const PRIORITY: &[&str] = &[
     "anthropic",
     "openai",
     "deepseek",
@@ -168,6 +182,25 @@ const PRIORITY: &[&str] = &[
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn picker_prioritizes_active_then_configured_chat_tools() {
+        let row = |provider, active, chat, tool_call| {
+            json!({
+                "kind":"binding", "provider":provider, "model":"m",
+                "active":active,"chat":chat,"tool_call":tool_call
+            })
+        };
+        let rows = json!([
+            row("local", true, true, true),
+            row("deepseek", false, true, true),
+            row("custom", true, false, false),
+            row("anthropic", false, true, true),
+            row("other", false, true, false),
+            row("embed", false, false, true)
+        ]);
+        assert_eq!(rank(json!({}), rows).0, vec![2, 3, 1]);
+    }
 
     fn rank(query: Value, rows: Value) -> (Vec<usize>, Option<usize>) {
         let result =
