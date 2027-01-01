@@ -187,12 +187,18 @@ impl Plugin for ZeroPrivilegeFiberAdapter {
             }
             // The package loader binds a signed helper only after checking its
             // bytes. In that case defer mounting until the binding is available.
-            if scoped_api.runtime_profile() != "desktop"
+            let pending = if scoped_api.runtime_profile() != "desktop"
                 || self.manifest.runtime.desktop_helper.is_none()
             {
-                self.kernel.mount_resources(&mut scoped_api).await?;
+                self.kernel.mount_resources(&mut scoped_api).await?
+            } else {
+                Vec::new()
+            };
+            self.plugin.activate(&scoped_api).await?;
+            for prepare in pending {
+                prepare.await?;
             }
-            self.plugin.activate(&scoped_api).await
+            Ok(())
         }
         .await;
         if let Err(error) = activated {

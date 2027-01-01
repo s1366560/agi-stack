@@ -21,6 +21,7 @@ struct Port {
     package: &'static str,
     protected: &'static [&'static str],
     mount: Mount,
+    after_guest: bool,
 }
 
 #[derive(Clone, Default)]
@@ -31,6 +32,9 @@ pub(crate) struct Resources {
     pub(crate) artifact: Option<String>,
     handlers: BTreeMap<&'static str, ResourceHandler>,
     protected: BTreeSet<&'static str>,
+    // Only the private resource clone sees this lease. It expires when the
+    // draft's mount future completes, fails or is cancelled.
+    mounting_policy: std::sync::Weak<()>,
     pub(crate) preparing: &'static [&'static str],
     pub(crate) port: Option<&'static str>,
     pub(crate) policy:
@@ -46,7 +50,18 @@ impl Resources {
         self.protected.contains(capability)
     }
 
+    pub(crate) fn mounting_policy(&self) -> bool {
+        self.mounting_policy.upgrade().is_some()
+    }
+
     pub(crate) fn preparing(&self, capability: &str) -> bool {
+        if self.mounting_policy()
+            && self
+                .port
+                .is_some_and(|port| capability.strip_prefix("event:request:") == Some(port))
+        {
+            return true;
+        }
         self.preparing.contains(&capability)
             && matches!(
                 capability,
@@ -75,6 +90,51 @@ impl HostKernel {
         F: Fn(ScopedHostApi) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = RuntimeResult<ResourceHandler>> + Send + 'static,
     {
+        self.add_port(
+            topic,
+            capability,
+            Port {
+                package,
+                protected,
+                mount: Arc::new(move |api| Box::pin(mount(api))),
+                after_guest: false,
+            },
+        )
+    }
+
+    /// Like register_resource_port, but prepare after activation has bound
+    /// the signed guest. Only pure no-import callbacks can run in the draft.
+    /// A rejected preparation fails activation before publication.
+    pub fn register_policy_resource_port<F, Fut>(
+        &self,
+        package: &'static str,
+        topic: &'static str,
+        capability: &'static str,
+        protected: &'static [&'static str],
+        mount: F,
+    ) -> RuntimeResult<()>
+    where
+        F: Fn(ScopedHostApi) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = RuntimeResult<ResourceHandler>> + Send + 'static,
+    {
+        self.add_port(
+            topic,
+            capability,
+            Port {
+                package,
+                protected,
+                mount: Arc::new(move |api| Box::pin(mount(api))),
+                after_guest: true,
+            },
+        )
+    }
+
+    fn add_port(
+        &self,
+        topic: &'static str,
+        capability: &'static str,
+        port: Port,
+    ) -> RuntimeResult<()> {
         let mut ports = self
             .resource_ports
             .0
@@ -84,25 +144,22 @@ impl HostKernel {
             || topic.contains('*')
             || ports.contains_key(topic)
             || !capability.starts_with("host_port:")
-            || package.is_empty()
+            || port.package.is_empty()
         {
             return Err(RuntimeError::Other(format!(
                 "invalid or duplicate host port {topic}"
             )));
         }
-        ports.insert(
-            topic,
-            Port {
-                package,
-                protected,
-                mount: Arc::new(move |api| Box::pin(mount(api))),
-            },
-        );
+        ports.insert(topic, port);
         self.register_host_capability(capability);
         Ok(())
     }
 
-    pub(crate) async fn mount_resources(&self, api: &mut ScopedHostApi) -> RuntimeResult<()> {
+    pub(crate) async fn mount_resources(
+        &self,
+        api: &mut ScopedHostApi,
+    ) -> RuntimeResult<Vec<BoxFuture<'static, RuntimeResult<()>>>> {
+        let mut pending: Vec<BoxFuture<'static, RuntimeResult<()>>> = Vec::new();
         let ports = self
             .resource_ports
             .0
@@ -138,13 +195,34 @@ impl HostKernel {
                 replies: api.resources.replies.clone(),
                 ..Default::default()
             };
-            let handler = (port.mount)(private).await?;
+            let handler = if port.after_guest {
+                let slot = Arc::new(std::sync::OnceLock::<ResourceHandler>::new());
+                let publish = slot.clone();
+                pending.push(Box::pin(async move {
+                    let lease = Arc::new(());
+                    private.resources.mounting_policy = Arc::downgrade(&lease);
+                    let result = (port.mount)(private).await?;
+                    drop(lease);
+                    publish
+                        .set(result)
+                        .map_err(|_| RuntimeError::Other("duplicate resource mount".into()))
+                }));
+                let proxy: ResourceHandler = Arc::new(move |caller, input, origin| {
+                    if let Some(ready) = slot.get() {
+                        return ready(caller, input, origin);
+                    }
+                    Box::pin(async { Err(RuntimeError::Other("resource not ready".into())) })
+                });
+                proxy
+            } else {
+                (port.mount)(private).await?
+            };
             api.resources.handlers.insert(topic, handler);
             api.resources
                 .protected
                 .extend(port.protected.iter().copied());
         }
-        Ok(())
+        Ok(pending)
     }
 
     pub(super) fn clear_sandbox_generation(&self, owner: &str, generation: u64) {

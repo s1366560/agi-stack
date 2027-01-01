@@ -298,3 +298,46 @@ fn large_route_responses_follow_the_exact_invocation() {
     drop(cancelled);
     assert!(replies.encode(&proof, response()).is_err());
 }
+
+#[test]
+fn staged_resource_policy_binds_before_commit_and_cannot_publish_a_rejected_choice() {
+    futures::executor::block_on(async {
+        let kernel = HostKernel::new("test");
+        let reject = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let rejected = reject.clone();
+        kernel
+            .register_policy_resource_port(
+                ID,
+                PORT,
+                "host_port:harness:v1",
+                &["llm:use", "storage:journal:self"],
+                move |host| {
+                    let rejected = rejected.clone();
+                    async move {
+                        let choice = host
+                            .resource_policy(
+                                &PrincipalContext::system(),
+                                "choose.command",
+                                json!({"name":"staged"}),
+                            )
+                            .await?;
+                        assert_eq!(choice, json!({"choice":"staged"}));
+                        if rejected.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(denied());
+                        }
+                        host.resource_operations(|_| Ok(()), |_, _| None)
+                    }
+                },
+            )
+            .unwrap();
+        assert!(kernel
+            .mount_plugin(Arc::new(Module::default()), None, None)
+            .await
+            .is_err());
+        reject.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _fiber = kernel
+            .mount_plugin(Arc::new(Module::default()), None, None)
+            .await
+            .unwrap();
+    });
+}

@@ -195,7 +195,7 @@ impl ScopedHostApi {
         let port = self.resources.port.ok_or_else(denied)?;
         let cap = format!("event:request:{port}");
         let check = || {
-            if !self.resource_execution_active() {
+            if !self.resource_execution_active() && !self.resources.mounting_policy() {
                 return Err(denied());
             }
             self.require_capability(&caller.tenant_id, &cap)?;

@@ -63,7 +63,13 @@ impl ScopedHostApi {
         {
             return Err(RuntimeError::Other("desktop helper not bound".into()));
         }
-        self.kernel.clone().mount_resources(self).await
+        let pending = self.kernel.clone().mount_resources(self).await?;
+        if !pending.is_empty() {
+            return Err(RuntimeError::Other(
+                "helper resource requires an unavailable guest".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn desktop_helper(&self) -> RuntimeResult<Option<DesktopHelper>> {
