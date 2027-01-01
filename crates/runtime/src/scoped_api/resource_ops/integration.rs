@@ -428,7 +428,7 @@ fn retired_policy_uses_the_admitted_session_tenant_even_without_a_public_princip
             .events()
             .bind_session_turn(&scope, &principal)
             .unwrap();
-        let draft = kernel.defer_lifecycle([ID]).unwrap();
+        let draft = kernel.defer_lifecycle(std::iter::once(ID)).unwrap();
         draft.preserve_executions(ID).unwrap();
         draft
             .view()
