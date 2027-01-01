@@ -284,3 +284,83 @@ pub(super) fn verify_component_selection(
     }
     Ok(())
 }
+
+impl PluginManager {
+    /// Older dynamic clusters committed only the envelope. Repair that exact
+    /// shape on boot, without adopting a standalone installation or enabling
+    /// a component. Existing namespace tombstones still require explicit consent.
+    /// Return true to reread PG after our CAS or another replica's mutation.
+    pub(super) async fn expand_legacy_envelope(
+        &self,
+        snap: &ClusterDesiredSnapshot,
+        rt: &super::ClusterPluginRuntime,
+    ) -> Result<bool, String> {
+        use crate::cluster_backend::{ClusterCommitOutcome, ClusterSyncHintKind};
+        let Some(parent) = snap.packages.iter().find(|p| p.plugin_id == ID) else {
+            return Ok(false);
+        };
+        if self.external_plugins_disabled()
+            || snap
+                .packages
+                .iter()
+                .any(|p| COMPONENTS.contains(&p.plugin_id.as_str()))
+            || snap.rows.iter().any(|r| {
+                COMPONENTS.contains(&r.plugin_id.as_str())
+                    || COMPONENTS.contains(&r.row_id.as_str())
+            })
+        {
+            return Ok(false);
+        }
+        let staged = self.ensure_verified_desired_package(parent, rt).await?;
+        let mut mutation = ClusterDesiredMutation {
+            expected_desired_revision: snap.head.desired_revision,
+            artifact_gc_grace_ms: rt.backend.config.artifact_gc_grace_ms,
+            prevent_retained_reclaim: true,
+            ..Default::default()
+        };
+        for id in COMPONENTS {
+            let bytes = crate::agipkg::read_archive(
+                &staged.state.dir.join(format!("backend/{id}.agipkg")),
+            )?;
+            let child = self
+                .verify_cluster_bytes(
+                    bytes,
+                    SOURCE.into(),
+                    Expected::Unpinned,
+                    snap.head.trust_generation,
+                )
+                .await?;
+            if child.manifest.id != id
+                || self.evaluate_manifest_compat(&child.manifest).state
+                    == CompatibilityState::Incompatible
+                || staged
+                    .ledger_rec
+                    .package_trust
+                    .as_ref()
+                    .and_then(|trust| trust.signer_key_id.as_ref())
+                    != Some(&child.signer_key_id)
+            {
+                return Err(format!("incompatible managed component: {id}"));
+            }
+            // Dormant members may depend on a not-yet-installed provider.
+            // cluster_toggle_scope validates the full graph before activation.
+            mutation.upsert_rows.push(child.initial_row());
+            mutation.upsert_packages.push(child.desired(None)?);
+            mutation
+                .activate_artifacts
+                .extend(self.reserve_and_upload_artifact(&child, rt).await?);
+        }
+        self.revalidate_mount(&staged.state)?;
+        if let ClusterCommitOutcome::Committed(head) =
+            rt.backend.state.commit_desired_mutation(&mutation).await?
+        {
+            self.notify_cluster_hint(
+                head.desired_revision,
+                head.trust_generation,
+                ClusterSyncHintKind::DesiredRevision,
+            )
+            .await;
+        }
+        Ok(true)
+    }
+}

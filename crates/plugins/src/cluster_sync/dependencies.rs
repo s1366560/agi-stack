@@ -14,19 +14,15 @@ use crate::manager::PluginManager;
 use crate::market_packs::provides;
 
 impl PluginManager {
-    pub(super) async fn validate_desired_releases(
+    // Use PG's signed package selection, including disabled rows, so that
+    // enabling a row and updating an inactive rollback slot use the same graph.
+    async fn desired_catalog(
         &self,
         snap: &ClusterDesiredSnapshot,
-        mutation: &mut ClusterDesiredMutation,
-        candidates: &[&PluginManifestV2],
-    ) -> Result<(), String> {
+    ) -> Result<BTreeMap<String, PluginManifestV2>, String> {
         let rt = self
             .cluster_runtime()
             .ok_or("cluster backend unavailable")?;
-        let mut enabled = BTreeMap::new();
-        for row in snap.rows.iter().chain(&mutation.upsert_rows) {
-            enabled.insert(row.row_id.as_str(), row.enabled);
-        }
         let mut catalog = BTreeMap::new();
         // Only statically registered factories can provide a capability
         // without an installed package in this snapshot.
@@ -36,21 +32,12 @@ impl PluginManager {
                 .read()
                 .map_err(|_| "native registry unavailable")?;
             for (id, factory) in factories.iter() {
-                if enabled
-                    .get(id.as_str())
-                    .copied()
-                    .unwrap_or_else(|| self.is_default_enabled(id))
-                {
-                    catalog.insert(id.clone(), factory.manifest());
-                }
+                catalog.insert(id.clone(), factory.manifest());
             }
         }
         for pkg in &snap.packages {
             let id = &pkg.plugin_id;
             catalog.remove(id);
-            if !enabled.get(id.as_str()).copied().unwrap_or(true) {
-                continue;
-            }
             let artifact = rt
                 .backend
                 .state
@@ -77,13 +64,170 @@ impl PluginManager {
                 catalog.insert(id.clone(), manifest);
             }
         }
+        for row in snap.rows.iter().filter(|row| row.plugin_id != row.row_id) {
+            if let Some(mut manifest) = catalog.get(&row.plugin_id).cloned() {
+                manifest.id.clone_from(&row.row_id);
+                catalog.insert(row.row_id.clone(), manifest);
+            }
+        }
+        Ok(catalog)
+    }
+
+    pub(super) async fn cluster_toggle_scope(
+        &self,
+        snap: &ClusterDesiredSnapshot,
+        id: &str,
+        enable: bool,
+        cascade: bool,
+    ) -> Result<Vec<String>, String> {
+        let patch = super::projection::build_patch_from_snapshot(snap);
+        let mut catalog = self.desired_catalog(snap).await?;
+        if !catalog.contains_key(id)
+            && !snap.rows.iter().any(|r| r.row_id == id)
+            && !snap.packages.iter().any(|p| p.plugin_id == id)
+        {
+            return Err(format!("plugin '{id}' not found"));
+        }
+        let mut affected = vec![id.to_owned()];
+        if enable && cascade {
+            if let Some(previous) = patch.cascade_disabled_dependents.get(id) {
+                affected.extend(
+                    previous
+                        .iter()
+                        .filter(|p| catalog.contains_key(*p))
+                        .cloned(),
+                );
+            }
+        }
+        catalog.retain(|key, _| {
+            patch.is_enabled(
+                key,
+                snap.packages.iter().any(|p| p.plugin_id == *key) || self.is_default_enabled(key),
+            ) || (enable && affected.contains(key))
+        });
+        if enable {
+            let all: Vec<_> = catalog.into_values().collect();
+            for key in &affected {
+                let manifest = all
+                    .iter()
+                    .find(|m| &m.id == key)
+                    .ok_or_else(|| format!("plugin '{key}' not found or untrusted"))?;
+                let compat = self.evaluate_manifest_compat(manifest);
+                if compat.state == crate::manifest::CompatibilityState::Incompatible {
+                    return Err(format!(
+                        "plugin '{key}' is incompatible: {}",
+                        compat
+                            .reason
+                            .as_deref()
+                            .unwrap_or("engine constraint mismatch")
+                    ));
+                }
+                check_dependencies(
+                    manifest,
+                    &all,
+                    &mut BTreeSet::new(),
+                    &mut BTreeSet::new(),
+                    &mut BTreeSet::new(),
+                )?;
+            }
+            return Ok(affected);
+        }
+        // Expand only the reverse closure of this removal. Unrelated failures
+        // and emergency publisher revocations must not gate retirement.
+        let mut cursor = 0;
+        while cursor < affected.len() {
+            if let Some(provider) = catalog.get(&affected[cursor]) {
+                for consumer in catalog.values() {
+                    if !affected.contains(&consumer.id)
+                        && consumer
+                            .dependencies
+                            .iter()
+                            .any(|d| !d.optional && provides(provider, &d.target))
+                    {
+                        if !cascade {
+                            return Err(format!(
+                                "required dependency: {} depends on {}",
+                                consumer.id, provider.id
+                            ));
+                        }
+                        affected.push(consumer.id.clone());
+                    }
+                }
+            }
+            cursor += 1;
+        }
+        Ok(affected)
+    }
+
+    // A batch may disable the entire closure together. Validate its final
+    // membership, independent of input row order, before committing the CAS.
+    pub(super) async fn validate_cluster_membership(
+        &self,
+        snap: &ClusterDesiredSnapshot,
+        mutation: &ClusterDesiredMutation,
+    ) -> Result<(), String> {
+        let mut next = snap.clone();
+        next.rows.retain(|r| {
+            !mutation.delete_rows.contains(&r.row_id)
+                && !mutation.upsert_rows.iter().any(|v| v.row_id == r.row_id)
+        });
+        next.rows.extend(mutation.upsert_rows.iter().cloned());
+        let patch = super::projection::build_patch_from_snapshot(&next);
+        let all: Vec<_> = self
+            .desired_catalog(&next)
+            .await?
+            .into_values()
+            .filter(|m| {
+                patch.is_enabled(
+                    &m.id,
+                    next.packages.iter().any(|pkg| pkg.plugin_id == m.id)
+                        || self.is_default_enabled(&m.id),
+                )
+            })
+            .collect();
+        let mut done = BTreeSet::new();
+        for m in &all {
+            check_dependencies(
+                m,
+                &all,
+                &mut BTreeSet::new(),
+                &mut done,
+                &mut BTreeSet::new(),
+            )
+            .map_err(|e| format!("{}: {e}", m.id))?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn validate_desired_releases(
+        &self,
+        snap: &ClusterDesiredSnapshot,
+        mutation: &mut ClusterDesiredMutation,
+        candidates: &[&PluginManifestV2],
+    ) -> Result<(), String> {
+        let mut patch = super::projection::build_patch_from_snapshot(snap);
+        for row in &mutation.upsert_rows {
+            patch.plugins.entry(row.row_id.clone()).or_default().enabled = Some(row.enabled);
+        }
+        let existing = self.desired_catalog(snap).await?;
+        let is_enabled = |id: &str| {
+            patch.is_enabled(
+                id,
+                snap.packages.iter().any(|pkg| pkg.plugin_id == id) || self.is_default_enabled(id),
+            )
+        };
+        let mut catalog: BTreeMap<_, _> = existing
+            .iter()
+            .filter(|(id, _)| is_enabled(id))
+            .map(|(id, m)| (id.clone(), m.clone()))
+            .collect();
         let mut replaced = BTreeMap::new();
         let mut unique = BTreeSet::new();
         for &candidate in candidates {
             if !unique.insert(&candidate.id) {
                 return Err(format!("duplicate release for {}", candidate.id));
             }
-            if enabled.get(candidate.id.as_str()).copied().unwrap_or(true) {
+            if is_enabled(&candidate.id) {
                 if let Some(old) = catalog.insert(candidate.id.clone(), candidate.clone()) {
                     replaced.insert(candidate.id.clone(), old);
                 }
@@ -110,6 +254,15 @@ impl PluginManager {
                 &mut BTreeSet::new(),
                 &mut missing,
             )?;
+            if let Some(old) = existing.get(&candidate.id).filter(|old| {
+                old.runtime.parallel
+                    && candidate.runtime.parallel
+                    && snap.packages.iter().any(|p| p.plugin_id == candidate.id)
+            }) {
+                if self.uses_session_pair(candidate)? {
+                    self.pair_can_share_mount(old, candidate)?;
+                }
+            }
             if let Some(row) = mutation
                 .upsert_packages
                 .iter_mut()

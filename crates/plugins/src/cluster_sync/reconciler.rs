@@ -42,31 +42,54 @@ impl PluginManager {
             .ok_or_else(|| "cluster backend is not attached".to_string())?;
         let _reconcile_guard = rt.reconcile_lock.lock().await;
 
-        let snap = self.cluster_load_snapshot().await?;
-        let cur_readiness = rt.readiness_snapshot();
-        rt.update_readiness(|r| {
-            r.desired_revision = snap.head.desired_revision;
-            if r.phase != ClusterSyncPhase::Bootstrapping
-                && r.phase != ClusterSyncPhase::Draining
-                && (r.applied_revision < snap.head.desired_revision
-                    || r.applied_trust_generation < snap.head.trust_generation)
-            {
-                r.phase = ClusterSyncPhase::Syncing;
+        let mut attempts = 0;
+        let (snap, next_patch, revocations) = loop {
+            let snap = self.cluster_load_snapshot().await?;
+            let cur_readiness = rt.readiness_snapshot();
+            rt.update_readiness(|r| {
+                r.desired_revision = snap.head.desired_revision;
+                if r.phase != ClusterSyncPhase::Bootstrapping
+                    && r.phase != ClusterSyncPhase::Draining
+                    && (r.applied_revision < snap.head.desired_revision
+                        || r.applied_trust_generation < snap.head.trust_generation)
+                {
+                    r.phase = ClusterSyncPhase::Syncing;
+                }
+            });
+
+            // Apply trust and authorization changes before fetching artifacts from S3.
+            self.sync_local_trusted_publishers(&snap)?;
+            self.sync_local_compat_exemptions(&snap.compat_exemptions);
+            self.sync_local_market_indexes(&snap.market_indexes, snap.head.desired_revision);
+
+            if cur_readiness.applied_trust_generation != snap.head.trust_generation {
+                self.artifact_cache.bump_trust_store_generation();
             }
-        });
+            let next_patch = build_patch_from_snapshot(&snap);
+            let revocations = self
+                .enforce_security_first_revocations(&snap, &next_patch)
+                .await;
 
-        // Apply trust and authorization changes before fetching artifacts from S3.
-        self.sync_local_trusted_publishers(&snap)?;
-        self.sync_local_compat_exemptions(&snap.compat_exemptions);
-        self.sync_local_market_indexes(&snap.market_indexes, snap.head.desired_revision);
-
-        if cur_readiness.applied_trust_generation != snap.head.trust_generation {
-            self.artifact_cache.bump_trust_store_generation();
-        }
-        let next_patch = build_patch_from_snapshot(&snap);
-        let revocations = self
-            .enforce_security_first_revocations(&snap, &next_patch)
-            .await;
+            let prepared = match revocations {
+                Ok(()) => self.expand_legacy_envelope(&snap, &rt).await,
+                Err(error) => Err(error),
+            };
+            match prepared {
+                Ok(true) if attempts < super::task_worker::MAX_COMMIT_RETRIES => {
+                    attempts += 1;
+                    continue;
+                }
+                Ok(true) => {
+                    break (
+                        snap,
+                        next_patch,
+                        Err("legacy envelope migration retries exhausted".into()),
+                    )
+                }
+                Ok(false) => break (snap, next_patch, Ok(())),
+                Err(error) => break (snap, next_patch, Err(error)),
+            }
+        };
 
         // If first-boot bootstrap is Pending/Running/Failed and no desired revision exists yet,
         // never falsely transition `boot_synced = true` with 0 plugins.
@@ -325,7 +348,6 @@ impl PluginManager {
             .unwrap_or_default();
         let staged = self
             .stage_cluster_parallel(
-                &old_patch,
                 &next_patch,
                 &next_ledger,
                 &next_packages,

@@ -303,6 +303,8 @@ impl PluginManager {
             {
                 return Err("plugin_manager/row_conflict".into());
             }
+            self.cluster_toggle_scope(&snap, plugin_id, false, false)
+                .await?;
             // The worker may be a revision behind the desired state. Always use
             // the artifact identified by this CAS, including on each retry.
             let manifest = if atomic {

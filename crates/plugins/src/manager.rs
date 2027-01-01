@@ -507,7 +507,7 @@ impl PluginManager {
                 let mut manifest = pkg.manifest.clone();
                 manifest.id = plugin_id.into();
                 let plugin = self
-                    .prepare_disk_implementation(&pkg, false, restoring)
+                    .prepare_disk_implementation(&pkg, false, restoring, None)
                     .await?;
                 return self.mount_zero_privilege(&manifest, plugin, grants).await;
             }

@@ -47,7 +47,18 @@ impl PluginManager {
         record: &InstalledVersionRecord,
     ) -> Result<Option<InstalledPackageState>, String> {
         let prior = self.open_artifact(&next.id, record)?;
-        let old = &prior.manifest;
+        Ok(self
+            .pair_can_share_mount(&prior.manifest, next)?
+            .then_some(prior))
+    }
+
+    // Apply the same rules before the desired-state CAS and during a cold
+    // mount. A signed rollback archive need not also be a runnable peer.
+    pub(crate) fn pair_can_share_mount(
+        &self,
+        old: &PluginManifestV2,
+        next: &PluginManifestV2,
+    ) -> Result<bool, String> {
         let retained = !session_module(old)
             && !session_module(next)
             && self.kernel.retains_policy(old).map_err(|e| e.to_string())?
@@ -92,16 +103,21 @@ impl PluginManager {
         }
         // Strict grant isolation & shrinking-rollback drain: return `Ok(None)` so
         // `parallel.rs` enforces full drain when backend grants change or surface shrinks.
-        Ok((!isolated && !shrinking_rollback).then_some(prior))
+        Ok(!isolated && !shrinking_rollback)
     }
 
     pub(super) async fn compile_session_pair(
         &self,
         pkg: &InstalledPackageState,
+        desired: Option<&crate::log_store::ParallelRelease>,
     ) -> Result<Arc<dyn ZeroPrivilegePlugin>, String> {
         let id = &pkg.manifest.id;
         let selected = load(pkg)?;
-        let record = {
+        // A lagging Cloud replica can be multiple revisions behind. Compile
+        // the exact verified PG pair even before publishing its local ledger.
+        let record = if let Some(release) = desired {
+            release.previous.clone()
+        } else {
             let ledger = self
                 .ledger
                 .read()

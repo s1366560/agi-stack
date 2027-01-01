@@ -362,7 +362,6 @@ impl PluginManager {
             if !self.same_mounted_publisher(id, digest, current) {
                 return Err("drained replacement requires the same trusted publisher".into());
             }
-            self.validate_parallel_candidate(&pkg.manifest)?;
             if self.has_instances(id)
                 || self.kernel.has_retired_executions(id)
                 || self.cluster_artifact_in_use(&before, digest).await?

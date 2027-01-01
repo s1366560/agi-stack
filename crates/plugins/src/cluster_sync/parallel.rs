@@ -74,7 +74,6 @@ impl PluginManager {
     /// Only compatible previous slots may retain their old executions.
     pub(super) async fn stage_cluster_parallel(
         &self,
-        old_patch: &ProfilePatchFile,
         next_patch: &ProfilePatchFile,
         next_ledger: &InstalledVersionsLedger,
         packages: &BTreeMap<String, InstalledPackageState>,
@@ -94,8 +93,7 @@ impl PluginManager {
             {
                 return Err("drained release must be enabled and parallel".into());
             }
-            let grants = canonical_grants(next_patch, id, &pkg.manifest);
-            changes.push((pkg, grants));
+            changes.push(pkg);
             mounted_shas.insert(id.clone(), current.sha256.clone());
         }
         for (id, release) in &next_ledger.parallel {
@@ -117,9 +115,6 @@ impl PluginManager {
                 || !self.runtime().plugin_registry().is_active(id)
                 || !next_patch.is_enabled(id, self.is_default_enabled(id))
                 || self.parallel_installation(id).as_ref() != Some(&release.installation)
-                || old_patch.config_revision(id) != next_patch.config_revision(id)
-                || old_patch.plugins.get(id).and_then(|r| r.config.as_ref())
-                    != next_patch.plugins.get(id).and_then(|r| r.config.as_ref())
             {
                 continue;
             }
@@ -154,46 +149,66 @@ impl PluginManager {
             {
                 return Err("plugin_manager/parallel_slots_busy".into());
             }
-            self.validate_parallel_candidate(&pkg.manifest)?;
-            changes.push((pkg, grants));
+            changes.push(pkg);
             mounted_shas.insert(id.clone(), current.sha256.clone());
         }
         if changes.is_empty() {
             return Ok(None);
         }
+        // Resolve against the whole verified target. A pod can miss both
+        // installation of a provider and a subsequent consumer upgrade. Mount
+        // the new providers inside the same rollbackable lifecycle draft.
+        let order = self.ordered_targets(&changes, packages, next_patch, next_ledger)?;
         let batch = self
             .kernel
-            .defer_lifecycle(changes.iter().map(|(p, _)| p.manifest.id.as_str()))
+            .defer_lifecycle(order.iter().map(|p| p.manifest.id.as_str()))
             .map_err(|e| e.to_string())?;
         let result: Result<(), String> = batch
             .view()
             .run(async {
-                for (pkg, grants) in changes {
+                for pkg in order {
                     let id = &pkg.manifest.id;
-                    if !drains.contains_key(id) {
-                        batch.preserve_executions(id).map_err(|e| e.to_string())?;
+                    let replacing = self.runtime().plugin_registry().is_active(id);
+                    if replacing {
+                        if !drains.contains_key(id) {
+                            batch.preserve_executions(id).map_err(|e| e.to_string())?;
+                        }
+                        if self
+                            .runtime()
+                            .plugin_registry()
+                            .direct_dependents(id)
+                            .is_empty()
+                        {
+                            self.kernel
+                                .unload_plugin(id, false)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        } else {
+                            batch
+                                .retire_provider_with_drains(
+                                    &pkg.manifest,
+                                    drains.get(id).map_or(&[], std::slice::from_ref),
+                                )
+                                .map_err(|e| e.to_string())?;
+                        }
                     }
-                    if self
-                        .runtime()
-                        .plugin_registry()
-                        .direct_dependents(id)
-                        .is_empty()
-                    {
-                        self.kernel
-                            .unload_plugin(id, false)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                    } else {
-                        batch
-                            .retire_provider_with_drains(
-                                &pkg.manifest,
-                                drains.get(id).map_or(&[], std::slice::from_ref),
-                            )
-                            .map_err(|e| e.to_string())?;
-                    }
-                    self.mount_installed_package(pkg, Some(grants), true)
+                    let plugin = self
+                        .prepare_disk_implementation(
+                            pkg,
+                            replacing,
+                            false,
+                            next_ledger.parallel.get(id),
+                        )
+                        .await?;
+                    let grants = canonical_grants(next_patch, id, &pkg.manifest);
+                    let mut cfg = next_patch
+                        .config_for(id, &self.kernel.effective_settings(&pkg.manifest).defaults);
+                    self.hydrate_config_secrets(id, &pkg.manifest, &mut cfg)
+                        .await;
+                    self.mount_prepared(&pkg.manifest, plugin, cfg, grants, id)
                         .await?;
                     self.revalidate_mount(pkg)?;
+                    mounted_shas.insert(id.clone(), next_ledger.packages[id].sha256.clone());
                 }
                 Ok(())
             })
@@ -256,5 +271,53 @@ impl PluginManager {
                 .policy_in_use(manifest, digest)
                 .await
                 .map_err(|e| e.to_string())?)
+    }
+}
+
+impl PluginManager {
+    fn ordered_targets<'a>(
+        &self,
+        changes: &[&'a InstalledPackageState],
+        packages: &'a BTreeMap<String, InstalledPackageState>,
+        patch: &ProfilePatchFile,
+        ledger: &InstalledVersionsLedger,
+    ) -> Result<Vec<&'a InstalledPackageState>, String> {
+        use crate::market_packs::provides;
+        let mut pending = changes.to_vec();
+        let mut cursor = 0;
+        while cursor < pending.len() {
+            for dep in pending[cursor].manifest.required_dependency_targets() {
+                // Native providers and unchanged, already mounted providers
+                // are checked by prepare_disk_implementation in the draft.
+                if let Some((id, pkg)) = packages
+                    .iter()
+                    .find(|(id, p)| patch.is_enabled(id, true) && provides(&p.manifest, &dep))
+                {
+                    if !self.runtime().plugin_registry().is_active(id)
+                        && !pending.iter().any(|p| p.manifest.id == *id)
+                    {
+                        if !ledger.packages.contains_key(id) {
+                            return Err(format!("missing cluster record for {id}"));
+                        }
+                        pending.push(pkg);
+                    }
+                }
+            }
+            cursor += 1;
+        }
+        let mut order = Vec::with_capacity(pending.len());
+        while !pending.is_empty() {
+            let index = pending
+                .iter()
+                .position(|p| {
+                    !p.manifest
+                        .required_dependency_targets()
+                        .iter()
+                        .any(|dep| pending.iter().any(|q| provides(&q.manifest, dep)))
+                })
+                .ok_or("circular dependency among cluster replacements")?;
+            order.push(pending.remove(index));
+        }
+        Ok(order)
     }
 }

@@ -596,3 +596,5 @@ async fn a_failed_cutover_metadata_read_cannot_delay_an_explicit_revocation() {
     assert!(peer.kernel().active_manifest(id).is_none());
     assert!(peer.kernel().permissions().plugin_grants(id).is_empty());
 }
+
+mod graph;

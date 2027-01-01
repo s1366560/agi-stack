@@ -261,8 +261,16 @@ impl PluginManager {
         pkg: &InstalledPackageState,
         replacing: bool,
     ) -> Result<Arc<dyn ZeroPrivilegePlugin>, String> {
-        self.prepare_disk_implementation(pkg, replacing, false)
+        self.prepare_disk_implementation(pkg, replacing, false, None)
             .await
+    }
+
+    pub(crate) fn uses_session_pair(&self, manifest: &PluginManifestV2) -> Result<bool, String> {
+        Ok(agistack_runtime::session_module(manifest)
+            || self
+                .kernel
+                .retains_policy(manifest)
+                .map_err(|e| e.to_string())?)
     }
 
     pub(crate) async fn prepare_disk_implementation(
@@ -270,6 +278,7 @@ impl PluginManager {
         pkg: &InstalledPackageState,
         replacing: bool,
         restoring: bool,
+        desired: Option<&crate::log_store::ParallelRelease>,
     ) -> Result<Arc<dyn ZeroPrivilegePlugin>, String> {
         self.revalidate_mount(pkg)?;
         if pkg.manifest.runtime.parallel {
@@ -293,13 +302,8 @@ impl PluginManager {
                 preflight,
             )));
         }
-        let compiled = if agistack_runtime::session_module(&pkg.manifest)
-            || self
-                .kernel
-                .retains_policy(&pkg.manifest)
-                .map_err(|e| e.to_string())?
-        {
-            Some(self.compile_session_pair(pkg).await?)
+        let compiled = if self.uses_session_pair(&pkg.manifest)? {
+            Some(self.compile_session_pair(pkg, desired).await?)
         } else if pkg.manifest.runtime.kind == PluginRuntimeKind::WasmModule {
             Some(self.compile_guest(&pkg.dir, &pkg.manifest).await?)
         } else {
