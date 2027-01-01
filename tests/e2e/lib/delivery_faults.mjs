@@ -134,7 +134,7 @@ function writeFixture(store, revision, sql) {
 }
 
 export async function verifyRecovery({
-  store, replicas, start, synced, applied, desired, install, version, current, old, invalid,
+  store, replicas, start, synced, applied, desired, install, version, current, old, invalid, checkCold,
 }) {
   // The entire normal matrix has already run with the very same two PIDs.
   const primary = replicas[0];
@@ -161,6 +161,7 @@ export async function verifyRecovery({
     assert.equal(Number(view.revision),record[1],key);
     assert.deepEqual([view.artifact,view.previous_artifact],record.slice(7),key);
   }
+  await checkCold(fresh);
   console.log('Cloud reconstructed every rollback slot on a fresh replica');
 
   // A fresh installation of the stricter contract is valid with PTC present.

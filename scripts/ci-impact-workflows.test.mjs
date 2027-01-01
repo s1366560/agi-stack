@@ -261,6 +261,10 @@ test('standalone delivery runs when only the matrix driver or a fixture changes'
   for (const file of [
     'scripts/test-delivery-matrix.sh',
     'tests/e2e/lib/prepare_delivery.mjs',
+    'tests/e2e/lib/delivery_faults.mjs',
+    'tests/e2e/lib/delivery_business.mjs',
+    'tests/e2e/lib/delivery_remote.mjs',
+    'tests/e2e/lib/delivery_cycle.mjs',
     'tests/e2e/plugin_delivery_roundtrip.mjs',
     'tests/e2e/plugin_cloud_delivery.mjs',
   ]) {

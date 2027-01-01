@@ -37,7 +37,7 @@ export function publicProbeEnv(workspaceDir) {
   };
 }
 
-function botProbe({ id, profile, get, post, mock }) {
+function botProbe({ id, profile, get, post, mock, botTimeoutMs = 20000 }) {
   const target = id === 'agistack.bot-acp' ? acpTarget : id === 'agistack.bot-agent-bridge' ? 'agent:default' : null;
   const completed = new Map();
   return async stage => {
@@ -79,7 +79,7 @@ function botProbe({ id, profile, get, post, mock }) {
         const { tasks } = await get(bot + '/snapshot');
         const root = tasks.find(t => t.task_id === receipt.task_id);
         return ['completed', 'failed', 'unknown', 'cancelled'].includes(root?.state) && tasks;
-      }, { timeoutMs:20000, label:id + ' ' + stage + ' response' });
+      }, { timeoutMs:botTimeoutMs, label:id + ' ' + stage + ' response' });
       assert.equal(privateRequests.length, target === 'agent:default' ? 1 : 0);
       if (privateRequests.length) {
         assert.ok(privateRequests[0].includes(objective));
@@ -165,11 +165,12 @@ export async function businessProbe(options) {
       return async () => {
         const status = await get(plugin + '/status');
         assert.equal(status.active_provider, 'cubesandbox');
-        assert.equal(status.fallback_provider, 'docker');
-        assert.equal(status.fallback_enabled, true);
+        const durable = options.durableVolume === true;
+        assert.equal(status.fallback_provider, durable ? null : 'docker');
+        assert.equal(status.fallback_enabled, !durable);
         const { providers } = await get(plugin + '/providers');
         assert.deepEqual(providers.filter(p => p.active).map(p => p.provider_id), [status.active_provider]);
-        assert.ok(providers.some(p => p.provider_id === status.fallback_provider));
+        if (!durable) assert.ok(providers.some(p => p.provider_id === status.fallback_provider));
       };
     case 'agistack.bot':
     case 'agistack.bot-agent-bridge':
@@ -195,7 +196,7 @@ export async function businessProbe(options) {
         const response = await host.request('PUT', plugin + '/memories/' + encodeURIComponent(saved.id), {
           auth, json:edit,
         });
-        const editable = stage === 'updated';
+        const editable = options.editableMemory || stage === 'updated';
         assert.equal(response.status, editable ? 200 : 404);
         records.set(saved.id, editable ? edit : memory);
         const rows = await get(plugin + '/memories');
@@ -279,8 +280,11 @@ export async function businessProbe(options) {
           assert.equal(turn.final_text, reply);
           const request = mock.requests.slice(from).find(row => row.body?.messages);
           const names = request.body.tools.map(tool => tool.function.name);
+          // Older market guests expose admin tools. A guest with explicit
+          // management delegation must hide them from Cloud session callers.
+          if (options.delegatedManagement) assert.ok(names.includes('read'));
           for (const name of ['plugin_market', 'plugin_manager', 'runtime_inspect', 'session_plugin', 'plugin_recommend']) {
-            assert.equal(names.filter(n => n === name).length, 1, name);
+            assert.equal(names.filter(n => n === name).length, options.delegatedManagement ? 0 : 1, name);
           }
           return;
         }

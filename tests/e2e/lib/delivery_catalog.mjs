@@ -10,6 +10,7 @@ import {packTimeout, signedPackages} from './signed_packages.mjs';
 import {buildAutomationRelease} from './automation_release.mjs';
 import {descriptor, packRelease, patchVersion, probeKey} from './delivery_patch.mjs';
 import {projectsInputs, probeInputs, publicGrant} from './delivery_inputs.mjs';
+import {publicProbeEnv} from './public_upgrade_probes.mjs';
 import {policyEnv,verifyPolicy} from './delivery_policy.mjs';
 
 export const envelope = 'automations';
@@ -51,12 +52,12 @@ export function publishCatalog(t, profile) {
   // for the entire delivery chain, including both nested component archives.
   const binary = assertBinaryExists('host');
   const frozen = digest(binary);
-  const publisher = join(dirname(binary), 'agistack-plugin' + (process.platform === 'win32' ? '.exe' : ''));
+  const publisher = process.env.AGISTACK_E2E_PUBLISHER_BIN ?? join(dirname(binary), 'agistack-plugin' + (process.platform === 'win32' ? '.exe' : ''));
   accessSync(publisher, constants.X_OK);
   const kit = signedPackages({
     cli: (...args) => execFileSync(publisher, args, {stdio: 'pipe', timeout:packTimeout(args[0])}),
   });
-  Object.assign(kit.options.env,policyEnv());
+  Object.assign(kit.options.env,policyEnv(),publicProbeEnv(kit.options.workspaceDir));
   // Host cleanup must run before removing the signed source and data dirs.
   const cleanups = [];
   t.after(async () => {
@@ -69,7 +70,11 @@ export function publishCatalog(t, profile) {
   const lifecycle = {after:cleanup=>cleanups.push(cleanup)};
   const {dir, publish, verifyIndex} = market(kit);
   const contract = JSON.parse(execFileSync(binary, ['export-contracts', '--require-plugin-host']));
-  assert.deepEqual(contract.service_contracts, {}, 'standalone distribution must omit legacy services');
+  if (process.env.AGISTACK_DELIVERY_BUILD === 'release') {
+    assert.ok(Object.keys(contract.service_contracts).length, 'release must exercise the migration features');
+  } else {
+    assert.deepEqual(contract.service_contracts, {}, 'standalone distribution must omit legacy services');
+  }
   const ids = readdirSync(join(REPO_ROOT,'plugins'), {withFileTypes:true})
     .filter(d => d.isDirectory() && d.name.startsWith('agistack.'))
     .map(d => d.name.slice('agistack.'.length)).filter(id => {
@@ -103,8 +108,12 @@ export function publishCatalog(t, profile) {
   updated.set(prefix('workflows'), next.get(prefix('workflows')));
   const patch = publish(buildAutomationRelease(kit, updated, kit.stage,
     patchVersion(descriptor(envelope).version)));
-  verifyIndex([...current.values(), ...next.values(), old, patch]);
-  return {kit, lifecycle, binary, frozen, ids, order, dir, current, next, old, patch};
+  const changed = new Map(current);
+  changed.set(prefix('orchestration'), next.get(prefix('orchestration')));
+  const siblingPatch = publish(buildAutomationRelease(kit, changed, kit.stage,
+    patchVersion(patchVersion(descriptor(envelope).version))));
+  verifyIndex([...current.values(), ...next.values(), old, patch, siblingPatch]);
+  return {kit, lifecycle, binary, frozen, ids, order, dir, current, next, old, patch, siblingPatch};
 }
 
 export function livePeers(rows, except) {
