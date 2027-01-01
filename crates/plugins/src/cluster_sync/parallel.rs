@@ -8,7 +8,7 @@ use agistack_runtime::{host_api::LifecycleBatch, upgrade::PluginDrain, PluginMan
 use crate::cluster_backend::ClusterDesiredPackageRecord;
 use crate::config::patch::ProfilePatchFile;
 use crate::fiber_bridge::InstalledPackageState;
-use crate::log_store::InstalledVersionsLedger;
+use crate::log_store::{InstalledVersionRecord, InstalledVersionsLedger};
 use crate::manager::PluginManager;
 
 pub(super) fn canonical_grants(
@@ -43,7 +43,34 @@ impl PluginManager {
         })
     }
 
-    /// Stage drained adapter changes and compatible upgrades together.
+    /// A lagging replica may run A while PG has already advanced through B to C.
+    /// Compare C to the verified local A, never infer A's signer from B.
+    pub(super) fn same_mounted_publisher(
+        &self,
+        id: &str,
+        digest: &str,
+        current: &InstalledVersionRecord,
+    ) -> bool {
+        let Some(signer) = current
+            .package_trust
+            .as_ref()
+            .and_then(|t| t.signer_key_id.as_ref())
+        else {
+            return false;
+        };
+        self.ledger.read().ok().is_some_and(|ledger| {
+            ledger.packages.get(id).is_some_and(|old| {
+                old.sha256 == digest
+                    && old
+                        .package_trust
+                        .as_ref()
+                        .and_then(|t| t.signer_key_id.as_ref())
+                        == Some(signer)
+            })
+        })
+    }
+
+    /// Stage drained replacements and compatible upgrades together.
     /// Only compatible previous slots may retain their old executions.
     pub(super) async fn stage_cluster_parallel(
         &self,
@@ -75,15 +102,15 @@ impl PluginManager {
             if drains.contains_key(id) {
                 continue;
             }
-            let (Some(previous), Some(current), Some(pkg)) = (
-                release.previous.as_ref(),
+            let (Some(mounted), Some(current), Some(pkg)) = (
+                mounted_shas.get(id),
                 next_ledger.packages.get(id),
                 packages.get(id),
             ) else {
                 continue;
             };
-            if current.sha256 == previous.sha256
-                || mounted_shas.get(id) != Some(&previous.sha256)
+            if current.sha256 == *mounted
+                || !self.same_mounted_publisher(id, mounted, current)
                 // A package digest covers every row. Remount aliases together
                 // instead of marking them current after swapping only the primary.
                 || self.has_instances(id)
@@ -93,21 +120,6 @@ impl PluginManager {
                 || old_patch.config_revision(id) != next_patch.config_revision(id)
                 || old_patch.plugins.get(id).and_then(|r| r.config.as_ref())
                     != next_patch.plugins.get(id).and_then(|r| r.config.as_ref())
-            {
-                continue;
-            }
-            let Some(signer) = current
-                .package_trust
-                .as_ref()
-                .and_then(|t| t.signer_key_id.as_ref())
-            else {
-                continue;
-            };
-            if previous
-                .package_trust
-                .as_ref()
-                .and_then(|t| t.signer_key_id.as_ref())
-                != Some(signer)
             {
                 continue;
             }
@@ -130,6 +142,17 @@ impl PluginManager {
                     != Ok(ReplacementMode::Normal)
             {
                 continue;
+            }
+            let skipped = release
+                .previous
+                .as_ref()
+                .is_none_or(|p| p.sha256 != *mounted);
+            if self.kernel.retired_generations(id) >= 2
+                || (skipped
+                    && (self.kernel.has_retired_executions(id)
+                        || self.cluster_artifact_in_use(&before, mounted).await?))
+            {
+                return Err("plugin_manager/parallel_slots_busy".into());
             }
             self.validate_parallel_candidate(&pkg.manifest)?;
             changes.push((pkg, grants));
@@ -206,23 +229,32 @@ impl PluginManager {
             return Ok(());
         };
         if self.kernel.has_retired_executions(id)
-            || self.has_ui_references(id, evicted)
+            || self.cluster_artifact_in_use(manifest, evicted).await?
+        {
+            return Err(BUSY.into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn cluster_artifact_in_use(
+        &self,
+        manifest: &PluginManifestV2,
+        digest: &str,
+    ) -> Result<bool, String> {
+        let id = &manifest.id;
+        Ok(self.has_ui_references(id, digest)
             || (agistack_runtime::session_module(manifest)
                 && self
                     .kernel
                     .session_artifacts()
                     .map_err(|e| e.to_string())?
-                    .in_use(id, evicted)
+                    .in_use(id, digest)
                     .await
                     .map_err(|e| e.to_string())?)
             || self
                 .kernel
-                .policy_in_use(manifest, evicted)
+                .policy_in_use(manifest, digest)
                 .await
-                .map_err(|e| e.to_string())?
-        {
-            return Err(BUSY.into());
-        }
-        Ok(())
+                .map_err(|e| e.to_string())?)
     }
 }

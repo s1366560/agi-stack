@@ -260,6 +260,16 @@ impl Replicas {
             Some(json!(next.permissions.required))
         );
         let sha = &pkg.current_archive_sha256;
+        let previous_revision = peer.cluster_readiness().unwrap().applied_revision;
+        self.state.fail_artifact(Some(sha));
+        let failed = reconcile(peer).await.unwrap_err();
+        assert!(failed.contains("artifact metadata unavailable"), "{failed}");
+        let readiness = peer.cluster_readiness().unwrap();
+        assert!(readiness.degraded);
+        assert_eq!(readiness.applied_revision, previous_revision);
+        assert!(resolve().is_some());
+        assert_eq!(activation(peer), peers[1]);
+        self.state.fail_artifact(None);
         let generation = writer
             .cluster_backend()
             .unwrap()
@@ -446,4 +456,143 @@ async fn signed_cluster_cutover_keeps_the_consumer_and_drains_the_old_service() 
     assert_eq!([activation(writer), activation(peer)], peers);
     Box::pin(replicas.check_inventory()).await;
     Box::pin(replicas.check_emergency_disable()).await;
+}
+
+impl Replicas {
+    fn standalone() -> Self {
+        Self {
+            old: paired_manifest("event:request:host.task"),
+            ..Self::new()
+        }
+    }
+
+    async fn update(&self, manifest: &PluginManifestV2) {
+        let spec = package(self.dir.path(), manifest, &self.key).spec;
+        let review = self
+            .writer
+            .inspect_spec(&spec)
+            .await
+            .unwrap()
+            .update_review
+            .unwrap();
+        let task = self
+            .writer
+            .enqueue_update_cluster(
+                &manifest.id,
+                PluginUpdateRequest {
+                    local_spec: Some(spec),
+                    expected_sha256: Some(review.expected_sha256.clone()),
+                    ..Default::default()
+                },
+                ClusterUpdateOptions {
+                    review: Some(review),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        run(&self.writer, &task.id).await;
+    }
+}
+
+#[tokio::test]
+async fn signed_peer_skips_a_release_without_revoking_in_flight_calls_or_dependents() {
+    let replicas = Replicas::standalone();
+    Box::pin(replicas.install()).await;
+    let peer = &replicas.peer;
+    let kernel = peer.kernel();
+    let mut next = replicas.old.clone();
+    let id = next.id.clone();
+    let consumer = kernel.execution_activation(CONSUMER).unwrap();
+    let old = kernel.execution_activation(&id).unwrap();
+    let call = kernel
+        .events()
+        .bind_execution(
+            kernel.scope(),
+            &agistack_runtime::PrincipalContext::local_desktop(),
+        )
+        .unwrap();
+    for version in ["1.0.1", "1.0.2"] {
+        next.version = version.into();
+        Box::pin(replicas.update(&next)).await;
+    }
+    reconcile(peer).await.unwrap();
+    assert_eq!(kernel.active_manifest(&id).unwrap(), next);
+    assert_eq!(kernel.execution_activation(CONSUMER), Some(consumer));
+    assert_eq!(
+        call.run(async { kernel.execution_activation(&id) }).await,
+        Some(old)
+    );
+    drop(call);
+    assert!(!kernel.has_retired_executions(&id));
+}
+
+#[tokio::test]
+async fn signed_rollback_drains_only_the_provider_when_removing_an_event_and_its_grant() {
+    let replicas = Replicas::standalone();
+    Box::pin(replicas.install()).await;
+    let mut next = replicas.old.clone();
+    next.version = "1.1.0".into();
+    next.events
+        .publishes
+        .push(serde_json::from_value(json!({"topic":"test.changed"})).unwrap());
+    next.permissions
+        .required
+        .push("event:publish:test.changed".into());
+    Box::pin(replicas.update(&next)).await;
+    reconcile(&replicas.peer).await.unwrap();
+    let consumer = |pm: &PluginManager| pm.kernel().execution_activation(CONSUMER).unwrap();
+    let active = [consumer(&replicas.writer), consumer(&replicas.peer)];
+    Box::pin(replicas.rollback()).await;
+
+    // A concurrent drain owns this activation. A genuine shrinking rollback
+    // must wait for the gate, never take the hot-swap or cascading unload path.
+    let peer = replicas.peer.kernel();
+    let held = peer.drain_plugin(&next.id).await.unwrap();
+    let err = reconcile(&replicas.peer).await.unwrap_err();
+    assert!(err.contains("replacement pending"), "{err}");
+    assert_eq!(peer.active_manifest(&next.id).unwrap(), next);
+    assert_eq!(consumer(&replicas.peer), active[1]);
+    drop(held);
+    reconcile(&replicas.peer).await.unwrap();
+    for (pm, activation) in [&replicas.writer, &replicas.peer].into_iter().zip(active) {
+        assert_eq!(pm.kernel().active_manifest(&next.id).unwrap(), replicas.old);
+        assert_eq!(
+            pm.kernel().permissions().plugin_grants(&next.id),
+            replicas.old.permissions.required
+        );
+        assert_eq!(consumer(pm), activation);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_cutover_metadata_read_cannot_delay_an_explicit_revocation() {
+    use crate::cluster_backend::ClusterRowSource;
+    let replicas = Replicas::new();
+    let consumer = Box::pin(replicas.install()).await;
+    let (_, peers) = Box::pin(replicas.publish(consumer)).await;
+    let peer = &replicas.peer;
+    let id = replicas.old.id.as_str();
+    let snap = replicas.writer.cluster_load_snapshot().await.unwrap();
+    let pkg = snap.packages.iter().find(|p| p.plugin_id == id).unwrap();
+    replicas
+        .state
+        .fail_artifact(Some(&pkg.current_archive_sha256));
+    let disable = |row| {
+        replicas
+            .state
+            .set_row_enabled(row, row, ClusterRowSource::Installed, false)
+    };
+    disable(INDEPENDENT);
+    assert!(reconcile(peer).await.is_err());
+    assert!(peer.kernel().active_manifest(INDEPENDENT).is_none());
+    assert!(peer.kernel().execution_model_handle::<u64>().is_some());
+    assert_eq!(
+        peer.kernel().execution_activation(CONSUMER),
+        Some(peers[1][0])
+    );
+    disable(id);
+    let _ = reconcile(peer).await;
+    assert!(peer.kernel().active_manifest(id).is_none());
+    assert!(peer.kernel().permissions().plugin_grants(id).is_empty());
 }

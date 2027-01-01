@@ -25,6 +25,7 @@ struct MockStateInner {
     next_log_seq: i64,
     force_renew_false: bool,
     force_renew_error_once: bool,
+    fail_artifact: Option<String>,
     force_commit_error: Option<String>,
     force_commit_conflict_once: bool,
 }
@@ -65,6 +66,7 @@ impl MockStateStore {
                 next_log_seq: 1,
                 force_renew_false: false,
                 force_renew_error_once: false,
+                fail_artifact: None,
                 force_commit_error: None,
                 force_commit_conflict_once: false,
             }),
@@ -89,6 +91,10 @@ impl MockStateStore {
 
     pub(super) fn set_force_renew_error_once(&self, val: bool) {
         self.inner.lock().unwrap().force_renew_error_once = val;
+    }
+
+    pub(super) fn fail_artifact(&self, sha: Option<&str>) {
+        self.inner.lock().unwrap().fail_artifact = sha.map(str::to_owned);
     }
 
     pub(super) fn set_force_commit_error(&self, err: Option<String>) {
@@ -351,13 +357,11 @@ impl PluginClusterStateStore for MockStateStore {
         &self,
         archive_sha256: &str,
     ) -> Result<Option<ClusterArtifactRecord>, String> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
-            .artifacts
-            .get(archive_sha256)
-            .cloned())
+        let g = self.inner.lock().unwrap();
+        if g.fail_artifact.as_deref() == Some(archive_sha256) {
+            return Err("artifact metadata unavailable".into());
+        }
+        Ok(g.artifacts.get(archive_sha256).cloned())
     }
     async fn enqueue_task(
         &self,

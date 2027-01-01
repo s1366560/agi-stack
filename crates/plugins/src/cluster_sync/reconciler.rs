@@ -23,6 +23,8 @@ use crate::manager::PluginManager;
 use crate::manifest::CompatibilityExemption;
 use crate::market::{MarketIndexConfig, MarketIndexKind};
 
+mod revocations;
+
 impl PluginManager {
     /// Reconcile this replica's local `emptyDir`, `trusted_publishers.json`, `profile.patch.yaml`,
     /// `installed-versions.json`, `ClientAssetIndex`, and `HostKernel` to authoritative PG state.
@@ -62,7 +64,8 @@ impl PluginManager {
             self.artifact_cache.bump_trust_store_generation();
         }
         let next_patch = build_patch_from_snapshot(&snap);
-        self.enforce_security_first_revocations(&snap, &next_patch)
+        let revocations = self
+            .enforce_security_first_revocations(&snap, &next_patch)
             .await;
 
         // If first-boot bootstrap is Pending/Running/Failed and no desired revision exists yet,
@@ -105,10 +108,14 @@ impl PluginManager {
 
         // Step 2: Materialize & zero-trust locally re-verify every desired package from
         // --seed-plugins-dir (if SHA-256 matches) or untrusted S3 transport.
-        match self
-            .apply_desired_snapshot_locked(&snap, &rt, next_patch, drain_timeout)
-            .await
-        {
+        let applied = match revocations {
+            Ok(()) => {
+                self.apply_desired_snapshot_locked(&snap, &rt, next_patch, drain_timeout)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match applied {
             Ok(()) => {
                 let now = now_millis();
                 rt.update_readiness(|r| {
@@ -218,131 +225,6 @@ impl PluginManager {
         let _ = self.market.replace_indexes(converted);
     }
 
-    /// Prioritizes local deactivation, execution revocation, and UI lease revocation before any
-    /// network or S3 download so publisher revocation, removed multi-instance rows, and disabled
-    /// native/instance rows never stall on S3 outages.
-    async fn enforce_security_first_revocations(
-        &self,
-        snap: &ClusterDesiredSnapshot,
-        next_patch: &ProfilePatchFile,
-    ) {
-        let trusted_keys: BTreeSet<String> = snap
-            .trusted_publishers
-            .iter()
-            .map(|p| p.key_id.clone())
-            .collect();
-        let desired_pkgs: BTreeSet<&str> =
-            snap.packages.iter().map(|p| p.plugin_id.as_str()).collect();
-        let desired_rows: BTreeMap<&str, &crate::cluster_backend::ClusterDesiredRowRecord> =
-            snap.rows.iter().map(|r| (r.row_id.as_str(), r)).collect();
-        let native_ids: BTreeSet<String> = self
-            .native_factories
-            .read()
-            .ok()
-            .map(|f| f.keys().cloned().collect())
-            .unwrap_or_default();
-        let external_disabled = self.external_plugins_disabled();
-
-        let mounted_pkg_signers: BTreeMap<String, Option<String>> = {
-            let ledger = self.ledger.read().ok();
-            self.packages
-                .read()
-                .ok()
-                .map(|pkgs| {
-                    pkgs.keys()
-                        .map(|pid| {
-                            let signer = ledger
-                                .as_ref()
-                                .and_then(|l| l.packages.get(pid))
-                                .and_then(|r| r.package_trust.as_ref())
-                                .and_then(|t| t.signer_key_id.clone());
-                            (pid.clone(), signer)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
-        let mut revoked_any = false;
-        let active_fibers: Vec<String> = self
-            .kernel
-            .context()
-            .plugin_registry()
-            .active_component_ids();
-
-        for fid in active_fibers {
-            let backing_pkg = self
-                .instance_package(&fid)
-                .or_else(|| desired_rows.get(fid.as_str()).map(|r| r.plugin_id.clone()))
-                .unwrap_or_else(|| fid.clone());
-            let is_native = native_ids.contains(&backing_pkg)
-                && !mounted_pkg_signers.contains_key(&backing_pkg);
-            let pkg_removed = !is_native && !desired_pkgs.contains(backing_pkg.as_str());
-            let pkg_untrusted = !is_native
-                && mounted_pkg_signers
-                    .get(&backing_pkg)
-                    .and_then(|s| s.as_deref())
-                    .is_none_or(|kid| !trusted_keys.contains(kid));
-            let pkg_safe_mode_blocked = !is_native && external_disabled;
-            let row_entry = desired_rows.get(fid.as_str());
-            let row_disabled = row_entry.is_some_and(|r| !r.enabled);
-            let multi_instance_removed = fid != backing_pkg && row_entry.is_none();
-
-            let revoked = pkg_removed
-                || pkg_untrusted
-                || pkg_safe_mode_blocked
-                || row_disabled
-                || multi_instance_removed;
-            if revoked
-                || (self.cluster_grants_narrowed(next_patch, &fid)
-                    && !self
-                        .pending_adapter_replacement(
-                            snap,
-                            next_patch,
-                            &fid,
-                            mounted_pkg_signers.get(&fid).and_then(|s| s.as_deref()),
-                        )
-                        .await)
-            {
-                let retired = self
-                    .kernel
-                    .unload_plugin(&fid, true)
-                    .await
-                    .unwrap_or_else(|_| vec![fid]);
-                for id in retired {
-                    self.kernel.events().revoke_executions(&id);
-                    let _ = self.revoke_ui_leases(&id);
-                    self.kernel.permissions().revoke_plugin_grants(&id);
-                }
-                revoked_any = true;
-            }
-        }
-
-        for (pid, signer_opt) in mounted_pkg_signers {
-            let removed = !desired_pkgs.contains(pid.as_str());
-            let untrusted_signer = match signer_opt.as_deref() {
-                Some(kid) => !trusted_keys.contains(kid),
-                None => true,
-            };
-            if removed || untrusted_signer || external_disabled {
-                if self.runtime().plugin_registry().is_active(&pid) {
-                    let _ = self.kernel.unload_plugin(&pid, false).await;
-                }
-                self.kernel.events().revoke_executions(&pid);
-                let _ = self.revoke_ui_leases(&pid);
-                self.kernel.permissions().revoke_plugin_grants(&pid);
-                if let Ok(mut pkgs) = self.packages.write() {
-                    pkgs.remove(&pid);
-                }
-                self.artifact_cache.invalidate_plugin(&pid);
-                revoked_any = true;
-            }
-        }
-        if revoked_any {
-            self.kernel.notify_ui_changed().await;
-        }
-    }
-
     async fn apply_desired_snapshot_locked(
         &self,
         snap: &ClusterDesiredSnapshot,
@@ -412,7 +294,7 @@ impl PluginManager {
             rt.trigger_reconcile();
             let latest = self.cluster_load_snapshot().await?;
             self.enforce_security_first_revocations(&latest, &build_patch_from_snapshot(&latest))
-                .await;
+                .await?;
             return Err("adapter migration superseded by newer cluster state".into());
         };
         for swap in pending_swaps {
@@ -463,6 +345,19 @@ impl PluginManager {
         // unrelated package must never reopen their admission gates.
         for drain in drains.into_values() {
             drain.commit();
+        }
+
+        // The draft committed even if a later, unrelated row fails to mount.
+        // Retrying against the old digest would tear down the new activation
+        // and its consumers a second time. Do not advance replica readiness yet.
+        if published.is_some() {
+            if let Ok(mut mounted) = rt.mounted_packages.write() {
+                for (id, release) in &next_mounted {
+                    if prev_dir_shas.get(id) == Some(&release.dir_sha256) {
+                        mounted.insert(id.clone(), release.clone());
+                    }
+                }
+            }
         }
 
         let result = self

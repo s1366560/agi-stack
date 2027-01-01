@@ -17,7 +17,7 @@ use crate::fiber_bridge::{InstalledPackageState, PluginUpdateReviewDto};
 use crate::lifecycle::install::{
     delivery::validate_data_transition,
     intent::replacement_grants,
-    parallel::parallel_checks::{adapter_cutover, classify_replacement, validate_consumers},
+    parallel::parallel_checks::{adapter_cutover, classify_replacement, ReplacementMode},
 };
 use crate::manager::PluginManager;
 use crate::manifest::CompatibilityState;
@@ -29,6 +29,22 @@ pub(super) struct Replacement<'a> {
     pub(super) trust: &'a PackageTrust,
     /// None only for a rollback to the exact signed slot.
     pub(super) binding: Option<&'a str>,
+}
+
+// Only the exact rollback slot may remove a previously published surface.
+// Some paired route changes classify as normal in the restoring direction
+// alone. They still need to close admission before dropping the old grant.
+fn rollback_needs_drain(
+    before: &PluginManifestV2,
+    next: &PluginManifestV2,
+    live: &[String],
+    grants: &[String],
+) -> Result<bool, String> {
+    let approved: Vec<_> = grants.iter().map(String::as_str).collect();
+    let mode = classify_replacement(before, next, &approved, true)?;
+    Ok(mode != ReplacementMode::Normal
+        || live.iter().any(|g| !grants.contains(g))
+        || classify_replacement(before, next, &approved, false) != Ok(ReplacementMode::Normal))
 }
 
 impl PluginManager {
@@ -140,9 +156,6 @@ impl PluginManager {
         if cutover || before.runtime.parallel {
             classify_replacement(&before, manifest, &approved, binding.is_none())?;
         }
-        if manifest.delivery.is_some() || before.delivery.is_some() {
-            validate_consumers(&before, manifest, &self.kernel.active_manifests())?;
-        }
         let patch = build_patch_from_snapshot(snap);
         let old_grants = patch.granted_permissions_for(id, &before.permissions.required);
         if binding.is_none()
@@ -157,7 +170,7 @@ impl PluginManager {
         let grants = replacement_grants(
             manifest,
             Some(&before),
-            old_grants,
+            old_grants.clone(),
             &approved,
             notifications,
         );
@@ -169,6 +182,15 @@ impl PluginManager {
         {
             return Err("replacement requires explicit permission review".into());
         }
+        if binding.is_none()
+            && rollback_needs_drain(&before, manifest, &old_grants, &grants)?
+            && (self.kernel.has_retired_executions(id)
+                || self
+                    .cluster_artifact_in_use(&before, &pkg.current_dir_sha256)
+                    .await?)
+        {
+            return Err("plugin_manager/parallel_slots_busy".into());
+        }
         row.granted_permissions_json = (row.granted_permissions_json.is_some()
             || grants != manifest.permissions.required)
             .then(|| serde_json::json!(grants));
@@ -176,42 +198,66 @@ impl PluginManager {
         Ok(row)
     }
 
-    /// The worker has already committed the approved grants and authenticated
-    /// manifest to desired state. A service migration drops its adapter grants
-    /// as part of publication. Only defer that precise change, never a separate
-    /// withdrawal of consent, disable, publisher revocation or reinstall.
-    pub(super) async fn pending_adapter_replacement(
+    /// Restore only the retained artifact of this exact installation. A lower
+    /// version number or an arbitrary removal of permissions is not a rollback.
+    fn restores_cluster_slot(
+        &self,
+        id: &str,
+        from: &str,
+        to: &str,
+        installation: &str,
+        revision: u64,
+    ) -> bool {
+        self.ledger.read().ok().is_some_and(|old| {
+            old.packages.get(id).is_some_and(|p| p.sha256 == from)
+                && old.parallel.get(id).is_some_and(|release| {
+                    release.installation == installation
+                        && release.revision < revision
+                        && release.previous.as_ref().is_some_and(|p| p.sha256 == to)
+                })
+        })
+    }
+
+    /// Only defer the precise grant changes implied by a migration or a
+    /// rollback. A separate withdrawal of consent takes immediate effect.
+    pub(super) async fn pending_drained_replacement(
         &self,
         snap: &ClusterDesiredSnapshot,
         patch: &ProfilePatchFile,
         id: &str,
         signer: Option<&str>,
-    ) -> bool {
+    ) -> Result<bool, String> {
         let Some(pkg) = snap.packages.iter().find(|p| p.plugin_id == id) else {
-            return false;
+            return Ok(false);
         };
         let Some(rt) = self.cluster_runtime() else {
-            return false;
+            return Ok(false);
         };
-        let same_install = rt.mounted_packages.read().ok().is_some_and(|rows| {
-            rows.get(id).is_some_and(|old| {
-                old.installation == pkg.installation_id && old.dir_sha256 != pkg.current_dir_sha256
-            })
-        });
-        if !same_install || signer.is_none() || self.has_instances(id) {
-            return false;
+        let Some(mounted) = rt
+            .mounted_packages
+            .read()
+            .map_err(|_| STALE)?
+            .get(id)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        if mounted.installation != pkg.installation_id
+            || mounted.dir_sha256 == pkg.current_dir_sha256
+            || signer.is_none()
+            || self.has_instances(id)
+        {
+            return Ok(false);
         }
         let Some(before) = self.kernel.active_manifest(id) else {
-            return false;
+            return Ok(false);
         };
-        let Ok(Some(art)) = rt
+        let art = rt
             .backend
             .state
             .get_artifact(&pkg.current_archive_sha256)
-            .await
-        else {
-            return false;
-        };
+            .await?
+            .ok_or(STALE)?;
         if art.gc_state != ClusterArtifactGcState::Active
             || art.signer_key_id.as_deref() != signer
             || art.plugin_id != id
@@ -219,17 +265,24 @@ impl PluginManager {
             || art.dir_sha256 != pkg.current_dir_sha256
             || art.version != pkg.current_version
         {
-            return false;
+            return Ok(false);
         }
-        let Ok(next) = serde_json::from_value::<PluginManifestV2>(art.manifest_json) else {
-            return false;
-        };
+        let next: PluginManifestV2 =
+            serde_json::from_value(art.manifest_json).map_err(|_| STALE)?;
+        let restoring = pkg.previous_dir_sha256.as_ref() == Some(&mounted.dir_sha256)
+            && self.restores_cluster_slot(
+                id,
+                &mounted.dir_sha256,
+                &pkg.current_dir_sha256,
+                &pkg.installation_id,
+                pkg.parallel_revision.max(0) as u64,
+            );
         if next.id != id
             || next.version != pkg.current_version
-            || !adapter_cutover(&before, &next)
+            || !(restoring || adapter_cutover(&before, &next))
             || validate_data_transition(&before, &next).is_err()
         {
-            return false;
+            return Ok(false);
         }
         let grants = canonical_grants(patch, id, &next);
         let approved: Vec<_> = next
@@ -239,7 +292,7 @@ impl PluginManager {
             .map(String::as_str)
             .collect();
         if classify_replacement(&before, &next, &approved, true).is_err() {
-            return false;
+            return Ok(false);
         }
         let mut expected = replacement_grants(
             &next,
@@ -249,7 +302,7 @@ impl PluginManager {
             None,
         );
         expected.sort_unstable();
-        expected == grants
+        Ok(expected == grants)
     }
 
     /// Recheck each locally verified pair. Lagging replicas can skip one or
@@ -273,29 +326,46 @@ impl PluginManager {
                 continue;
             };
             validate_data_transition(&before, &pkg.manifest)?;
-            if !adapter_cutover(&before, &pkg.manifest) {
+            let current = ledger.packages.get(id).ok_or(STALE)?;
+            if current.sha256 == *digest {
                 continue;
             }
-            let old_signer = self.ledger.read().ok().and_then(|old| {
-                let record = old.packages.get(id)?;
-                (record.sha256 == *digest).then_some(())?;
-                record.package_trust.as_ref()?.signer_key_id.clone()
+            let migration = adapter_cutover(&before, &pkg.manifest);
+            let restoring = ledger.parallel.get(id).is_some_and(|release| {
+                release
+                    .previous
+                    .as_ref()
+                    .is_some_and(|p| p.sha256 == *digest)
+                    && self.restores_cluster_slot(
+                        id,
+                        digest,
+                        &current.sha256,
+                        &release.installation,
+                        release.revision,
+                    )
             });
-            let current = ledger.packages.get(id).ok_or(STALE)?;
-            let signer = current
-                .package_trust
-                .as_ref()
-                .and_then(|t| t.signer_key_id.as_ref());
-            if signer.is_none() || old_signer.as_ref() != signer {
-                return Err("adapter migration requires the same trusted publisher".into());
+            if !migration && !restoring {
+                continue;
             }
             let grants = canonical_grants(patch, id, &pkg.manifest);
-            let approved: Vec<_> = grants.iter().map(String::as_str).collect();
-            classify_replacement(&before, &pkg.manifest, &approved, true)?;
+            if migration {
+                let approved: Vec<_> = grants.iter().map(String::as_str).collect();
+                classify_replacement(&before, &pkg.manifest, &approved, true)?;
+            } else if !rollback_needs_drain(
+                &before,
+                &pkg.manifest,
+                &self.kernel.permissions().plugin_grants(id),
+                &grants,
+            )? {
+                continue;
+            }
+            if !self.same_mounted_publisher(id, digest, current) {
+                return Err("drained replacement requires the same trusted publisher".into());
+            }
             self.validate_parallel_candidate(&pkg.manifest)?;
             if self.has_instances(id)
                 || self.kernel.has_retired_executions(id)
-                || self.has_ui_references(id, digest)
+                || self.cluster_artifact_in_use(&before, digest).await?
             {
                 return Err("plugin_manager/parallel_slots_busy".into());
             }
@@ -311,7 +381,7 @@ impl PluginManager {
         Ok(Some(guards))
     }
 
-    // Only adapter migrations poll. A reconcile holds the single-flight lock
+    // Only drained replacements poll. A reconcile holds the single-flight lock
     // while waiting for existing calls, so LISTEN cannot deliver a later
     // disable in this interval. Check once more at drain completion.
     async fn drain_current_snapshot(
