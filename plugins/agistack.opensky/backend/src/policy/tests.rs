@@ -607,3 +607,39 @@ fn voice_policy_uses_the_selected_locale_and_a_single_desktop_tool() {
     );
     assert!(super::dispatch("opensky.voice", json!({})).is_none());
 }
+
+#[test]
+fn floating_bar_prompt_and_skill_are_package_decisions() {
+    let plan = dispatch(
+        "opensky.text",
+        json!({
+            "locale": "zh-CN",
+            "title": "Calendar",
+            "app": "example.calendar",
+            "controls": [{"control_ref": "c123-1", "name": "Save", "role": "button"}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(plan["allowed_tools"], json!(["desktop"]));
+    let instruction = plan["instruction"].as_str().unwrap();
+    assert!(instruction.contains("zh-CN"));
+    assert!(instruction.contains("Calendar"));
+    assert!(instruction.contains("example.calendar"));
+    assert!(instruction.contains("c123-1 [button] \"Save\""));
+    let empty = dispatch("opensky.text", json!({"locale":"fr", "controls":[]})).unwrap();
+    assert!(!empty["instruction"]
+        .as_str()
+        .unwrap()
+        .contains("single-use refs):"));
+    assert!(dispatch("opensky.text", json!({"locale":"en", "controls":[{}]})).is_none());
+    let presentation = dispatch("opensky.presentation", Value::Null).unwrap();
+    let skill = &presentation["skill"];
+    assert!(instruction.contains(super::text::CONTROL_PREFERENCE));
+    assert!(skill["body"]
+        .as_str()
+        .unwrap()
+        .contains(super::text::CONTROL_PREFERENCE));
+    assert_eq!(skill["allowed_tools"], plan["allowed_tools"]);
+    assert_eq!(skill["name"], "opensky-desktop");
+    assert!(skill["body"].as_str().unwrap().contains("desktop"));
+}

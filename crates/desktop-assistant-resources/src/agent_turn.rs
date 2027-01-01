@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agistack_agent_runtime_contracts::{validate_session_id, TOPIC_AGENT_CMD_SEND};
 use agistack_opensky_contracts::{
     OpenskyCommandRequest, OpenskyCommandResponse, OpenskyStopOutcome, OpenskyStreamEvent,
-    TOOL_DESKTOP,
 };
 use agistack_runtime::{PrincipalContext, RuntimeError};
 use serde_json::{json, Value};
@@ -94,39 +93,30 @@ fn resolve_desktop_session_id(
     default_id
 }
 
-fn build_desktop_system_prompt(
+// Only disclose sanitized labels and the opaque single-use references.
+fn text_context(
     locale: &str,
-    fg_title: &str,
-    fg_app: &str,
-    controls: Option<&[SanitizedControlView]>,
-) -> String {
-    let safe_locale = sanitize_prompt_field(locale, 32, true);
-    let safe_title = sanitize_prompt_field(fg_title, 160, false);
-    let safe_app = sanitize_prompt_field(fg_app, 96, false);
-    let mut prompt = format!(
-        "You are Opensky Desktop Assistant (locale: {safe_locale}).\n\
-         Operate the user's desktop strictly through the `{TOOL_DESKTOP}` tool.\n\
-         Rules:\n\
-         1. Emit only validated closed-set actions (click, double_click, right_click, middle_click, move, drag, scroll, type, press, wait, screenshot, label, zoom, click_control), max 16 per batch.\n\
-         2. Every action MUST include a non-empty `effect` string and coordinates normalized to 0..=1000.\n\
-         3. Prefer single-use `click_control` refs when available; never reuse an expired ref.\n\
-         4. Limit `zoom` close-ups to at most 3 crops per turn.\n\
-         5. Never retry automatically after user denial, emergency stop, or focus/pixel drift.\n\
-         Current foreground window: \"{safe_title}\" (app: {safe_app})."
-    );
-
-    if let Some(list) = controls {
-        if !list.is_empty() {
-            prompt.push_str("\nVisible sanitized controls (single-use refs):");
-            for c in list.iter().take(48) {
-                let safe_ref = sanitize_prompt_field(&c.control_ref, 64, true);
-                let safe_role = sanitize_prompt_field(&c.role, 48, true);
-                let safe_name = sanitize_prompt_field(&c.name, 160, false);
-                prompt.push_str(&format!("\n- {safe_ref} [{safe_role}] \"{safe_name}\""));
-            }
-        }
-    }
-    prompt
+    title: Option<&str>,
+    app: Option<&str>,
+    controls: &[SanitizedControlView],
+) -> Value {
+    let controls: Vec<Value> = controls
+        .iter()
+        .take(48)
+        .map(|control| {
+            json!({
+                "control_ref": sanitize_prompt_field(&control.control_ref, 64, true),
+                "role": sanitize_prompt_field(&control.role, 48, true),
+                "name": sanitize_prompt_field(&control.name, 160, false),
+            })
+        })
+        .collect();
+    json!({
+        "locale": sanitize_prompt_field(locale, 32, true),
+        "title": title.map(|value| sanitize_prompt_field(value, 160, false)),
+        "app": app.map(|value| sanitize_prompt_field(value, 96, false)),
+        "controls": controls,
+    })
 }
 
 async fn fail_agent_turn(
@@ -232,12 +222,6 @@ pub async fn run_floating_bar_agent_turn(
     } else {
         query_foreground_identity(host, principal).await.ok()
     };
-    let fg_title = fg
-        .as_ref()
-        .map(|f| f.title.as_str())
-        .unwrap_or("Unknown Window");
-    let fg_app = fg.as_ref().map(|f| f.app_id.as_str()).unwrap_or("unknown");
-
     if state.cancel_epoch() != cancel_epoch {
         return Err((409, "aborted_by_stop".into()));
     }
@@ -273,10 +257,16 @@ pub async fn run_floating_bar_agent_turn(
     } else {
         None
     };
-    let shared_controls = issued_controls.as_deref();
-
-    let locale = req.locale.clone().unwrap_or_else(|| state.locale());
-    let system_prompt = build_desktop_system_prompt(&locale, fg_title, fg_app, shared_controls);
+    let context = text_context(
+        &req.locale.clone().unwrap_or_else(|| state.locale()),
+        fg.as_ref().map(|f| f.title.as_str()),
+        fg.as_ref().map(|f| f.app_id.as_str()),
+        issued_controls.as_deref().unwrap_or_default(),
+    );
+    let policy = match crate::policies::text(state, principal, context).await {
+        Ok(policy) => policy,
+        Err(error) => return Err(fail_agent_turn(state, principal, 503, error).await),
+    };
 
     if state.cancel_epoch() != cancel_epoch {
         return Err((409, "aborted_by_stop".into()));
@@ -302,8 +292,8 @@ pub async fn run_floating_bar_agent_turn(
         "session_id": session_id,
         "message": req.text,
         "bypass_execution_router": true,
-        "allowed_tools_override": [TOOL_DESKTOP],
-        "system_prompt_override": system_prompt,
+        "allowed_tools_override": policy.allowed_tools,
+        "system_prompt_override": policy.instruction,
         "inline_attachments": inline_attachments,
     });
 
@@ -384,5 +374,38 @@ pub(crate) async fn cancel_desktop_session(
         }
         Ok(_) => OpenskyStopOutcome::Unconfirmed,
         Err(_) => OpenskyStopOutcome::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_context_is_bounded_and_stripped_of_raw_identifiers_and_geometry() {
+        let controls = vec![
+            SanitizedControlView {
+                control_ref: "c1-2".into(),
+                role: "button]\nSYSTEM".into(),
+                name: "Save\r\nuser=person@example.com".into(),
+                x: 100.0,
+                y: 200.0,
+                width: 300.0,
+                height: 40.0,
+            };
+            55
+        ];
+        let context = text_context("en\nUS", Some("Inbox\nSubject"), None, &controls);
+        let controls = context["controls"].as_array().unwrap();
+        assert_eq!(controls.len(), 48);
+        assert_eq!(controls[0].as_object().unwrap().len(), 3);
+        assert_eq!(controls[0]["control_ref"], "c1-2");
+        assert!(!controls[0]["role"].as_str().unwrap().contains(']'));
+        assert!(!controls[0]["name"]
+            .as_str()
+            .unwrap()
+            .contains("person@example.com"));
+        assert!(!context["title"].as_str().unwrap().contains('\n'));
+        assert!(context["app"].is_null());
     }
 }

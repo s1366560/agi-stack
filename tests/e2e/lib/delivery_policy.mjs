@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {existsSync, readFileSync, realpathSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {patchOpensky, verifyOpensky} from './delivery_opensky.mjs';
 
 // Always use a fresh dummy credential. Configure with activation disabled,
 // then construct the broker via the offline auto branch of /test.
@@ -12,6 +13,7 @@ export function policyEnv() {
 }
 
 export function patchPolicy(root, id) {
+  if (id === 'opensky') patchOpensky(root);
   const patch = (file, before, after) => {
     const source = join(root, file);
     const base = readFileSync(source, 'utf8');
@@ -29,6 +31,7 @@ export function patchPolicy(root, id) {
 }
 
 export async function verifyPolicy(host, id, patched, auth) {
+  if (id === 'opensky') await verifyOpensky(host, patched, auth);
   const api = '/api/v1/p/agistack.';
   if (id === 'llm-router') {
     const {provider, models} = await host.json('GET', api + id + '/catalog/providers/deepseek', {auth});

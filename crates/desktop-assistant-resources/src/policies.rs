@@ -1,5 +1,6 @@
 //! Decisions belong to the policy module of the admitted activation. Driver
 //! checks still bind executable commands to user intent and enforce consent.
+use crate::plugin::OpenskyState;
 use crate::policy::{
     layout_numbered_badges, parse_protocol_command, ControlRect, LocalCommand, NumberedBadge,
     ValidatedBatch, MAX_NUMBERED_BADGES,
@@ -22,6 +23,89 @@ pub(crate) async fn decide<T: DeserializeOwned>(
         .await
         .map_err(|e| e.to_string())?;
     serde_json::from_value(value).map_err(|_| format!("invalid response for {operation}"))
+}
+
+// Prepare a generation's UI copy and skill before publishing any callbacks.
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Presentation {
+    pub tray: String,
+    pub idle_tray: String,
+    pub voice_ready: String,
+    pub voice_active: String,
+    pub setup_message: String,
+    pub setup_hint: String,
+    pub skill: Value,
+}
+
+impl Presentation {
+    pub fn parse(value: Value) -> agistack_runtime::RuntimeResult<Self> {
+        let invalid =
+            || agistack_runtime::RuntimeError::Other("invalid desktop presentation".into());
+        if value.to_string().len() > 32 * 1024 {
+            return Err(invalid());
+        }
+        let result: Self = serde_json::from_value(value).map_err(|_| invalid())?;
+        let skill = &result.skill;
+        if skill["name"] != "opensky-desktop"
+            || skill["allowed_tools"] != json!([agistack_opensky_contracts::TOOL_DESKTOP])
+            || !skill.as_object().is_some_and(|object| object.len() == 5)
+            || !["description", "when_to_use", "body"]
+                .iter()
+                .all(|key| skill[*key].as_str().is_some_and(|s| !s.trim().is_empty()))
+        {
+            return Err(invalid());
+        }
+        Ok(result)
+    }
+}
+
+// The optional in-host adapter supplies its package policy at activation.
+// A signed v3 activation must always call the admitted generation.
+pub(crate) async fn session<T: DeserializeOwned>(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+    operation: &str,
+    input: Value,
+) -> Result<T, String> {
+    #[cfg(feature = "legacy")]
+    if state.host().manifest().delivery.is_none() {
+        let value = state
+            .legacy_policy
+            .and_then(|policy| policy(operation, input))
+            .ok_or_else(|| format!("missing legacy policy for {operation}"))?;
+        return serde_json::from_value(value)
+            .map_err(|_| format!("invalid response for {operation}"));
+    }
+    decide(state.host(), principal, operation, input).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TextPolicy {
+    pub instruction: String,
+    pub allowed_tools: [String; 1],
+}
+
+impl TextPolicy {
+    fn validate(self) -> Result<Self, String> {
+        if self.instruction.trim().is_empty()
+            || self.instruction.len() > 64 * 1024
+            || self.allowed_tools[0] != agistack_opensky_contracts::TOOL_DESKTOP
+        {
+            return Err("invalid desktop text interface".into());
+        }
+        Ok(self)
+    }
+}
+
+pub(crate) async fn text(
+    state: &OpenskyState,
+    caller: &PrincipalContext,
+    context: Value,
+) -> Result<TextPolicy, String> {
+    let policy: TextPolicy = session(state, caller, "opensky.text", context).await?;
+    policy.validate()
 }
 
 #[derive(serde::Deserialize)]
@@ -54,40 +138,40 @@ impl VoicePolicy {
 }
 
 pub(crate) async fn voice(
-    host: &ScopedHostApi,
+    state: &OpenskyState,
     caller: &PrincipalContext,
     locale: &str,
 ) -> Result<VoicePolicy, String> {
-    #[cfg(any(feature = "legacy", test))]
-    if host.manifest().delivery.is_none() {
-        return Ok(VoicePolicy {
-            instruction: crate::legacy_voice::build_voice_system_prompt(locale),
-            tool: crate::legacy_voice::voice_desktop_tool_declaration(),
-        });
-    }
     let policy: VoicePolicy =
-        decide(host, caller, "opensky.voice", json!({"locale":locale})).await?;
+        session(state, caller, "opensky.voice", json!({"locale":locale})).await?;
     policy.validate()
 }
 
 pub(crate) async fn command(
-    host: &ScopedHostApi,
+    state: &OpenskyState,
     principal: &PrincipalContext,
     text: &str,
 ) -> Result<Option<LocalCommand>, String> {
-    let authorized = parse_protocol_command(text);
     // Emergency stop must work even if the guest policy engine has failed.
-    if host.manifest().delivery.is_none() || authorized == Some(LocalCommand::Stop) {
-        return Ok(authorized);
+    if text.trim() == "/stop" {
+        return Ok(Some(LocalCommand::Stop));
     }
-    let selected: Option<LocalCommand> = decide(
-        host,
+    let selected: Option<LocalCommand> = session(
+        state,
         principal,
         "opensky.parse_command",
         json!({"text":text}),
     )
     .await?;
-    if selected != authorized {
+    authorize_directive(text, selected)
+}
+
+fn authorize_directive(
+    text: &str,
+    selected: Option<LocalCommand>,
+) -> Result<Option<LocalCommand>, String> {
+    // The driver must never execute an action or argument the user didn't submit.
+    if selected != parse_protocol_command(text) {
         return Err("command differs from the submitted directive".into());
     }
     Ok(selected)
@@ -205,10 +289,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn presentation_cannot_register_another_skill_or_grant_tools() {
+        let original = json!({
+            "tray":"ready", "idle_tray":"idle", "voice_ready":"ready", "voice_active":"active",
+            "setup_hint":"configure", "setup_message":"missing",
+            "skill": {
+                "name":"opensky-desktop", "description":"uses the desktop", "when_to_use":"on request",
+                "body":"package instructions", "allowed_tools":["desktop"]
+            }
+        });
+        assert!(Presentation::parse(original.clone()).is_ok());
+        for (key, replacement) in [
+            ("name", json!("someone-else")),
+            ("allowed_tools", json!(["desktop", "other"])),
+            ("invocation", json!("automatic")),
+        ] {
+            let mut invalid = original.clone();
+            invalid["skill"][key] = replacement;
+            assert!(Presentation::parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn text_policy_cannot_broaden_the_allowed_tools_or_set_other_agent_fields() {
+        let parse = |value| {
+            serde_json::from_value::<TextPolicy>(value)
+                .ok()
+                .and_then(|policy| policy.validate().ok())
+        };
+        let valid = json!({"instruction":"new wording", "allowed_tools":["desktop"]});
+        assert!(parse(valid.clone()).is_some());
+        for tools in [json!([]), json!(["other"]), json!(["desktop", "other"])] {
+            let mut invalid = valid.clone();
+            invalid["allowed_tools"] = tools;
+            assert!(parse(invalid).is_none());
+        }
+        let mut extra = valid.clone();
+        extra["session_id"] = json!("override");
+        assert!(parse(extra).is_none());
+        for instruction in [" ".to_string(), "x".repeat(64 * 1024 + 1)] {
+            let mut invalid = valid.clone();
+            invalid["instruction"] = json!(instruction);
+            assert!(parse(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn package_cannot_replace_the_submitted_directive() {
+        let click = Some(LocalCommand::Click);
+        assert!(authorize_directive("/click", click.clone()).is_ok());
+        assert!(authorize_directive("please click", click.clone()).is_err());
+        assert!(authorize_directive("/scroll 5", click).is_err());
+        assert!(authorize_directive("/scroll 5", Some(LocalCommand::Scroll { dy: 6 })).is_err());
+    }
+
+    #[test]
     fn voice_interfaces_can_change_text_but_cannot_change_the_driver() {
         let policy = || VoicePolicy {
             instruction: "A different locale or wording".into(),
-            tool: crate::legacy_voice::voice_desktop_tool_declaration(),
+            tool: json!({
+                "name": agistack_opensky_contracts::TOOL_DESKTOP,
+                "parameters": {"type": "object", "properties": {
+                    "actions": {"type": "array", "maxItems": 16}
+                }}
+            }),
         };
         assert!(policy().validate().is_ok());
         let mut other = policy();

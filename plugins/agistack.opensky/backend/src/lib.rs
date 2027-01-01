@@ -8,9 +8,13 @@ pub mod policy;
 
 #[cfg(feature = "in-host")]
 pub use agistack_desktop_assistant_resources::{
-    guard, manifest as legacy_manifest, OpenskyFactory, OpenskyImageStore, OpenskyPlugin,
-    OpenskyState, PLUGIN_ID,
+    guard, manifest as legacy_manifest, OpenskyImageStore, OpenskyState, PLUGIN_ID,
 };
+
+#[cfg(feature = "in-host")]
+mod legacy;
+#[cfg(feature = "in-host")]
+pub use legacy::{OpenskyFactory, OpenskyPlugin};
 
 #[cfg(any(test, target_arch = "wasm32"))]
 mod guest;

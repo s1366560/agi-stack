@@ -9,13 +9,18 @@ pub use agistack_opensky_contracts::driver_policy::{
 };
 use agistack_opensky_contracts::{DesktopActionDto, OpenskyWorkflowStepDto};
 use serde_json::{json, Value};
+mod catalog;
 #[cfg(test)]
 mod tests;
+pub use catalog::catalog;
+mod text;
 mod voice;
 
 /// Import-free guest policy dispatcher for the current desktop generation.
 pub fn dispatch(operation: &str, input: Value) -> Option<Value> {
     match operation {
+        "opensky.presentation" => Some(catalog::presentation()),
+        "opensky.text" => text::session(input),
         "opensky.voice" => Some(voice::session(input["locale"].as_str()?)),
         "opensky.validate_batch" => {
             let batch: Vec<DesktopActionDto> = serde_json::from_value(input).ok()?;

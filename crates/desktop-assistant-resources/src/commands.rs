@@ -151,7 +151,7 @@ pub async fn execute_command(
 
     let command_id = format!("cmd-{}", uuid::Uuid::new_v4());
 
-    if let Some(protocol_cmd) = crate::policies::command(host, principal, &req.text)
+    if let Some(protocol_cmd) = crate::policies::command(state, principal, &req.text)
         .await
         .map_err(|e| (503, e))?
     {

@@ -388,7 +388,7 @@ impl OpenskyState {
                 principal,
                 DesktopSurfaceRequest::SetTrayStatus {
                     status: "idle".into(),
-                    tooltip: Some("Opensky Desktop Assistant (Idle)".into()),
+                    tooltip: Some(self.presentation.idle_tray.clone()),
                 },
             )
             .await;

@@ -45,9 +45,6 @@ pub(crate) struct VoiceStartFence {
     rebind_epoch: u64,
 }
 
-const SETUP_GUIDANCE_HINT: &str = "Open Settings -> Models -> Realtime Multimodal Model and select Gemini Live or OpenAI Realtime with a saved Vault API key.";
-const SETUP_GUIDANCE_MESSAGE: &str = "No Realtime multimodal model is configured. Configure Gemini Live or OpenAI Realtime in Settings -> Models -> Realtime Multimodal Model.";
-
 struct ActiveVoiceSession {
     session_id: String,
     tenant_id: String,
@@ -189,7 +186,7 @@ impl LiveVoiceController {
                 sample_rate_hz: Some(sample_rate_hz),
                 muted,
                 rms: if muted { 0.0 } else { rms },
-                message: "Live voice session active.".into(),
+                message: state.presentation.voice_active.clone(),
                 setup_hint: None,
             };
         }
@@ -205,10 +202,14 @@ impl LiveVoiceController {
                 sample_rate_hz: Some(sample_rate_for_provider(&provider)),
                 muted: false,
                 rms: 0.0,
-                message: format!("Ready for live voice with {provider}/{model}."),
+                message: state
+                    .presentation
+                    .voice_ready
+                    .replace("{provider}", &provider)
+                    .replace("{model}", &model),
                 setup_hint: None,
             },
-            Ok(None) | Err(_) => unconfigured_voice_status(),
+            Ok(None) | Err(_) => unconfigured_voice_status(state),
         }
     }
 
@@ -259,7 +260,7 @@ impl LiveVoiceController {
             Ok(Some(_)) => {}
             Ok(None) => {
                 state.sync_realtime_binding(false, None);
-                let dto = unconfigured_voice_status();
+                let dto = unconfigured_voice_status(state);
                 crate::hud::publish_hud_note(
                     state,
                     principal,
@@ -324,7 +325,7 @@ impl LiveVoiceController {
             Ok(Some(found)) => found,
             Ok(None) => {
                 state.sync_realtime_binding(false, None);
-                let dto = unconfigured_voice_status();
+                let dto = unconfigured_voice_status(state);
                 crate::hud::publish_hud_note(
                     state,
                     principal,
@@ -358,7 +359,7 @@ impl LiveVoiceController {
         } else {
             req.window_only
         };
-        let voice = crate::policies::voice(host, principal, &locale)
+        let voice = crate::policies::voice(state, principal, &locale)
             .await
             .map_err(|e| (503, e))?;
         let session_config = RealtimeSessionConfig {
@@ -771,7 +772,7 @@ fn sample_rate_for_provider(provider: &str) -> u32 {
     }
 }
 
-fn unconfigured_voice_status() -> OpenskyVoiceStatusDto {
+fn unconfigured_voice_status(state: &OpenskyState) -> OpenskyVoiceStatusDto {
     OpenskyVoiceStatusDto {
         active: false,
         state: "unconfigured".into(),
@@ -782,7 +783,7 @@ fn unconfigured_voice_status() -> OpenskyVoiceStatusDto {
         sample_rate_hz: None,
         muted: false,
         rms: 0.0,
-        message: SETUP_GUIDANCE_MESSAGE.into(),
-        setup_hint: Some(SETUP_GUIDANCE_HINT.into()),
+        message: state.presentation.setup_message.clone(),
+        setup_hint: Some(state.presentation.setup_hint.clone()),
     }
 }

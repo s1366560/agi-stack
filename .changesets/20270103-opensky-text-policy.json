@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "20270103-opensky-text-policy",
+  "summary": "Ship the floating bar prompt, desktop tool and runtime skill with Opensky.",
+  "changes": [
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "patch",
+      "reason": "Use the active package to format sanitized window and control context while preserving consent, input limits and emergency stop in the driver."
+    }
+  ]
+}

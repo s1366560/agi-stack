@@ -204,6 +204,9 @@ pub struct TenantSseEnvelope {
 
 /// Shared state owned by one activated `agistack.opensky` plugin instance.
 pub struct OpenskyState {
+    pub(crate) presentation: crate::policies::Presentation,
+    #[cfg(feature = "legacy")]
+    pub(crate) legacy_policy: Option<fn(&str, Value) -> Option<Value>>,
     host: ScopedHostApi,
     pub(crate) sharing: crate::sharing::ScreenSharing,
     pub(crate) workflow_lock: tokio::sync::Mutex<()>,
@@ -231,6 +234,9 @@ impl OpenskyState {
         let (sse_tx, _) = broadcast::channel(SSE_BUFFER_CAPACITY);
         let (cancel_epoch_tx, _) = tokio::sync::watch::channel(1u64);
         let state = Self {
+            #[cfg(feature = "legacy")]
+            legacy_policy: None,
+            presentation: Default::default(),
             host: host.clone(),
             sharing: crate::sharing::ScreenSharing::default(),
             workflow_lock: tokio::sync::Mutex::new(()),

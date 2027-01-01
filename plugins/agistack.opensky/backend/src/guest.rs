@@ -1,7 +1,5 @@
 //! Independent desktop policy, route selection, tool advertisement and SSE framing.
-use agistack_opensky_contracts::{
-    resource::operation, OpenskyStreamEvent, OPENSKY_PLUGIN_ID, TOOL_DESKTOP,
-};
+use agistack_opensky_contracts::{resource::operation, OpenskyStreamEvent};
 use agistack_plugin_sdk::{PluginError, PluginHttpResponse};
 use serde_json::{json, Value};
 #[cfg(target_arch = "wasm32")]
@@ -63,57 +61,8 @@ mod entry {
     }
 }
 
-fn catalog(mut payload: Value) -> Value {
-    let mut tools = payload["tools"].as_array().cloned().unwrap_or_default();
-    if !tools.iter().any(|t| t["name"] == TOOL_DESKTOP) {
-        tools.push(desktop_tool_catalog_entry());
-    }
-    payload["tools"] = json!(tools);
-    json!({"payload":payload})
-}
-
-fn desktop_tool_catalog_entry() -> Value {
-    json!({
-        "name": TOOL_DESKTOP,
-        "plugin_id": OPENSKY_PLUGIN_ID,
-        "description": "Execute a validated closed-set batch of desktop actions (click, double_click, right_click, middle_click, move, drag, scroll, type, press, wait, screenshot, label, zoom, click_control) behind risk classification, Host consent, and post-approval drift verification.",
-        "read_only": false,
-        "mutating": true,
-        "elevated": true,
-        "host_consent_surface": true,
-        "input_schema": {
-            "type": "object",
-            "required": ["actions"],
-            "properties": {
-                "actions": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 16,
-                    "items": {
-                        "type": "object",
-                        "required": ["action", "effect"],
-                        "properties": {
-                            "action": { "type": "string" },
-                            "effect": { "type": "string" },
-                            "x": { "type": "number", "minimum": 0, "maximum": 1000 },
-                            "y": { "type": "number", "minimum": 0, "maximum": 1000 },
-                            "to_x": { "type": "number", "minimum": 0, "maximum": 1000 },
-                            "to_y": { "type": "number", "minimum": 0, "maximum": 1000 },
-                            "w": { "type": "number", "minimum": 0, "maximum": 1000 },
-                            "h": { "type": "number", "minimum": 0, "maximum": 1000 },
-                            "dx": { "type": "integer", "minimum": -3000, "maximum": 3000 },
-                            "dy": { "type": "integer", "minimum": -3000, "maximum": 3000 },
-                            "text": { "type": "string" },
-                            "control_ref": { "type": "string" },
-                            "duration_ms": { "type": "integer", "minimum": 0, "maximum": 15000 }
-                        }
-                    }
-                },
-                "display_id": { "type": "string" },
-                "window_only": { "type": "boolean" }
-            }
-        }
-    })
+fn catalog(payload: Value) -> Value {
+    json!({"payload": crate::policy::catalog(payload)})
 }
 
 fn frame(mut page: PluginHttpResponse) -> Result<PluginHttpResponse, PluginError> {

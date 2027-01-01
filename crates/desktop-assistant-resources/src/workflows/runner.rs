@@ -500,7 +500,7 @@ mod tests {
         #[async_trait::async_trait]
         impl ZeroPrivilegePlugin for CaptureHostPlugin {
             fn manifest(&self) -> agistack_runtime::PluginManifestV2 {
-                crate::OpenskyPlugin::build_manifest()
+                crate::manifest()
             }
 
             async fn activate(
@@ -594,7 +594,7 @@ mod tests {
         #[async_trait::async_trait]
         impl ZeroPrivilegePlugin for CaptureHostPlugin {
             fn manifest(&self) -> agistack_runtime::PluginManifestV2 {
-                crate::OpenskyPlugin::build_manifest()
+                crate::manifest()
             }
 
             async fn activate(

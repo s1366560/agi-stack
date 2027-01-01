@@ -13,7 +13,6 @@ use serde_json::Value;
 
 use crate::commands::execute_command;
 use crate::plugin::OpenskyState;
-use crate::policy::parse_protocol_command;
 
 /// Maps an internal Opensky mode string onto the closed HUD mode set accepted
 /// by `DesktopControlPort` (`idle|listening|acting|reviewing|learning|reply|trouble|standby`).
@@ -357,7 +356,6 @@ pub(crate) fn spawn_prompt_submitted_event(state: &Arc<OpenskyState>, payload: &
             return;
         }
         let principal = PrincipalContext::local_desktop();
-        let is_local = parse_protocol_command(&text).is_some();
         let req = OpenskyCommandRequest {
             text,
             locale: None,
@@ -371,7 +369,7 @@ pub(crate) fn spawn_prompt_submitted_event(state: &Arc<OpenskyState>, payload: &
                 if st.cancel_epoch() != submitted_cancel_epoch {
                     return;
                 }
-                if is_local && resp.status != "stopped" {
+                if resp.handled_locally && resp.status != "stopped" {
                     if !resp.message.trim().is_empty() {
                         publish_hud_note(
                             &st,
