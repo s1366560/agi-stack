@@ -12,7 +12,7 @@ import {startHost} from './lib/host_process.mjs';
 import {signedPackages, releaseTimeout} from './lib/signed_packages.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {buildAutomationRelease} from './lib/automation_release.mjs';
-import {descriptor, patchSource, patchVersion, probeKey} from './lib/delivery_patch.mjs';
+import {descriptor, packRelease, patchVersion, probeKey} from './lib/delivery_patch.mjs';
 
 const envelope = 'automations';
 const children = ['orchestration', 'workflows'];
@@ -94,8 +94,8 @@ test('every signed plugin upgrades and rolls back independently on one standalon
   const current = new Map();
   const next = new Map();
   for (const id of order) {
-    current.set(prefix(id), publish(kit.pack(id)));
-    next.set(prefix(id), publish(kit.pack(id, patchSource(kit.stage, id))));
+    current.set(prefix(id), publish(packRelease(kit, id, false)));
+    next.set(prefix(id), publish(packRelease(kit, id, true)));
     t.diagnostic('signed and published ' + id);
   }
   const old = publish(buildAutomationRelease(kit, current, kit.stage));
@@ -121,6 +121,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     applied(await installLocalPluginAndWait(host, file, {acceptRisk:false, timeoutMs:120000}), basename(file));
   }
   for (const id of order) await install(current.get(prefix(id)));
+  const grants = new Map((await programs()).map(p => [p.id, [...p.permissions_granted].sort()]));
   const {session_id} = await host.createSession({title:'Delivery continuity'});
   const refresh = await post(api + '/market/indexes/refresh', {index_id:'agistack-local'});
   assert.ok(refresh.some(r => r.id === 'agistack-local' && r.ok));
@@ -133,7 +134,10 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     const row = (await programs()).find(p => p.id === manifest.id);
     assert.equal(row?.state, 'active', id);
     assert.equal(row.version, v, id);
+    assert.equal(row.enabled, true, id);
+    assert.deepEqual([...row.permissions_granted].sort(), grants.get(manifest.id), id);
     if (manifest.runtime.kind === 'mcp') {
+      assert.equal(row.name, patched ? manifest.name + ' ' + v : manifest.name, id);
       const status = await get('/api/v1/p/' + manifest.id + '/status');
       assert.equal(status.servers.length, 1, id);
       return;
@@ -175,7 +179,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     const live = await view(id);
     assert.equal(live.previous_artifact, before.artifact, id);
     assert.notEqual(live.artifact, before.artifact, id);
-    assert.ok(live.revision > before.revision, id);
+    assert.ok(BigInt(live.revision) > BigInt(before.revision), id);
     await probe(subject, true);
     assert.deepEqual(peerSnapshot(host, changing), fixed);
     if (bundle) assert.deepEqual(await view('orchestration'), sibling);
@@ -185,7 +189,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     const back = await view(id);
     assert.equal(back.artifact, before.artifact, id);
     assert.equal(back.previous_artifact, live.artifact, id);
-    assert.ok(back.revision > live.revision, id);
+    assert.ok(BigInt(back.revision) > BigInt(live.revision), id);
     assert.equal(await probe(subject, false), originalStatus, id);
     assert.deepEqual(peerSnapshot(host, changing), fixed);
     if (bundle) assert.deepEqual(await view('orchestration'), sibling);
@@ -200,5 +204,6 @@ test('every signed plugin upgrades and rolls back independently on one standalon
   host = await startHost(options);
   assert.deepEqual(peerSnapshot(host, []), restored);
   for (const id of order) await probe(id, false);
+  await get('/api/v1/p/agistack.agent-runtime/sessions/' + session_id + '/events');
   assert.equal(digest(binary), frozen);
 });
