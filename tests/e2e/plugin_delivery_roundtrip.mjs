@@ -5,12 +5,12 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {accessSync, constants, mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
-import {basename, join} from 'node:path';
+import {basename, dirname, join} from 'node:path';
 import test from 'node:test';
 import {assertBinaryExists, REPO_ROOT} from './lib/env.mjs';
 import {startMockBrowserBridgeServer} from './lib/mcp_stdio.mjs';
 import {startHost} from './lib/host_process.mjs';
-import {signedPackages, releaseTimeout} from './lib/signed_packages.mjs';
+import {packTimeout, signedPackages, releaseTimeout} from './lib/signed_packages.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {buildAutomationRelease} from './lib/automation_release.mjs';
 import {descriptor, packRelease, patchVersion, probeKey} from './lib/delivery_patch.mjs';
@@ -71,7 +71,15 @@ test('every signed plugin upgrades and rolls back independently on one standalon
 }, async t => {
   const clangd = process.env.AGISTACK_TEST_CLANGD || '/usr/bin/clangd';
   accessSync(clangd, constants.X_OK);
-  const kit = signedPackages();
+  // Only the consumer may execute the Host. Exercise the standalone publisher
+  // for the entire delivery chain, including both nested component archives.
+  const binary = assertBinaryExists('host');
+  const frozen = digest(binary);
+  const publisher = join(dirname(binary), 'agistack-plugin' + (process.platform === 'win32' ? '.exe' : ''));
+  accessSync(publisher, constants.X_OK);
+  const kit = signedPackages({
+    cli: (...args) => execFileSync(publisher, args, {stdio: 'pipe', timeout:packTimeout(args[0])}),
+  });
   let host, bridge;
   t.after(async () => {
     await host?.stop();
@@ -79,8 +87,6 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     kit.cleanup();
   });
   const {dir, publish, verifyIndex} = market(kit);
-  const binary = assertBinaryExists('host');
-  const frozen = digest(binary);
   const contract = JSON.parse(execFileSync(binary, ['export-contracts', '--require-plugin-host']));
   assert.deepEqual(contract.service_contracts, {}, 'standalone distribution must omit legacy services');
   const ids = readdirSync(join(REPO_ROOT,'plugins'), {withFileTypes:true})
