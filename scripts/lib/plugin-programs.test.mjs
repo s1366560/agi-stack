@@ -82,12 +82,25 @@ function fixture(t) {
   return stage;
 }
 
-test('all six variants reach signed MCP and native companion packages via the actual plugin CLI', (t) => {
+// The desktop MCP packages can be reviewed independently of the Wasm build
+// used by the UI companion and helper.
+test('all six variants reach signed MCP packages via the actual plugin CLI', t => {
+  reviewSignedPackages(t, PROGRAM_SPECS.filter(spec => spec.kind === 'mcp'));
+});
+
+test('all six variants reach signed native companion and helper packages via the actual plugin CLI', t => {
+  reviewSignedPackages(t, PROGRAM_SPECS.filter(spec => spec.kind !== 'mcp'));
+});
+
+function reviewSignedPackages(t, selected) {
+  assert.ok(selected.length);
   const stage = fixture(t);
   const source = join(stage, 'plugins');
   assemblePrograms(join(stage, 'downloads'), source);
   const debug = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug');
-  const host = existsSync(join(debug, 'agistack-plugin')) ? join(debug, 'agistack-plugin') : join(debug, 'agistack-host');
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const standalone = join(debug, 'agistack-plugin' + ext);
+  const host = existsSync(standalone) ? standalone : join(debug, 'agistack-host' + ext);
   const sharedWasmTarget = process.env.AGISTACK_PLUGIN_WASM_TARGET_DIR
     || resolve(process.env.CARGO_TARGET_DIR || 'target', 'plugin-wasm-staged');
   const cliEnv = {
@@ -98,7 +111,7 @@ test('all six variants reach signed MCP and native companion packages via the ac
   const cli = (...args) => execFileSync(host, ['plugin', ...args], { cwd: stage, env: cliEnv, stdio: 'pipe' });
   cli('keygen', '--out', 'test.key');
   writeFileSync(join(stage, 'trust.json'), JSON.stringify([readFileSync(join(stage, 'test.pub'), 'utf8').trim()]));
-  for (const { plugin, program, kind } of PROGRAM_SPECS) {
+  for (const { plugin, program, kind } of selected) {
     const dir = join(source, `agistack.${plugin}`);
     const version = /^version = "(.*?)"/m.exec(readFileSync(join(dir, 'agistack-plugin.toml'), 'utf8'))[1];
     const pkg = `dist/agistack.${plugin}-${version}.agipkg`;
@@ -130,10 +143,11 @@ test('all six variants reach signed MCP and native companion packages via the ac
       assert.equal(restrictedMcp(manifest), false);
     }
   }
-});
+}
 
 test('missing, mismatched and truncated variants cannot silently narrow MCP or companion releases', (t) => {
-  for (const binName of ['agistack-browser-mcp.exe', 'agistack-cua-helper.exe', 'agistack-opensky-ui.exe']) {
+  for (const { program } of PROGRAM_SPECS) {
+    const binName = program + '.exe';
     for (const data of [null, stub('windows', true), stub('macos', false), Buffer.from('MZ')]) {
       const stage = fixture(t);
       const file = join(stage, 'downloads', 'mcp-windows-x86_64', binName);

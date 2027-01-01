@@ -14,7 +14,8 @@ export function packageProgram(kit, id, version, script, edit = text => text) {
   if (script !== null) {
     const target = join(source, 'programs', os + '-' + arch);
     mkdirSync(target,{recursive:true});
-    writeFileSync(join(target,'agistack-' + id + '-mcp'), script, {mode:0o700});
+    const suffix = os === 'windows' ? '.exe' : '';
+    writeFileSync(join(target,'agistack-' + id + '-mcp' + suffix), script, {mode:0o700});
   }
   return kit.pack(id,source);
 }

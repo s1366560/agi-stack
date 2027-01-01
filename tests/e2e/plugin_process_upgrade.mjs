@@ -27,7 +27,7 @@ function reaped(pid) {
 }
 
 test('desktop Browser crosses v2 to v3, upgrades and rolls back without losing its fixed loopback target',
-  {timeout:300000,skip:process.platform==='win32'},async t=>{
+  {timeout:300000},async t=>{
     const kit=signedPackages();
     const bridge=await startMockBrowserBridgeServer();
     let host;
