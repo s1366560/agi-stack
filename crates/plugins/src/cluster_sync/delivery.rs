@@ -260,6 +260,7 @@ impl PluginManager {
         ledger: &crate::log_store::InstalledVersionsLedger,
         mounted: &BTreeMap<String, String>,
         patch: &ProfilePatchFile,
+        drain_timeout: Duration,
     ) -> Result<BTreeMap<String, PluginDrain>, String> {
         let mut guards = BTreeMap::new();
         for (id, pkg) in packages {
@@ -297,7 +298,7 @@ impl PluginManager {
             {
                 return Err("plugin_manager/parallel_slots_busy".into());
             }
-            let guard = tokio::time::timeout(Duration::from_secs(30), self.kernel.drain_plugin(id))
+            let guard = tokio::time::timeout(drain_timeout, self.kernel.drain_plugin(id))
                 .await
                 .map_err(|_| "plugin_manager/parallel_slots_busy: active calls")?
                 .map_err(|err| err.to_string())?;

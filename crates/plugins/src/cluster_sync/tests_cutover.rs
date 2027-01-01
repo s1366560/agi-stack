@@ -16,6 +16,7 @@ use crate::{agipkg, ClusterUpdateOptions, PluginManager, PluginTaskStatus, Plugi
 
 const SERVICE: &str = "event:request:host.service.notes";
 const CONSUMER: &str = "test.consumer";
+const INDEPENDENT: &str = "test.independent";
 
 #[derive(Clone)]
 struct Notes(PluginManifestV2);
@@ -106,8 +107,9 @@ async fn signed_cluster_cutover_keeps_the_consumer_and_drains_the_old_service() 
         .unwrap();
     run(&writer, &dep.id).await;
     peer.reconcile_from_cluster_once().await.unwrap();
-    let activation = |pm: &PluginManager| pm.kernel().execution_activation(CONSUMER).unwrap();
-    let peers = [activation(&writer), activation(&peer)];
+    let activation = |pm: &PluginManager| {
+        [CONSUMER, INDEPENDENT].map(|row| pm.kernel().execution_activation(row).unwrap())
+    };
     let resolve = || peer.kernel().execution_model_handle::<u64>();
     let stream = resolve().unwrap();
 
@@ -132,6 +134,43 @@ async fn signed_cluster_cutover_keeps_the_consumer_and_drains_the_old_service() 
         expected_sha256: Some(review.expected_sha256.clone()),
         ..Default::default()
     };
+    // A concurrent publication changes the reviewed profile. Stale consent
+    // must not pause either replica, revoke the old grants or move its slot.
+    let previous = peer.parallel_entry(id).unwrap();
+    let mut independent = consumer.clone();
+    independent.id = INDEPENDENT.into();
+    independent.dependencies.clear();
+    let path = sign_test_manifest(root, &independent, "independent", &key);
+    let other = writer
+        .enqueue_install_cluster(install_req(path.display().to_string()), Default::default())
+        .await
+        .unwrap();
+    run(&writer, &other.id).await;
+    peer.reconcile_from_cluster_once().await.unwrap();
+    let peers = [activation(&writer), activation(&peer)];
+    let previous_patch = peer.patch_revision().unwrap();
+    let stale = writer
+        .enqueue_update_cluster(
+            id,
+            request.clone(),
+            ClusterUpdateOptions {
+                review: Some(review),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(stale.contains("review again"), "{stale}");
+    for pm in [&writer, &peer] {
+        assert_eq!(pm.parallel_entry(id).as_ref(), Some(&previous));
+        assert!(pm.kernel().execution_model_handle::<u64>().is_some());
+    }
+    let review = writer
+        .inspect_spec(&spec)
+        .await
+        .unwrap()
+        .update_review
+        .unwrap();
     let task = writer
         .enqueue_update_cluster(
             id,
@@ -176,6 +215,25 @@ async fn signed_cluster_cutover_keeps_the_consumer_and_drains_the_old_service() 
     assert_eq!(activation(&peer), peers[1]);
     blobs.tamper(sha, generation, std::fs::read(spec).unwrap());
 
+    // Use the production reconcile path with a shorter drain budget. The
+    // desired revision moved, but the local revision, grants and activation
+    // must stay unchanged and old admission must reopen for a later retry.
+    let timed_out = peer
+        .reconcile_with_drain_timeout(Duration::from_millis(20))
+        .await
+        .unwrap_err();
+    assert!(timed_out.contains("active calls"), "{timed_out}");
+    assert!(resolve().is_some());
+    assert_eq!(peer.kernel().active_manifest(id).unwrap(), old);
+    assert_eq!(
+        peer.kernel().permissions().plugin_grants(id),
+        old.permissions.required
+    );
+    assert_eq!(peer.patch_revision().unwrap(), previous_patch);
+    assert_eq!(peer.parallel_entry(id).as_ref(), Some(&previous));
+    assert_eq!(peer.adapter_usage().await.unwrap()["complete"], false);
+    assert_eq!([activation(&writer), activation(&peer)], peers);
+
     let mut sync = Box::pin(peer.reconcile_from_cluster_once());
     tokio::select! {
         done = &mut sync => panic!("cutover passed a live stream: {done:?}"),
@@ -187,10 +245,28 @@ async fn signed_cluster_cutover_keeps_the_consumer_and_drains_the_old_service() 
     }
     assert_eq!(activation(&peer), peers[1]);
     assert_eq!(peer.kernel().active_manifest(id).unwrap(), old);
+    assert_eq!(peer.patch_revision().unwrap(), previous_patch);
+    assert_eq!(peer.parallel_entry(id).as_ref(), Some(&previous));
     drop(stream);
     sync.await.unwrap();
     assert_eq!(peer.kernel().active_manifest(id).unwrap(), next);
     assert_eq!(activation(&peer), peers[1]);
+
+    assert_eq!(peer.parallel_entry(id), writer.parallel_entry(id));
+    for pm in [&writer, &peer] {
+        let report = pm.adapter_usage().await.unwrap();
+        assert_eq!(report["complete"], true, "{report}");
+        let slots = report["slots"].as_array().unwrap();
+        let slot = |role: &str| {
+            slots
+                .iter()
+                .find(|s| s["plugin_id"] == id && s["slot"] == role)
+                .unwrap()
+        };
+        assert_eq!(slot("current")["state"], "independent");
+        assert_eq!(slot("previous")["state"], "requires_adapter");
+        assert_eq!(slot("previous")["service"], "notes");
+    }
 
     let revision = writer.parallel_release(id).await.unwrap().revision;
     let review = writer.rollback_review(id, revision).unwrap();
@@ -202,4 +278,30 @@ async fn signed_cluster_cutover_keeps_the_consumer_and_drains_the_old_service() 
     peer.reconcile_from_cluster_once().await.unwrap();
     assert!(resolve().is_some());
     assert_eq!([activation(&writer), activation(&peer)], peers);
+
+    // A safe-mode replica deliberately has no external projection. Its
+    // empty report must never be considered proof of adapter retirement.
+    peer.external_disabled
+        .store(true, std::sync::atomic::Ordering::Release);
+    peer.reconcile_from_cluster_once().await.unwrap();
+    let hidden = peer.adapter_usage().await.unwrap();
+    assert_eq!(hidden["slots"], json!([]));
+    assert_eq!(hidden["complete"], false);
+    assert!(resolve().is_none());
+    let report = writer.adapter_usage().await.unwrap();
+    assert_eq!(report["complete"], true);
+    assert!(report["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["plugin_id"] == id && s["slot"] == "current" && s["service"] == "notes"));
+    peer.external_disabled
+        .store(false, std::sync::atomic::Ordering::Release);
+    peer.reconcile_from_cluster_once().await.unwrap();
+    let restored = peer.adapter_usage().await.unwrap();
+    assert_eq!(restored["complete"], true);
+    assert_eq!(restored["revision"], report["revision"]);
+    assert_eq!(restored["mounted"], report["mounted"]);
+    assert_eq!(peer.parallel_entry(id), writer.parallel_entry(id));
+    assert!(resolve().is_some());
 }

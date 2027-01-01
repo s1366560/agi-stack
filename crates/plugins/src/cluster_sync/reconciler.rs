@@ -27,6 +27,14 @@ impl PluginManager {
     /// Reconcile this replica's local `emptyDir`, `trusted_publishers.json`, `profile.patch.yaml`,
     /// `installed-versions.json`, `ClientAssetIndex`, and `HostKernel` to authoritative PG state.
     pub async fn reconcile_from_cluster_once(&self) -> Result<ClusterReplicaReadiness, String> {
+        self.reconcile_with_drain_timeout(Duration::from_secs(30))
+            .await
+    }
+
+    pub(super) async fn reconcile_with_drain_timeout(
+        &self,
+        drain_timeout: Duration,
+    ) -> Result<ClusterReplicaReadiness, String> {
         let rt = self
             .cluster_runtime()
             .ok_or_else(|| "cluster backend is not attached".to_string())?;
@@ -114,7 +122,7 @@ impl PluginManager {
         // Step 2: Materialize & zero-trust locally re-verify every desired package from
         // --seed-plugins-dir (if SHA-256 matches) or untrusted S3 transport.
         match self
-            .apply_desired_snapshot_locked(&snap, &rt, next_patch)
+            .apply_desired_snapshot_locked(&snap, &rt, next_patch, drain_timeout)
             .await
         {
             Ok(()) => {
@@ -352,6 +360,7 @@ impl PluginManager {
         snap: &ClusterDesiredSnapshot,
         rt: &super::ClusterPluginRuntime,
         next_patch: ProfilePatchFile,
+        drain_timeout: Duration,
     ) -> Result<(), String> {
         let mut next_packages: BTreeMap<String, InstalledPackageState> = BTreeMap::new();
         let mut next_ledger = InstalledVersionsLedger::default();
@@ -401,7 +410,13 @@ impl PluginManager {
         // atomically swap local patch + ledger + packages projection.
         let serial = self.lock_profile().await?;
         let drains = self
-            .drain_cluster_migrations(&next_packages, &next_ledger, &prev_dir_shas, &next_patch)
+            .drain_cluster_migrations(
+                &next_packages,
+                &next_ledger,
+                &prev_dir_shas,
+                &next_patch,
+                drain_timeout,
+            )
             .await?;
         for swap in pending_swaps {
             self.commit_non_parallel_swap(swap)?;
