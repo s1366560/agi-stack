@@ -12,7 +12,7 @@ import {randomSecret, waitUntil} from './lib/env.mjs';
 import {releaseTimeout} from './lib/signed_packages.mjs';
 import {pgFixture, fixtureAdminPassword} from './lib/plan_pg.mjs';
 import {startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
-import {descriptor, patchVersion} from './lib/delivery_patch.mjs';
+import {descriptor, packRelease, patchVersion} from './lib/delivery_patch.mjs';
 import {fixtureSource, writeFixtureManifest} from './lib/packaged_fixture.mjs';
 import {
   api, children, control, digest, envelope, livePeers, prefix, probeRelease, publishCatalog,
@@ -136,6 +136,10 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   // slot, release revision or running instance may be changed by either task.
   const workflows = current.get(prefix('workflows'));
   const initial = desired(store);
+  // Host-local workspace and PTY mounts are never available on a Cloud pod.
+  const localWorkspace = packRelease(kit,'dev-workspace',false);
+  await rejected(await post(api+'/install',{spec:localWorkspace}),/ERR_CLIENT_UPGRADE_REQUIRED/);
+  assert.deepEqual(desired(store),initial);
   await rejected(await post(api+'/install',{spec:workflows}),/dependency.*agent-runtime/);
   assert.deepEqual(desired(store),initial);
   await install(current.get(prefix('agent-runtime')));

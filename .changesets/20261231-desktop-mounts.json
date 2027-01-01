@@ -7,7 +7,7 @@
       "plugin_id": "agistack.dev-workspace",
       "bump": "minor",
       "prerelease_tag": null,
-      "reason": "Bind authorized workspace operations to the original caller and preserve active PTYs across compatible releases."
+      "reason": "Declare the desktop-only mount requirement explicitly, bind authorized workspace operations to the original caller and preserve active PTYs across compatible releases."
     }
   ]
 }
