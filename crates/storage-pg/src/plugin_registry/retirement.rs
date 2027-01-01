@@ -159,11 +159,42 @@ impl PgPluginRegistryStore {
             return Err(conflict());
         };
         if !agistack_runtime::is_valid_plugin_id(id)
-            || !mutation.upsert_packages.is_empty()
             || !mutation.upsert_rows.is_empty()
             || mutation.delete_rows != mutation.delete_packages
         {
             return Err(conflict());
+        }
+        // Detaching a distribution envelope may return its members to
+        // standalone management. Only the ownership label and revision may
+        // change, never a release, installation identity or row authority.
+        for next in &mutation.upsert_packages {
+            let row = sqlx::query(
+                "SELECT * FROM plugin_desired_packages
+                WHERE project_id=$1 AND profile_name=$2 AND plugin_id=$3 FOR UPDATE",
+            )
+            .bind(&self.project_id)
+            .bind(&self.profile_name)
+            .bind(&next.plugin_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(storage)?
+            .ok_or_else(conflict)?;
+            let mut current = super::desired_types::map_package_row(&row);
+            if next.plugin_id == *id
+                || current.source != format!("component:{id}")
+                || next.source != "local"
+            {
+                return Err(conflict());
+            }
+            current.source.clone_from(&next.source);
+            current.parallel_revision = current
+                .parallel_revision
+                .checked_add(1)
+                .ok_or_else(conflict)?;
+            current.updated_at_ms = next.updated_at_ms;
+            if current != *next {
+                return Err(conflict());
+            }
         }
         let (version, signer, manifest): (String, Option<String>, Value) = sqlx::query_as(
             "SELECT p.current_version, a.signer_key_id, a.manifest_json

@@ -348,3 +348,65 @@ async fn pg_live_retirement_rechecks_writes_waiting_on_namespace_lock() {
         Some("55000")
     );
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL PostgreSQL instance"]
+async fn pg_live_retirement_detaches_members_but_cannot_replace_their_slots() {
+    let Some(store) = connect_live_store().await else {
+        return;
+    };
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let reg = store
+        .plugin_registry(&format!("group_{suffix}"), "cloud", None)
+        .unwrap();
+    let parent = format!("test.parent{suffix}");
+    let member = format!("test.member{suffix}");
+    let mut install = DesiredStateMutation::default();
+    for (id, sha, source) in [
+        (&parent, SHA_1, "local".into()),
+        (&member, SHA_2, format!("component:{parent}")),
+    ] {
+        seed_active_artifact(&reg, id, "1.0.0", sha, sha).await;
+        install.upsert_packages.push(PluginDesiredPackageRecord {
+            plugin_id: id.clone(),
+            installation_id: format!("inst-{id}"),
+            parallel_revision: 1,
+            current_archive_sha256: sha.into(),
+            current_dir_sha256: sha.into(),
+            current_version: "1.0.0".into(),
+            previous_archive_sha256: None,
+            previous_dir_sha256: None,
+            previous_version: None,
+            source,
+            unavailable_optional_json: json!([]),
+            updated_at_ms: 1,
+        });
+    }
+    reg.commit_desired_mutation(&install).await.unwrap();
+    let before = reg.get_desired_snapshot().await.unwrap().unwrap();
+    let mut detached = install.upsert_packages[1].clone();
+    detached.parallel_revision += 1;
+    detached.source = "local".into();
+    let mut mutation = DesiredStateMutation {
+        expected_desired_revision: before.head.desired_revision,
+        delete_packages: vec![parent.clone()],
+        delete_rows: vec![parent.clone()],
+        upsert_packages: vec![detached.clone()],
+        retire_scoped_keys: Some(Vec::new()),
+        ..Default::default()
+    };
+    mutation.upsert_packages[0]
+        .installation_id
+        .push_str("-different");
+    assert!(reg.commit_desired_mutation(&mutation).await.is_err());
+    assert_eq!(reg.get_desired_snapshot().await.unwrap().unwrap(), before);
+    mutation.upsert_packages[0] = detached.clone();
+    reg.commit_desired_mutation(&mutation).await.unwrap();
+    let after = reg.get_desired_snapshot().await.unwrap().unwrap();
+    assert_eq!(
+        after.head.desired_revision,
+        before.head.desired_revision + 1
+    );
+    detached.updated_at_ms = after.packages[0].updated_at_ms;
+    assert_eq!(after.packages, vec![detached]);
+}
