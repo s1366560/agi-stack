@@ -46,7 +46,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
   bridge = await startMockBrowserBridgeServer();
   Object.assign(kit.options.env, {
     AGISTACK_BROWSER_BRIDGE_URL: bridge.wsUrl, AGISTACK_BROWSER_BRIDGE_TOKEN: undefined,
-    AGISTACK_LSP_LANGUAGE: 'c', AGISTACK_LSP_COMMAND: clangd, AGISTACK_LSP_ARGS: undefined,
+    AGISTACK_LSP_LANGUAGE: undefined, AGISTACK_LSP_COMMAND: undefined, AGISTACK_LSP_ARGS: undefined,
   });
   writeFileSync(join(kit.options.workspaceDir, 'main.c'), 'int main(void) { return 0; }\n');
   // This optional permission must be granted before the first publication
@@ -58,6 +58,9 @@ test('every signed plugin upgrades and rolls back independently on one standalon
   writeFileSync(join(kit.options.dataDir, 'profiles/desktop/profile.patch.yaml'), JSON.stringify({
     version: 2, revision: 0, rows: {
       'agistack.browser': {config: {bridge_url: bridge.wsUrl}},
+      // An independently built LSP is not the host sibling. Use the approved
+      // settings mapping instead of relying on sibling environment forwarding.
+      'agistack.lsp': {config: {command: clangd, language: 'c'}},
       [opensky.id]: {granted_permissions: openskyGrants},
     },
   }), {flag: 'wx'});
