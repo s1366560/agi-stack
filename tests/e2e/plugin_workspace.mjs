@@ -48,7 +48,7 @@ for (const legacy of [false,true]) test('signed LSP replacements preserve disabl
   const override = () => publish('1.2.0','args = ["--workspace", "/"]');
   // The v3 compiler rejects this earlier. Also verify that a broken but signed
   // replacement leaves the existing live connection and release untouched.
-  if (!legacy) assert.throws(override, /desktop stdio|invalid desktop|stdio profile/);
+  if (!legacy) assert.throws(override, /manifest schema mismatch at \/runtime\/mcp_servers\/0|invalid desktop stdio profile/);
   const incompatible = legacy ? override() : packageProgram(kit,'lsp','1.3.0','invalid program');
   host = await startHost(options);
   await kit.install(host,['dev-workspace','mcp']);

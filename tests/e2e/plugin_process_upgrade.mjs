@@ -44,7 +44,7 @@ test('desktop Browser crosses v2 to v3, upgrades and rolls back without losing i
     const next=packageProgram(kit,'browser','1.1.0',null);
     assert.throws(()=>packageProgram(kit,'browser','1.2.0',null,text=>text.replace(
       'transport = "stdio"', 'transport = "stdio"\nargs = ["--bridge-url","ws://outside.invalid"]'
-    )),/desktop stdio|invalid desktop|stdio profile/);
+    )),/manifest schema mismatch at \/runtime\/mcp_servers\/0|invalid desktop stdio profile/);
     host=await startHost({...kit.options,skipDefaultPlugins:true});
     const pid=host.child.pid;
     await kit.install(host,['mcp']);

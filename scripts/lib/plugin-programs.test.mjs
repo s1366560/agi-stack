@@ -4,6 +4,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symli
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { restrictedMcp } from '../plugin-governance/restricted-mcp.mjs';
 import {
   PROGRAM_SPECS,
   assemblePrograms,
@@ -115,7 +116,18 @@ test('all six variants reach signed MCP and native companion packages via the ac
       assert.equal(manifest.ui.native_companion.program, 'agistack-opensky-ui');
       assert.deepEqual(Object.keys(manifest.ui.native_companion.program_variants).sort(), allTargets);
     } else {
-      assert.deepEqual(Object.keys(manifest.runtime.mcp_servers[0].program_variants).sort(), allTargets);
+      assert.equal(manifest.schema_version, '3.0');
+      assert.equal(manifest.sdk_api_version, '3.0.0');
+      assert.deepEqual(manifest.compatibility.required_capabilities, ['host_port:desktop_stdio:v1']);
+      assert.deepEqual(manifest.compatibility.platforms, ['desktop']);
+      assert.equal(manifest.runtime.mcp_servers.length, 1);
+      const [server] = manifest.runtime.mcp_servers;
+      assert.equal(server.desktop_profile, plugin);
+      assert.equal(server.program, program);
+      assert.equal(server.sidecar_bin, program);
+      assert.equal(server.workspace_snapshot, plugin === 'lsp' ? true : undefined);
+      assert.deepEqual(Object.keys(server.program_variants).sort(), allTargets);
+      assert.equal(restrictedMcp(manifest), false);
     }
   }
 });

@@ -6,14 +6,14 @@ export const DESKTOP_STDIO = 'host_port:desktop_stdio:v1';
 
 // Match PluginManifestV2::desktop_stdio_profile for source manifests.
 // The packager, never the source, supplies program_variants.
-function desktopMcp(manifest) {
+function desktopMcp(manifest, packed = false) {
   const servers = manifest.runtime?.mcp_servers;
   const settings = manifest.settings?.defaults;
   const platforms = manifest.compatibility?.platforms;
+  const caps = manifest.compatibility?.required_capabilities;
   if (!manifest.delivery || !Array.isArray(servers) || servers.length !== 1
       || platforms?.length !== 1 || platforms[0] !== 'desktop' || settings?.sidecar_bin !== ''
-      || !manifest.compatibility.required_capabilities?.includes(DESKTOP_STDIO)
-      || manifest.compatibility.required_capabilities.includes(RESTRICTED_STDIO)) return false;
+      || !Array.isArray(caps) || !caps.includes(DESKTOP_STDIO) || caps.includes(RESTRICTED_STDIO)) return false;
   const server = servers[0];
   const profile = server?.desktop_profile;
   if (profile === 'browser') {
@@ -26,28 +26,32 @@ function desktopMcp(manifest) {
     && server.program === `agistack-${profile}-mcp` && server.sidecar_bin === server.program
     && server.transport === 'stdio' && server.enabled === true
     && Object.keys(server).every(key => ['name', 'program', 'sidecar_bin', 'desktop_profile',
-      'enabled', 'transport', 'workspace_snapshot'].includes(key));
+      'enabled', 'transport', 'workspace_snapshot'].includes(key)
+      || (packed && key === 'program_variants'));
 }
 
 export function restrictedMcp(manifest) {
-  return manifest?.schema_version === '3.0' && manifest.runtime?.kind === 'mcp' && !desktopMcp(manifest);
+  // Classification also runs on the signed envelope during readiness checks.
+  // Only the packager can add variants. Source validation below stays strict.
+  return manifest?.schema_version === '3.0' && manifest.runtime?.kind === 'mcp' && !desktopMcp(manifest, true);
 }
 
 export function restrictedMcpError(manifest) {
   const servers = manifest?.runtime?.mcp_servers;
+  const caps = manifest?.compatibility?.required_capabilities;
   if ((Array.isArray(servers) && servers.some(s => s?.desktop_profile !== undefined))
-      || manifest?.compatibility?.required_capabilities?.includes(DESKTOP_STDIO)) {
+      || (Array.isArray(caps) && caps.includes(DESKTOP_STDIO))) {
     return manifest.schema_version === '3.0' && manifest.runtime?.kind === 'mcp' && desktopMcp(manifest)
       ? null : 'Invalid desktop stdio profile, program, capability or launch overrides';
   }
   if (!restrictedMcp(manifest)) return null;
-  if (!manifest.compatibility?.required_capabilities?.includes(RESTRICTED_STDIO)) {
+  if (!Array.isArray(caps) || !caps.includes(RESTRICTED_STDIO)) {
     return `v3 MCP requires ${RESTRICTED_STDIO}`;
   }
   const allowed = new Set(['name', 'transport', 'program', 'sidecar_bin', 'enabled', 'required']);
   if (!Array.isArray(servers) || !servers.length
       || servers.some(s => !s || Object.keys(s).some(key => !allowed.has(key))
-        || typeof s.program !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(s.program)
+        || typeof s.program !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/.test(s.program)
         || s.program !== s.sidecar_bin || s.transport !== 'stdio' || (s.enabled !== undefined && s.enabled !== true) || s.required !== true)
       || new Set(servers.map(s => s.program)).size !== servers.length) {
     return 'Expected distinct signed v3 MCP stdio programs without arguments, environment or working directory';

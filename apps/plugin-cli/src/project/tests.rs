@@ -559,3 +559,85 @@ program = "agistack-opensky-ui"
     .unwrap();
     assert_eq!(fs::read(&resolved.path).unwrap(), b"signed-companion-bytes");
 }
+
+#[test]
+fn desktop_mcp_source_schema_accepts_real_profiles_and_rejects_substitutions() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("agistack-plugin.toml");
+    for (profile, source) in [
+        (
+            "browser",
+            include_str!("../../../../plugins/agistack.browser/agistack-plugin.toml"),
+        ),
+        (
+            "lsp",
+            include_str!("../../../../plugins/agistack.lsp/agistack-plugin.toml"),
+        ),
+    ] {
+        fs::write(&file, source).unwrap();
+        let manifest = super::check::source(dir.path(), true, true).unwrap();
+        assert_eq!(manifest.desktop_stdio_profile(), Some(profile));
+        for bad in [
+            source.replacen(
+                &format!("id = \"agistack.{profile}\""),
+                "id = \"example.other\"",
+                1,
+            ),
+            source.replace("host_port:desktop_stdio:v1", "host_port:restricted_stdio"),
+            source.replace("platforms = [\"desktop\"]", "platforms = [\"*\"]"),
+            source.replace("enabled = true", "enabled = true\nargs = [\"--override\"]"),
+            source.replace("enabled = true", "enabled = true\nrequired = true"),
+            source.replace("sidecar_bin = \"\"", "sidecar_bin = \"override\""),
+            if profile == "browser" {
+                source.replace(
+                    "enabled = true",
+                    "enabled = true\nworkspace_snapshot = true",
+                )
+            } else {
+                source.replace("workspace_snapshot = true", "workspace_snapshot = false")
+            },
+        ] {
+            fs::write(&file, bad).unwrap();
+            let error = super::check::source(dir.path(), true, true).unwrap_err();
+            assert!(
+                error.contains("manifest schema mismatch"),
+                "{profile}: {error}"
+            );
+        }
+        fs::write(
+            &file,
+            source.replace("enabled = true", "enabled = true\nprogram_variants = {}"),
+        )
+        .unwrap();
+        let error = super::check::source(dir.path(), true, true).unwrap_err();
+        assert!(error.contains("packager owns"), "{profile}: {error}");
+    }
+}
+
+#[test]
+fn generic_restricted_stdio_cannot_use_desktop_capabilities_or_command_bindings() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("agistack-plugin.toml");
+    let source = include_str!("../../../../scripts/examples/restricted-mcp/agistack-plugin.toml");
+    fs::write(&file, source).unwrap();
+    assert!(super::check::source(dir.path(), true, true)
+        .unwrap()
+        .desktop_stdio_profile()
+        .is_none());
+    for bad in [
+        source.replace("host_port:restricted_stdio", "host_port:desktop_stdio:v1"),
+        source.replace(
+            "transport = \"stdio\"",
+            "transport = \"stdio\"\ndesktop_profile = \"browser\"",
+        ),
+        source.replace(
+            "transport = \"stdio\"",
+            "transport = \"stdio\"\nargs = [\"extra\"]",
+        ),
+    ] {
+        fs::write(&file, bad).unwrap();
+        assert!(super::check::source(dir.path(), true, true)
+            .unwrap_err()
+            .contains("manifest schema mismatch"));
+    }
+}

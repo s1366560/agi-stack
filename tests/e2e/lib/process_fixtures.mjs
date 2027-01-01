@@ -8,7 +8,7 @@ import {legacyProgramManifest, packageProgram} from './program_package.mjs';
 const literal = JSON.stringify;
 const sha = contents => createHash('sha256').update(contents).digest('hex');
 
-export function processFixtures(kit) {
+export function processFixtures(kit, { readOnlyWorkspace = false } = {}) {
   const {stage} = kit;
   const marker = file => join(stage,file);
   const file = (name,text) => {
@@ -50,7 +50,13 @@ while True:
         assert rpc["method"]=="textDocument/definition"
         actual = Path.cwd().joinpath("main.c")
         assert actual.as_uri() == rpc["params"]["textDocument"]["uri"]
-        gate("lsp-"+version)
+        if ${readOnlyWorkspace ? 'True' : 'False'}:
+            pause = actual.with_name(".lsp-pause")
+            if pause.is_fifo():
+                with pause.open("rb", buffering=0) as stream:
+                    assert stream.read(1) == b"1"
+        else:
+            gate("lsp-"+version)
         title = actual.read_text().strip()
         if title != "malformed":
             response["result"]={"uri":actual.as_uri(),"version":version,"text":title}

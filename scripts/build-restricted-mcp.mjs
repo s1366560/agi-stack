@@ -29,9 +29,9 @@ export function checkStaticElf(bytes, target) {
 export function buildRestrictedMcp(project, { target, install = false, env = process.env } = {}) {
   const dir = resolve(project);
   const manifest = parseToml(readFileSync(join(dir, 'agistack-plugin.toml'), 'utf8'));
-  if (!restrictedMcp(manifest)) return;
   const error = restrictedMcpError(manifest);
   if (error) throw new Error(error);
+  if (!restrictedMcp(manifest)) return;
   const selected = target ? [target] : LINUX_TARGETS;
   if (selected.some(name => !LINUX_TARGETS.includes(name))) throw new Error('Unsupported restricted MCP target');
   const programs = join(dir, 'programs');

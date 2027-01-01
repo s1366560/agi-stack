@@ -218,6 +218,124 @@
       }
     },
     {
+      "if": { "properties": {
+        "runtime": { "required": ["mcp_servers"], "properties": {
+          "mcp_servers": { "contains": { "required": ["desktop_profile"] } }
+        } }
+      } },
+      "then": {
+        "required": ["compatibility", "settings"],
+        "properties": {
+          "schema_version": { "const": "3.0" },
+          "compatibility": {
+            "required": ["platforms", "required_capabilities"],
+            "properties": {
+              "platforms": { "const": ["desktop"] },
+              "required_capabilities": {
+                "contains": { "const": "host_port:desktop_stdio:v1" },
+                "not": { "contains": { "const": "host_port:restricted_stdio" } }
+              }
+            }
+          },
+          "settings": {
+            "required": ["defaults"],
+            "properties": {
+              "defaults": { "required": ["sidecar_bin"], "properties": { "sidecar_bin": { "const": "" } } }
+            }
+          },
+          "runtime": {
+            "properties": {
+              "kind": { "const": "mcp" },
+              "mcp_servers": {
+                "maxItems": 1,
+                "items": {
+                  "additionalProperties": false,
+                  "required": ["name", "transport", "program", "sidecar_bin", "desktop_profile", "enabled"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "transport": { "const": "stdio" },
+                    "program": { "type": "string" },
+                    "sidecar_bin": { "type": "string" },
+                    "enabled": { "const": true },
+                    "desktop_profile": { "enum": ["browser", "lsp"] },
+                    "workspace_snapshot": { "const": true },
+                    "program_variants": { "type": "object" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "oneOf": [
+          { "properties": {
+            "id": { "const": "agistack.browser" },
+            "settings": { "properties": { "defaults": {
+              "required": ["bridge_url"],
+              "properties": { "bridge_url": { "const": "ws://127.0.0.1:9229/api/v1/browser-bridge/ws" } }
+            } } },
+            "runtime": { "properties": { "mcp_servers": { "items": {
+              "not": { "required": ["workspace_snapshot"] },
+              "properties": {
+                "name": { "const": "agistack_browser" },
+                "desktop_profile": { "const": "browser" },
+                "program": { "const": "agistack-browser-mcp" },
+                "sidecar_bin": { "const": "agistack-browser-mcp" }
+              }
+            } } } }
+          } },
+          { "properties": {
+            "id": { "const": "agistack.lsp" },
+            "settings": { "properties": { "defaults": {
+              "required": ["command", "language"],
+              "properties": { "command": { "const": "" }, "language": { "const": "" } }
+            } } },
+            "runtime": { "properties": { "mcp_servers": { "items": {
+              "required": ["workspace_snapshot"],
+              "properties": {
+                "name": { "const": "agistack_lsp" },
+                "desktop_profile": { "const": "lsp" },
+                "program": { "const": "agistack-lsp-mcp" },
+                "sidecar_bin": { "const": "agistack-lsp-mcp" }
+              }
+            } } } }
+          } }
+        ]
+      },
+      "else": {
+        "if": { "properties": {
+          "schema_version": { "const": "3.0" },
+          "runtime": { "properties": { "kind": { "const": "mcp" } } }
+        } },
+        "then": {
+          "required": ["compatibility"],
+          "properties": {
+            "compatibility": {
+              "required": ["required_capabilities"],
+              "properties": {
+                "required_capabilities": {
+                  "contains": { "const": "host_port:restricted_stdio" },
+                  "not": { "contains": { "const": "host_port:desktop_stdio:v1" } }
+                }
+              }
+            },
+            "runtime": { "properties": { "mcp_servers": { "items": {
+              "additionalProperties": false,
+              "required": ["name", "transport", "program", "sidecar_bin", "required"],
+              "properties": {
+                "name": { "type": "string" },
+                "transport": { "const": "stdio" },
+                "program": { "$ref": "#/properties/runtime/properties/mcp_servers/items/properties/program" },
+                "sidecar_bin": { "$ref": "#/properties/runtime/properties/mcp_servers/items/properties/program" },
+                "enabled": { "const": true },
+                "required": { "const": true },
+                "program_variants": { "type": "object" }
+              }
+            } } } }
+          }
+        }
+      }
+    },
+    {
       "if": { "properties": { "schema_version": { "const": "3.0" } } },
       "then": {
         "required": ["delivery"],
@@ -237,24 +355,7 @@
             "if": { "properties": { "kind": { "const": "mcp" } } },
             "then": {
               "required": ["mcp_servers"],
-              "properties": {
-                "mcp_servers": {
-                  "minItems": 1,
-                  "items": {
-                    "additionalProperties": false,
-                    "required": ["name", "transport", "program", "sidecar_bin", "required"],
-                    "properties": {
-                      "name": { "type": "string" },
-                      "transport": { "const": "stdio" },
-                      "program": { "$ref": "#/properties/runtime/properties/mcp_servers/items/properties/program" },
-                      "sidecar_bin": { "$ref": "#/properties/runtime/properties/mcp_servers/items/properties/program" },
-                      "enabled": { "const": true },
-                      "required": { "const": true },
-                      "program_variants": true
-                    }
-                  }
-                }
-              }
+              "properties": { "mcp_servers": { "minItems": 1 } }
             }
           }
         }

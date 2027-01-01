@@ -49,6 +49,13 @@ pub(super) fn source_with_contracts(
     {
         return Err("the packager owns runtime.desktop_helper.program_variants".into());
     }
+    if data
+        .pointer("/runtime/mcp_servers")
+        .and_then(Value::as_array)
+        .is_some_and(|servers| servers.iter().any(|s| s.get("program_variants").is_some()))
+    {
+        return Err("the packager owns runtime.mcp_servers program_variants".into());
+    }
     VALIDATOR
         .as_ref()
         .map_err(Clone::clone)?

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 
-import { checkStaticElf } from './build-restricted-mcp.mjs';
+import { buildRestrictedMcp, checkStaticElf } from './build-restricted-mcp.mjs';
 import { inventoryForBuild, planPluginBuild } from './ci-plugin-plan.mjs';
 import { affectedPluginsForFiles, MULTI_PLATFORM_TARGETS, resolvePluginGraph } from './plugin-governance/dependency-graph.mjs';
 import { createSyntheticWorkspace } from './plugin-governance/fixtures.mjs';
@@ -22,6 +23,10 @@ test('desktop v3 MCP profiles keep the native matrix and reject launch overrides
     assert.equal(manifest.schema_version, '3.0');
     assert.equal(restrictedMcpError(manifest), null);
     assert.equal(restrictedMcp(manifest), false);
+    const packed = structuredClone(manifest);
+    packed.runtime.mcp_servers[0].program_variants = Object.fromEntries(MULTI_PLATFORM_TARGETS.map(id => [id, {}]));
+    assert.equal(restrictedMcp(packed), false);
+    assert.match(restrictedMcpError(packed), /desktop stdio/, 'sources cannot inject compiled variants');
     const graph = resolvePluginGraph(fx.root, inventoryForBuild(fx.root));
     assert.deepEqual(graph.nodes.get(id).targetVariants, MULTI_PLATFORM_TARGETS);
     const plan = planPluginBuild({ repoRoot: fx.root, plugins: id });
@@ -30,6 +35,7 @@ test('desktop v3 MCP profiles keep the native matrix and reject launch overrides
       m => { m.id = 'agistack.other'; },
       m => { m.compatibility.platforms = ['*']; },
       m => { m.compatibility.required_capabilities = []; },
+      m => { m.compatibility.required_capabilities = 'host_port:desktop_stdio:v1'; },
       m => { m.settings.defaults.sidecar_bin = 'other'; },
       m => { m.runtime.mcp_servers[0].desktop_profile = 'other'; },
       m => { m.runtime.mcp_servers[0].workspace_snapshot = profile === 'browser'; },
@@ -43,6 +49,8 @@ test('desktop v3 MCP profiles keep the native matrix and reject launch overrides
     }
     fx.write(file, source.replace('enabled = true', 'enabled = false'));
     assert.throws(() => inventoryForBuild(fx.root), /desktop stdio/);
+    fx.write(file, source.replace('enabled = true', 'enabled = true\nprogram_variants = {}'));
+    assert.throws(() => buildRestrictedMcp(join(fx.root, 'plugins', id)), /desktop stdio/);
     fx.write(file, source);
   }
 });
@@ -55,6 +63,9 @@ test('restricted MCP cannot inherit a local command, environment or working dire
     bad.runtime.mcp_servers[0][key] = 'unsafe';
     assert.match(restrictedMcpError(bad), /stdio/);
   }
+  const longName = structuredClone(manifest);
+  longName.runtime.mcp_servers[0].program = longName.runtime.mcp_servers[0].sidecar_bin = 'm'.repeat(97);
+  assert.match(restrictedMcpError(longName), /stdio/);
   manifest.compatibility.required_capabilities = [];
   assert.match(restrictedMcpError(manifest), /host_port:restricted_stdio/);
 });
