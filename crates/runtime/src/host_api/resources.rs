@@ -1,6 +1,7 @@
 //! Instance-bound native resources for independent guests. The wire request is
 //! the existing host event ABI, but credentials and driver operations must not
 //! pass through interceptors, subscriptions, history or another plugin's handler.
+mod public_input;
 use super::*;
 use futures::future::BoxFuture;
 
@@ -341,6 +342,10 @@ impl ScopedHostApi {
         req: &crate::PluginHttpRequest,
     ) -> agistack_plugin_abi::PluginHttpRequest {
         let mut guest = agistack_plugin_abi::PluginHttpRequest::from(req);
+        if let Some(schema) = self.public_guest_input(req) {
+            public_input::project(&mut guest, schema);
+            return guest;
+        }
         if self.package_id() == "agistack.evals" {
             // Never expose provider bindings, bearer headers or arbitrary
             // query strings. Large imports stay behind the invocation proof

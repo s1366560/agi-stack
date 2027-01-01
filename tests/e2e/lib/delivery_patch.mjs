@@ -7,6 +7,7 @@ import {copyFileSync, cpSync, existsSync, readFileSync, readdirSync, writeFileSy
 import {join} from 'node:path';
 import {parseToml} from '../../../scripts/plugin-governance/toml.mjs';
 import {fixtureSource, writeFixtureManifest} from './packaged_fixture.mjs';
+import {publicManifest, publicProbe} from './delivery_inputs.mjs';
 import {REPO_ROOT} from './env.mjs';
 
 export const probeKey = 'delivery_probe';
@@ -39,7 +40,7 @@ export function patchSource(stage, id) {
     return source;
   }
   const {dir, backend, manifest, read} = fixtureSource(stage, id);
-  writeFixtureManifest(dir, update(read(manifest)));
+  writeFixtureManifest(dir, publicManifest(id,update(read(manifest))));
   const root = join(backend, 'src');
   const files = readdirSync(root, {recursive:true}).filter(name => name.endsWith('.rs'))
     .map(name => join(root, name))
@@ -49,20 +50,15 @@ export function patchSource(stage, id) {
   const method = base.routes?.length ? 'handle_route' : 'activate';
   const entry = new RegExp('async fn ' + method + '\\([^{]+\\{');
   // Guests without HTTP surfaces must still execute their new activation.
-  // Evals intentionally never sees query strings or request headers. Its
-  // disposable catalog handler can instead demonstrate the new behavior
-  // through the existing, read-authorized route without changing that rule.
-  const probe = id === 'evals'
-    ? 'req.method == "GET" && req.relative_path == "/catalog" && req.query.is_empty()'
-    : `req.query.get("${probeKey}").map(String::as_str) == Some("1")`;
-  const code = method === 'activate'
+  const probe = `req.query.get("${probeKey}").map(String::as_str) == Some("1")`;
+  const code = publicProbe(id,version) ?? (method === 'activate'
     ? 'assert_eq!(Self::manifest().version, "' + version + '");'
     : `if ${probe} {
         return Ok(agistack_plugin_sdk::PluginHttpResponse {
             status: 200, headers: Default::default(),
             body: b"${base.id}@${version}".to_vec()
         });
-    }`;
+    }`);
   const patched = body.replace(entry, match => match + '\n' + code + '\n');
   assert.notEqual(patched, body, id);
   writeFileSync(files[0], patched);

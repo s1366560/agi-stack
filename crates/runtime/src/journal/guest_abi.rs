@@ -169,7 +169,7 @@ impl ScopedHostApi {
 
     pub fn guest_caller_from_request(&self, request: &crate::PluginHttpRequest) -> JournalCaller {
         let mut caller = self.journal_caller_from_route(&request.principal);
-        if self.manifest().requires_resource_rpc() {
+        if self.manifest().requires_resource_rpc() && self.public_guest_input(request).is_none() {
             caller.origin = crate::ResourceOrigin::Route(std::sync::Arc::new(request.clone()));
         }
         caller

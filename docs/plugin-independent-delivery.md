@@ -279,3 +279,18 @@ node --test --test-concurrency=1 tests/e2e/plugin_stream_upgrade.mjs \
 ### 集群数据保留
 
 动态 Cloud 需要迁移至 [PG 0022](../crates/storage-pg/migrations/0022_plugin_release_fences.sql)，包括 [0021 的数据退役记录](../crates/storage-pg/migrations/0021_plugin_data_retirement.sql) 和共享凭据库。旧队列中缺少安装实例标识的任务需重新发起。卸载只撤销本项目和配置实例的授权与配置密钥。仍有其他所有者时保留共享凭据和 KV。最后一个所有者退出后，在同一个事务内撤销共享凭据并登记数据代次。重装和彻底删除都会检查归属、数据版本及副本进度。存在会话、UI 引用、未退役策略、队列任务或过期的删除预览时拒绝删除。PG 路径不使用本地清理重试接口。只读种子部署无权清除共享数据。部署细节见 [Kubernetes 说明](kubernetes-operator.md)。
+
+### 纯计算路由的公开输入
+
+带有 delivery 声明的签名包可通过经过身份验证、带权限的静态 `/guest/` 一元路由声明公开输入。例如在一般路由注册授权之外添加下列路由声明。
+
+```toml
+[[routes]]
+method = "POST"
+path = "/guest/estimate"
+auth = "required"
+permission = "example.compute:read"
+request_schema = { x-agistack-public-input = { body = ["public_count"], query = ["public_unit"], headers = ["accept-language"] } }
+```
+
+路径各段只接受字母、数字、连字符与下划线。查询和 JSON 顶层标量使用 `public_` 前缀，字段名最多 64 字节。请求体超过 64 KiB、嵌套对象、数组及未声明字段均不投影。查询值上限 4096 字节。请求头仅允许声明 `accept-language` 和 `content-type`，每项最多 512 字节。宿主从路径重建不含查询的 full_path，不签发资源操作的请求凭据。敏感操作继续使用原有宿主资源接口。
