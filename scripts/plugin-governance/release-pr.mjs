@@ -182,6 +182,7 @@ export function orchestrateReleasePr({
     mode: 'plan',
   });
   const plan = buildReleasePlan({
+    inspectPublished: payloadProbe?.published,
     scope,
     inventory,
     graph,

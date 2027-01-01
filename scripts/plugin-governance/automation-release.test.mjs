@@ -177,6 +177,13 @@ test('client deferral of the envelope preserves the component until the publishe
       policy, clientReleases: [], trustedClientKeys: {} });
     assert.ok(gate.blockers.some(rejected), JSON.stringify(gate.blockers));
   }
+  const archive = 'target/published/' + reused + '-1.0.0.agipkg';
+  const prior = readFileSync(path.join(fx.root, archive), 'utf8');
+  fx.write(archive, JSON.stringify({ ...JSON.parse(prior), trusted: false }));
+  assert.throws(() => planFor([...caps, required(AUTOMATIONS)]),
+    error => JSON.parse(error.stdout).blockers.some(rejected));
+  assert.equal(readFileSync(manifest, 'utf8'), before);
+  fx.write(archive, prior);
   const partial = structuredClone(plan);
   partial.items.find(item => item.plugin_id === AUTOMATIONS).action = 'deferred_waiting_for_client';
   partial.plan_sha256 = computePlanSha256(partial);

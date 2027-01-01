@@ -442,6 +442,14 @@ fn payload_digest(path: &Path, keys: Option<&Path>) -> Result<serde_json::Value,
         "signer_key_id": verified.signer_key_id,
         "trusted": verified.trusted,
         "program_variants": programs,
+        // Reconstruct the dependency graph of archives from catalogs that
+        // predate signed per-version edges. Only report verified contents.
+        "dependency_metadata": {
+            "dependencies": verified.manifest.dependencies,
+            "provides": verified.manifest.provides,
+            "events": { "handles": verified.manifest.events.handles },
+            "delivery": verified.manifest.delivery,
+        },
     }))
 }
 

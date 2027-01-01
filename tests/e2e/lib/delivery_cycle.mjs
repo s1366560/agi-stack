@@ -2,11 +2,12 @@
 // host-side dependency decision. Publish only to a disposable directory.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { checkDualIndexPublication } from '../../../scripts/check-market-publication.mjs';
-import { unavailableCatalogConsumers } from '../../../scripts/plugin-governance/release-dependencies.mjs';
+import { createPayloadProbe } from '../../../scripts/plugin-governance/payload-probe.mjs';
+import { checkReleaseDependencies, pinPublishedEdges, unavailableCatalogConsumers } from '../../../scripts/plugin-governance/release-dependencies.mjs';
 import { assertBinaryExists } from './env.mjs';
 import { startHost } from './host_process.mjs';
 import { installLocalPluginAndWait } from './scenario_helpers.mjs';
@@ -33,7 +34,7 @@ function packageSource(dir, id, version, target) {
 
 test('signed market and fixed Desktop both reject an update that closes a mandatory cycle', async t => {
   const binary = assertBinaryExists('host');
-  const publisher = join(dirname(binary), process.platform === 'win32' ? 'agistack-plugin.exe' : 'agistack-plugin');
+  const publisher = process.env.AGISTACK_E2E_PUBLISHER_BIN ?? join(dirname(binary), process.platform === 'win32' ? 'agistack-plugin.exe' : 'agistack-plugin');
   const cli = (...args) => execFileSync(publisher, args, { stdio: 'pipe', timeout: packTimeout(args[0]) });
   const kit = signedPackages({ cli });
   let host;
@@ -70,6 +71,26 @@ test('signed market and fixed Desktop both reject an update that closes a mandat
     '--v3-output', inputs[2], '--sign-key', key);
   cli('index-verify', inputs[2], '--trusted-keys', trusted);
   const [v1, v2, v3] = inputs.map(input => JSON.parse(readFileSync(input, 'utf8')));
+  // Legacy catalogs did not snapshot edges. Simulate a checkout where the
+  // retained consumer's new, unpublished source has dropped the old edge.
+  mkdirSync(path('market'));
+  copyFileSync(trusted, path('market/trusted-publishers.json'));
+  const probe = createPayloadProbe({ root: kit.stage, publishedDir: market, candidateDir: market, cli: publisher });
+  const asset = v3.packages.find(pkg => pkg.id === consumer).versions[0];
+  const packages = { [consumer]: { latest_stable_version: asset.version, archive_sha256: asset.sha256, trusted: true } };
+  const byId = new Map([
+    [provider, { id: provider, dependencies: [{ target: consumer, optional: false }] }],
+    [consumer, { id: consumer, dependencies: [] }],
+  ]);
+  const inventory = { byId, officialPlugins: [...byId.values()] };
+  const versions = new Map([[provider, '0.1.1'], [consumer, asset.version]]);
+  const items = [{ plugin_id: provider, action: 'publish' }, { plugin_id: consumer, action: 'deferred_not_selected' }];
+  assert.deepEqual(checkReleaseDependencies(inventory, versions, null, { packages }, items), []);
+  pinPublishedEdges(inventory, versions, { packages }, items, probe.published);
+  assert.equal(items[1].retained_archive?.dependency_metadata.dependencies[0]?.target, provider);
+  assert.ok(checkReleaseDependencies(inventory, versions, null, { packages }, items)
+    .some(issue => issue.plugin_id === provider && issue.code === 'BLOCK_MISSING_DEPENDENCY'));
+
   const policy = { schema_version: 1, legacy_v1_caps: {}, legacy_v1_excluded: [],
     legacy_v1_allowed_versions: {}, legacy_v1_upgrade_notes: {}, package_overrides: {}, host_releases: v2.host_releases };
   const releaseState = { packages: Object.fromEntries([provider, consumer].map(id => [id, { exported_versions: ['0.1.0'] }])) };

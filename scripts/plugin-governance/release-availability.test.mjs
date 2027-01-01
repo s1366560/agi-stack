@@ -2,7 +2,7 @@
 // same deterministic payload probe fixture as release-scope.test.mjs.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -84,7 +84,7 @@ function fixture(t, { range = '=0.3.13', previous = false, selected = [bot], sna
     appendFileSync(join(ws.root, 'plugins', id, 'agistack-plugin.toml'),
       '\n[[dependencies]]\ntarget = "' + target + '"\noptional = false\n');
   }
-  return { old, live, setPolicy, plan, apply, gate, dispatch, ledger, marketPolicy, kp, requireProvider };
+  return { ws, old, live, setPolicy, plan, apply, gate, dispatch, ledger, marketPolicy, kp, requireProvider };
 }
 
 test('a revoked sole provider cannot satisfy a new release at plan, apply, gate or live dispatch', t => {
@@ -187,4 +187,46 @@ test('a new signed release cannot rely on a provider with missing dependency met
   delete v1.schema_version;
   assert.throws(() => checkDualIndexPublication({ v1, v2, v3, policy,
     releases: v3.packages, marketPolicy, releaseState: ledger }), /requires unavailable provider/);
+});
+
+test('a pending checkout cannot erase a withdrawn transitive edge of a legacy signed archive', t => {
+  const fx = fixture(t, { selected: [lsp], snapshot: false });
+  fx.requireProvider(lsp, bot);
+  fx.setPolicy(true);
+  const rel = 'plugins/' + bot + '/agistack-plugin.toml';
+  const original = readFileSync(join(fx.ws.root, rel), 'utf8');
+  assert.match(original, /optional = false/);
+  fx.ws.write(rel, original.replace('optional = false', 'optional = true'));
+  assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(issue =>
+    issue.plugin_id === lsp && issue.code === 'BLOCK_MISSING_DEPENDENCY'));
+  fx.setPolicy(false);
+  const proposal = fx.plan();
+  assert.equal(proposal.status, 'READY');
+  const blocked = issue => issue.plugin_id === lsp && issue.code === 'BLOCK_MISSING_DEPENDENCY';
+  fx.setPolicy(true);
+  assert.throws(() => fx.apply(proposal), /missing provider/);
+  fx.setPolicy(false);
+  const prior = 'target/published/' + bot + '-0.3.6.agipkg';
+  const receipt = JSON.parse(readFileSync(join(fx.ws.root, prior), 'utf8'));
+  fx.ws.write(prior, JSON.stringify({ ...receipt, archive_sha256: 'b'.repeat(64) }));
+  assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(blocked));
+  fx.ws.write(prior, JSON.stringify(receipt));
+  fx.apply(proposal);
+  assert.equal(fx.dispatch(fx.old).status, 'READY');
+  assert.ok(fx.gate(proposal).blockers.some(blocked));
+  fx.setPolicy(true);
+  assert.ok(fx.dispatch().blockers.some(blocked));
+});
+
+test('a first scoped release must verify legacy providers even when it has no payload to compare', t => {
+  const fx = fixture(t, { selected: [lsp], snapshot: false });
+  fx.requireProvider(lsp, bot);
+  const state = JSON.parse(readFileSync(join(fx.ws.root, 'market/release-state.json'), 'utf8'));
+  delete state.packages[lsp];
+  fx.ws.write('market/release-state.json', JSON.stringify(state));
+  assert.throws(() => execFileSync(process.execPath, [cli, 'plan', '--root', fx.ws.root, '--plugin', lsp],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }),
+    error => JSON.parse(error.stdout).blockers.some(issue =>
+      issue.plugin_id === lsp && issue.code === 'BLOCK_MISSING_DEPENDENCY'));
+  assert.equal(fx.plan().status, 'READY');
 });

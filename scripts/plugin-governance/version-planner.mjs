@@ -1,5 +1,5 @@
 // Deterministic, content-addressed Release Planner and Markdown summary formatter.
-import { checkReleaseDependencies } from './release-dependencies.mjs';
+import { checkReleaseDependencies, pinPublishedEdges } from './release-dependencies.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -76,6 +76,7 @@ export function computePlanSha256({
         ...(item.verdict === OUT_OF_SCOPE ? { retained_dependencies: item.retained_dependencies } : {}),
         prerelease: item.prerelease,
         content_digest: item.content_digest,
+        ...(item.retained_archive !== undefined ? { retained_archive: item.retained_archive } : {}),
         ...(item.payload_comparison ? { payload_comparison: item.payload_comparison } : {}),
         missing_variants: item.missing_variants ?? [],
         ...(item.requires_client_first === true
@@ -188,6 +189,7 @@ export function buildReleasePlan({
   trustedClientKeys = null,
   only = null,
   publishedDir = null,
+  inspectPublished = null,
 }) {
   if (scope && only !== null) throw new Error('Conflicting release scope');
   if (only && inventory.byId.has(AUTOMATIONS) && [AUTOMATIONS, ...COMPONENTS].some(id => only.includes(id))) {
@@ -588,6 +590,9 @@ export function buildReleasePlan({
 
   const unselected = items.filter(item => item.action === 'deferred_not_selected');
   for (const item of unselected) deferredPluginIds.add(item.plugin_id);
+  if (inspectPublished && baseline?.packages) {
+    pinPublishedEdges(inventory, plannedVersions, baseline, items, inspectPublished);
+  }
   blockers.push(...checkReleaseDependencies(inventory, plannedVersions, deferredPluginIds, baseline, items));
 
   items.sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));

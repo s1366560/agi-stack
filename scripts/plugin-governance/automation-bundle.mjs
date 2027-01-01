@@ -23,6 +23,12 @@ export function checkAutomationRelease(items, baseline, view, trustedKeyIds, una
     const pkg = packages?.[id];
     const active = pkg?.validated_version ?? pkg?.latest_stable_version ?? pkg?.latest_prerelease_version;
     const digest = pkg?.version_digests?.[version] ?? (version === active ? pkg?.archive_sha256 : null);
+    const receipt = item?.retained_archive;
+    if (version && receipt?.version === version && digest && receipt.archive_sha256 !== digest) {
+      issues.push({ code: 'BLOCK_RELEASE_STATE_LIVE_DIGEST_MISMATCH', plugin_id: id,
+        message: `Signed archive digest for ${id}@${version} differs from the planned bundle member` });
+      continue;
+    }
     if (version && view.shipping.get(id) === version && !unavailable.has(id)
         && pkg?.trusted === true && !pkg.corrupted && trustedKeyIds?.includes(pkg.signer_key_id)
         && /^[a-f0-9]{64}$/.test(digest ?? '')) continue;

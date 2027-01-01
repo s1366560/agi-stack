@@ -247,10 +247,11 @@ function runPlanMode(root, opts, mode) {
       root, publishedDir: opts['published-dir'], candidateDir: opts['candidate-dir'], cli: opts['plugin-cli'],
     });
   }
+  const requirePayload = mode === 'plan' && (!only || scope !== null);
   const detections = detectChanges({
     scope,
     payloadProbe,
-    requirePayload: mode === 'plan' && (!only || scope !== null),
+    requirePayload,
     inventory: inv,
     graph,
     baseline,
@@ -267,6 +268,9 @@ function runPlanMode(root, opts, mode) {
     ? JSON.parse(readFileSync(policyPath, 'utf8'))
     : null;
   const plan = buildReleasePlan({
+    // Initial releases have no old payload of their own. Their retained
+    // providers still need signed dependency metadata or a verified archive.
+    inspectPublished: payloadProbe?.published ?? (requirePayload ? () => null : null),
     scope,
     only: scope ? null : only,
     publishedDir: typeof opts['published-dir'] === 'string' ? path.resolve(root, opts['published-dir']) : null,

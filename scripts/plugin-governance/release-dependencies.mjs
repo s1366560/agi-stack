@@ -1,8 +1,9 @@
 // Resolve dependencies against the versions that will actually ship. The same
 // rules apply before and after the release transaction, including client deferral.
 import { join } from 'node:path';
-import { AUTOMATIONS, checkAutomationRelease } from './automation-bundle.mjs';
+import { AUTOMATIONS, COMPONENTS, checkAutomationRelease } from './automation-bundle.mjs';
 import { hiddenRelease, indexMarketPolicy, readMarketPolicy } from './market-policy.mjs';
+import { archiveReceipt } from './payload-probe.mjs';
 import { isPrerelease, maxSemver, trySatisfiesRange, validateSemverRange } from './semver.mjs';
 
 export function indexProviders(inventory, getVersion, retained, baseline) {
@@ -75,15 +76,68 @@ export function shippingView(inventory, versions, items, baseline) {
   return { shipping, retained, published, policy };
 }
 
+// For legacy catalogs, follow the selected releases' mandatory edges to the
+// original archives. Unrelated retained packages need neither a local copy nor
+// a candidate build. A bundle member is an implicit, byte-exact dependency.
+export function pinPublishedEdges(inventory, versions, baseline, items, inspectPublished) {
+  const view = shippingView(inventory, versions, items, baseline);
+  const providers = indexProviders(inventory, id => view.shipping.get(id), view.retained, baseline);
+  const pending = new Set(view.published);
+  const bundled = view.published.has(AUTOMATIONS) ? COMPONENTS : [];
+  for (const id of bundled) pending.add(id);
+  for (const id of pending) {
+    const version = view.shipping.get(id);
+    if (!version) continue;
+    let manifest = providers.plugins.get(id);
+    const pkg = baseline.packages[id];
+    if (view.retained.has(id) && (!pkg?.dependency_metadata?.[version] || bundled.includes(id))) {
+      const item = items.find(item => item.plugin_id === id);
+      item.retained_archive = inspectPublished(id, version, pkg);
+      manifest = item.retained_archive?.dependency_metadata;
+    }
+    for (const dep of manifest?.dependencies ?? []) {
+      if (!dep.optional) {
+        for (const provider of providers.ids.get(dep.target) ?? []) pending.add(provider);
+      }
+    }
+  }
+}
+
+// Recheck a retained archive against the currently visible version and digest
+// during apply and dispatch. Never follow an unpublished checkout edge instead.
+function withPinnedEdges(view, baseline, items, unverified) {
+  const packages = { ...baseline?.packages };
+  for (const item of items) {
+    const { plugin_id: id, retained_archive: receipt } = item;
+    if (receipt === undefined || !view.retained.has(id)) continue;
+    const version = view.shipping.get(id);
+    const pkg = (baseline?.visiblePackages ?? packages)[id];
+    const metadata = receipt?.dependency_metadata;
+    if (!pkg || !version || version !== receipt?.version || pkg.corrupted || !pkg.trusted
+        || !/^[a-f0-9]{64}$/.test(receipt.archive_sha256 ?? '')
+        || receipt.archive_sha256 !== archiveReceipt(pkg, version)
+        || !Array.isArray(metadata?.dependencies) || !Array.isArray(metadata?.provides)) {
+      unverified.add(id);
+      continue;
+    }
+    if (pkg.dependency_metadata?.[version]) continue;
+    packages[id] = { ...pkg, dependency_metadata: { ...pkg.dependency_metadata, [version]: metadata } };
+  }
+  return { packages };
+}
+
 export function checkReleaseDependencies(inventory, versions, deferredIds, baseline = null, items = null) {
   const view = items && shippingView(inventory, versions, items, baseline);
   const version = id => (view?.shipping ?? versions).get(id);
   const retained = view?.retained ?? deferredIds;
-  const providers = indexProviders(inventory, version, retained, baseline);
+  const unverified = new Set();
+  const source = view ? withPinnedEdges(view, baseline, items, unverified) : baseline;
+  const providers = indexProviders(inventory, version, retained, source);
   // A legacy archive's fallback edges must participate in the same closure
   // as signed edges. Only the changed releases and their reverse constraints
   // are reported, so an emergency withdrawal cannot block unrelated releases.
-  const unavailable = unusableProviders(providers, view?.shipping ?? versions);
+  const unavailable = unusableProviders(providers, view?.shipping ?? versions, unverified);
+  for (const id of unverified) unavailable.set(id, 'unverified archive');
   const usable = id => unavailable.has(id) ? null : version(id);
   const issues = view && inventory.byId.has(AUTOMATIONS)
     ? checkAutomationRelease(items, baseline, view, inventory.trustedPublisherKeyIds, unavailable)
@@ -167,8 +221,9 @@ function unusableProviders(providers, versions, opaque = new Set()) {
         && !compatibleProviders(providers, dep, version, id).length);
       if (blocker) {
         missing.set(id, blocker.target);
-      } else if (!opaque.has(id)) {
+      } else {
         missing.delete(id);
+        if (opaque.has(id)) continue;
         available.set(id, selected);
         changed = true;
       }

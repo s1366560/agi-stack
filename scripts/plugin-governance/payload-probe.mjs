@@ -9,7 +9,7 @@ import { isPrerelease } from './semver.mjs';
 
 const SHA256 = /^[0-9a-f]{64}$/;
 
-function archiveReceipt(base, version) {
+export function archiveReceipt(base, version) {
   const activeVersion = base.release_tag?.split('@').at(-1)
     ?? base.validated_version ?? base.latest_stable_version ?? base.latest_prerelease_version;
   return base.version_digests?.[version] ?? (version === activeVersion ? base.archive_sha256 : null);
@@ -22,7 +22,7 @@ export function createPayloadProbe({ root, publishedDir, candidateDir, cli = 'ta
     'plugin', 'payload-digest', file, ...(published ? ['--trusted-keys', keys] : []),
   ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
 
-  return (plugin, node, base) => {
+  const compare = (plugin, node, base) => {
     const version = isPrerelease(plugin.version)
       ? base.latest_prerelease_version ?? base.latest_stable_version
       : base.latest_stable_version ?? base.latest_prerelease_version;
@@ -73,6 +73,24 @@ export function createPayloadProbe({ root, publishedDir, candidateDir, cli = 'ta
       },
     };
   };
+  // Reused inputs have no new candidate. Verify the original package against
+  // its receipt and read edges from the very bytes authenticated by the CLI.
+  compare.published = (id, version, base) => {
+    const filename = `${id}-${version}.agipkg`;
+    if (/[\\/]/.test(filename)) return null;
+    const file = path.resolve(root, publishedDir, filename);
+    try {
+      const entry = inspect(file, true);
+      const metadata = entry.dependency_metadata;
+      if (entry.plugin_id !== id || entry.version !== version || entry.trusted !== true
+          || !SHA256.test(entry.archive_sha256) || entry.archive_sha256 !== archiveReceipt(base, version)
+          || !Array.isArray(metadata?.dependencies) || !Array.isArray(metadata.provides)) return null;
+      return { version, archive_sha256: entry.archive_sha256, dependency_metadata: metadata };
+    } catch {
+      return null;
+    }
+  };
+  return compare;
 }
 
 export function checkComparisons(plan, state, graph) {

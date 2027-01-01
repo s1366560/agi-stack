@@ -286,7 +286,10 @@ process.stdout.write(fs.readFileSync(archive));
         program, restrictedMcp(inventory.byId.get(id).manifest) ? LINUX_TARGETS : MULTI_PLATFORM_TARGETS,
       ]),
     );
+    const plugin = inventory.byId.get(id);
     const prior = {
+      dependency_metadata: { dependencies: plugin.dependencies, provides: plugin.manifest?.provides ?? [],
+        events: plugin.manifest?.events, delivery: plugin.manifest?.delivery },
       plugin_id: id, version, checksums_sha256: 'a'.repeat(64),
       archive_sha256: entry.archive_sha256, signer_key_id: entry.signer_key_id,
       trusted: true, program_variants,

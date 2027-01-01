@@ -457,7 +457,16 @@ fn payload_probe_distinguishes_signed_bytes_from_checksums() {
     use agistack_plugins::agipkg;
     let root = tempfile::tempdir().unwrap();
     let stage = tempfile::tempdir().unwrap();
-    fs::write(stage.path().join("agistack-plugin.json"),r#"{"id":"example.probe","name":"Probe","version":"1.0.0","schema_version":"2.1","runtime":{"kind":"declarative"}}"#).unwrap();
+    fs::write(
+        stage.path().join("agistack-plugin.json"),
+        serde_json::json!({
+            "id":"example.probe","name":"Probe","version":"1.0.0","schema_version":"2.1",
+            "runtime":{"kind":"declarative"},"provides":["capability:demo"],
+            "dependencies":[{"target":"example.provider","optional":false}]
+        })
+        .to_string(),
+    )
+    .unwrap();
     let archive = root.path().join("example.agipkg");
     let key = root.path().join("publisher.key");
     agipkg::pack(stage.path(), &archive).unwrap();
@@ -482,6 +491,9 @@ fn payload_probe_distinguishes_signed_bytes_from_checksums() {
         super::super::payload_digest(&archive, Some(&root.path().join("trusted_publishers.json")))
             .unwrap();
     assert_eq!(trusted["trusted"], true);
+    let metadata = &trusted["dependency_metadata"];
+    assert_eq!(metadata["dependencies"][0]["target"], "example.provider");
+    assert_eq!(metadata["provides"][0], "capability:demo");
 }
 
 #[test]
