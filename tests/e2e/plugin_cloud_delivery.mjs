@@ -3,8 +3,10 @@
 // as well as the publication that the task worker committed.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {mkdirSync} from 'node:fs';
-import {join} from 'node:path';
+import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {basename, join} from 'node:path';
+import {gzipSync, gunzipSync} from 'node:zlib';
+import {buildAutomationRelease} from './lib/automation_release.mjs';
 import test from 'node:test';
 import {randomSecret, waitUntil} from './lib/env.mjs';
 import {releaseTimeout} from './lib/signed_packages.mjs';
@@ -47,6 +49,25 @@ function incompatibleConsumer(kit) {
   assert.ok(source.includes('target = "capability:ptc-wasm"\noptional = false'));
   writeFixtureManifest(dir,source);
   return {spec:kit.pack('workflows',dir),target:v};
+}
+
+// A different compressor can preserve the entire signed payload yet change
+// the archive selected by its parent. A no-op must preserve the exact bytes.
+function repackedComponent(kit, current) {
+  const dir = join(kit.stage, 'repacked');
+  mkdirSync(dir);
+  const child = prefix('orchestration');
+  const original = current.get(child);
+  const repacked = join(dir, basename(original));
+  const bytes = gzipSync(gunzipSync(readFileSync(original)), {level:1});
+  bytes[9] = 255; // agipkg requires the platform-neutral gzip OS field.
+  writeFileSync(repacked,bytes);
+  assert.notEqual(digest(repacked),digest(original));
+  kit.cli('verify',repacked,'--trusted-keys',join(kit.stage,'trusted.json'));
+  const releases = new Map(current);
+  releases.set(child,repacked);
+  const target = patchVersion(version(envelope,true));
+  return {spec:buildAutomationRelease(kit,releases,dir,target),target};
 }
 
 test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
@@ -203,6 +224,9 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   await ownership(managed,true);
   const adopted = desired(store);
   await rejected(await post(api+'/install',{spec:next.get(prefix('workflows'))}),/managed/);
+  assert.deepEqual(desired(store),adopted);
+  const repacked = repackedComponent(kit,current);
+  await rejected(await update(envelope,repacked.spec,repacked.target),/component archive changed/);
   assert.deepEqual(desired(store),adopted);
   await roundTrip(envelope);
   await remove(envelope);
