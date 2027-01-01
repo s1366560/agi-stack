@@ -76,7 +76,7 @@ rustix = { version = "1", features = ["fs"] }
 agistack-cua-plugin = { path = "../../plugins/agistack.cua/backend", features = ["in-host"] }
 # Native integration fixtures exercise every distribution port even when the
 # binary under test is built with no default features.
-agistack-guest-adapters = { path = "../guest-adapters", features = ["legacy-services"] }
+agistack-guest-adapters = { path = "../guest-adapters", features = ["legacy-services", "bot-agent-bridge"] }
 agistack-bot-protocol = { path = "../../crates/bot-protocol" }
 agistack-bot-contracts = { path = "../../plugins/agistack.bot/contracts", features = ["in-host"] }
 agistack-browser-plugin = { path = "../../plugins/agistack.browser/backend", features = ["in-host"] }

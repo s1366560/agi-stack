@@ -281,6 +281,15 @@ fn large_route_responses_follow_the_exact_invocation() {
     );
     assert!(replies.encode(&proof, response()).is_err());
 
+    let history = replies.begin(ResourceOrigin::Route(route.clone()));
+    let payload = Reply {
+        body: vec![b'x'; 32 * 1024],
+        ..response()
+    };
+    let stub = replies.encode(&proof, payload.clone()).unwrap();
+    assert_eq!(stub, serde_json::to_value(&marker).unwrap());
+    assert_eq!(Reply::try_from(history(marker.clone())).unwrap(), payload);
+
     let tampered = replies.begin(ResourceOrigin::Route(route.clone()));
     replies.encode(&proof, response()).unwrap();
     assert_eq!(tampered(Reply::not_found()).status, 503);

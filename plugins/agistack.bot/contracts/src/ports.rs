@@ -76,6 +76,16 @@ fn nested_owner(env: &EventEnvelope, origin: PrincipalContext) -> RuntimeResult<
 }
 
 pub fn authorize(host: &ScopedHostApi, env: &EventEnvelope, permission: &str) -> RuntimeResult<()> {
+    authorized_principal(host, env, permission).map(drop)
+}
+
+/// Resolve the authenticated actor once. Nested desktop ticks carry a system
+/// principal on the wire, so callers must use the verified execution origin.
+pub fn authorized_principal(
+    host: &ScopedHostApi,
+    env: &EventEnvelope,
+    permission: &str,
+) -> RuntimeResult<PrincipalContext> {
     let actor = if env.caller_auth_method == "system"
         && !host.runtime_profile().eq_ignore_ascii_case("cloud")
     {
@@ -92,7 +102,8 @@ pub fn authorize(host: &ScopedHostApi, env: &EventEnvelope, permission: &str) ->
     if permission == MCP_GRANT && !mcp_enabled(host, &actor) {
         return Err(error("No tools configured for this tenant"));
     }
-    host.check_principal_permission(&actor, permission)
+    host.check_principal_permission(&actor, permission)?;
+    Ok(actor)
 }
 
 pub fn text<'a>(value: &'a Value, key: &str) -> RuntimeResult<&'a str> {

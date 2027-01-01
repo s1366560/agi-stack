@@ -530,6 +530,7 @@ mod tests {
             agistack_runtime::manifest::resource_ports::CAP_TOOL_RUNTIME,
             agistack_runtime::manifest::resource_ports::CAP_EVAL_TRANSPORT,
             agistack_runtime::manifest::resource_ports::CAP_MCP_CONNECTIONS,
+            agistack_runtime::manifest::CAP_DESKTOP_STDIO,
             agistack_runtime::manifest::resource_ports::CAP_DEVICE_TRANSPORT,
             agistack_runtime::manifest::resource_ports::CAP_JOURNAL_WORKER,
             agistack_runtime::manifest::resource_ports::CAP_TOOL_ACCESS,
@@ -574,7 +575,6 @@ mod tests {
                 "cloud-edge",
                 "opensky",
                 "bot-acp",
-                #[cfg(feature = "legacy-bot-agent-bridge")]
                 "bot-agent-bridge",
                 "tools-workspace",
                 "dev-workspace",
@@ -611,12 +611,8 @@ mod tests {
             assert!(has_legacy("cloud-edge", "0.2.1"));
             assert!(has_legacy("bot-acp", "0.2.1"));
             assert!(has_legacy("bot-acp", "0.2.2"));
-            #[cfg(feature = "legacy-bot-agent-bridge")]
             assert!(has_legacy("bot-agent-bridge", "0.2.1"));
-            #[cfg(feature = "legacy-bot-agent-bridge")]
             assert!(has_legacy("bot-agent-bridge", "0.2.2"));
-            #[cfg(not(feature = "legacy-bot-agent-bridge"))]
-            assert!(!exported.service_contracts.contains_key("bot-agent-bridge"));
             assert!(has_legacy("dev-workspace", "0.2.2"));
             assert!(has_legacy("dev-workspace", "0.2.3"));
         }

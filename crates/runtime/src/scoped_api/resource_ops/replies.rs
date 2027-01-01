@@ -6,8 +6,10 @@ use super::{denied, Arc, Mutex, ResourceOrigin, RuntimeResult, ScopedHostApi, Va
 use crate::{journal::JournalCaller, PluginHttpRequest, PluginHttpResponse};
 use agistack_plugin_abi::PluginHttpResponse as Reply;
 
-// Vec<u8> can expand 4x in a JSON frame. Leave room for headers and RPC framing.
-const MAX_INLINE_BYTES: usize = 512 * 1024;
+// Byte arrays become a JSON number per byte on both sides of the ABI.
+// The default guest can exhaust fuel on a session history long before hitting
+// the frame limit. Return an invocation-bound receipt for larger responses.
+const MAX_INLINE_BYTES: usize = 16 * 1024;
 
 fn marker() -> Reply {
     Reply {

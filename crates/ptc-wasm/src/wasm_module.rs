@@ -71,6 +71,9 @@ pub(super) fn map_guest_event_error(
     }
     if let Some(g) = err.downcast_ref::<GuestCallError>() {
         return match g.code.as_str() {
+            // Only propagate stable error classes, never arbitrary guest text.
+            "not_found" => RuntimeError::Other("not found".into()),
+            "protocol_error" => RuntimeError::Other("protocol error".into()),
             "conflict" => RuntimeError::Other(
                 "conflict: operation identifier reused with different arguments".into(),
             ),

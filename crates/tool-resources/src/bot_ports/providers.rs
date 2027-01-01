@@ -20,7 +20,7 @@ use agistack_tools_builtin::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{authorize, error, principal, text, FILE_GRANT, ROOT, WORKSPACE};
+use super::{authorize, authorized_principal, error, text, FILE_GRANT, ROOT, WORKSPACE};
 
 pub(super) use agistack_bot_protocol::WORKSPACE_TOOLS as NAMES;
 
@@ -117,8 +117,8 @@ pub(crate) async fn reference(host: ScopedHostApi, env: EventEnvelope) -> Runtim
 // to_principal() maps a local IPC owner to "system". The desktop
 // picker also needs the exact IPC origin from the authenticated envelope.
 // Preserve the existing privilege check even for an inconsistent envelope.
-fn folder_actor(env: &EventEnvelope) -> RuntimeResult<PrincipalContext> {
-    let mut actor = principal(env)?;
+fn folder_actor(host: &ScopedHostApi, env: &EventEnvelope) -> RuntimeResult<PrincipalContext> {
+    let mut actor = authorized_principal(host, env, FILE_GRANT)?;
     if env.caller_superadmin && env.caller_auth_method == "local_ipc" {
         actor.auth_method.clone_from(&env.caller_auth_method);
     }
@@ -138,8 +138,7 @@ pub(crate) async fn workspace(
         let allowed = roots;
         let tools = config;
         let published = definitions;
-        authorize(&h, &env, FILE_GRANT)?;
-        let actor = folder_actor(&env)?;
+        let actor = folder_actor(&h, &env)?;
         if env.payload["bot_workspaces"] == true {
             // Resolve the registry through the existing workspace grant.
             // A managed root must never expose the desktop owner's other projects.
@@ -229,8 +228,7 @@ pub(crate) async fn workspace(
         authorize(&h, &env, FILE_GRANT)?;
         return Ok(result);
     }
-    authorize(&h, &env, FILE_GRANT)?;
-    let actor = folder_actor(&env)?;
+    let actor = folder_actor(&h, &env)?;
     let terminal = Terminal::resolve(&config, &roots, &actor, &env.payload);
     let granted = actor.clone();
     let folder = text(&env.payload, "workspace")?.to_owned();
