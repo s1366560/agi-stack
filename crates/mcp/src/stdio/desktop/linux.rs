@@ -17,6 +17,11 @@ const EXECUTE: u64 = 1;
 const WRITE_FILE: u64 = 2;
 const READ_FILE: u64 = 4;
 const READ_DIR: u64 = 8;
+const REMOVE_DIR: u64 = 1 << 4;
+const REMOVE_FILE: u64 = 1 << 5;
+const MAKE_DIR: u64 = 1 << 7;
+const MAKE_REG: u64 = 1 << 8;
+const TRUNCATE: u64 = 1 << 14;
 const CONNECT_TCP: u64 = 2;
 
 #[repr(C)]
@@ -63,7 +68,11 @@ fn allow_path(fd: &File, path: &Path, additional: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn prepare(port: Option<u16>, reads: &[PathBuf]) -> io::Result<Option<File>> {
+fn prepare(
+    port: Option<u16>,
+    reads: &[PathBuf],
+    scratch: Option<&Path>,
+) -> io::Result<Option<File>> {
     // SAFETY: the ABI query takes a null pointer and zero length.
     let abi = unsafe {
         libc::syscall(
@@ -124,6 +133,10 @@ fn prepare(port: Option<u16>, reads: &[PathBuf]) -> io::Result<Option<File>> {
         allow_path(&fd, Path::new(path), exec)?;
     }
     allow_path(&fd, Path::new("/dev/null"), WRITE_FILE)?;
+    if let Some(dir) = scratch {
+        let writes = WRITE_FILE | MAKE_DIR | MAKE_REG | REMOVE_FILE | REMOVE_DIR | TRUNCATE;
+        allow_path(&fd, dir, writes & rules.files)?;
+    }
     for (index, path) in reads.iter().enumerate() {
         // LSP's first read-only grant is the leased source tree, not a
         // directory from which a tool should discover executables.
@@ -150,8 +163,13 @@ fn prepare(port: Option<u16>, reads: &[PathBuf]) -> io::Result<Option<File>> {
     Ok(Some(fd))
 }
 
-pub(super) fn restrict(cmd: &mut Command, port: Option<u16>, reads: &[PathBuf]) -> io::Result<()> {
-    let rules = prepare(port, reads)?;
+pub(super) fn restrict(
+    cmd: &mut Command,
+    port: Option<u16>,
+    reads: &[PathBuf],
+    scratch: Option<&Path>,
+) -> io::Result<()> {
+    let rules = prepare(port, reads, scratch)?;
     // SAFETY: no heap allocation, locks or callbacks in the child.
     unsafe {
         cmd.pre_exec(move || {
@@ -192,14 +210,24 @@ pub(super) fn restrict(cmd: &mut Command, port: Option<u16>, reads: &[PathBuf]) 
 #[tokio::test]
 async fn launcher_applies_process_limits_and_kernel_file_policy() {
     let mut cmd = Command::new("/bin/sh");
-    let root = std::env::temp_dir().join(format!("agi-stdio-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let target = root.join("probe");
-    let landlock = prepare(None, &[]).unwrap().is_some();
-    restrict(&mut cmd, None, &[]).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let target = root.path().join("probe");
+    let reads = [root.path().to_owned()];
+    let landlock = prepare(None, &reads, Some(scratch.path()))
+        .unwrap()
+        .is_some();
+    restrict(&mut cmd, None, &reads, Some(scratch.path())).unwrap();
     let output = cmd
-        .args(["-c", "ulimit -c; ulimit -n; echo check > \"$1\"", "test"])
+        .args([
+            "-c",
+            r#"ulimit -c; ulimit -n
+            mkdir "$2/worker" && echo ready > "$2/worker/flag" || exit 2
+            echo check > "$1""#,
+            "test",
+        ])
         .arg(&target)
+        .arg(scratch.path())
         .output()
         .await
         .unwrap();
@@ -207,11 +235,12 @@ async fn launcher_applies_process_limits_and_kernel_file_policy() {
     let mut lines = limits.lines();
     assert_eq!(lines.next(), Some("0"));
     assert!(lines.next().unwrap().parse::<u64>().unwrap() <= 1024);
+    assert_eq!(
+        std::fs::read_to_string(scratch.path().join("worker/flag")).unwrap(),
+        "ready\n"
+    );
     if landlock {
         assert!(!output.status.success());
         assert!(!target.exists());
-    } else if target.exists() {
-        std::fs::remove_file(target).unwrap();
     }
-    std::fs::remove_dir(root).unwrap();
 }

@@ -87,9 +87,7 @@ fn lsp(args: &[String], env: &Env, cwd: Option<&str>) -> Option<Vec<PathBuf>> {
         return None;
     }
     let root = root.canonicalize().ok()?;
-    if root.parent().is_none() {
-        return None;
-    }
+    root.parent()?;
     let mut paths = vec![root.clone()];
     let mut command = env.get("AGISTACK_LSP_COMMAND");
     let mut language = env.get("AGISTACK_LSP_LANGUAGE");
@@ -143,7 +141,7 @@ pub(super) fn command(
     args: &[String],
     env: &Env,
     cwd: Option<&str>,
-) -> Result<Command, McpError> {
+) -> Result<(Command, Option<tempfile::TempDir>), McpError> {
     let path = Path::new(program);
     let expected = match profile {
         DesktopProfile::Browser => "agistack-browser-mcp",
@@ -200,8 +198,26 @@ pub(super) fn command(
     } else {
         None
     };
+    // Language servers can create worker files without sharing the user's
+    // home, the system temp directory or a previous workspace's scratch.
+    let scratch = if profile == DesktopProfile::Lsp {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("agistack-lsp-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        Some(builder.tempdir()?)
+    } else {
+        None
+    };
+    let private = scratch
+        .as_ref()
+        .map(|dir| dir.path().canonicalize())
+        .transpose()?;
     #[cfg(target_os = "macos")]
-    let mut cmd = macos::command(program, port, &reads)?;
+    let mut cmd = macos::command(program, port, &reads, private.as_deref())?;
     #[cfg(not(target_os = "macos"))]
     let mut cmd = Command::new(program);
     cmd.env_clear().envs(env);
@@ -213,21 +229,71 @@ pub(super) fn command(
     if let Some(search) = search {
         cmd.env("PATH", search);
     }
+    if let Some(dir) = &private {
+        for key in ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"] {
+            cmd.env(key, dir);
+        }
+    }
     cmd.current_dir(
         cwd.map(Path::new)
             .or_else(|| path.parent())
             .ok_or_else(invalid)?,
     );
     #[cfg(target_os = "linux")]
-    linux::restrict(&mut cmd, port, &reads)?;
+    linux::restrict(&mut cmd, port, &reads, private.as_deref())?;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = port;
-    Ok(cmd)
+    Ok((cmd, scratch))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn language_servers_have_disposable_private_homes_on_each_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let program = workspace.join("agistack-lsp-mcp");
+        std::fs::copy("/bin/sh", &program).unwrap();
+        let digest = program_sha256(&program).unwrap();
+        let env = Env::from([
+            ("AGISTACK_MCP_INSTANCE_ID".into(), "test".into()),
+            (
+                "AGISTACK_WORKSPACE_ROOT".into(),
+                workspace.to_str().unwrap().into(),
+            ),
+            ("AGISTACK_WORKSPACE_REVISION".into(), "1".into()),
+        ]);
+        let launch = || {
+            command(
+                DesktopProfile::Lsp,
+                program.to_str().unwrap(),
+                &digest,
+                &[],
+                &env,
+                workspace.to_str(),
+            )
+            .unwrap()
+        };
+        let (cmd, first) = launch();
+        let first = first.unwrap();
+        let path = first.path().canonicalize().unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        for key in ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"] {
+            assert!(cmd
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == key && v == Some(path.as_os_str())));
+        }
+        let (_, second) = launch();
+        assert_ne!(first.path(), second.unwrap().path());
+        std::fs::write(path.join("worker"), b"test").unwrap();
+        drop(first);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn browser_settings_cannot_redirect_the_bridge_to_a_remote_host() {
         let port = |target: &str| {

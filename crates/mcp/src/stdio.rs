@@ -48,6 +48,8 @@ pub struct StdioMcpClient {
     _child: Mutex<Child>,
     #[cfg(windows)]
     _desktop_job: Option<std::os::windows::io::OwnedHandle>,
+    // Keep the private directory for the lifetime of the process group.
+    _scratch: Option<tempfile::TempDir>,
 }
 
 #[cfg(unix)]
@@ -95,10 +97,13 @@ impl StdioMcpClient {
         launch: Launch,
     ) -> Result<Self, McpError> {
         let restricted = !matches!(launch, Launch::Standard);
+        let mut scratch = None;
         let mut cmd = if let Launch::Desktop(profile) = launch {
             let digest = expected
                 .ok_or_else(|| McpError::Disconnected("missing desktop program digest".into()))?;
-            desktop::command(profile, command, digest, args, env, cwd)?
+            let (cmd, dir) = desktop::command(profile, command, digest, args, env, cwd)?;
+            scratch = dir;
+            cmd
         } else if matches!(launch, Launch::Isolated) {
             if !args.is_empty() || !env.is_empty() || cwd.is_some() {
                 return Err(McpError::Disconnected(
@@ -242,6 +247,7 @@ impl StdioMcpClient {
             _child: Mutex::new(child),
             #[cfg(windows)]
             _desktop_job: desktop_job,
+            _scratch: scratch,
         };
         client.initialize().await?;
         Ok(client)
