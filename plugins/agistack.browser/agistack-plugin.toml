@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.browser"
 name = "Browser Bridge Automation"
 version = "0.4.4"
@@ -11,7 +11,17 @@ projections = []
 
 [compatibility]
 host_api = "^0.2.0"
-platforms = ["*"]
+platforms = ["desktop"]
+
+required_capabilities = ["host_port:desktop_stdio:v1"]
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:browser" = 1 }
+requires = {}
 
 [runtime]
 kind = "mcp"
@@ -24,17 +34,8 @@ name = "agistack_browser"
 transport = "stdio"
 program = "agistack-browser-mcp"
 sidecar_bin = "agistack-browser-mcp"
-sidecar_setting = "sidecar_bin"
+desktop_profile = "browser"
 enabled = true
-
-[[runtime.mcp_servers.args_from_settings]]
-flag = "--bridge-url"
-setting = "bridge_url"
-default = "ws://127.0.0.1:9229/api/v1/browser-bridge/ws"
-
-[runtime.mcp_servers.env_from_settings.AGISTACK_BROWSER_BRIDGE_URL]
-setting = "bridge_url"
-default = "ws://127.0.0.1:9229/api/v1/browser-bridge/ws"
 
 [runtime.limits]
 
@@ -122,11 +123,11 @@ reconnect_path = "/reconnect"
 
 [settings.ui_schema.bridge_url]
 label = "Browser bridge address"
-help = "Desktop starts an isolated browser automatically. Only change this address to use a trusted external bridge."
+help = "Desktop starts an isolated browser automatically. Only change this address to use a trusted loopback bridge."
 
 [settings.ui_schema.bridge_url.translations.zh-CN]
 label = "浏览器桥接地址"
-help = "桌面端默认自动启动隔离浏览器。仅在使用受信任的外部桥接服务时修改此地址。"
+help = "桌面端默认自动启动隔离浏览器。仅在使用受信任的本机回环桥接服务时修改此地址。"
 
 [settings.ui_schema.sidecar_bin]
 legacy_only = true

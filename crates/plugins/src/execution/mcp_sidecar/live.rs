@@ -129,6 +129,10 @@ impl LiveSidecar {
             if let Some(object) = config.as_object_mut() {
                 object.remove("program_sha256");
                 object.remove("command");
+                // These attest the signed launch mechanism, not a target.
+                // The effective args, environment and workspace must agree.
+                object.remove("desktop_program");
+                object.remove("restricted_program");
             }
             config
         };
@@ -141,7 +145,9 @@ impl LiveSidecar {
         self.host.manifest().runtime.mcp_servers.iter().find(|raw| {
             raw["name"] == self.lease.name
                 && raw["program"].is_string()
-                && (raw["args_from_settings"].is_array() || raw["env_from_settings"].is_object())
+                && (raw["desktop_profile"].is_string()
+                    || raw["args_from_settings"].is_array()
+                    || raw["env_from_settings"].is_object())
         })
     }
 

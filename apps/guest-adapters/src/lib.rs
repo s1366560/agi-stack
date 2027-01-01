@@ -97,6 +97,15 @@ impl Resources {
             self.workspace_coordinator.clone(),
         )?;
 
+        if self.runtime_profile == "desktop"
+            && cfg!(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            ))
+        {
+            kernel.register_host_capability(agistack_runtime::manifest::CAP_DESKTOP_STDIO);
+        }
         #[cfg(target_os = "linux")]
         if self.runtime_profile == "desktop" && std::path::Path::new("/usr/bin/bwrap").is_file() {
             kernel.register_host_capability(agistack_runtime::manifest::CAP_RESTRICTED_STDIO);

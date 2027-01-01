@@ -81,6 +81,7 @@ pub(crate) fn resolve_mcp_server_config(
     // Only the host can attest a program's bytes and a workspace snapshot.
     cfg.remove("program_sha256");
     cfg.remove("restricted_program");
+    cfg.remove("desktop_program");
     cfg.remove("workspace_revision");
     cfg.remove("program_variants");
     let mut override_denied = false;
@@ -163,6 +164,33 @@ pub(crate) fn resolve_mcp_server_config(
         }
     }
 
+    // The signed desktop profiles opt in to a single host-defined settings
+    // mapping. They cannot select flags, arbitrary environment keys or cwd.
+    if let Some(profile) = cfg.remove("desktop_profile") {
+        let mut args = Vec::new();
+        match (plugin_id, profile.as_str()) {
+            ("agistack.browser", Some("browser")) => {
+                let url = setting_str(
+                    settings,
+                    "bridge_url",
+                    Some(agistack_runtime::manifest::DEFAULT_BROWSER_BRIDGE),
+                )?;
+                args.extend(["--bridge-url".to_owned(), url.clone()]);
+                env_map.insert("AGISTACK_BROWSER_BRIDGE_URL".into(), Value::String(url));
+            }
+            ("agistack.lsp", Some("lsp")) => {
+                for key in ["command", "language"] {
+                    if let Some(value) = setting_str(settings, key, None) {
+                        args.extend([format!("--{key}"), value]);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if !args.is_empty() {
+            cfg.insert("args".into(), json!(args));
+        }
+    }
     // A package must not select arbitrary environment variables from the host.
     cfg.remove("env_passthrough");
     cfg.remove("workspace_snapshot");
@@ -207,6 +235,14 @@ pub(crate) async fn activate_mcp_servers(
             resolved.config["program_sha256"] = json!(program.sha256);
             if manifest.delivery.is_some() {
                 resolved.config["restricted_program"] = json!(true);
+                if let Some(profile) = manifest.desktop_stdio_profile() {
+                    if host.runtime_profile() != "desktop" {
+                        return Err(agistack_runtime::RuntimeError::Other(
+                            "desktop stdio unavailable".into(),
+                        ));
+                    }
+                    resolved.config["desktop_program"] = json!(profile);
+                }
             }
             // Cleanup follows disconnect, including reconnects after workspace changes.
             host.on_dispose_sync(move || drop(program));
@@ -284,6 +320,7 @@ mod tests {
             "sidecar_setting": "override",
             "program_sha256": "spoof",
             "restricted_program": false,
+            "desktop_program": "browser",
             "workspace_revision": 41,
         });
         let settings = json!({"override":"/tmp/other-program"});
@@ -301,8 +338,64 @@ mod tests {
             "workspace_revision",
             "command",
             "restricted_program",
+            "desktop_program",
         ] {
             assert!(server.config.get(reserved).is_none(), "{reserved}");
+        }
+    }
+
+    #[test]
+    fn desktop_profiles_bind_only_fixed_names_and_user_settings() {
+        for (raw, profile) in [
+            (
+                include_str!("../../../../plugins/agistack.browser/agistack-plugin.toml"),
+                "browser",
+            ),
+            (
+                include_str!("../../../../plugins/agistack.lsp/agistack-plugin.toml"),
+                "lsp",
+            ),
+        ] {
+            let manifest: PluginManifestV2 = toml::from_str(raw).unwrap();
+            manifest.validate().unwrap();
+            assert_eq!(manifest.desktop_stdio_profile(), Some(profile));
+            let cfg=resolve_mcp_server_config(&manifest.runtime.mcp_servers[0], &manifest.id, &json!({
+                "language":"rust", "command":"rust-analyzer", "bridge_url":"ws://127.0.0.1:9876/",
+                "cwd":"/untrusted","env":{"KEY":"ignored"},"args":["--workspace","/"]
+            })).unwrap().config;
+            assert!(cfg.get("cwd").is_none() && cfg.get("desktop_program").is_none());
+            assert!(cfg["env"].get("KEY").is_none());
+            assert_eq!(
+                cfg["args"],
+                if profile == "browser" {
+                    json!(["--bridge-url", "ws://127.0.0.1:9876/"])
+                } else {
+                    json!(["--command", "rust-analyzer", "--language", "rust"])
+                }
+            );
+            for name in [
+                "args",
+                "command",
+                "cwd",
+                "env",
+                "args_from_settings",
+                "desktop_program",
+                "required",
+            ] {
+                let mut bad = manifest.clone();
+                bad.runtime.mcp_servers[0][name] = json!("invalid");
+                assert!(bad.validate().is_err(), "{name}");
+            }
+            let mut spoofed = manifest.clone();
+            spoofed.id = "other.package".into();
+            assert!(spoofed.validate().is_err());
+            let mut changed = manifest;
+            changed.settings.defaults[if profile == "browser" {
+                "bridge_url"
+            } else {
+                "command"
+            }] = json!("other");
+            assert!(changed.validate().is_err());
         }
     }
 

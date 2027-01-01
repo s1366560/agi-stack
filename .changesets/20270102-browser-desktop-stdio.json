@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20270102-browser-desktop-stdio",
+  "summary": "Move the Browser Bridge launcher to the signed desktop stdio profile on all six desktop targets.",
+  "changes": [
+    {
+      "plugin_id": "agistack.browser",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Move the Browser Bridge launcher to the signed desktop stdio profile on all six desktop targets."
+    }
+  ]
+}

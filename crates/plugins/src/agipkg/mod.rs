@@ -131,14 +131,21 @@ fn check_native_contract(
     manifest: &PluginManifestV2,
     contracts: &agistack_runtime::CompatibilityContracts,
 ) -> Result<(), String> {
-    if manifest.delivery.is_some()
-        && manifest.runtime.kind == PluginRuntimeKind::Mcp
-        && !contracts
+    if manifest.delivery.is_some() && manifest.runtime.kind == PluginRuntimeKind::Mcp {
+        use agistack_runtime::manifest::{CAP_DESKTOP_STDIO, CAP_RESTRICTED_STDIO};
+        let (expected, other) = if manifest.desktop_stdio_profile().is_some() {
+            (CAP_DESKTOP_STDIO, CAP_RESTRICTED_STDIO)
+        } else {
+            (CAP_RESTRICTED_STDIO, CAP_DESKTOP_STDIO)
+        };
+        if !contracts
             .required_capabilities
             .iter()
-            .any(|s| s == agistack_runtime::manifest::CAP_RESTRICTED_STDIO)
-    {
-        return Err("v3 MCP requires host_port:restricted_stdio".into());
+            .any(|s| s == expected)
+            || contracts.required_capabilities.iter().any(|s| s == other)
+        {
+            return Err(format!("v3 MCP requires {expected}"));
+        }
     }
     Ok(())
 }

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20270102-lsp-desktop-stdio",
+  "summary": "Move the workspace-bound language server launcher to the signed desktop stdio profile on all six desktop targets.",
+  "changes": [
+    {
+      "plugin_id": "agistack.lsp",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Move the workspace-bound language server launcher to the signed desktop stdio profile on all six desktop targets."
+    }
+  ]
+}

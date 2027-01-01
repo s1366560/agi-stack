@@ -1,6 +1,7 @@
 //! Ephemeral MCP connections leased by plugin activations. Neither their
 //! credentials nor their commands are saved as user-managed MCP servers.
 use super::*;
+use crate::stdio::{DesktopProfile, Launch};
 
 fn name_in_use() -> McpError {
     McpError::Rpc {
@@ -50,7 +51,7 @@ impl McpManager {
         config: McpServerConfig,
         expected: Option<&str>,
     ) -> Result<Vec<McpToolInfo>, McpError> {
-        self.connect_sidecar_program(owner, config, expected, false)
+        self.connect_sidecar_program(owner, config, expected, Launch::Standard)
             .await
     }
 
@@ -60,7 +61,18 @@ impl McpManager {
         config: McpServerConfig,
         hash: &str,
     ) -> Result<Vec<McpToolInfo>, McpError> {
-        self.connect_sidecar_program(owner, config, Some(hash), true)
+        self.connect_sidecar_program(owner, config, Some(hash), Launch::Isolated)
+            .await
+    }
+
+    pub async fn connect_desktop_sidecar(
+        &self,
+        owner: &str,
+        config: McpServerConfig,
+        hash: &str,
+        profile: DesktopProfile,
+    ) -> Result<Vec<McpToolInfo>, McpError> {
+        self.connect_sidecar_program(owner, config, Some(hash), Launch::Desktop(profile))
             .await
     }
 
@@ -69,7 +81,7 @@ impl McpManager {
         owner: &str,
         config: McpServerConfig,
         expected: Option<&str>,
-        restricted: bool,
+        launch: Launch,
     ) -> Result<Vec<McpToolInfo>, McpError> {
         self.check_available(&config.name).await?;
         let (persisted, _) = plan_scrubbed_config(&config)?;
@@ -91,7 +103,7 @@ impl McpManager {
                     cwd.as_deref(),
                     config.call_timeout_ms,
                     Some(hash),
-                    restricted,
+                    launch,
                 )
                 .await?,
             ),

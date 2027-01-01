@@ -225,7 +225,23 @@ pub(super) async fn connect(
         }
     }
     let restricted = body.get("restricted_program") == Some(&Value::Bool(true));
-    let (device_id, isolated_chrome) = if restricted {
+    let desktop = match body.get("desktop_program") {
+        None => None,
+        Some(value) if restricted && host.runtime_profile() == "desktop" && hash.is_some() => {
+            use agistack_mcp::stdio::DesktopProfile;
+            Some(
+                match (req.plugin_id.as_str(), req.name.as_str(), value.as_str()) {
+                    ("agistack.browser", "agistack_browser", Some("browser")) => {
+                        DesktopProfile::Browser
+                    }
+                    ("agistack.lsp", "agistack_lsp", Some("lsp")) => DesktopProfile::Lsp,
+                    _ => return Err(denied("invalid desktop sidecar binding")),
+                },
+            )
+        }
+        _ => return Err(denied("invalid desktop sidecar profile")),
+    };
+    let (device_id, isolated_chrome) = if restricted && desktop.is_none() {
         (None, false)
     } else {
         let device = configure(&mut cfg, &req, hash)?;
@@ -237,7 +253,16 @@ pub(super) async fn connect(
     let browser = automation::bind(instance, &req, &cfg, isolated_chrome);
     let manager = Arc::new(McpManager::new());
     let owner = format!("{}:{}", req.plugin_id, req.instance_id);
-    let tools = if restricted {
+    let tools = if let Some(profile) = desktop {
+        manager
+            .connect_desktop_sidecar(
+                &owner,
+                cfg,
+                hash.ok_or_else(|| denied("missing signed program"))?,
+                profile,
+            )
+            .await
+    } else if restricted {
         manager
             .connect_restricted_sidecar(
                 &owner,

@@ -1,7 +1,16 @@
 //! Concurrent multiplexed stdio MCP client with background reader dispatch and
 //! live `notifications/tools/list_changed` change counter.
 
+mod desktop;
 mod restricted;
+pub use desktop::DesktopProfile;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Launch {
+    Standard,
+    Isolated,
+    Desktop(DesktopProfile),
+}
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -37,6 +46,8 @@ pub struct StdioMcpClient {
     #[cfg(unix)]
     child_pgid: Option<i32>,
     _child: Mutex<Child>,
+    #[cfg(windows)]
+    _desktop_job: Option<std::os::windows::io::OwnedHandle>,
 }
 
 #[cfg(unix)]
@@ -62,7 +73,16 @@ impl StdioMcpClient {
         cwd: Option<&str>,
         call_timeout_ms: u64,
     ) -> Result<Self, McpError> {
-        Self::connect_verified(command, args, env, cwd, call_timeout_ms, None, false).await
+        Self::connect_verified(
+            command,
+            args,
+            env,
+            cwd,
+            call_timeout_ms,
+            None,
+            Launch::Standard,
+        )
+        .await
     }
 
     pub(crate) async fn connect_verified(
@@ -72,9 +92,14 @@ impl StdioMcpClient {
         cwd: Option<&str>,
         call_timeout_ms: u64,
         expected: Option<&str>,
-        restricted: bool,
+        launch: Launch,
     ) -> Result<Self, McpError> {
-        let mut cmd = if restricted {
+        let restricted = !matches!(launch, Launch::Standard);
+        let mut cmd = if let Launch::Desktop(profile) = launch {
+            let digest = expected
+                .ok_or_else(|| McpError::Disconnected("missing desktop program digest".into()))?;
+            desktop::command(profile, command, digest, args, env, cwd)?
+        } else if matches!(launch, Launch::Isolated) {
             if !args.is_empty() || !env.is_empty() || cwd.is_some() {
                 return Err(McpError::Disconnected(
                     "restricted stdio forbids overrides".into(),
@@ -128,6 +153,12 @@ impl StdioMcpClient {
         #[cfg(unix)]
         cmd.process_group(0);
         let mut child = cmd.spawn()?;
+        #[cfg(windows)]
+        let desktop_job = if let Launch::Desktop(profile) = launch {
+            Some(desktop::windows::assign(&child, profile)?)
+        } else {
+            None
+        };
         #[cfg(unix)]
         let child_pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
         let stdin = child
@@ -209,6 +240,8 @@ impl StdioMcpClient {
             #[cfg(unix)]
             child_pgid,
             _child: Mutex::new(child),
+            #[cfg(windows)]
+            _desktop_job: desktop_job,
         };
         client.initialize().await?;
         Ok(client)
@@ -319,7 +352,7 @@ mod tests {
             base.to_str(),
             1000,
             Some(&approved),
-            false,
+            Launch::Standard,
         )
         .await;
         assert!(matches!(result, Err(McpError::Disconnected(_))));

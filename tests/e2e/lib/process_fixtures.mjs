@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {assertBinaryExists} from './env.mjs';
-import {packageProgram} from './program_package.mjs';
+import {legacyProgramManifest, packageProgram} from './program_package.mjs';
 
 const literal = JSON.stringify;
 const sha = contents => createHash('sha256').update(contents).digest('hex');
@@ -75,6 +75,8 @@ while True:
     // exec replaces this launcher; there is no proxy to orphan on teardown.
     const program=executable(id);
     const previous=sha(readFileSync(program));
+    // Exercise the original v2 launcher and its historical permission checks.
+    const before=packageProgram(kit,id,'0.9.0',null,legacyProgramManifest);
     const native=process.env.AGISTACK_TEST_NATIVE_PROGRAM_DIR;
     if (native) {
       // Sign a second native build directly. Its test peers come from the
@@ -82,13 +84,14 @@ while True:
       const candidate=readFileSync(join(native,'agistack-'+id+'-mcp'));
       const current=sha(candidate);
       if (current===previous) throw new Error('Expected a distinct binary for '+id);
-      const after=packageProgram(kit,id,'1.0.0',candidate,text=>{
+      const after=packageProgram(kit,id,'1.0.0',candidate,profile=>{
+        const text=legacyProgramManifest(profile);
         const start=text.indexOf('[[runtime.mcp_servers.args_from_settings]]');
         const end=text.indexOf('[runtime.limits]');
         if (start<0 || end<=start) throw new Error('Missing program arguments for '+id);
         return text.slice(0,start)+'args = '+literal(args)+'\n\n'+text.slice(end);
       });
-      return {before:kit.pack(id),after,previous,current,native:true};
+      return {before,after,previous,current,native:true};
     }
     const script=prelude+`
 assert not any(key in os.environ for key in ("AGISTACK_BROWSER_BRIDGE_TOKEN","AGISTACK_IPC_SECRET",
@@ -99,7 +102,7 @@ stamp("exec-"+${literal(id)}+"-"+str(os.getpid()))
 os.execv(binary, [binary] + ${literal(args)})
 `;
     return {
-      before: kit.pack(id), after:packageProgram(kit,id,'1.0.0',script),
+      before, after:packageProgram(kit,id,'1.0.0',script,legacyProgramManifest),
       previous, current:sha(script), native:false,
     };
   }

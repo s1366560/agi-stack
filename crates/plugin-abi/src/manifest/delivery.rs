@@ -4,6 +4,8 @@ use super::*;
 
 pub const PLUGIN_SCHEMA_VERSION_V3: &str = "3.0";
 pub const PLUGIN_DELIVERY_ABI: u32 = 3;
+pub const CAP_DESKTOP_STDIO: &str = "host_port:desktop_stdio:v1";
+pub const DEFAULT_BROWSER_BRIDGE: &str = "ws://127.0.0.1:9229/api/v1/browser-bridge/ws";
 pub const CAP_RESTRICTED_STDIO: &str = "host_port:restricted_stdio";
 
 /// A per-handler authorization boundary, checked before a guest or its
@@ -61,8 +63,71 @@ impl PluginDeliverySpec {
 }
 
 impl PluginManifestV2 {
+    /// A desktop profile is a closed launch contract, never an exception for
+    /// an arbitrary MCP command. Bind name, executable, settings and workspace.
+    pub fn desktop_stdio_profile(&self) -> Option<&'static str> {
+        if self.delivery.is_none()
+            || self.runtime.kind != PluginRuntimeKind::Mcp
+            || self.compatibility.platforms.as_slice() != ["desktop"]
+        {
+            return None;
+        }
+        let [server] = self.runtime.mcp_servers.as_slice() else {
+            return None;
+        };
+        let settings = &self.settings.defaults;
+        let profile = match self.id.as_str() {
+            "agistack.browser"
+                if server["name"] == "agistack_browser"
+                    && server["program"] == "agistack-browser-mcp"
+                    && server.get("workspace_snapshot").is_none()
+                    && settings["bridge_url"] == DEFAULT_BROWSER_BRIDGE =>
+            {
+                "browser"
+            }
+            "agistack.lsp"
+                if server["name"] == "agistack_lsp"
+                    && server["program"] == "agistack-lsp-mcp"
+                    && server["workspace_snapshot"] == true
+                    && settings["command"] == ""
+                    && settings["language"] == "" =>
+            {
+                "lsp"
+            }
+            _ => return None,
+        };
+        (server["desktop_profile"] == profile
+            && server["transport"] == "stdio"
+            && server["sidecar_bin"] == server["program"]
+            && server["enabled"] == true
+            && settings["sidecar_bin"] == ""
+            && server.as_object()?.keys().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "name"
+                        | "program"
+                        | "sidecar_bin"
+                        | "desktop_profile"
+                        | "enabled"
+                        | "transport"
+                        | "workspace_snapshot"
+                        | "program_variants"
+                )
+            }))
+        .then_some(profile)
+    }
+
     pub(super) fn validate_delivery(&self) -> Result<(), String> {
         self.validate_resource_ports()?;
+        if self
+            .runtime
+            .mcp_servers
+            .iter()
+            .any(|s| s.get("desktop_profile").is_some())
+            && self.desktop_stdio_profile().is_none()
+        {
+            return Err("invalid desktop stdio profile or overrides".into());
+        }
         let spec = match (&self.delivery, self.schema_version.as_str()) {
             (None, PLUGIN_SCHEMA_VERSION_V3) => return Err("Schema 3.0 requires delivery".into()),
             (None, _) => return Ok(()),
@@ -127,6 +192,7 @@ impl PluginManifestV2 {
             );
         }
         if self.runtime.kind == PluginRuntimeKind::Mcp
+            && self.desktop_stdio_profile().is_none()
             && (self.runtime.mcp_servers.is_empty()
                 || self.runtime.mcp_servers.iter().any(|server| {
                     server["transport"] != "stdio"
