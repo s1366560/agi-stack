@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "id": "20261231-model-provider",
-  "summary": "Ship model wire protocols, catalog visibility, search, ranking, pagination, picker options, model defaults, auto targets, fallback and routing prompts independently of the host.",
+  "summary": "Ship model wire protocols, catalog visibility, endpoint discovery fallback, search, ranking, pagination, picker options, model defaults, auto targets, fallback and routing prompts independently of the host.",
   "changes": [
     {
       "plugin_id": "agistack.llm-router",
       "bump": "minor",
       "prerelease_tag": null,
-      "reason": "Ship model wire protocols, catalog visibility, search, ranking, pagination, picker options, model defaults, auto targets, fallback and routing prompts independently of the host."
+      "reason": "Ship model wire protocols, catalog visibility, endpoint discovery fallback, search, ranking, pagination, picker options, model defaults, auto targets, fallback and routing prompts independently of the host."
     }
   ]
 }

@@ -60,9 +60,9 @@ export const en = {
     'Inspect the current workspace Git diff and summarize the key changes.',
   'timeline.starter.files.label': 'List workspace files',
   'timeline.starter.files.prompt': 'List the files and folders at the root of the current workspace.',
-  'timeline.starter.test.label': 'Check Rust tests',
+  'timeline.starter.test.label': 'Check project tests',
   'timeline.starter.test.prompt':
-    'Check the Rust project and test environment. If Cargo is available in the target, run cargo test and report any failures. Otherwise explain what is missing.',
+    'Check the project’s test instructions and environment. Run the documented tests when available and report failures or missing prerequisites.',
   'timeline.starter.memory.label': 'Search persistent memory',
   'timeline.starter.memory.prompt':
     'Search project memory for recent context.',
@@ -360,8 +360,8 @@ export const zhCN: Record<I18nKey, string> = {
   'timeline.starter.diff.prompt': '检查当前工作区的 Git diff 并总结核心代码变更。',
   'timeline.starter.files.label': '查看工作区文件',
   'timeline.starter.files.prompt': '列出当前工作区根目录中的文件和文件夹。',
-  'timeline.starter.test.label': '检查 Rust 测试',
-  'timeline.starter.test.prompt': '检查当前目标的 Rust 项目和测试环境。若 Cargo 可用，运行 cargo test 并报告失败用例，否则说明缺少的条件。',
+  'timeline.starter.test.label': '检查项目测试',
+  'timeline.starter.test.prompt': '检查当前项目的测试说明和环境。条件具备时按项目说明运行测试，报告失败用例或缺少的条件。',
   'timeline.starter.memory.label': '检索持久化记忆',
   'timeline.starter.memory.prompt': '从项目记忆中查找近期的上下文。',
   'timeline.turnCompleted': '用时 {duration}',

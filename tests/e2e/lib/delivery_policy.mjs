@@ -22,12 +22,15 @@ export function patchPolicy(root, id) {
     writeFileSync(source, next);
   };
   if (id === 'llm-router') {
+    patch('routing.rs', 'Some("default".into())', 'Some("delivery-model".into())');
     patch('routing.rs', 'Ok(json!("gpt-realtime"))', 'Ok(json!("realtime-fixture"))');
     patch('routing.rs', 'rank(a).cmp(&rank(b))',
       '(a.id == "deepseek-chat", rank(a)).cmp(&(b.id == "deepseek-chat", rank(b)))');
   }
   if (id === 'agent-runtime') {
-    patch('policy.rs', 'm == "Cargo.toml"', 'm == "Cargo.toml" || m == "package.json"');
+    patch('policy.rs', 'json!(["Cargo.toml"])', 'json!(["Cargo.toml","pyproject.toml"])');
+    patch('policy.rs', 'test means check the project test environment',
+      'test means check the Python project test environment');
   }
 }
 
@@ -57,8 +60,8 @@ export async function verifyPolicy(host, id, patched, auth) {
   if (id === 'agent-runtime' && !auth) {
     const {workspace_id,revision,current_root} = await host.json('GET', api + 'dev-workspace/workspace');
     assert.equal(current_root, realpathSync(host.workspaceDir));
-    const marker = join(current_root, 'package.json');
-    if (!existsSync(marker)) writeFileSync(marker, '{}\n', {flag: 'wx'});
+    const marker = join(current_root, 'pyproject.toml');
+    if (!existsSync(marker)) writeFileSync(marker, '[project]\n', {flag: 'wx'});
     const workspace_binding = {workspace_id, revision, folders:[
       {source_root:current_root, path:current_root, branch:null, head:null},
     ]};
@@ -66,7 +69,7 @@ export async function verifyPolicy(host, id, patched, auth) {
       json:{workspace_binding, preset_id:null, recommend:false},
     });
     assert.ok(available.includes('files'), 'authorized directory listing');
-    assert.equal(available.includes('test'), patched, 'Node project test starter');
+    assert.equal(available.includes('test'), patched, 'Python project test starter');
     assert.equal(recommended ?? null, null);
   }
 }

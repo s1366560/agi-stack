@@ -165,3 +165,64 @@ fn reject_invalid_selections_budgets_and_binding_indexes() {
     bad.prompt.snippet_chars = usize::MAX;
     assert!(bind(targets(), bad).is_err());
 }
+
+#[tokio::test]
+async fn probe_can_only_reorder_public_catalog_rows() {
+    #[derive(Clone, Debug)]
+    struct Discovery(Value);
+
+    #[async_trait::async_trait]
+    impl ModelPolicy for Discovery {
+        async fn apply(&self, op: &str, evidence: Value) -> CoreResult<Value> {
+            assert_eq!(op, "model.probe");
+            assert_eq!(evidence["status"], 405);
+            assert!(evidence["models"].as_array().unwrap().iter().all(|m| m
+                .as_object()
+                .unwrap()
+                .len()
+                == 2
+                && m["id"].is_string()
+                && m["chat"].is_boolean()));
+            Ok(self.0.clone())
+        }
+    }
+    #[async_trait::async_trait]
+    impl ProviderKeys for Discovery {
+        async fn provider_key(&self, _: &str) -> Option<String> {
+            panic!("an offline catalog decision cannot consult provider keys")
+        }
+        fn decision_policy(&self) -> Option<Arc<dyn ModelPolicy>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    let catalog = ModelsDevCatalog::builtin();
+    let provider = catalog.provider("deepseek").unwrap();
+    let first: Vec<_> = provider
+        .models
+        .values()
+        .take(2)
+        .map(|row| row.id.clone())
+        .collect();
+    assert_eq!(first.len(), 2);
+    let choose = async |rows: Value| {
+        probe(
+            &Discovery(json!({"rows":rows,"fallback":true})),
+            Some(provider),
+            Some(405),
+        )
+        .await
+    };
+    assert_eq!(
+        choose(json!([1, 0])).await.unwrap(),
+        (vec![first[1].clone(), first[0].clone()], true)
+    );
+    assert_eq!(choose(json!([])).await.unwrap(), (vec![], false));
+    for invalid in [
+        json!([0, 0]),
+        json!([provider.models.len()]),
+        json!(["invented"]),
+    ] {
+        assert!(choose(invalid).await.is_err());
+    }
+}

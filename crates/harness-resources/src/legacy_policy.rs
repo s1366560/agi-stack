@@ -110,6 +110,10 @@ pub(crate) fn schedule_title(locale: &str) -> &'static str {
 }
 
 // The frozen v2 desk client did not expose a starter policy callback.
+pub(crate) fn starter_markers() -> Value {
+    json!(["Cargo.toml"])
+}
+
 pub(crate) fn starters(facts: Value) -> Value {
     let mut items = vec![];
     for (id, tool, eligible) in [

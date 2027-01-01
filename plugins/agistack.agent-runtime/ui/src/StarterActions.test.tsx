@@ -21,7 +21,7 @@ it('lists verified actions without inference, drops the old list and never submi
   const view = (root:string) => <StarterActions sdk={sdk} workspace={folder(root)}
     locale="en" preset={null} onChoose={onChoose}/>;
   const page=render(view('/repo'));
-  await screen.findByText('Check Rust tests');
+  await screen.findByText('Check project tests');
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(JSON.parse(String(fetch.mock.calls[0]![1]?.body)).recommend).toBe(false);
   fireEvent.click(screen.getByText('Ask model to recommend'));
@@ -31,7 +31,7 @@ it('lists verified actions without inference, drops the old list and never submi
   expect(onChoose).toHaveBeenCalledWith('Inspect the current workspace Git diff and summarize the key changes.');
   page.rerender(view('/plain'));
   expect(screen.queryByText(/Git diff/)).toBeNull();
-  expect(screen.queryByText(/Rust tests/)).toBeNull();
+  expect(screen.queryByText(/project tests/)).toBeNull();
   await screen.findByText('List workspace files');
   expect(screen.queryByText(/Ask model/)).toBeNull();
 });
@@ -55,7 +55,7 @@ it('immediately drops verified options when access changes at the same workspace
   const view = (sdk:typeof first.sdk) => <StarterActions sdk={sdk} workspace={folder('/repo')}
     locale="en" preset={null} onChoose={vi.fn()}/>;
   const page = render(view(first.sdk));
-  await screen.findByText('Check Rust tests');
+  await screen.findByText('Check project tests');
   page.rerender(view(second.sdk));
-  expect(screen.queryByText('Check Rust tests')).toBeNull();
+  expect(screen.queryByText('Check project tests')).toBeNull();
 });

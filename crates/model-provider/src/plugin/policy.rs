@@ -94,3 +94,16 @@ pub(super) fn legacy_plan(count: usize) -> agistack_llm::wire::routing::RouterPl
         },
     }
 }
+
+// Preserved only for v2 installations without a signed discovery callback.
+#[cfg(any(feature = "legacy", test))]
+pub(super) fn legacy_probe(models: Vec<(&str, bool)>, status: Option<u16>) -> (Vec<String>, bool) {
+    let mut ids: Vec<String> = models
+        .into_iter()
+        .filter(|(_, chat)| *chat)
+        .map(|(id, _)| id.to_owned())
+        .collect();
+    ids.sort();
+    let fallback = !ids.is_empty() && matches!(status, Some(404 | 405));
+    (ids, fallback)
+}

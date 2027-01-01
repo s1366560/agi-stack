@@ -6,6 +6,7 @@ const USER_MESSAGE_PREFIX: &str = "";
 
 pub(crate) fn dispatch(op: &str, input: Value) -> Option<Value> {
     match op {
+        "agent.starter_markers" => Some(json!(["Cargo.toml"])),
         "agent.starters" => starters(&input),
         "agent.schedule_title" => {
             let locale = input["locale"].as_str()?;
@@ -49,7 +50,7 @@ fn starters(input: &Value) -> Option<Value> {
     for (id, tool, eligible) in [
         ("files", "list", true),
         ("diff", "bash", input["git"].as_bool()?),
-        ("test", "bash", markers.iter().any(|m| m == "Cargo.toml")),
+        ("test", "bash", !markers.is_empty()),
         ("memory", "memory_search", true),
     ] {
         if eligible && tools.iter().any(|name| name == tool) {
@@ -57,7 +58,7 @@ fn starters(input: &Value) -> Option<Value> {
         }
     }
     let recommendation = (input["recommend"].as_bool()? && items.len() > 1).then(|| json!({
-        "system": "Recommend a first task for a new workspace conversation. The available enum values are verified capabilities. files means list files, diff means inspect Git changes, test means check the Rust project test environment, memory means search project memory. Use choose_starter once. Skip when there is insufficient context. Do not execute anything.",
+        "system": "Recommend a first task for a new workspace conversation. The available enum values are verified capabilities. files means list files, diff means inspect Git changes, test means check the project test environment, memory means search project memory. Use choose_starter once. Skip when there is insufficient context. Do not execute anything.",
         "input": "Select only from the available actions.",
         "description": "Select one available action or skip."
     }));
@@ -74,7 +75,7 @@ fn starter_policy_uses_only_available_tools_and_project_facts() {
         .unwrap()
     };
     let tools = json!(["list", "bash"]);
-    let one = policy(tools.clone(), false, json!(["package.json"]), true);
+    let one = policy(tools.clone(), false, json!([]), true);
     assert_eq!(one["items"], json!([{"id":"files","tool":"list"}]));
     assert!(one["recommendation"].is_null());
     let many = policy(tools.clone(), true, json!(["Cargo.toml"]), true);
@@ -314,4 +315,22 @@ fn route_selection_preserves_static_paths_and_equal_opaque_parameters() {
         route("DELETE", "/sessions/other", &Default::default()),
         None
     );
+}
+
+#[test]
+fn marker_selection_belongs_to_the_active_starter_policy() {
+    let markers = dispatch("agent.starter_markers", Value::Null).unwrap();
+    assert_eq!(markers, json!(["Cargo.toml"]));
+    let reply = dispatch(
+        "agent.starters",
+        json!({
+            "tools":["list","bash"], "git":false, "markers":markers, "recommend":true
+        }),
+    )
+    .unwrap();
+    assert_eq!(reply["items"][1]["id"], "test");
+    assert!(reply["recommendation"]["system"]
+        .as_str()
+        .unwrap()
+        .contains("choose_starter"));
 }

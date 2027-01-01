@@ -68,6 +68,25 @@ fn checked(reply: Value, tools: &[&str], requested: bool) -> Option<(Vec<String>
     Some((ids, plan.recommendation))
 }
 
+fn marker_names(reply: Value) -> Option<Vec<String>> {
+    let names = serde_json::from_value::<Vec<String>>(reply).ok()?;
+    if names.len() > 16
+        || names.iter().enumerate().any(|(i, name)| {
+            name.is_empty()
+                || name.len() > 96
+                || name.starts_with('.')
+                || name.ends_with('.')
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                || names[..i].contains(name)
+        })
+    {
+        return None;
+    }
+    Some(names)
+}
+
 impl HarnessResources {
     pub(super) fn register_starters(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         const PATH: &str = "/starters";
@@ -163,12 +182,32 @@ async fn starter_options(
         .map(String::as_str)
         .filter(|&name| preset.permits_tool(name))
         .collect();
-    // Probe only public build markers in the authorized primary directory.
-    // A policy can use those facts, never arbitrary filenames or file contents.
+    let unavailable = || PluginHttpResponse::error(503, "starter policy unavailable");
+    // Only a principal with directory listing access can confirm a guest's
+    // bounded set of direct children. Never follow a link or read file data.
     let mut markers = Vec::new();
-    if !authorized.is_empty() {
-        for file in ["Cargo.toml", "package.json"] {
-            if tokio::fs::symlink_metadata(Path::new(&primary.path).join(file))
+    if authorized.contains(&"list") {
+        let names = if api.manifest().delivery.is_some() {
+            let Ok(names) = api
+                .resource_policy(caller, "agent.starter_markers", Value::Null)
+                .await
+            else {
+                return unavailable();
+            };
+            names
+        } else {
+            #[cfg(any(feature = "legacy-services", test))]
+            {
+                crate::legacy_policy::starter_markers()
+            }
+            #[cfg(not(any(feature = "legacy-services", test)))]
+            return unavailable();
+        };
+        let Some(names) = marker_names(names) else {
+            return unavailable();
+        };
+        for file in names {
+            if tokio::fs::symlink_metadata(Path::new(&primary.path).join(&file))
                 .await
                 .is_ok_and(|m| m.is_file())
             {
@@ -180,7 +219,6 @@ async fn starter_options(
         "tools":authorized,"markers":markers,"recommend":input.recommend,
         "git":primary.head.is_some() || primary.branch.is_some(),
     });
-    let unavailable = || PluginHttpResponse::error(503, "starter policy unavailable");
     let reply = if api.manifest().delivery.is_some() {
         let Ok(reply) = api.resource_policy(caller, "agent.starters", facts).await else {
             return unavailable();
@@ -230,4 +268,28 @@ fn suggestions_cannot_expand_access_or_request_an_unsolicited_model_call() {
         true
     )
     .is_none());
+}
+
+#[test]
+fn marker_probes_are_bounded_to_literal_non_hidden_names() {
+    for invalid in [
+        "",
+        ".",
+        "..",
+        ".env",
+        "../project",
+        "C:foo",
+        "dir/file",
+        "dir\\file",
+        "*.json",
+        "id\0",
+    ] {
+        assert!(marker_names(json!([invalid])).is_none(), "{invalid:?}");
+    }
+    assert!(marker_names(json!(["one", "one"])).is_none());
+    assert!(marker_names(json!((0..17).map(|n| n.to_string()).collect::<Vec<_>>())).is_none());
+    assert_eq!(
+        marker_names(json!(["pyproject.toml"])).unwrap(),
+        ["pyproject.toml"]
+    );
 }

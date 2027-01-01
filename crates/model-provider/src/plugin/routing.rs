@@ -43,6 +43,42 @@ fn project(id: &str, source: Option<&ModelsDevProvider>) -> Provider {
     }
 }
 
+/// Only public catalog facts and a classified status may cross this boundary.
+/// Keep the actual upstream response, credentials and verification local.
+pub(super) async fn probe(
+    host: &dyn ProviderKeys,
+    source: Option<&ModelsDevProvider>,
+    status: Option<u16>,
+) -> Result<(Vec<String>, bool), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Decision {
+        rows: Vec<usize>,
+        fallback: bool,
+    }
+    let models: Vec<_> = source
+        .into_iter()
+        .flat_map(|p| p.models.values())
+        .map(|m| (m.id.as_str(), m.is_chat_eligible()))
+        .collect();
+    let policy = host.decision_policy();
+    #[cfg(any(feature = "legacy", test))]
+    if policy.is_none() {
+        return Ok(super::policy::legacy_probe(models, status));
+    }
+    let input = json!({"status":status, "models":models.iter().map(|(id, chat)| json!({"id":id,"chat":chat})).collect::<Vec<_>>()});
+    let reply = policy
+        .ok_or_else(unavailable)?
+        .apply("model.probe", input)
+        .await
+        .map_err(|_| unavailable())?;
+    let decision: Decision = serde_json::from_value(reply).map_err(|_| unavailable())?;
+    let ids = models.into_iter().map(|(id, _)| id.to_owned()).collect();
+    let selected = select(ids, decision.rows).ok_or_else(unavailable)?;
+    let fallback = decision.fallback && !selected.is_empty();
+    Ok((selected, fallback))
+}
+
 pub(super) async fn defaults(
     host: &dyn ProviderKeys,
     catalog: &ModelsDevCatalog,

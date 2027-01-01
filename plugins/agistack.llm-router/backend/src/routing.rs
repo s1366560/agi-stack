@@ -59,6 +59,15 @@ fn route(candidates: &[Candidate]) -> Option<RouterPlan> {
 
 pub(super) fn decide(operation: &str, input: Value) -> Result<Value, &'static str> {
     match operation {
+        "model.probe" => {
+            let models = input["models"].as_array().ok_or("missing models")?;
+            let mut rows: Vec<usize> = (0..models.len())
+                .filter(|&i| models[i]["chat"] == true)
+                .collect();
+            rows.sort_by_key(|&i| models[i]["id"].as_str());
+            let fallback = !rows.is_empty() && matches!(input["status"].as_u64(), Some(404 | 405));
+            Ok(json!({"rows":rows,"fallback":fallback}))
+        }
         "model.realtime" => match input.as_str() {
             Some("google") => Ok(json!("gemini-2.5-flash-native-audio-preview")),
             Some("openai") => Ok(json!("gpt-realtime")),
@@ -156,5 +165,19 @@ mod tests {
             decide("model.order", json!(["deepseek", "anthropic"])).unwrap(),
             json!([1, 0])
         );
+    }
+}
+
+#[test]
+fn discovery_is_ordered_and_only_missing_endpoints_allow_catalog_fallback() {
+    let input = |status| {
+        json!({"status":status,"models":[
+            {"id":"b","chat":true}, {"id":"a","chat":true}, {"id":"unused","chat":false}
+        ]})
+    };
+    for status in [401, 404, 405, 500] {
+        let choice = decide("model.probe", input(status)).unwrap();
+        assert_eq!(choice["rows"], json!([1, 0]));
+        assert_eq!(choice["fallback"], matches!(status, 404 | 405));
     }
 }

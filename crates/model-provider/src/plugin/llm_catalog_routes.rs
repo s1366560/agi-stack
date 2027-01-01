@@ -171,21 +171,18 @@ pub fn register_llm_routes(
                     } else {
                         prov_id.as_str()
                     };
-                    let catalog_models: Vec<String> = catalog
-                        .provider(lookup_id)
-                        .map(|p| {
-                            let mut ids: Vec<String> = p
-                                .models
-                                .values()
-                                .filter(|m| m.is_chat_eligible())
-                                .map(|m| m.id.clone())
-                                .collect();
-                            ids.sort();
-                            ids
-                        })
-                        .unwrap_or_default();
+                    let probe = probe_provider_models(&cfg).await;
+                    let status = probe.as_ref().err().and_then(probe_error_http_status);
+                    let (catalog_models,fallback) = if probe.as_ref().is_ok_and(|rows| !rows.is_empty()) {
+                        (Vec::new(),false)
+                    } else {
+                        match super::routing::probe(&h, catalog.provider(lookup_id), status).await {
+                            Ok(decision) => decision,
+                            Err(e) => return PluginHttpResponse::error(503,e),
+                        }
+                    };
 
-                    match probe_provider_models(&cfg).await {
+                    match probe {
                         Ok(live_models) => {
                             let verified = !live_models.is_empty();
                             let count = live_models.len();
@@ -205,9 +202,7 @@ pub fn register_llm_routes(
                         }
                         Err(err) => {
                             let err_text = err.to_string();
-                            let missing_models_route =
-                                matches!(probe_error_http_status(&err), Some(404 | 405));
-                            if missing_models_route && !catalog_models.is_empty() {
+                            if fallback {
                                 PluginHttpResponse::ok_json(&TestLlmResponse {
                                     connection_verified: Some(false),
                                     ok: true,
