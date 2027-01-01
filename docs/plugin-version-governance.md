@@ -279,6 +279,8 @@ flowchart LR
      - `compatibility.host_api` 与当前 `AGISTACK_PLUGIN_API_VERSION` 匹配（`compat.rs` 规则）。
      - 若某插件 `schema_version` 升级（如 `2.1 -> 2.2`）或发生 `major` 升级，要求 changeset 至少声明 `minor` / `major` 并校验所有声明了 `dependencies[*].version_range` 的消费方插件是否仍然满足新版本；若破坏消费方范围，阻断计划直至事务内同步更新或调整等级。
      - 同步校验 `agistack-plugin.toml`、`backend/Cargo.toml`、`ui/package.json` 三层版本严格一致（并在 Stage 3 推进 `plugin pack` 或预检补齐该检查）。
+   - 单包或分组发布会同时检查仍在使用旧版本的消费者。市场生成器从已验签归档读取每个版本的 `dependencies` 和 `provides`，后者包含注册的事件主题。账本刷新保留稳定版和预发布版各自的依赖及协议。若未选中插件的本地清单与发布版本不同，以归档为准。旧索引缺少这些字段时，规划器先按工作区声明检查关联的版本范围，并只接受已有发布记录中的协议版本。首次生成新索引后应刷新账本。
+   - Browser 和 LSP 使用 `host_port:desktop_stdio:v1` 与固定的桌面启动配置，各自发布六个平台的签名程序。只声明 `host_port:restricted_stdio` 的 Linux 客户端无法满足这项桌面能力。其他受限 MCP 仍按 Linux 双架构构建。
    - **历史分页配额治理**：监控 GitHub Releases 总量（当前 266 / 1,000），在达到 700 条前提前预警；通过“未变包复用 + 批量合并 Release PR”大幅降低 Release 增速，并把 `market_index/sources.rs` 的分页扩展或分片索引列为后续独立容量项。
 
 ### 5.5 统一 Release PR 协调与串行可恢复发布状态机
@@ -386,11 +388,13 @@ Stage 4B 切换后，`market/release-state.json` 记录当前已签名发布的�
      ```
 2. **统一 Release PR（唯一正式版本分配，计划与已发布状态严格分离）**：
    - 基于最新绿色 `main` 运行 `plan` 生成计划（在 bootstrap 无历史摘要基线上必须显式传入 `--base-ref <ref>`、`--changed-files <list>` 或 Layer-2 payload 校验，缺变更影响证据时 fail-closed 阻断 `BLOCK_MISSING_CHANGE_IMPACT_EVIDENCE`，避免共享依赖修改被静默复用）；随后执行 `apply-plan --plan <file> --write` 事务式同步清单、`Cargo.lock`、归档已消费 changeset，并**仅写入 `market/release-plan.json`**；在真实签名发布并部署上线前，**绝不预修改 `market/release-state.json`** 或清空既有真实 `archive_sha256`/历史回执。
-   - `pr-gate --pr-merge` 与 `Plugin Market Index` 预检按 `HEAD^1:market/release-state.json` 及线上受信签名 `v2/index.json` + `.sig` 校验计划完整性、`content_digest`（在拼装生成 MCP 二进制前的干净检出树上）、版本一致性、计划/状态分离约束与 Client-First 门禁。
+   - `pr-gate --pr-merge` 与 `Plugin Market Index` 预检按 `HEAD^1:market/release-state.json` 及线上受信签名索引校验计划完整性、`content_digest`（在拼装生成 MCP 二进制前的干净检出树上）、版本一致性、计划/状态分离约束与 Client-First 门禁。
 3. **主线串行发布、未变复用与发布后账本刷新 PR**：
    - 仅 `Plugin Market Index`（`main` 上）拥有官方插件发布归属；`plugin-release.yml` 硬拒绝绕过 `main` 抢发 `agistack.*` 官方插件。
-   - `plugin-programs.yml` 与 `plugin-market-index.yml` 共用同一份校验 `v2/index.json` + `v2/index.json.sig` 与 GitHub Releases 的 `publish-dispatch`：`INDEX_ONLY_REUSE_PUBLISHED` / `PLAN_ALREADY_FULFILLED_INDEX_ONLY`（`publish_targets = []`，不重打包、不覆写既有 Release，同时允许在不可变 GitHub Release 资产完好时仅修复索引）；`EXECUTE_RELEASE_PLAN` 仅打包签名尚未完成上线的计划项，并通过 Phase 1 `--same-payload-as` 全量验签后再执行 Phase 2 写入与原子双索引 Pages 部署。
-   - 发布上线后，通过独立**发布后账本刷新 PR**（仅更新 `market/release-state.json` 及可选移除已完成的 `market/release-plan.json`）执行 `init-release-state --v2-index ... --v2-sig ... --out market/release-state.json`：自动继承本次已完成计划中已发布包的 `content_digest`（不吞并发布后新合入开发 PR 的未发布源码改动），并原样保留未发布包的既有/空来源摘要与历史 `version_digests`；`pr-gate` 以 `ledger_refresh_pr` 路径校验已合入计划授权、未变包 `archive_sha256` 与历史来源摘要不可变，`Plugin Market Index` 预检则用真实 Ed25519 签名线上 `v2/index.json` 逐版本核对 `archive_sha256`/`version_digests`（含稳定版与预发布并存场景），未发布伪造摘要或错位版本均 fail-closed 阻断。
+   - `plugin-programs.yml` 与 `plugin-market-index.yml` 使用相同的 `publish-dispatch`。正式发布前校验签名 v3 索引和 GitHub Releases。首次启用 v3 前可使用签名 v2 索引。若所有目标都已发布，`PLAN_ALREADY_FULFILLED_INDEX_ONLY` 只更新索引。此时已履约计划中的比较记录属于旧基线，账本刷新后无需再次提交候选包。只要还有目标待发布，仍须完整验证同版本载荷、签名和原始归档摘要。
+   - 发布单个自动化组件可直接选择 `--plugin agistack.workflows` 或 `--plugin agistack.orchestration`。外层包按需重新封装，另一组件复用受信归档。显式发布组仍需整体选择。详见[自动化包](automation-package.md#单独发布一个组件)。
+   - `EXECUTE_RELEASE_PLAN` 仅打包签名尚未完成上线的计划项。工作流验证所有制品后上传并生成三份索引，校验通过后一起部署。下架旧版客户端的封顶版本时，v1 隐藏整项，v2 和 v3 保留其他可见版本。若下架的是白名单中的非封顶版本，v1 只移除该版本。弃用状态仍保持可见。
+   - 上线后以独立 PR 刷新 `market/release-state.json`，可以移除或保留已完成的 `market/release-plan.json`。将签名索引与签名文件传给 `init-release-state --v2-index ... --v2-sig ... --out market/release-state.json`。这两个参数也接受 v3。新发布的包继承已完成计划中的 `content_digest`，其余包保留原始来源和历史摘要。发布后合入的源码不会被登记为已发布。
 4. **仅 `in-host` 插件后端改动的 L1 判定与 Host/Desktop 交付追踪**：
    - `wasm_module` 插件打包进 `.agipkg` 的后端产物通过 `cargo build --lib --release --no-default-features --target wasm32-unknown-unknown` 编译。`scripts/plugin-governance/rust-wasm-reachability.mjs`、`rust-wasm-trust.mjs` 与 `rust-lexer.mjs` 在 `(baseRef, HEAD)` 双侧严格以 fail-closed 静态可达性分析识别仅归属 `#[cfg(...)] == false`（如 `#[cfg(feature = "in-host")]`）模块子树的 `.rs` 文件：任何语法/词法错误、未知 `cfg` 谓词、未知宏/属性/derive、`include!`、`#[path]` 越界或跨模块引用（如 `agistack.bot-acp/backend/src/policy.rs` 的 `#[path = "plugin/acp/cursor.rs"]`）、`build.rs`、孤立 `.rs` 文件、非 `.rs` 文件、局部导入或受信任命名空间遮蔽/重命名、或缺失 `baseRef` 均保守回退为全量 `backend/**` 影响，绝不放宽门禁或使用硬编码插件白名单。
    - **已核证 Host-Only 交付待办登记**：

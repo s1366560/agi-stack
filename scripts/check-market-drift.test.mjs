@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { checkDualIndexPublication } from './check-market-publication.mjs';
 import {
   evaluateMarketDrift,
   keyIdFromPublicKey,
@@ -458,6 +459,32 @@ test('signed v3 governs exact archives, retains deprecated packages and accepts 
   }
   marketPolicy.releases.push({ ...entry });
   assert.throws(() => evaluate(), /duplicate market policy/);
+});
+
+test('hidden legacy caps suppress only v1 and hidden allowlist members cannot reappear', () => {
+  const fx = makeFixture(makeSigner());
+  const id = 'agistack.demo';
+  const policy = { ...fx.policy, legacy_v1_caps: { [id]: '0.3.7' },
+    legacy_v1_allowed_versions: { [id]: ['0.3.7', '0.3.6'] } };
+  for (const state of ['withdrawn', 'revoked', 'retired']) {
+    for (const version of ['0.3.7', '0.3.6']) {
+      const v1 = JSON.parse(fx.v1Bytes);
+      const v2 = JSON.parse(fx.v2Bytes);
+      const marketPolicy = { schema_version: 1, releases: [
+        { plugin_id: id, version, archive_sha256: SHA_A, state, reason: 'Archived' },
+      ] };
+      const remaining = version === '0.3.7' ? '0.3.6' : '0.3.7';
+      const asset = { ...v2.packages[0].versions[0], version: remaining };
+      asset.download_url = asset.download_url.replaceAll('1.0.0', remaining);
+      v2.packages[0].versions.push(asset);
+      v1.packages = version === '0.3.7' ? [] : [{ id, version: remaining, versions: [asset] }];
+      const v3 = { ...v2, version: 3, schema_version: 3, release_policy: marketPolicy };
+      const check = () => checkDualIndexPublication({ v1, v2, v3, marketPolicy, policy });
+      check();
+      v1.packages = v1.packages.length ? [] : [{ id, version: remaining, versions: [asset] }];
+      assert.throws(check, /mismatch|missing|excluded/i);
+    }
+  }
 });
 
 test('schema 3.0 stays in v3, with identical generation and signer across indexes', () => {

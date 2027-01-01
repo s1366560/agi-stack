@@ -85,7 +85,8 @@ export function checkComparisons(plan, state, graph) {
     // still needs its own proof and dispatch verifies all reused components.
     const generated = item.plugin_id === AUTOMATIONS && item.action === 'publish'
       && item.verdict === 'PLAN_TRANSITIVE_PATCH' && item.bump_source === 'transitive'
-      && COMPONENTS.every(id => plan.items.some(i => i.plugin_id === id && ['publish', 'reuse'].includes(i.action)))
+      && COMPONENTS.every(id => plan.items.some(i => i.plugin_id === id && i.to_version
+        && ['publish', 'reuse', 'deferred_not_selected'].includes(i.action)))
       && plan.items.some(i => COMPONENTS.includes(i.plugin_id) && i.action === 'publish');
     const proof = item.payload_comparison;
     if (generated && !proof) continue;

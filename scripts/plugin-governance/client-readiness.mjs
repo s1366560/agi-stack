@@ -596,7 +596,7 @@ export function evaluatePluginsClientReadiness({
 
   // Group membership is explicit and can span files. A consumer waits only
   // when no shipping provider can satisfy its required dependency.
-  const providers = indexProviders(inventory);
+  const version = id => byId.get(id)?.to_version;
   const groups = new Map();
   for (const file of changesets?.files ?? []) {
     for (const change of file.changes) {
@@ -608,6 +608,7 @@ export function evaluatePluginsClientReadiness({
   let changed = true;
   while (changed) {
     changed = false;
+    const providers = indexProviders(inventory, version, deferredPluginIds, baseline);
     for (const item of items) {
       // Retain a no-op entry as well when its atomic group cannot ship yet.
       const noOp = item.action === 'reuse' && item.verdict === 'REUSE_NOOP_DIFF';
@@ -616,7 +617,7 @@ export function evaluatePluginsClientReadiness({
       if (!plugin) continue;
       const dep = !noOp && plugin.dependencies?.find((d) => !d.optional
         && [...(providers.ids.get(d.target) ?? [])].some((id) => deferredPluginIds.has(id))
-        && !compatibleProviders(providers, d, (id) => byId.get(id)?.to_version, plugin.id, deferredPluginIds, baseline).length);
+        && !compatibleProviders(providers, d, version, plugin.id).length);
       const deferredByDep = (item.plugin_id === AUTOMATIONS && COMPONENTS.find(id => deferredPluginIds.has(id))) || dep?.target;
       if (deferredByDep) {
         deferItem(item, { blocked_by_dependency: deferredByDep }, `waiting_for_deferred_dependency:${deferredByDep}`);

@@ -409,9 +409,18 @@ export function evaluatePublishDispatch({
     .filter((item) => item.action === 'publish')
     .sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));
 
-  const hiddenTarget = plannedPublishItems.find(item => hiddenRelease(desired, item.plugin_id, item.to_version)
+  // A completed plan may outlive a ledger refresh. Its comparison was made
+  // against the former baseline, and legacy plans did not include one. Only
+  // skip that pre-publication proof for an entirely index-only operation.
+  const unfulfilledPublishItems = plannedPublishItems.filter(({ plugin_id: id, to_version: version }) => {
+    const archived = hiddenRelease(distribution, id, version);
+    if (archived && archived.archive_sha256 === expectedStateArchiveSha(releaseState, id, version)) return false;
+    return !isReleasePublishedInLive(id, version, liveBaseline, publishedAssetsByTag, trustedKeyIds);
+  });
+  const hiddenTarget = unfulfilledPublishItems.find(item => hiddenRelease(desired, item.plugin_id, item.to_version)
     || hiddenRelease(distribution, item.plugin_id, item.to_version));
-  const comparisonIssues = requirePayload ? checkComparisons(plan, releaseState, resolvePluginGraph(root, inventory)) : [];
+  const comparisonIssues = requirePayload && (unfulfilledPublishItems.length || !plannedPublishItems.length)
+    ? checkComparisons(plan, releaseState, resolvePluginGraph(root, inventory)) : [];
   if (hiddenTarget || comparisonIssues.length) {
     if (hiddenTarget) comparisonIssues.push({ code: 'BLOCK_HIDDEN_RELEASE', plugin_id: hiddenTarget.plugin_id,
       message: `Cannot publish hidden version ${hiddenTarget.to_version}` });
@@ -421,9 +430,6 @@ export function evaluatePublishDispatch({
     };
   }
 
-  const unfulfilledPublishItems = plannedPublishItems.filter(
-    (item) => !isReleasePublishedInLive(item.plugin_id, item.to_version, liveBaseline, publishedAssetsByTag, trustedKeyIds),
-  );
   const fulfilledPublishItems = plannedPublishItems.filter(
     (item) => !unfulfilledPublishItems.some((u) => u.plugin_id === item.plugin_id),
   );
@@ -487,8 +493,11 @@ export function evaluatePublishDispatch({
   // component selection for a new signed bundle. Retain all plan drift errors.
   if (unfulfilledPublishItems.some((item) => item.plugin_id === AUTOMATIONS)) {
     for (const item of plan.items) {
-      if (!COMPONENTS.includes(item.plugin_id) || item.action !== 'reuse') continue;
+      if (!COMPONENTS.includes(item.plugin_id) || item.action === 'publish') continue;
       try {
+        if (!visibleTarget({ plugin_id: item.plugin_id, version: item.to_version })) {
+          throw new Error(`Cannot bundle hidden component ${item.plugin_id}@${item.to_version}`);
+        }
         automationArchiveDigest(parsedV2, item.plugin_id, item.to_version);
       } catch (err) {
         blockers.push({ code: 'BLOCK_MISSING_PUBLISHED_RELEASE', plugin_id: item.plugin_id, message: err.message });

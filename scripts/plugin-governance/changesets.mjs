@@ -151,13 +151,20 @@ export function selectReleaseScope(inventory, changesets, pluginId, group) {
     if (!inventory.byId.has(pluginId)) throw new Error(`Unknown --plugin '${pluginId}'`);
     const member = entries.find(change => change.plugin_id === pluginId);
     if (member) throw new Error(`${pluginId} must be released with --release-group ${member.release_group}`);
-    return { plugin_ids: [pluginId] };
+    const plugin_ids = [pluginId];
+    if (inventory.byId.has(AUTOMATIONS) && COMPONENTS.includes(pluginId)) {
+      const envelope = entries.find(change => change.plugin_id === AUTOMATIONS);
+      if (envelope) throw new Error(`${AUTOMATIONS} must be released with --release-group ${envelope.release_group}`);
+      // Preserve the requested ID first for transaction revalidation.
+      plugin_ids.push(AUTOMATIONS);
+    }
+    return { plugin_ids };
   }
   const members = new Set(entries.filter(change => change.release_group === group).map(change => change.plugin_id));
   if (!members.size) throw new Error(`Unknown or empty --release-group '${group}'`);
-  // The automation envelope is generated from its two signed components,
-  // so an atomic group covering both must include their generated release.
-  if (inventory.byId.has(AUTOMATIONS) && COMPONENTS.every(id => members.has(id))) members.add(AUTOMATIONS);
+  // A changed component regenerates the envelope with the other signed
+  // archive. Its sibling is never implicitly included in the release.
+  if (inventory.byId.has(AUTOMATIONS) && COMPONENTS.some(id => members.has(id))) members.add(AUTOMATIONS);
   const overlap = entries.find(change => members.has(change.plugin_id) && change.release_group !== group);
   if (overlap) throw new Error(`Cannot split overlapping release groups ${group} and ${overlap.release_group}`);
   return { release_group: group, plugin_ids: [...members].sort() };

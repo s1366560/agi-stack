@@ -230,7 +230,7 @@ function checkAtomicDualParity(v1, v2, policy) {
   }
 }
 
-function checkPolicyCappedPackage(id, cap, v1Rec, v2Rec, policy, stableClientVersions) {
+function checkPolicyCappedPackage(id, cap, v1Rec, v2Rec, policy, stableClientVersions, distribution) {
   const { entry: v1Entry, verMap: v1Vers } = v1Rec;
   const { entry: v2Entry, verMap: v2Vers } = v2Rec;
 
@@ -248,7 +248,8 @@ function checkPolicyCappedPackage(id, cap, v1Rec, v2Rec, policy, stableClientVer
 
   const allowed = policy.legacy_v1_allowed_versions[id];
   if (Array.isArray(allowed)) {
-    const expected = [...new Set(allowed)].sort((a, b) => compareSemver(b, a));
+    const expected = [...new Set(allowed)].filter(ver => !hiddenRelease(distribution, id, ver))
+      .sort((a, b) => compareSemver(b, a));
     const actual = v1Entry.versions.map(v => v.version);
     if (canonicalJson(actual) !== canonicalJson(expected)) {
       throw new Error(`Legacy v1 versions[] for ${id} must match allowlist ${JSON.stringify(expected)} (got ${JSON.stringify(actual)})`);
@@ -540,7 +541,10 @@ export function checkDualIndexPublication({ v1, v2, v3 = null, policy, releases 
       throw new Error('Automation release is missing its required host capability');
     }
   }
-  const expectedV1Ids = [...v2ById.keys()].filter((id) => !excludedSet.has(id)).sort();
+  // Match index-gen: a hidden cap removes the entire v1 entry. Never
+  // promote another release to a frozen client without verification.
+  const hiddenCap = id => hiddenRelease(distribution, id, policy.legacy_v1_caps[id]);
+  const expectedV1Ids = [...v2ById.keys()].filter(id => !excludedSet.has(id) && !hiddenCap(id)).sort();
   if (canonicalJson(v1Ids) !== canonicalJson(expectedV1Ids)) {
     throw new Error(`Dual-index package set mismatch between v1 (${v1Ids.length}) and expected v2 minus excluded (${expectedV1Ids.length})`);
   }
@@ -565,11 +569,11 @@ export function checkDualIndexPublication({ v1, v2, v3 = null, policy, releases 
   );
 
   for (const [id, cap] of Object.entries(policy.legacy_v1_caps)) {
-    if (!v1ById.has(id) && !v2ById.has(id) && hiddenRelease(distribution, id, cap)) continue;
+    if (hiddenCap(id)) continue;
     if (!v1ById.has(id) || !v2ById.has(id)) {
       throw new Error(`Policy legacy_v1_caps references missing package ${id}`);
     }
-    checkPolicyCappedPackage(id, cap, v1ById.get(id), v2ById.get(id), policy, stableClientVersions);
+    checkPolicyCappedPackage(id, cap, v1ById.get(id), v2ById.get(id), policy, stableClientVersions, distribution);
   }
 
   for (const [id, v1Rec] of v1ById) {

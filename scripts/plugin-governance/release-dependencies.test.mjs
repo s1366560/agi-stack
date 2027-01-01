@@ -43,6 +43,20 @@ test('explicit release groups cross file boundaries without coupling unrelated e
   assert.deepEqual([...deferredPluginIds], ['provider', 'consumer', 'event-client']);
 });
 
+test('retained capability providers and event topics come from their actual published version', () => {
+  const { inventory, versions } = fixture();
+  versions.set('provider', '2.0.0');
+  const provider = { dependency_metadata: {
+    '1.0.0': { dependencies: [], provides: ['capability:tools', 'event:search'] },
+    '2.0.0': { dependencies: [], provides: [] },
+  } };
+  const check = () => checkReleaseDependencies(inventory, versions, new Set(['provider']), { packages: { provider } });
+  assert.deepEqual(check().map(i => i.code), ['BLOCK_MISSING_DEPENDENCY', 'BLOCK_MISSING_DEPENDENCY']);
+  inventory.byId.get('provider').manifest = {};
+  provider.dependency_metadata['2.0.0'].provides = ['capability:tools', 'event:search'];
+  assert.deepEqual(check(), []);
+});
+
 test('capability protocol major is independent from package SemVer and cannot be borrowed from a deferred build', () => {
   const { inventory, items, versions } = fixture();
   inventory.byId.get('provider').manifest.delivery = { provides: { 'capability:tools': 2 } };

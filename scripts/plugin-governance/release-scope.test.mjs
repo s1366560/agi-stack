@@ -5,6 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { archiveFixtureArgs, createSyntheticWorkspace } from './fixtures.mjs';
+import { makeLiveV2, makeSigner } from './market-fixtures.mjs';
+import { buildReleaseStateFromLiveIndex } from './release-state.mjs';
 import { evaluatePublishDispatch } from './publish-dispatch.mjs';
 import { computePlanSha256 } from './version-planner.mjs';
 
@@ -77,4 +79,48 @@ test('scope does not satisfy a required dependency using an unselected candidate
   const { plan } = prepare(t, [bot], { botDepRange: '>=4.0.0' });
   assert.throws(() => plan('--plugin', bot),
     err => JSON.parse(err.stdout).blockers.some(i => i.code === 'BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE'));
+});
+
+test('a single provider release must satisfy the retained consumer', t => {
+  const { plan } = prepare(t, [agent, lsp], { botDepRange: '=0.3.13' });
+  assert.throws(() => plan('--release-group', 'pair'),
+    err => JSON.parse(err.stdout).blockers.some(i => i.plugin_id === bot && i.code === 'BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE'));
+});
+
+test('plan --plugin validates signed reverse dependencies through apply and live dispatch', t => {
+  const ws = createSyntheticWorkspace(t, { includeCurated: false });
+  const signer = makeSigner();
+  ws.write('market/trusted-publishers.json', JSON.stringify({ [signer.keyId]: signer.pubB64 }));
+  const live = makeLiveV2(ws, signer.keyId);
+  const asset = live.packages.find(p => p.id === bot).versions[0];
+  // The checkout already removed this dependency. Its published caller still has it.
+  asset.dependencies = [{ target: agent, version_range: '<0.3.14', optional: false }];
+  asset.provides = [];
+  const signed = () => {
+    const v2Bytes = Buffer.from(JSON.stringify(live));
+    return { v2Bytes, v2SigBytes: signer.signBytes(v2Bytes) };
+  };
+  const refresh = () => {
+    const state = buildReleaseStateFromLiveIndex({ repoRoot: ws.root, ...signed(), requireSignature: true });
+    ws.write('market/release-state.json', JSON.stringify(state));
+    return archiveFixtureArgs(ws, state, { missing: [lsp, bot] });
+  };
+  ws.writeChangeset('agent.json', {
+    schema_version: 1, id: 'agent', summary: 'Provider patch', changes: [{ plugin_id: agent, bump: 'patch' }],
+  });
+  ws.write(`plugins/${agent}/backend/src/lib.rs`, 'pub fn run_agent() -> u32 { 2 }');
+  const run = (...args) => execFileSync(process.execPath, [cli, ...args, '--root', ws.root],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const plan = () => JSON.parse(run('plan', '--plugin', agent, ...refresh()));
+  const incompatible = i => i.plugin_id === bot && i.code === 'BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE';
+  assert.throws(plan, err => JSON.parse(err.stdout).blockers.some(incompatible));
+  asset.dependencies[0].version_range = '^0.3.0';
+  const proposal = plan();
+  assert.equal(proposal.summary.publish, 1);
+  ws.write('target/proposal.json', JSON.stringify(proposal));
+  run('apply-plan', '--plan', 'target/proposal.json', '--write');
+  const dispatch = () => evaluatePublishDispatch({ repoRoot: ws.root, ...signed(), requireV2Signature: true, requirePayload: true });
+  assert.equal(dispatch().status, 'READY');
+  asset.dependencies[0].version_range = '<0.3.14';
+  assert.ok(dispatch().blockers.some(incompatible));
 });

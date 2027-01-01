@@ -206,9 +206,8 @@ export function buildReleasePlan({
   if (scope && only !== null) throw new Error('Conflicting release scope');
   const selected = only === null ? null : validateSelection(only, inventory, changesets);
   if (scope && inventory.byId.has(AUTOMATIONS)) {
-    const bundle = [AUTOMATIONS, ...COMPONENTS];
-    if (bundle.some(id => scope.plugin_ids.includes(id)) && !bundle.every(id => scope.plugin_ids.includes(id))) {
-      throw new Error(`Select the automation package and both components together: ${bundle.join(',')}`);
+    if (COMPONENTS.some(id => scope.plugin_ids.includes(id)) && !scope.plugin_ids.includes(AUTOMATIONS)) {
+      throw new Error(`A component release must regenerate ${AUTOMATIONS}`);
     }
   }
   const blockers = [];
@@ -597,6 +596,12 @@ export function buildReleasePlan({
   }
 
   const unselected = items.filter(item => item.action === 'deferred_not_selected');
+  if (items.some(item => item.plugin_id === AUTOMATIONS && item.action === 'publish')) {
+    for (const id of COMPONENTS) {
+      if (!plannedVersions.get(id)) blockers.push({ code: 'BLOCK_MISSING_PUBLISHED_RELEASE', plugin_id: id,
+        message: `Cannot bundle ${AUTOMATIONS} without a published or staged release of ${id}` });
+    }
+  }
   for (const item of unselected) deferredPluginIds.add(item.plugin_id);
   blockers.push(...checkReleaseDependencies(inventory, plannedVersions, deferredPluginIds, baseline));
 

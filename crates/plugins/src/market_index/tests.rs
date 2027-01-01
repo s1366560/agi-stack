@@ -172,6 +172,14 @@ async fn offline_index_verifies_signed_packages_and_uses_latest_stable_metadata(
             agistack_runtime::PluginRuntimeKind::Declarative,
         );
         manifest.schema_version = "2.1".into();
+        manifest.provides.push("capability:demo".into());
+        manifest
+            .dependencies
+            .push(agistack_runtime::PluginDependencySpec {
+                target: "acme.helper".into(),
+                version_range: Some(format!("^{version}")),
+                optional: true,
+            });
         fs::write(
             stage.join("agistack-plugin.json"),
             serde_json::to_vec(&manifest).unwrap(),
@@ -202,6 +210,13 @@ async fn offline_index_verifies_signed_packages_and_uses_latest_stable_metadata(
     assert_eq!(pkg["version"], "1.1.0");
     assert_eq!(pkg["locales"]["en"], json!({"title":"1.1.0"}));
     assert_eq!(pkg["versions"].as_array().unwrap().len(), 3);
+    for asset in pkg["versions"].as_array().unwrap() {
+        assert_eq!(asset["provides"], json!(["capability:demo"]));
+        assert_eq!(
+            asset["dependencies"][0]["version_range"],
+            format!("^{}", asset["version"].as_str().unwrap())
+        );
+    }
     assert_eq!(pkg["versions"][0]["signer_key_id"], expected);
     assert!(pkg["icon"]
         .as_str()

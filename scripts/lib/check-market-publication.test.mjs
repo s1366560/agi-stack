@@ -16,6 +16,7 @@ import {
   verifyPublication,
 } from '../check-market-publication.mjs';
 import { createPayloadProbe } from '../plugin-governance/payload-probe.mjs';
+import { AUTOMATIONS, COMPONENTS, resolveAutomationInputs } from '../plugin-governance/automation-bundle.mjs';
 import { buildProducts, planProducts, readProductFamilies } from '../plugin-governance/products.mjs';
 import { marketProducts, publishProducts, stageMembers } from '../plugin-governance/market-products.mjs';
 import { candidates } from '../../tests/e2e/lib/public_upgrade_catalog.mjs';
@@ -193,6 +194,18 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   // Sign all projections with the same key. Deprecated versions remain discoverable.
   const v3Index = join(stage, 'site/v3/index.json');
   const marketPolicyPath = join(stage, 'market-policy.json');
+  for (const version of ['0.3.6', '0.3.7']) {
+    writeFileSync(marketPolicyPath, JSON.stringify({ schema_version: 1, releases: [{
+      plugin_id: 'agistack.bot', version, state: 'withdrawn', reason: 'End of support',
+      archive_sha256: sha256Of(join(dist, `agistack.bot-${version}.agipkg`)),
+    }] }));
+    cli('index-gen', '--input', 'sources.yaml', '--output', v1Index, '--v2-output', v2Index,
+      '--v3-output', v3Index, '--policy', marketPolicyPath, '--compat-policy', policyPath, '--sign-key', 'publisher.key');
+    verifyDualIndexPublication({ ...dualOpts, v3Index, marketPolicyPath });
+    const bot = file => JSON.parse(readFileSync(file)).packages.find(p => p.id === 'agistack.bot');
+    assert.deepEqual(bot(v1Index)?.versions.map(v => v.version), version === '0.3.7' ? undefined : ['0.3.7']);
+    assert.equal(bot(v2Index).version, '0.4.0');
+  }
   const entry = {
     plugin_id: 'agistack.probe', version: '0.1.0', state: 'deprecated', reason: 'Successor available',
     archive_sha256: sha256Of(join(dist, 'agistack.probe-0.1.0.agipkg')),
@@ -465,6 +478,42 @@ test('standalone CLI compares actual same-version payloads and signs isolated v3
   const release = { plugin_id: id, version, state: 'withdrawn', reason: 'End of support', archive_sha256: receipt.archive_sha256 };
   assert.deepEqual(generate([release]), [0, 0, 0]);
   assert.throws(() => generate([{ ...release, archive_sha256: 'b'.repeat(64) }]), /digest mismatch/);
+});
+
+test('one staged workflow and one retained signed archive produce a verifiable automation update', t => {
+  const stage = mkdtempSync(join(tmpdir(), 'automation-patch-'));
+  t.after(() => rmSync(stage, { recursive: true, force: true }));
+  const host = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-plugin');
+  const cli = (...args) => execFileSync(host, ['plugin', ...args], { cwd: stage, stdio: 'pipe' });
+  cli('keygen', '--out', 'publisher.key');
+  writeFileSync(join(stage, 'trusted.json'), JSON.stringify([readFileSync(join(stage, 'publisher.pub'), 'utf8').trim()]));
+  const [reused, changed] = COMPONENTS.map((id, index) => {
+    const version = index ? '1.0.1' : '1.0.0';
+    const dir = join(stage, id);
+    mkdirSync(join(dir, 'backend'), { recursive: true });
+    writeFileSync(join(dir, 'backend/plugin.wasm'), Buffer.from('0061736d01000000', 'hex'));
+    writeFileSync(join(dir, 'agistack-plugin.json'), JSON.stringify({
+      schema_version: '2.1', id, name: id, version,
+      runtime: { kind: 'wasm_module', parallel: true, entry: 'backend/plugin.wasm' },
+    }));
+    cli('pack', dir, '--prebuilt', '--out-dir', stage);
+    const pkg_file = `${id}-${version}.agipkg`;
+    cli('sign', pkg_file, '--key', 'publisher.key');
+    return { plugin_id: id, version, pkg_file, tag: `${id}@${version}` };
+  });
+  const original = readFileSync(join(stage, reused.pkg_file));
+  const sha256 = createHash('sha256').update(original).digest('hex');
+  const [a, b] = resolveAutomationInputs({ publish_targets: [changed], reuse_targets: [reused] },
+    { packages: [{ id: reused.plugin_id, versions: [{ version: reused.version, sha256 }] }] });
+  assert.equal(a.sha256, sha256);
+  assert.equal(b.sha256, null);
+  cli('bundle-automations', '--version', '1.0.1', '--out-dir', stage, '--orchestration', a.file, '--workflows', b.file);
+  const envelope = join(stage, AUTOMATIONS + '-1.0.1.agipkg');
+  cli('sign', envelope, '--key', 'publisher.key');
+  cli('verify', envelope, '--trusted-keys', 'trusted.json');
+  const embedded = id => execFileSync('tar', ['-xzOf', envelope, `backend/${id}.agipkg`]);
+  assert.deepEqual(embedded(reused.plugin_id), original);
+  assert.deepEqual(embedded(changed.plugin_id), readFileSync(join(stage, changed.pkg_file)));
 });
 
 test('real signer builds 22 products and reuses the five signed module releases for Pages', (t) => {

@@ -2,6 +2,8 @@
 // Separates real artifact changes, comment/test no-ops, unresolved multi-platform
 // MCP comparisons, rebuild noise, signer mismatches, and corrupted baselines.
 
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
+
 export const VERDICT = Object.freeze({
   REUSE_PUBLISHED: 'REUSE_PUBLISHED',
   REUSE_NOOP_DIFF: 'REUSE_NOOP_DIFF',
@@ -347,6 +349,14 @@ export function detectChanges({
       continue;
     }
 
+    // The envelope is generated from signed component bytes after dispatch.
+    // The planner derives its patch only if a selected component will ship.
+    if (plugin.id === AUTOMATIONS && !hasActiveChangeset && scope
+      && COMPONENTS.some(id => scope.plugin_ids.includes(id))) {
+      results.set(plugin.id, { plugin_id: plugin.id, origin: plugin.origin, warnings,
+        verdict: VERDICT.REUSE_PUBLISHED, reasons: ['generated_from_signed_components'] });
+      continue;
+    }
     const hasStoredDigest = Boolean(basePkg.content_digest || basePkg.input_digest);
     const inputChanged = hasStoredDigest
       ? (basePkg.content_digest

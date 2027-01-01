@@ -207,10 +207,21 @@ impl Record {
             }
         }
         let is_prerelease = !version.pre.is_empty();
+        // Scoped releases need the exact dependency edges of retained
+        // archives, even when an unselected plugin has unpublished edits.
+        let mut provides = manifest.provides.clone();
+        provides.extend(
+            manifest
+                .events
+                .handles
+                .iter()
+                .map(|h| format!("event:{}", h.topic)),
+        );
         let mut descriptor = json!({
             "version":manifest.version,"compatibility":manifest.compatibility,
             "download_url":url,"sha256":digest,"signer_key_id":pkg.signer_key_id,
             "prerelease":is_prerelease,
+            "dependencies":manifest.dependencies,"provides":provides,
         });
         if let Some(delivery) = &manifest.delivery {
             descriptor["delivery"] = json!(delivery);

@@ -2,9 +2,23 @@
 // rules apply before and after the release transaction, including client deferral.
 import { trySatisfiesRange, validateSemverRange } from './semver.mjs';
 
-export function indexProviders(inventory) {
+export function indexProviders(inventory, getVersion, retained, baseline) {
   const ids = new Map();
-  for (const [id, plugin] of inventory.byId) {
+  const plugins = new Map(inventory.byId);
+  for (const [id, candidate] of inventory.byId) {
+    const version = getVersion(id);
+    const archived = baseline?.packages?.[id];
+    const snapshot = archived?.dependency_metadata?.[version];
+    if (retained.has(id)) {
+      // Pre-migration catalogs lack dependency metadata. Keep their
+      // SemVer constraints, but never borrow a candidate's protocol.
+      const delivery = archived?.release_tag === `${id}@${version}` ? archived.delivery : null;
+      plugins.set(id, { ...candidate,
+        dependencies: snapshot?.dependencies ?? candidate.dependencies,
+        manifest: snapshot ?? { ...candidate.manifest, delivery },
+      });
+    }
+    const plugin = plugins.get(id);
     const keys = [
       id,
       ...(plugin.manifest?.provides ?? []),
@@ -15,17 +29,14 @@ export function indexProviders(inventory) {
       ids.get(key).add(id);
     }
   }
-  return { ids, plugins: inventory.byId };
+  return { ids, plugins };
 }
 
-export function compatibleProviders(providers, dep, getVersion, consumerId, retained = new Set(), baseline = null) {
+export function compatibleProviders(providers, dep, getVersion, consumerId) {
   const required = providers.plugins.get(consumerId)?.manifest?.delivery?.requires?.[dep.target];
   return [...(providers.ids.get(dep.target) ?? [])].filter((id) => {
     const version = getVersion(id);
-    const archived = baseline?.packages?.[id];
-    const delivery = retained.has(id)
-      ? (archived?.release_tag === `${id}@${version}` ? archived.delivery : null)
-      : providers.plugins.get(id)?.manifest?.delivery;
+    const delivery = providers.plugins.get(id)?.manifest?.delivery;
     return id !== consumerId && version
       && (required === undefined || delivery?.provides?.[dep.target] === required)
       && (!dep.version_range || trySatisfiesRange(version, dep.version_range).matched);
@@ -33,11 +44,19 @@ export function compatibleProviders(providers, dep, getVersion, consumerId, reta
 }
 
 export function checkReleaseDependencies(inventory, versions, deferredIds, baseline = null) {
-  const providers = indexProviders(inventory);
+  const version = id => versions.get(id);
+  const providers = indexProviders(inventory, version, deferredIds, baseline);
   const issues = [];
-  for (const plugin of inventory.officialPlugins) {
-    if (deferredIds.has(plugin.id)) continue;
+  for (const { id } of inventory.officialPlugins) {
+    const plugin = providers.plugins.get(id);
+    if (deferredIds.has(id) && !version(id)) continue;
     for (const dep of plugin.dependencies) {
+      // Legacy catalogs cannot describe unrelated pending edges. Only use
+      // the checkout as a fallback for constraints on a selected provider.
+      if (deferredIds.has(id) && !baseline?.packages?.[id]?.dependency_metadata?.[version(id)]) {
+        const candidates = providers.ids.get(dep.target) ?? [];
+        if (![...candidates].some(provider => !deferredIds.has(provider))) continue;
+      }
       if (dep.version_range) {
         try {
           validateSemverRange(dep.version_range);
@@ -50,7 +69,7 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
           continue;
         }
       }
-      if (dep.optional || compatibleProviders(providers, dep, (id) => versions.get(id), plugin.id, deferredIds, baseline).length) continue;
+      if (dep.optional || compatibleProviders(providers, dep, version, plugin.id).length) continue;
       const candidates = [...(providers.ids.get(dep.target) ?? [])].map((id) => `${id}@${versions.get(id) ?? 'unreleased'}`);
       issues.push({
         code: candidates.length ? 'BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE' : 'BLOCK_MISSING_DEPENDENCY',

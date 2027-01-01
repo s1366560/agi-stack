@@ -101,7 +101,13 @@ function normalizeDshV1Index(doc, trustedKeyIds) {
       ? entryContracts.verified_baselines.filter((b) => typeof b === 'string' && b.trim().length > 0)
       : null;
 
+    // Both channels may be retained independently during a scoped release.
+    const edges = Object.fromEntries(versions.filter(v =>
+      [latestStable, latestPre].includes(v.version) && Array.isArray(v.dependencies) && Array.isArray(v.provides))
+      .map(v => [v.version, { dependencies: v.dependencies, provides: v.provides,
+        ...(v.delivery ? { delivery: v.delivery } : {}) }]));
     packages[pkg.id] = {
+      ...(Object.keys(edges).length ? { dependency_metadata: edges } : {}),
       kind: pkg.id.startsWith('agistack.') ? 'official' : 'curated',
       validated_version: activeEntry?.version ?? null,
       ...(activeEntry?.delivery ? { delivery: activeEntry.delivery, release_tag: `${pkg.id}@${activeEntry.version}` } : {}),

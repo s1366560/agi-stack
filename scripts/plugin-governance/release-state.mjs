@@ -314,6 +314,7 @@ export function buildReleaseStateFromLiveIndex({
       published_at: activeRaw?.published_at ?? null,
       schema_version: activeRaw?.schema_version ?? activeRaw?.contracts?.schema_version ?? livePkg.schema_version ?? fallback.schema_version ?? null,
       ...(activeRaw?.delivery ? { delivery: activeRaw.delivery } : {}),
+      ...(livePkg.dependency_metadata ? { dependency_metadata: livePkg.dependency_metadata } : {}),
       input_digest: entryInputDigest,
       content_digest: entryContentDigest,
       checksums_sha256: livePkg.checksums_sha256 ?? null,
