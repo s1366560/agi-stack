@@ -399,10 +399,9 @@ impl HostKernel {
         self.permissions
             .check_plugin_capability(&binding.metadata.owner_plugin, &tenant, "llm:bind")
             .ok()?;
-        let model = crate::host_ports::AdmittedModel {
-            handle: binding.downcast::<T>()?,
-            _invocation: binding.admissions.enter().ok()?,
-        };
+        let model =
+            crate::host_ports::AdmittedModel::new(binding.downcast::<T>()?, &binding.admissions)
+                .ok()?;
         Some((binding.metadata, model))
     }
 

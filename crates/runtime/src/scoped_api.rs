@@ -22,7 +22,7 @@ use crate::effect::{EffectStack, EffectState};
 use crate::event_bus::{EventEnvelope, EventInterceptor, EventRequestHandler, EventSubscriber};
 use crate::host_api::HostKernel;
 use crate::host_ports::{
-    HostModelBinding, HostModelMetadata, SandboxAvailability, SandboxExecRequest,
+    AdmittedModel, HostModelBinding, HostModelMetadata, SandboxAvailability, SandboxExecRequest,
     SandboxExecResult, ScopedSecretPort,
 };
 use crate::manifest::{PluginManifestV2, PluginRouteSpec, RouteAuthMode};
@@ -683,7 +683,7 @@ impl ScopedHostApi {
     /// Read the currently bound active model handle from the Host kernel (requires `"llm:use"`).
     pub fn model_current<T: Send + Sync + 'static>(
         &self,
-    ) -> RuntimeResult<Option<(HostModelMetadata, Arc<T>)>> {
+    ) -> RuntimeResult<Option<(HostModelMetadata, AdmittedModel<T>)>> {
         self.require_capability(self.mount_tenant(), "llm:use")?;
         let Some(binding) = self.kernel.active_model_binding() else {
             return Ok(None);
@@ -694,7 +694,8 @@ impl ScopedHostApi {
                 binding.metadata.owner_plugin
             ))
         })?;
-        Ok(Some((binding.metadata, handle)))
+        let model = AdmittedModel::new(handle, &binding.admissions)?;
+        Ok(Some((binding.metadata, model)))
     }
 
     /// Read non-secret metadata for the currently bound active LLM model without

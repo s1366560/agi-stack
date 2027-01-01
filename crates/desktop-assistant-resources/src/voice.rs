@@ -10,14 +10,16 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use agistack_llm::realtime::{
-    RealtimeModelBroker, RealtimeSessionConfig, GEMINI_DEFAULT_AUDIO_SAMPLE_RATE_HZ,
-    OPENAI_DEFAULT_AUDIO_SAMPLE_RATE_HZ,
+    RealtimeSessionConfig, GEMINI_DEFAULT_AUDIO_SAMPLE_RATE_HZ, OPENAI_DEFAULT_AUDIO_SAMPLE_RATE_HZ,
 };
 use agistack_llm_router_contracts::BoundRealtimeBrokerHandle;
 use agistack_opensky_contracts::{
     OpenskyStopOutcome, OpenskyStreamEvent, OpenskyVoiceActionRequest, OpenskyVoiceStatusDto,
 };
-use agistack_runtime::{DesktopAudioOpenRequest, PrincipalContext, RuntimeError, ScopedHostApi};
+use agistack_runtime::{
+    host_ports::AdmittedModel, DesktopAudioOpenRequest, PrincipalContext, RuntimeError,
+    ScopedHostApi,
+};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
 
@@ -386,7 +388,7 @@ impl LiveVoiceController {
             () = wait_for_startup_cancel(&mut startup_cancel_rx, startup_seq) => {
                 return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
             }
-            res = broker.open_session(session_config.clone()) => {
+            res = broker.0.open_session(session_config.clone()) => {
                 res.map_err(|err| (503, format!("realtime_session_open_failed: {err}")))?
             }
         };
@@ -453,7 +455,7 @@ impl LiveVoiceController {
             session_id: session_id.clone(),
             state: Arc::clone(state),
             principal: principal.clone(),
-            broker,
+            broker: Arc::clone(&broker.0),
             base_config: session_config,
             locale,
             display_override,
@@ -463,13 +465,12 @@ impl LiveVoiceController {
             done_tx,
             escape_guard,
         };
-        let handle = tokio::spawn(run_voice_loop(
-            start_gate_rx,
-            loop_ctx,
-            rt_session,
-            audio_stream,
-            cmd_rx,
-        ));
+        // Keep the provider admitted through any reconnects. Finishing or
+        // aborting the voice task releases the lease, even on startup failure.
+        let handle = tokio::spawn(async move {
+            let _admission = broker;
+            run_voice_loop(start_gate_rx, loop_ctx, rt_session, audio_stream, cmd_rx).await
+        });
 
         // Populate `self.active` BEFORE opening the start gate so `run_voice_loop` can
         // never exit early and miss `clear_if_matching`, preventing dead-task sticky state.
@@ -750,13 +751,13 @@ impl LiveVoiceController {
     }
 }
 
-pub(crate) type BoundRealtimeBinding = (String, String, Arc<dyn RealtimeModelBroker>);
+pub(crate) type BoundRealtimeBinding = (String, String, AdmittedModel<BoundRealtimeBrokerHandle>);
 
 pub(crate) fn inspect_realtime_binding(
     host: &ScopedHostApi,
 ) -> Result<Option<BoundRealtimeBinding>, RuntimeError> {
     match host.realtime_model_handle::<BoundRealtimeBrokerHandle>() {
-        Ok(Some((meta, handle))) => Ok(Some((meta.provider, meta.model, Arc::clone(&handle.0)))),
+        Ok(Some((meta, handle))) => Ok(Some((meta.provider, meta.model, handle))),
         Ok(None) => Ok(None),
         Err(err) => Err(err),
     }

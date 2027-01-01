@@ -427,3 +427,39 @@ fn realtime_model_handle_returns_none_when_owner_loses_llm_bind_grant() {
         );
     });
 }
+
+#[test]
+fn scoped_chat_and_realtime_handles_drain_the_exact_provider() {
+    use futures::FutureExt;
+    block_on(async {
+        let kernel = HostKernel::new("desktop");
+        let owner = "demo.rt.owner";
+        let binder = mount_capture(&kernel, owner, "1.0.0", &["llm:bind"]).await;
+        let consumer = mount_capture(
+            &kernel,
+            "demo.rt.reader",
+            "1.0.0",
+            &["llm:realtime", "llm:use"],
+        )
+        .await;
+        binder
+            .model_bind("test", "chat", true, None, Arc::new(7_u64))
+            .unwrap();
+        binder
+            .realtime_model_bind("test", "voice", None, Arc::new(9_u64))
+            .unwrap();
+        let chat = consumer.model_current::<u64>().unwrap().unwrap();
+        let voice = consumer.realtime_model_handle::<u64>().unwrap().unwrap();
+        let mut drain = Box::pin(kernel.drain_plugin(owner));
+        assert!(drain.as_mut().now_or_never().is_none());
+        assert!(consumer.model_current::<u64>().is_err());
+        assert!(consumer.realtime_model_handle::<u64>().is_err());
+        drop(chat);
+        assert!(drain.as_mut().now_or_never().is_none());
+        drop(voice);
+        let guard = drain.now_or_never().expect("no remaining calls").unwrap();
+        drop(guard);
+        assert!(consumer.model_current::<u64>().unwrap().is_some());
+        assert!(consumer.realtime_model_handle::<u64>().unwrap().is_some());
+    });
+}

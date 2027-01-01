@@ -462,8 +462,26 @@ pub struct HostModelBinding {
 /// A model selected for one turn. The provider owns the admission gate even
 /// when a different plugin is handling the transport or executing tools.
 pub struct AdmittedModel<T> {
-    pub(crate) handle: Arc<T>,
-    pub(crate) _invocation: crate::upgrade::Invocation,
+    handle: Arc<T>,
+    _invocation: crate::upgrade::Invocation,
+}
+
+impl<T> AdmittedModel<T> {
+    pub(crate) fn new(
+        handle: Arc<T>,
+        admissions: &crate::upgrade::Admissions,
+    ) -> RuntimeResult<Self> {
+        Ok(Self {
+            handle,
+            _invocation: admissions.enter()?,
+        })
+    }
+}
+
+impl<T> std::fmt::Debug for AdmittedModel<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmittedModel").finish_non_exhaustive()
+    }
 }
 
 impl<T> std::ops::Deref for AdmittedModel<T> {

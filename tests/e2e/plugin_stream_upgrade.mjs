@@ -103,6 +103,8 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
       return t.stage==='draining'||['done','failed','cancelled'].includes(t.status) ? t : null;
     },{label:'router drain',timeoutMs:30000});
     assert.equal(draining.stage,'draining',draining.error);
+    const paused=await host.request('GET','/api/v1/p/'+router+'/status');
+    assert.equal(paused.status,503,'router should reject new calls during cutover');
     const operation=()=>get(api+'/operations/op-legacy?session_id=legacy');
     assert.equal((await operation()).status,'running');
     assert.equal((await task()).stage,'draining','migration passed a live model stream');

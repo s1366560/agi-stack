@@ -7,11 +7,11 @@ use super::ScopedHostApi;
 use crate::context::{RuntimeError, RuntimeResult};
 use crate::effect::EffectState;
 use crate::host_ports::{
-    DesktopAudioOpenRequest, DesktopAudioRequest, DesktopAudioResponse, DesktopAudioStream,
-    DesktopBrowserRequest, DesktopBrowserResponse, DesktopConsentProposal, DesktopConsentVerdict,
-    DesktopInputRequest, DesktopInputResponse, DesktopInspectRequest, DesktopInspectResponse,
-    DesktopLeaseScope, DesktopSurfaceRequest, DesktopSurfaceResponse, HostRealtimeModelBinding,
-    HostRealtimeModelMetadata, ScopedDesktopPort,
+    AdmittedModel, DesktopAudioOpenRequest, DesktopAudioRequest, DesktopAudioResponse,
+    DesktopAudioStream, DesktopBrowserRequest, DesktopBrowserResponse, DesktopConsentProposal,
+    DesktopConsentVerdict, DesktopInputRequest, DesktopInputResponse, DesktopInspectRequest,
+    DesktopInspectResponse, DesktopLeaseScope, DesktopSurfaceRequest, DesktopSurfaceResponse,
+    HostRealtimeModelBinding, HostRealtimeModelMetadata, ScopedDesktopPort,
 };
 use crate::security::PrincipalContext;
 
@@ -291,7 +291,7 @@ impl ScopedHostApi {
     /// (requires `"llm:realtime"` on caller and live `"llm:bind"` on the binding owner).
     pub fn realtime_model_handle<T: Send + Sync + 'static>(
         &self,
-    ) -> RuntimeResult<Option<(HostRealtimeModelMetadata, Arc<T>)>> {
+    ) -> RuntimeResult<Option<(HostRealtimeModelMetadata, AdmittedModel<T>)>> {
         self.require_capability(self.mount_tenant(), "llm:realtime")?;
         let Some(binding) = self.kernel.active_realtime_model_binding() else {
             return Ok(None);
@@ -315,7 +315,8 @@ impl ScopedHostApi {
                 binding.metadata.owner_plugin
             ))
         })?;
-        Ok(Some((binding.metadata, handle)))
+        let model = AdmittedModel::new(handle, &binding.admissions)?;
+        Ok(Some((binding.metadata, model)))
     }
 }
 
