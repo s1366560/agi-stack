@@ -43,7 +43,10 @@ pub fn normalize_workspace_path(path: &str) -> String {
 
 fn path_components(normalized: &str) -> (bool, Vec<String>) {
     let path = Path::new(normalized);
-    let abs = path.is_absolute();
+    if let Some(parts) = workspace_path::guest_windows_key(normalized) {
+        return (true, parts);
+    }
+    let abs = workspace_path::is_absolute(normalized);
     let mut parts = Vec::new();
     for comp in path.components() {
         match comp {
@@ -210,8 +213,10 @@ impl Account {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         check_workspace_overlap(&candidate, &refs)?;
-        if !Path::new(&candidate).is_absolute()
-            || owned.iter().any(|(_, path)| !Path::new(path).is_absolute())
+        if !workspace_path::is_absolute(&candidate)
+            || owned
+                .iter()
+                .any(|(_, path)| !workspace_path::is_absolute(path))
         {
             return Err(
                 "WORKSPACE_CONFLICT: workspace path could not be canonically resolved".into(),
@@ -427,13 +432,13 @@ impl Runtime {
         if let Some(c) = caller {
             if let Some(path) = self.ports.resolve_folder(c, trimmed).await {
                 let norm = normalize_workspace_path(&path);
-                if !norm.is_empty() && Path::new(&norm).is_absolute() {
+                if !norm.is_empty() && workspace_path::is_absolute(&norm) {
                     return Some(norm);
                 }
             }
         }
         let norm = normalize_workspace_path(trimmed);
-        Path::new(&norm).is_absolute().then_some(norm)
+        workspace_path::is_absolute(&norm).then_some(norm)
     }
 
     pub(super) async fn resolve_account_workspaces(

@@ -1,5 +1,4 @@
 use super::*;
-use std::path::{Component, Path};
 
 pub(crate) struct Once {
     workspace: String,
@@ -17,12 +16,9 @@ impl Runtime {
         let Some(workspace) = &message.workspace_once else {
             return Ok(None);
         };
-        let path = Path::new(workspace);
         if workspace.is_empty()
             || workspace.len() > 4096
-            || workspace.contains('\0')
-            || path.components().any(|part| part == Component::ParentDir)
-            || (path.is_absolute() && path.parent().is_none())
+            || !workspace_path::valid_workspace(workspace)
             || !message.conversation_id.starts_with("bot:")
             || message.reply_to.is_some()
             || message.remember.is_some()
@@ -35,7 +31,7 @@ impl Runtime {
             .request(caller, "tools.catalog", json!({"workspace":workspace}))
             .await?;
         let root = catalog["root"].as_str().unwrap_or_default();
-        if root.is_empty() || (path.is_absolute() && workspace != root) {
+        if root.is_empty() || (workspace_path::is_absolute(workspace) && workspace != root) {
             return Err("Workspace unavailable or not authorized".into());
         }
         let target_bot_id = message.conversation_id.strip_prefix("bot:");

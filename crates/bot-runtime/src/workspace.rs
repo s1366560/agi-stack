@@ -6,7 +6,6 @@ use agistack_contracts::{
     recovery::{EffectStatus, FailureDomain, RecoveryAction},
     SessionWorkspaceBindingDto, SessionWorkspaceFolderDto,
 };
-use std::path::Path;
 
 pub(super) const CHANGED: &str = "WORKSPACE_CHANGED";
 
@@ -37,10 +36,9 @@ impl Candidate {
             && self.binding.revision > 0
             && self.folder().is_some_and(|folder| {
                 [&folder.source_root, &folder.path].into_iter().all(|path| {
-                    let p = Path::new(path);
-                    p.is_absolute()
-                        && p.file_name().is_some()
-                        && !p.components().any(|c| c == std::path::Component::ParentDir)
+                    workspace_path::is_absolute(path)
+                        && workspace_path::valid_workspace(path)
+                        && workspace_path::file_name(path).is_some()
                 })
             })
     }
@@ -52,14 +50,11 @@ impl Candidate {
     }
 
     fn choice(&self) -> BotWorkspaceChoice {
-        let label = Path::new(&self.name)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Workspace");
+        let label = workspace_path::file_name(&self.name).unwrap_or("Workspace");
         let mut parts = vec![clip(label, 96)];
         if let Some(folder) = self.folder().filter(|_| self.managed.is_none()) {
             for path in [&folder.source_root, &folder.path] {
-                if let Some(name) = Path::new(path).file_name().and_then(|s| s.to_str()) {
+                if let Some(name) = workspace_path::file_name(path) {
                     if !parts.iter().any(|item| item == name) {
                         parts.push(clip(name, 96));
                     }
@@ -332,7 +327,7 @@ impl Runtime {
             return None;
         }
         let path = catalog["root"].as_str()?;
-        if Path::new(directory).is_absolute() && path != directory {
+        if workspace_path::is_absolute(directory) && path != directory {
             return None;
         }
         let id = catalog["tools"]
@@ -340,10 +335,7 @@ impl Runtime {
             .iter()
             .find(|v| v["name"] == "list")?["binding"]
             .as_str()?;
-        let name = Path::new(directory)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Default workspace");
+        let name = workspace_path::file_name(directory).unwrap_or("Default workspace");
         let choice = Candidate {
             id: id.into(),
             name: name.into(),
@@ -402,11 +394,11 @@ impl Runtime {
                     .map(|f| f.source_root.as_str())
                     .filter(|s| !s.trim().is_empty());
                 !protected.iter().any(|ws| {
-                    !Path::new(ws).is_absolute()
-                        || !Path::new(candidate_path).is_absolute()
+                    !workspace_path::is_absolute(ws)
+                        || !workspace_path::is_absolute(candidate_path)
                         || privacy::paths_overlap(candidate_path, ws)
                         || source_root.is_some_and(|root| {
-                            !Path::new(root).is_absolute() || privacy::paths_overlap(root, ws)
+                            !workspace_path::is_absolute(root) || privacy::paths_overlap(root, ws)
                         })
                 })
             });
@@ -438,10 +430,10 @@ impl Runtime {
                 .resolve_canonical_workspace(Some(c), trimmed)
                 .await
                 .ok_or(CHANGED)?;
-            if !Path::new(&canon).is_absolute()
-                || protected
-                    .iter()
-                    .any(|ws| !Path::new(ws).is_absolute() || privacy::paths_overlap(&canon, ws))
+            if !workspace_path::is_absolute(&canon)
+                || protected.iter().any(|ws| {
+                    !workspace_path::is_absolute(ws) || privacy::paths_overlap(&canon, ws)
+                })
             {
                 return Err(CHANGED.into());
             }

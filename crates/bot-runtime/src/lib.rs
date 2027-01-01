@@ -59,6 +59,7 @@ mod worker;
 #[cfg(target_arch = "wasm32")]
 pub use worker::check_worker_lease;
 mod workspace;
+mod workspace_path;
 use agistack_bot_protocol::*;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
