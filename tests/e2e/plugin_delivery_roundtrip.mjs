@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
+import {accessSync, constants, mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
 import {basename, join} from 'node:path';
 import test from 'node:test';
 import {assertBinaryExists, REPO_ROOT} from './lib/env.mjs';
@@ -69,6 +69,8 @@ function peerSnapshot(host, except) {
 test('every signed plugin upgrades and rolls back independently on one standalone host', {
   timeout: releaseTimeout(7200000, 52),
 }, async t => {
+  const clangd = process.env.AGISTACK_TEST_CLANGD || '/usr/bin/clangd';
+  accessSync(clangd, constants.X_OK);
   const kit = signedPackages();
   let host, bridge;
   t.after(async () => {
@@ -112,7 +114,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
   bridge = await startMockBrowserBridgeServer();
   Object.assign(kit.options.env, {
     AGISTACK_BROWSER_BRIDGE_URL: bridge.wsUrl, AGISTACK_BROWSER_BRIDGE_TOKEN: undefined,
-    AGISTACK_LSP_LANGUAGE: 'c', AGISTACK_LSP_COMMAND: undefined, AGISTACK_LSP_ARGS: undefined,
+    AGISTACK_LSP_LANGUAGE: 'c', AGISTACK_LSP_COMMAND: clangd, AGISTACK_LSP_ARGS: undefined,
   });
   writeFileSync(join(kit.options.workspaceDir, 'main.c'), 'int main(void) { return 0; }\n');
   writeFileSync(join(kit.options.dataDir, 'profiles/desktop/profile.patch.yaml'), JSON.stringify({

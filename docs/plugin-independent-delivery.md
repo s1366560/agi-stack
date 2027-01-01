@@ -213,7 +213,7 @@ export const agistackUi = {
 
 ### 固定宿主逐包验证
 
-在 Linux 桌面构建环境运行 `make test-plugin-roundtrip`。该[端到端测试](../tests/e2e/plugin_delivery_roundtrip.mjs)在临时目录生成发布者密钥，为每个模块构建两个版本，分别签名、验签、发布至本地市场并核对签名的 v3 索引。版本变化只在临时源码副本生效。全量试验需要编译所有插件的两套制品，耗时长于安装测试。
+在 Linux 桌面构建环境安装 clangd 后运行 `make test-plugin-roundtrip`。默认使用 `/usr/bin/clangd`，可通过 `AGISTACK_TEST_CLANGD` 指定工作区以外的可执行文件绝对路径。Browser 使用隔离的本机 Bridge。该[端到端测试](../tests/e2e/plugin_delivery_roundtrip.mjs)在临时目录生成发布者密钥，为每个模块构建两个版本，分别签名、验签、发布至本地市场并核对签名的 v3 索引。版本变化只在临时源码副本生效。全量试验需要编译所有插件的两套制品，耗时长于安装测试。
 
 分阶段构建时，可将同一次运行的未签名归档按 `base/<短名>/` 和 `patch/<短名>/` 存放，每个目录只放一个包，并设置 `AGISTACK_E2E_DELIVERY_INPUTS` 指向这两个目录的父目录。补丁源码必须由 [patchSource](../tests/e2e/lib/delivery_patch.mjs) 生成。测试核对插件 ID 和版本，在临时目录签名，不修改输入。不要跨提交复用这些归档。
 
