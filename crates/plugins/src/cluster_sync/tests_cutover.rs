@@ -468,6 +468,10 @@ impl Replicas {
 
     async fn update(&self, manifest: &PluginManifestV2) {
         let spec = package(self.dir.path(), manifest, &self.key).spec;
+        self.update_from_spec(&manifest.id, spec).await;
+    }
+
+    async fn update_from_spec(&self, id: &str, spec: String) {
         let review = self
             .writer
             .inspect_spec(&spec)
@@ -478,7 +482,7 @@ impl Replicas {
         let task = self
             .writer
             .enqueue_update_cluster(
-                &manifest.id,
+                id,
                 PluginUpdateRequest {
                     local_spec: Some(spec),
                     expected_sha256: Some(review.expected_sha256.clone()),
@@ -493,6 +497,64 @@ impl Replicas {
             .unwrap();
         run(&self.writer, &task.id).await;
     }
+}
+
+#[tokio::test]
+async fn republishing_the_same_signed_route_after_rollback_keeps_consumers_active() {
+    let replicas = Replicas::standalone();
+    Box::pin(replicas.install()).await;
+    let members = [&replicas.writer, &replicas.peer];
+    let consumers = || members.map(|pm| pm.kernel().execution_activation(CONSUMER).unwrap());
+    let active = consumers();
+    let mut next = replicas.old.clone();
+    next.version = "1.0.1".into();
+    next.routes.push(
+        serde_json::from_value(json!({
+            "method":"POST", "path":"/notes/export", "auth":"required",
+            "permission":"demo.notes:write"
+        }))
+        .unwrap(),
+    );
+    next.permissions
+        .required
+        .push("route:register:/notes/export".into());
+    let id = &next.id;
+    let spec = package(replicas.dir.path(), &next, &replicas.key).spec;
+    Box::pin(replicas.update_from_spec(id, spec.clone())).await;
+    reconcile(&replicas.peer).await.unwrap();
+    let published = replicas.writer.release_view(id).unwrap();
+    assert_eq!(replicas.peer.release_view(id).unwrap(), published);
+    assert_eq!(consumers(), active);
+
+    Box::pin(replicas.rollback()).await;
+    reconcile(&replicas.peer).await.unwrap();
+    for pm in members {
+        let restored = pm.release_view(id).unwrap();
+        assert_eq!(
+            restored.previous_artifact.as_ref(),
+            Some(&published.artifact)
+        );
+        assert_eq!(Some(restored.artifact), published.previous_artifact);
+        assert_eq!(pm.kernel().active_manifest(id).unwrap(), replicas.old);
+    }
+    assert_eq!(consumers(), active);
+
+    // A fresh review of the original archive targets the exact retained digest.
+    // Both replicas must accept the additive route, despite the slot reversal.
+    Box::pin(replicas.update_from_spec(id, spec)).await;
+    reconcile(&replicas.peer).await.unwrap();
+    for pm in members {
+        let release = pm.release_view(id).unwrap();
+        assert!(release.revision > published.revision);
+        assert_eq!(release.artifact, published.artifact);
+        assert_eq!(release.previous_artifact, published.previous_artifact);
+        assert_eq!(pm.kernel().active_manifest(id).unwrap(), next);
+        assert_eq!(
+            pm.kernel().permissions().plugin_grants(id),
+            next.permissions.required
+        );
+    }
+    assert_eq!(consumers(), active);
 }
 
 #[tokio::test]
