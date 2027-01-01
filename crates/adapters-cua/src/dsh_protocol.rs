@@ -466,7 +466,7 @@ fn parameter_schema(system_input_blocked: bool, max_click_hold_ms: u64) -> Value
             "properties":{"elementId":{"type":"string","minLength":1},"value":{"type":"string"}},
             "required":["elementId","value"],
             "description":"Only for invoke or setValue. Check the original field in the same window and snapshot immediately before the action."},
-        "access": {"enum":["view", "control"], "description":"Only for getApp. Defaults to view. Use control for a task that requires actions."},
+        "access": {"type":"string", "enum":["view", "control"], "description":"Only for getApp. Defaults to view. Use control for a task that requires actions."},
         "launchIfNeeded": {"type":"boolean", "description":"Only for getApp with access control when launching the app is requested and supported."},
         "selector": { "type": "string", "description": "Only for getApp. Use the exact authorized application ID (macOS bundle ID)." },
         "query": { "type": ["string", "null"] },
@@ -717,6 +717,34 @@ mod tests {
                 .code,
             "INVALID_PARAMS"
         );
+    }
+
+    #[test]
+    fn cua_catalog_declares_access_as_an_optional_string_enum() {
+        // Kimi validates every tool before inference, including unused ones.
+        for blocked in [true, false] {
+            let catalog = dsh_catalog_entries("agistack.cua", blocked);
+            let raw = catalog
+                .iter()
+                .find(|tool| tool["name"] == TOOL_CUA)
+                .unwrap();
+            let schema = &raw["input_schema"];
+            let access = &schema["properties"]["params"]["properties"]["access"];
+            assert_eq!(access["type"], "string");
+            assert_eq!(access["enum"], json!(["view", "control"]));
+
+            let validator = jsonschema::draft202012::new(schema).unwrap();
+            let mut request = json!({"method":"getApp", "params":{"selector":"org.example.App"}});
+            assert!(validator.is_valid(&request));
+            for value in [json!("view"), json!("control")] {
+                request["params"]["access"] = value;
+                assert!(validator.is_valid(&request));
+            }
+            for value in [json!("admin"), json!(true), Value::Null] {
+                request["params"]["access"] = value;
+                assert!(!validator.is_valid(&request));
+            }
+        }
     }
 
     #[test]

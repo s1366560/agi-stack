@@ -147,6 +147,9 @@ impl<'a> AgentLoopDriver<'a> {
         .await?;
 
         let mut replay = recovery::ReplayIndex::build(session, turn);
+        let desktop_resume = continuation
+            .then(|| turn_context::desktop_resume_note(session, turn))
+            .flatten();
         let mut repair = continuation
             .then(|| turn_context::resumed_limit(session))
             .flatten();
@@ -333,6 +336,7 @@ impl<'a> AgentLoopDriver<'a> {
                         header_generation: &mut last_header_replace_gen,
                         final_text: &mut final_text,
                         repair: &mut repair,
+                        desktop_resume: desktop_resume.as_ref().filter(|_| is_turn_start),
                         tracker: &mut tracker,
                         turn_started_ms,
                     },
