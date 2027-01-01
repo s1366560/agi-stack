@@ -32,6 +32,7 @@ impl Snapshot {
 pub(super) struct OfficialPolicy {
     path: PathBuf,
     current: RwLock<Result<Option<Snapshot>, String>>,
+    signer: OnceLock<Option<String>>,
     owner: OnceLock<Weak<crate::PluginManager>>,
 }
 
@@ -42,6 +43,7 @@ impl OfficialPolicy {
         Self {
             path,
             current: RwLock::new(snapshot),
+            signer: OnceLock::new(),
             owner: OnceLock::new(),
         }
     }
@@ -134,6 +136,23 @@ impl PluginMarketService {
         let _ = self.official_policy.owner.set(Arc::downgrade(manager));
     }
 
+    // Pin an ephemeral test publisher before the first installation. Each
+    // subsequent signed refresh must keep that identity on this profile.
+    #[cfg(test)]
+    pub(crate) fn refresh_test_policy(&self, public_key: &str, raw: &[u8], signature: &[u8]) {
+        let (key, trusted) = verify_index_bytes(raw, signature, None, Some(public_key)).unwrap();
+        assert!(trusted);
+        let signer = self
+            .official_policy
+            .signer
+            .get_or_init(|| Some(key.clone()));
+        assert_eq!(signer.as_ref(), Some(&key));
+        let payload = serde_json::from_slice(raw).unwrap();
+        self.official_policy
+            .store(raw, signature, &payload)
+            .unwrap();
+    }
+
     pub(crate) fn check_official_release(
         &self,
         manifest: &agistack_runtime::PluginManifestV2,
@@ -153,8 +172,9 @@ impl PluginMarketService {
         let Some(signer) = trust.signer_key_id.as_deref() else {
             return Ok(());
         };
-        static OFFICIAL_SIGNER: OnceLock<Option<String>> = OnceLock::new();
-        if OFFICIAL_SIGNER
+        if self
+            .official_policy
+            .signer
             .get_or_init(|| crate::market_packs::official_key_id().ok())
             .as_deref()
             != Some(signer)

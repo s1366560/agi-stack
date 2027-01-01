@@ -29,6 +29,8 @@ mod tests_install_review;
 #[cfg(test)]
 mod tests_parallel;
 #[cfg(test)]
+mod tests_retirement;
+#[cfg(test)]
 mod tests_review_fixes;
 #[cfg(test)]
 mod tests_review_fixes_sync;
