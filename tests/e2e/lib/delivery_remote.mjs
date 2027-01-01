@@ -13,17 +13,18 @@ const indexId = 'delivery-http';
 const indexPath = '/v3/index.json';
 const loopback = '127.0.0.1';
 
-// Use the normal admin policy on the disposable Cloud profile. The shared
-// fixture and model need only loopback, never private LAN or external hosts.
+// The offline catalog and auto broker validate the built-in provider URL
+// even with activation off. All live model calls go to the loopback fixture.
+const deliveryHosts = [loopback,'api.deepseek.com'];
 export async function allowDeliveryMarket({ host, auth }) {
   if (!auth) return;
   const path = '/api/v1/security/network-policy';
   const { policy, revision } = await host.json('GET', path, { auth });
-  if (policy.allow_loopback && policy.allowed_hosts.includes(loopback)) return;
+  if (policy.allow_loopback && deliveryHosts.every(name=>policy.allowed_hosts.includes(name))) return;
   const updated = await host.json('PUT', path, { auth, json: { revision, policy: {
-    ...policy, mode: 'custom', allow_loopback: true, allowed_hosts: [loopback],
+    ...policy, mode: 'custom', allow_loopback: true, allowed_hosts: deliveryHosts,
   } } });
-  assert.deepEqual(updated.policy.allowed_hosts, [loopback]);
+  assert.deepEqual([...updated.policy.allowed_hosts].sort(),deliveryHosts);
 }
 
 async function publish(kit, lifecycle) {

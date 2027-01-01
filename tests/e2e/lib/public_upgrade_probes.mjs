@@ -246,7 +246,13 @@ export async function businessProbe(options) {
             const saved = await get(path);
             assert.equal(saved.status, 'approved');
             assert.equal(saved.receipt.operation_id, receipt.operation_id);
-            const rows = await get(api + 'agent-runtime/sessions/' + sid + '/events');
+            // Approval commits the outbox before the agent persists its turn.
+            // Do not let the next tool call consume this continuation's reply.
+            const rows = await waitUntil(async () => {
+              const events = await get(api + 'agent-runtime/sessions/' + sid + '/events');
+              return findEventsByType(events, 'assistant_message').some(row =>
+                JSON.stringify(row).includes('Continued after approval')) && events;
+            }, {timeoutMs:90000,intervalMs:300,label:'approved plan resume ' + receipt.operation_id});
             const resumed = findEventsByType(rows, 'user_message')
               .filter(row => JSON.stringify(row).includes('op-' + receipt.operation_id));
             assert.equal(resumed.length, 1);
