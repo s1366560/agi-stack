@@ -3,7 +3,12 @@
 set -euo pipefail
 umask 077
 : "${TEST_DATABASE_URL:?supply a dedicated disposable PostgreSQL database}"
-export AGISTACK_HOST_BIN="${CARGO_TARGET_DIR:-target}/debug/agistack-host"
+case "${AGISTACK_DELIVERY_BUILD:-standalone}" in
+  standalone) profile=debug ;;
+  release) profile=release ;;
+  *) echo "Unknown delivery build" >&2; exit 1 ;;
+esac
+build_dir=$(cd "${CARGO_TARGET_DIR:-target}/$profile" && pwd)
 export AGISTACK_PLUGIN_WASM_TARGET_DIR="${AGISTACK_PLUGIN_WASM_TARGET_DIR:-$PWD/target/plugin-wasm}"
 export AGISTACK_E2E_PACK_TIMEOUT_MS="${AGISTACK_E2E_PACK_TIMEOUT_MS:-1200000}"
 export AGISTACK_E2E_HOST_TIMEOUT_MS="${AGISTACK_E2E_HOST_TIMEOUT_MS:-180000}"
@@ -17,9 +22,19 @@ cleanup() {
 }
 trap cleanup EXIT
 export AGISTACK_E2E_DELIVERY_INPUTS="$stage/unsigned"
-node tests/e2e/lib/prepare_delivery.mjs
+export AGISTACK_E2E_PUBLISHER_BIN="$build_dir/agistack-plugin"
+AGISTACK_HOST_BIN="$build_dir/agistack-host" node tests/e2e/lib/prepare_delivery.mjs
+
+# Keep the publisher and native package inputs out of executable lookup.
+# Desktop ships only the host pair. The Cloud image adds the execution daemon.
+mkdir "$stage/consumer"
+cp "$build_dir"/{agistack-host,agistack-plugin-host} "$stage/consumer/"
+unset AGISTACK_CUA_HELPER_BIN AGISTACK_BROWSER_MCP_BIN AGISTACK_CUA_MCP_BIN AGISTACK_EXECD_BIN
+export AGISTACK_HOST_BIN="$stage/consumer/agistack-host"
+node --test tests/e2e/lib/delivery_cycle.mjs
 node --test tests/e2e/plugin_delivery_roundtrip.mjs
 
+cp "$build_dir/agistack-execd" "$stage/consumer/"
 DATABASE_URL="$TEST_DATABASE_URL" "$AGISTACK_HOST_BIN" migrate
 AGISTACK_MINIO_FIXTURE_ACCESS=$(openssl rand -hex 10)
 AGISTACK_MINIO_FIXTURE_SECRET=$(openssl rand -hex 24)

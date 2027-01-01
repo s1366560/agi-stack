@@ -258,8 +258,29 @@ test-plugin-roundtrip: check-plugin-host-deps cua-helper
 	AGISTACK_PLUGIN_WASM_TARGET_DIR="$(abspath $(or $(AGISTACK_PLUGIN_WASM_TARGET_DIR),target/plugin-wasm))" \
 	AGISTACK_HOST_BIN="$${CARGO_TARGET_DIR:-target}/debug/agistack-host" node --test tests/e2e/plugin_delivery_roundtrip.mjs
 
-test-plugin-matrix: check-plugin-host-deps cua-helper
-	cargo build --locked $(HOST_PACKAGES) -p agistack-plugin-cli $(MCP_PACKAGES) $(COMPANION_PACKAGES)
+test-plugin-matrix: check-plugin-host-deps
+ifeq ($(AGISTACK_DELIVERY_BUILD),release)
+	# Scope desktop-release.yml's compiler overrides to this command. Guests
+	# and independently built programs keep their own release profiles.
+	CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+		cargo build --locked --release $(HOST_PACKAGES) -p agistack-execd -p agistack-plugin-cli \
+		--features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
+	# Match plugin-programs.yml's per-program feature resolution and Linux helper.
+	set -e; target=$$(rustc -vV | awk '/^host:/ {print $$2}'); \
+	programs=$$(node scripts/plugin-programs.mjs --select | sed -n 's/^programs=//p'); \
+	test -n "$$programs"; \
+	for program in $$programs; do \
+		if [ "$$program" = agistack-cua-helper ]; then \
+			bash apps/cua-helper/linux/build-release.sh "$$target"; \
+			cp "target/cua-release/$$target/release/agistack-cua-helper-linux" "$(or $(CARGO_TARGET_DIR),target)/release/$$program"; \
+		else \
+			cargo build --locked --release --bins -p "$$program"; \
+		fi; \
+	done
+else
+test-plugin-matrix: cua-helper
+	cargo build --locked $(HOST_PACKAGES) -p agistack-execd -p agistack-plugin-cli $(MCP_PACKAGES) $(COMPANION_PACKAGES)
+endif
 	cargo fetch --locked --target wasm32-unknown-unknown
 	bash scripts/test-delivery-matrix.sh
 

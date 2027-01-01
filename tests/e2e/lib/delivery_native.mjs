@@ -20,17 +20,23 @@ export function compileProgram(stage, source, id, version) {
     .replace(/^version(?:\.workspace)? = .+$/m, 'version = "'+version+'"')
     .replace(/path = "(\.\.\/.+?)"/g, (_,path) => 'path = ' + JSON.stringify(resolve(app,path)))
     .replace('[[bin]]\nname = "' + program + '"','[[bin]]\nname = "delivery-' + id + '"');
-  const dependencies = readFileSync(join(REPO_ROOT,'Cargo.toml'),'utf8')
+  const workspace = readFileSync(join(REPO_ROOT,'Cargo.toml'),'utf8');
+  const dependencies = workspace
     .split('[workspace.package]')[1].split('[profile.dev]')[0].split('\n')
     .filter(line=>line.startsWith('[') || (line.includes(' = ') &&
       draft.includes(line.split(' = ')[0] + '.workspace = true'))).join('\n');
   const manifest = join(dir,'Cargo.toml');
-  writeFileSync(manifest,draft + '\n[workspace]\n[workspace.package]\n' + dependencies +
-    '\n[profile.dev]\ndebug = 0\nincremental = false\n[profile.dev.package."'+program+'"]\nstrip = "symbols"\n');
+  const release = process.env.AGISTACK_DELIVERY_BUILD === 'release';
+  // This disposable workspace must use the same strip, LTO and optimization
+  // settings as the original native executable, independently of the host.
+  const profile = release
+    ? '[profile.release]' + workspace.split('[profile.release]')[1].split('\n[')[0]
+    : '[profile.dev]\ndebug = 0\nincremental = false\n[profile.dev.package."'+program+'"]\nstrip = "symbols"';
+  writeFileSync(manifest,draft + '\n[workspace]\n[workspace.package]\n' + dependencies + '\n' + profile + '\n');
   const target = resolve(process.env.CARGO_TARGET_DIR ?? join(REPO_ROOT,'target'));
-  execFileSync('cargo',['build','--offline','--manifest-path',manifest,'--target-dir',target],
+  execFileSync('cargo',['build',...(release ? ['--release'] : []),'--offline','--manifest-path',manifest,'--target-dir',target],
     {stdio:['ignore','ignore','inherit']});
   const out = join(source,'programs',os+'-'+arch);
   mkdirSync(out,{recursive:true});
-  copyFileSync(join(target,'debug','delivery-'+id+suffix),join(out,program+suffix));
+  copyFileSync(join(target,release ? 'release' : 'debug','delivery-'+id+suffix),join(out,program+suffix));
 }
