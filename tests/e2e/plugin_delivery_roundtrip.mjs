@@ -49,8 +49,17 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     AGISTACK_LSP_LANGUAGE: 'c', AGISTACK_LSP_COMMAND: clangd, AGISTACK_LSP_ARGS: undefined,
   });
   writeFileSync(join(kit.options.workspaceDir, 'main.c'), 'int main(void) { return 0; }\n');
+  // This optional permission must be granted before the first publication
+  // callback. The signed package and the default install keep it optional.
+  const opensky = descriptor('opensky');
+  const skill = 'event:request:skills.register_runtime';
+  assert.ok(opensky.permissions.optional.includes(skill));
+  const openskyGrants = [...opensky.permissions.required, skill];
   writeFileSync(join(kit.options.dataDir, 'profiles/desktop/profile.patch.yaml'), JSON.stringify({
-    version: 2, revision: 0, rows: {'agistack.browser': {config: {bridge_url: bridge.wsUrl}}},
+    version: 2, revision: 0, rows: {
+      'agistack.browser': {config: {bridge_url: bridge.wsUrl}},
+      [opensky.id]: {granted_permissions: openskyGrants},
+    },
   }), {flag: 'wx'});
   const options = {...kit.options, skipDefaultPlugins:true, extraArgs:['--local-market-dir', dir]};
   host = await startHost(options);
@@ -69,6 +78,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
   }
   for (const id of order) await install(current.get(prefix(id)));
   const grants = new Map((await programs()).map(p => [p.id, [...p.permissions_granted].sort()]));
+  assert.deepEqual(grants.get(opensky.id), openskyGrants.toSorted());
   const {session_id} = await host.createSession({title:'Delivery continuity'});
   const refresh = await post(api + '/market/indexes/refresh', {index_id:'agistack-local'});
   assert.ok(refresh.some(r => r.id === 'agistack-local' && r.ok));
