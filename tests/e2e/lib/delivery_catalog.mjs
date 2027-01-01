@@ -132,8 +132,12 @@ export async function probeRelease(host, auth, row, id, patched, grants, session
     return status.servers[0].program_sha256;
   }
   if (!manifest.routes?.length) return;
-  const route = manifest.routes.find(r => r.method === 'GET' && !r.path.includes('{'))
-    ?? manifest.routes.find(r => r.method === 'GET');
+  // /changes reads the local Desktop mount. On Cloud, use the actual
+  // session on both replicas and inspect its persisted deliverables.
+  const route = id === 'deliverables' && auth
+    ? manifest.routes.find(r => r.method === 'GET' && r.path === '/sessions/{id}/deliverables')
+    : manifest.routes.find(r => r.method === 'GET' && !r.path.includes('{'))
+      ?? manifest.routes.find(r => r.method === 'GET');
   assert.ok(route, id);
   const url = '/api/v1/p/' + manifest.id + route.path.replace('{id}', sessionId);
   const reply = await host.request('GET',url,{auth,query:{[probeKey]:1,...(id==='rightbar'?{width:768}:{})}});
