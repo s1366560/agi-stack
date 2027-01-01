@@ -46,20 +46,7 @@ impl AgiStackPlugin for LlmRouterGuest {
             _ => return Ok(PluginHttpResponse::not_found()),
         };
 
-        let mut response = host.resource_route(PORT, op).await?;
-        if op == "providers" && response.status == 200 {
-            let mut data: Value = serde_json::from_slice(&response.body).map_err(|_| {
-                PluginError::new("invalid_catalog", "provider metadata unavailable")
-            })?;
-            let filter = |k: &str| req.query.get(k).is_some_and(|s| s == "true");
-            super::protocol::order_providers(
-                &mut data,
-                filter("configured_only"),
-                filter("supported_only"),
-            );
-            response.body = data.to_string().into_bytes();
-        }
-        Ok(response)
+        host.resource_route(PORT, op).await
     }
     async fn handle_event(
         &self,

@@ -158,6 +158,7 @@ pub async fn build_provider_summary_via_host(
     }
 }
 
+#[cfg(any(feature = "legacy", test))]
 pub fn model_sort_key(m: &ModelsDevModel) -> (u8, u8, u8, &str, u64) {
     (
         u8::from(m.is_chat_eligible()),

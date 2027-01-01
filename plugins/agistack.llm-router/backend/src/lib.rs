@@ -19,6 +19,8 @@ fn manifest_matches_package_directory() {
 }
 
 #[cfg(any(test, all(target_arch = "wasm32", not(feature = "in-host"))))]
+mod catalog;
+#[cfg(any(test, all(target_arch = "wasm32", not(feature = "in-host"))))]
 mod protocol;
 #[cfg(test)]
 mod protocol_tests;

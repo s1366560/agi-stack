@@ -279,6 +279,7 @@ pub struct CanonicalModelEntry {
     pub open_weights: bool,
     pub context_limit: u64,
     pub output_limit: u64,
+    pub vision: bool,
     pub offerings: Vec<CanonicalModelOffering>,
 }
 
@@ -390,15 +391,8 @@ impl ModelsDevCatalog {
         format!("{base}/logos/labs/{lab}.svg")
     }
 
-    /// List canonical models paired with all providers serving each model.
-    pub fn search_canonical_models(
-        &self,
-        query: Option<&str>,
-        require_tools: bool,
-        require_vision: bool,
-        require_reasoning: bool,
-        limit: usize,
-    ) -> Vec<CanonicalModelEntry> {
+    /// Aggregate all bindable chat offerings without applying search policy.
+    pub fn canonical_entries(&self) -> Vec<CanonicalModelEntry> {
         let mut offerings_by_canonical: BTreeMap<String, Vec<CanonicalModelOffering>> =
             BTreeMap::new();
 
@@ -422,11 +416,6 @@ impl ModelsDevCatalog {
                     });
             }
         }
-
-        let needle = query
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-            .map(str::to_ascii_lowercase);
 
         let mut results = Vec::new();
         for (cid, mut offerings) in offerings_by_canonical {
@@ -475,34 +464,6 @@ impl ModelsDevCatalog {
                 })
                 .unwrap_or_else(|| offerings.iter().any(|o| o.model.supports_vision()));
 
-            if require_tools && !tool_call {
-                continue;
-            }
-            if require_vision && !has_vision {
-                continue;
-            }
-            if require_reasoning && !reasoning {
-                continue;
-            }
-            if let Some(q) = &needle {
-                let hay = format!(
-                    "{} {} {} {} {}",
-                    cid,
-                    name,
-                    family.as_deref().unwrap_or(""),
-                    description.as_deref().unwrap_or(""),
-                    offerings
-                        .iter()
-                        .map(|o| format!("{} {}", o.provider_id, o.provider_name))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )
-                .to_ascii_lowercase();
-                if !hay.contains(q) {
-                    continue;
-                }
-            }
-
             let context_limit = canonical_meta
                 .and_then(|c| c.limit.as_ref())
                 .map(|l| l.context)
@@ -538,10 +499,71 @@ impl ModelsDevCatalog {
                 open_weights,
                 context_limit,
                 output_limit,
+                vision: has_vision,
                 offerings,
             });
         }
 
+        results
+    }
+
+    /// List canonical models paired with all providers serving each model.
+    pub fn search_canonical_models(
+        &self,
+        query: Option<&str>,
+        require_tools: bool,
+        require_vision: bool,
+        require_reasoning: bool,
+        limit: usize,
+    ) -> Vec<CanonicalModelEntry> {
+        let needle = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut results = self.canonical_entries();
+        results.retain(|entry| {
+            let CanonicalModelEntry {
+                id: cid,
+                name,
+                family,
+                description,
+                offerings,
+                tool_call,
+                vision,
+                reasoning,
+                ..
+            } = entry;
+            if require_tools && !*tool_call {
+                return false;
+            }
+            if require_vision && !*vision {
+                return false;
+            }
+            if require_reasoning && !*reasoning {
+                return false;
+            }
+            if let Some(q) = &needle {
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    cid,
+                    name,
+                    family.as_deref().unwrap_or(""),
+                    description.as_deref().unwrap_or(""),
+                    offerings
+                        .iter()
+                        .map(|o| format!("{} {}", o.provider_id, o.provider_name))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(q) {
+                    return false;
+                }
+            }
+
+            true
+        });
         results.sort_by(|a, b| {
             b.offerings
                 .len()

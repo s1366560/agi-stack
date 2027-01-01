@@ -11,6 +11,7 @@ use agistack_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub mod catalog;
 mod chat;
 mod messages;
 mod responses;

@@ -2,6 +2,9 @@
 mod binding;
 pub mod bootstrap;
 mod bot_ports;
+mod catalog;
+#[cfg(any(feature = "legacy", test))]
+mod legacy_catalog;
 mod llm_and_tools;
 mod llm_catalog_config_routes;
 mod llm_catalog_dto;

@@ -1,6 +1,6 @@
 //! Read, probe, and catalog HTTP route handlers for `agistack.llm-router` powered by `models.dev`.
 
-use agistack_llm::{probe_provider_models, ModelsDevCatalog, ModelsDevModel, ModelsDevProvider};
+use agistack_llm::{probe_provider_models, ModelsDevCatalog, ModelsDevProvider};
 use agistack_llm_router_contracts::{
     ModelsDevCanonicalModelDto, ModelsDevCatalogResponseDto, ModelsDevModelDto,
     ModelsDevModelProviderOfferingDto, ModelsDevProviderDetailDto, TestLlmRequest, TestLlmResponse,
@@ -13,8 +13,7 @@ use serde_json::json;
 
 use crate::plugin::llm_catalog_config_routes::register_llm_config_routes;
 use crate::plugin::llm_catalog_dto::{
-    build_model_dto, build_provider_summary_via_host, build_status_dto_via_host, model_sort_key,
-    sync_status_dto,
+    build_model_dto, build_provider_summary_via_host, build_status_dto_via_host, sync_status_dto,
 };
 pub use crate::plugin::llm_catalog_dto::{LlmRouteDeps, ACTIVE_BINDING_STORAGE_KEY};
 use crate::plugin::llm_secrets::{
@@ -255,14 +254,6 @@ pub fn register_llm_routes(
                     let (active_provider, active_model, intel, active_base_url) =
                         d_c.active_selection();
 
-                    let needle = req
-                        .query_param("q")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_ascii_lowercase);
-                    let configured_only = req.query_param("configured_only") == Some("true");
-                    let supported_only = req.query_param("supported_only") == Some("true");
-
                     let mut providers = Vec::new();
                     for pid in ordered_catalog_provider_ids(&catalog) {
                         let Some(prov) = catalog.provider(&pid) else {
@@ -278,40 +269,14 @@ pub fn register_llm_routes(
                             &h,
                         )
                         .await;
-                        if h.manifest().delivery.is_none() && configured_only && !summary.configured
-                        {
-                            continue;
-                        }
-                        if h.manifest().delivery.is_none() && supported_only && !summary.supported {
-                            continue;
-                        }
-                        if let Some(q) = &needle {
-                            let matches_provider = summary.id.to_ascii_lowercase().contains(q)
-                                || summary.name.to_ascii_lowercase().contains(q)
-                                || summary
-                                    .env
-                                    .iter()
-                                    .any(|e| e.to_ascii_lowercase().contains(q))
-                                || prov.models.values().any(|m| {
-                                    m.id.to_ascii_lowercase().contains(q)
-                                        || m.name.to_ascii_lowercase().contains(q)
-                                });
-                            if !matches_provider {
-                                continue;
-                            }
-                        }
                         providers.push(summary);
                     }
 
-                    if h.manifest().delivery.is_none() {
-                        providers.sort_by_key(|p| {
-                            (
-                                u8::from(!p.active),
-                                u8::from(!p.configured),
-                                u8::from(!p.supported),
-                            )
-                        });
-                    }
+                    let Some(providers) =
+                        super::catalog::providers(&h, &req, &catalog, providers).await
+                    else {
+                        return PluginHttpResponse::error(503, "catalog policy unavailable");
+                    };
 
                     PluginHttpResponse::ok_json(&ModelsDevCatalogResponseDto {
                         status: sync_status_dto(sync),
@@ -351,54 +316,9 @@ pub fn register_llm_routes(
                     let (active_provider, active_model, _, active_base_url) =
                         d_c.active_selection();
 
-                    let needle = req
-                        .query_param("q")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_ascii_lowercase);
-                    let req_tools = req.query_param("tool_call") == Some("true");
-                    let req_vision = req.query_param("vision") == Some("true");
-                    let req_reasoning = req.query_param("reasoning") == Some("true");
-                    let include_deprecated = req.query_param("include_deprecated") == Some("true");
-
-                    let mut models: Vec<&ModelsDevModel> = provider
-                        .models
-                        .values()
-                        .filter(|m| {
-                            if !include_deprecated && m.is_deprecated() {
-                                return false;
-                            }
-                            if req_tools && !m.tool_call {
-                                return false;
-                            }
-                            if req_vision && !m.supports_vision() {
-                                return false;
-                            }
-                            if req_reasoning && !m.reasoning {
-                                return false;
-                            }
-                            if let Some(q) = &needle {
-                                let hay = format!(
-                                    "{} {} {} {}",
-                                    m.id,
-                                    m.name,
-                                    m.family.as_deref().unwrap_or(""),
-                                    m.description.as_deref().unwrap_or("")
-                                )
-                                .to_ascii_lowercase();
-                                if !hay.contains(q) {
-                                    return false;
-                                }
-                            }
-                            true
-                        })
-                        .collect();
-
-                    models.sort_by(|a, b| {
-                        model_sort_key(b)
-                            .cmp(&model_sort_key(a))
-                            .then_with(|| a.id.cmp(&b.id))
-                    });
+                    let Some(models) = super::catalog::models(&h, &req, provider).await else {
+                        return PluginHttpResponse::error(503, "catalog policy unavailable");
+                    };
 
                     let provider_dto = build_provider_summary_via_host(
                         provider,
@@ -437,23 +357,9 @@ pub fn register_llm_routes(
                 async move {
                     let catalog = d_c.registry.snapshot();
                     let sync = d_c.registry.status();
-                    let query = req.query_param("q");
-                    let req_tools = req.query_param("tool_call") == Some("true");
-                    let req_vision = req.query_param("vision") == Some("true");
-                    let req_reasoning = req.query_param("reasoning") == Some("true");
-                    let limit = req
-                        .query_param("limit")
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(60)
-                        .clamp(1, 200);
-
-                    let entries = catalog.search_canonical_models(
-                        query,
-                        req_tools,
-                        req_vision,
-                        req_reasoning,
-                        limit,
-                    );
+                    let Some(entries) = super::catalog::canonical(&h, &req, &catalog).await else {
+                        return PluginHttpResponse::error(503, "catalog policy unavailable");
+                    };
 
                     let mut out = Vec::with_capacity(entries.len());
                     for entry in entries {
