@@ -8,6 +8,7 @@ import {mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
 import {basename, join} from 'node:path';
 import test from 'node:test';
 import {assertBinaryExists, REPO_ROOT} from './lib/env.mjs';
+import {startMockBrowserBridgeServer} from './lib/mcp_stdio.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {signedPackages, releaseTimeout} from './lib/signed_packages.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
@@ -69,9 +70,10 @@ test('every signed plugin upgrades and rolls back independently on one standalon
   timeout: releaseTimeout(7200000, 52),
 }, async t => {
   const kit = signedPackages();
-  let host;
+  let host, bridge;
   t.after(async () => {
     await host?.stop();
+    await bridge?.close();
     kit.cleanup();
   });
   const {dir, publish, verifyIndex} = market(kit);
@@ -105,6 +107,17 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     patchVersion(descriptor(envelope).version)));
   verifyIndex([...current.values(), ...next.values(), old, patch]);
   kit.trust(kit.options.dataDir, 'desktop');
+  // A live replacement must acquire its actual MCP transport before commit.
+  // Supply an isolated Bridge and workspace. Never contact a user's browser.
+  bridge = await startMockBrowserBridgeServer();
+  Object.assign(kit.options.env, {
+    AGISTACK_BROWSER_BRIDGE_URL: bridge.wsUrl, AGISTACK_BROWSER_BRIDGE_TOKEN: undefined,
+    AGISTACK_LSP_LANGUAGE: 'c', AGISTACK_LSP_COMMAND: undefined, AGISTACK_LSP_ARGS: undefined,
+  });
+  writeFileSync(join(kit.options.workspaceDir, 'main.c'), 'int main(void) { return 0; }\n');
+  writeFileSync(join(kit.options.dataDir, 'profiles/desktop/profile.patch.yaml'), JSON.stringify({
+    version: 2, revision: 0, rows: {'agistack.browser': {config: {bridge_url: bridge.wsUrl}}},
+  }), {flag: 'wx'});
   const options = {...kit.options, skipDefaultPlugins:true, extraArgs:['--local-market-dir', dir]};
   host = await startHost(options);
   const pid = host.child.pid;
@@ -140,6 +153,8 @@ test('every signed plugin upgrades and rolls back independently on one standalon
       assert.equal(row.name, patched ? manifest.name + ' ' + v : manifest.name, id);
       const status = await get('/api/v1/p/' + manifest.id + '/status');
       assert.equal(status.servers.length, 1, id);
+      assert.equal(status.servers[0].connected, true, id + ' ' + status.servers[0].error);
+      assert.match(status.servers[0].program_sha256, /^[0-9a-f]{64}$/, id);
       return;
     }
     if (!manifest.routes?.length) return;
