@@ -474,6 +474,7 @@ const DESKTOP_RELEASE_INPUTS = new Set([
   'scripts/plugin-governance/client-readiness.mjs',
   'scripts/plugin-governance/restricted-mcp.mjs',
   'scripts/plugin-governance/release-dependencies.mjs',
+  'scripts/plugin-governance/payload-probe.mjs',
   'scripts/plugin-governance/market-policy.mjs',
   'scripts/plugin-governance/automation-bundle.mjs',
   'scripts/plugin-governance/semver.mjs',

@@ -88,6 +88,8 @@ const PACKAGED_MCP_INPUTS = new Set([
   'scripts/plugin-governance/contract-continuity.mjs',
   'scripts/plugin-governance/market-policy.mjs',
   'scripts/plugin-governance/release-dependencies.mjs',
+  'scripts/plugin-governance/payload-probe.mjs',
+  'scripts/plugin-governance/semver.mjs',
   'apps/desktop/electron-builder.yml',
   'apps/desktop/tsconfig.json',
   'apps/desktop/electron/main.ts',

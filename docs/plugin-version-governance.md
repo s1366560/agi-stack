@@ -279,7 +279,7 @@ flowchart LR
      - `compatibility.host_api` 与当前 `AGISTACK_PLUGIN_API_VERSION` 匹配（`compat.rs` 规则）。
      - 若某插件 `schema_version` 升级（如 `2.1 -> 2.2`）或发生 `major` 升级，要求 changeset 至少声明 `minor` / `major` 并校验所有声明了 `dependencies[*].version_range` 的消费方插件是否仍然满足新版本；若破坏消费方范围，阻断计划直至事务内同步更新或调整等级。
      - 同步校验 `agistack-plugin.toml`、`backend/Cargo.toml`、`ui/package.json` 三层版本严格一致（并在 Stage 3 推进 `plugin pack` 或预检补齐该检查）。
-   - 单包或分组发布会同时检查仍在使用旧版本的消费者。市场生成器从已验签归档读取每个版本的 `dependencies` 和 `provides`，后者包含注册的事件主题。账本刷新保留稳定版和预发布版各自的依赖及协议。若未选中插件的本地清单与发布版本不同，以归档为准。旧索引缺少这些字段时，规划器先按工作区声明检查关联的版本范围，并只接受已有发布记录中的协议版本。首次生成新索引后应刷新账本。
+   - 单包或分组发布会同时检查仍在使用旧版本的消费者。市场生成器从已验签归档读取每个版本的 `dependencies` 和 `provides`，后者包含注册的事件主题。账本刷新保留稳定版和预发布版各自的依赖及协议。若未选中插件的本地清单与发布版本不同，以归档为准。必需依赖链的每一层都要有可用的提供方，不能组成必需环。若复用的旧索引缺少依赖快照，规划器从 `--published-dir` 读取对应版本的可信归档，核对收据摘要和签名，再将恢复的依赖绑定到发布计划。无法证明受影响链条时阻断发布。应用、检查和派发均需复查账本及撤销状态。组合包的复用成员也必须可用，校验失败时保留变更声明。
    - Browser 和 LSP 使用 `host_port:desktop_stdio:v1` 与固定的桌面启动配置，各自发布六个平台的签名程序。只声明 `host_port:restricted_stdio` 的 Linux 客户端无法满足这项桌面能力。其他受限 MCP 仍按 Linux 双架构构建。
    - **历史分页配额治理**：监控 GitHub Releases 总量（当前 266 / 1,000），在达到 700 条前提前预警；通过“未变包复用 + 批量合并 Release PR”大幅降低 Release 增速，并把 `market_index/sources.rs` 的分页扩展或分片索引列为后续独立容量项。
 
