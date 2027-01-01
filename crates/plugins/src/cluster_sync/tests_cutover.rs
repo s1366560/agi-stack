@@ -1,5 +1,6 @@
 //! Exercise two independently mounted replicas against the same in-memory
 //! desired state and object store. Authentication and Wasm execution are real.
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,10 +8,12 @@ use agistack_ptc_wasm::WasmtimePtcRuntime;
 use agistack_runtime::{
     HostKernel, PluginFactory, PluginManifestV2, RuntimeResult, ScopedHostApi, ZeroPrivilegePlugin,
 };
+use futures::future::LocalBoxFuture;
 use serde_json::json;
 
 use super::test_support::MockStateStore;
 use super::test_support_mocks::*;
+use crate::cluster_backend::ClusterReplicaReadiness;
 use crate::lifecycle::install::intent::tests::{package, paired_manifest};
 use crate::{agipkg, ClusterUpdateOptions, PluginManager, PluginTaskStatus, PluginUpdateRequest};
 
@@ -40,220 +43,389 @@ impl ZeroPrivilegePlugin for Notes {
     }
 }
 
-async fn run(writer: &PluginManager, task_id: &str) {
-    assert!(writer.run_cluster_task_once().await.unwrap());
-    let done = writer.get_task_cluster(task_id).await.unwrap().unwrap();
-    assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
-    writer.reconcile_from_cluster_once().await.unwrap();
+// Keep large worker and reconcile futures out of every awaiting test frame.
+type SyncAttempt<'a> = LocalBoxFuture<'a, Result<ClusterReplicaReadiness, String>>;
+
+fn reconcile(pm: &PluginManager) -> SyncAttempt<'_> {
+    Box::pin(pm.reconcile_from_cluster_once())
 }
 
-#[tokio::test]
-async fn signed_cluster_cutover_keeps_the_consumer_and_drains_the_old_service() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let key = root.join("publisher.key");
-    agipkg::keygen(&key).unwrap();
-    let mut old = paired_manifest(SERVICE);
-    old.permissions.required.push("llm:bind".into());
-    let id = old.id.as_str();
-    let state = MockStateStore::new("proj-test", "cloud");
-    let blobs = Arc::new(MockBlobStore::default());
-    let broker = MockSyncBroker::new();
-    let shared = Arc::new(InMemKvAndSecrets::default());
-    let replica = |name: &str| {
-        let kernel = HostKernel::new("cloud");
-        kernel.attach_storage_port(shared.clone());
-        kernel.attach_secret_port(shared.clone());
-        let adapter = Notes(old.clone());
-        kernel
-            .register_guest_adapter(old.clone(), move || Arc::new(adapter))
-            .unwrap();
-        let pm = PluginManager::new(
-            "cloud",
-            &root.join(name),
-            kernel,
-            Arc::new(WasmtimePtcRuntime::new()),
-        );
-        attach_backend(&pm, name, state.clone(), blobs.clone(), broker.clone());
-        pm
-    };
-    let writer = replica("writer");
-    let peer = replica("peer");
-    let publisher = std::fs::read_to_string(key.with_extension("pub")).unwrap();
-    writer
-        .add_trusted_publisher_cluster(&publisher, None)
-        .await
-        .unwrap();
+fn run<'a>(writer: &'a PluginManager, task_id: &'a str) -> LocalBoxFuture<'a, ()> {
+    Box::pin(async move {
+        assert!(writer.run_cluster_task_once().await.unwrap());
+        let done = writer.get_task_cluster(task_id).await.unwrap().unwrap();
+        assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
+        reconcile(writer).await.unwrap();
+    })
+}
 
-    let initial = writer
-        .enqueue_install_cluster(package(root, &old, &key), Default::default())
-        .await
-        .unwrap();
-    run(&writer, &initial.id).await;
-    writer
-        .cluster_update_plugin_permissions(id, old.permissions.required.clone(), None)
-        .await
-        .unwrap();
-    let consumer: PluginManifestV2 = serde_json::from_value(json!({
-        "schema_version":"2.1", "id":CONSUMER, "name":"Consumer", "version":"1.0.0",
-        "runtime":{"kind":"declarative","parallel":true}, "assets":{"ui_dir":"ui"},
-        "dependencies":[{"target":id,"optional":false}]
-    }))
-    .unwrap();
-    let path = sign_test_manifest(root, &consumer, "consumer", &key);
-    let dep = writer
-        .enqueue_install_cluster(install_req(path.display().to_string()), Default::default())
-        .await
-        .unwrap();
-    run(&writer, &dep.id).await;
-    peer.reconcile_from_cluster_once().await.unwrap();
-    let activation = |pm: &PluginManager| {
-        [CONSUMER, INDEPENDENT].map(|row| pm.kernel().execution_activation(row).unwrap())
-    };
-    let resolve = || peer.kernel().execution_model_handle::<u64>();
-    let stream = resolve().unwrap();
+struct Replicas {
+    writer: Arc<PluginManager>,
+    peer: Arc<PluginManager>,
+    state: Arc<MockStateStore>,
+    blobs: Arc<MockBlobStore>,
+    old: PluginManifestV2,
+    key: PathBuf,
+    dir: tempfile::TempDir,
+}
 
-    let mut next = paired_manifest("event:request:host.task");
-    next.version = "1.1.0".into();
-    next.schema_version = "3.0".into();
-    next.delivery = Some(
-        serde_json::from_value(json!({
-            "abi_major":3,"data_read_min":1,"data_read_max":1,"data_write":1
-        }))
-        .unwrap(),
-    );
-    let spec = package(root, &next, &key).spec;
-    let review = writer
-        .inspect_spec(&spec)
-        .await
-        .unwrap()
-        .update_review
-        .unwrap();
-    let request = PluginUpdateRequest {
-        local_spec: Some(spec.clone()),
-        expected_sha256: Some(review.expected_sha256.clone()),
-        ..Default::default()
-    };
-    // A concurrent publication changes the reviewed profile. Stale consent
-    // must not pause either replica, revoke the old grants or move its slot.
-    let previous = peer.parallel_entry(id).unwrap();
-    let mut independent = consumer.clone();
-    independent.id = INDEPENDENT.into();
-    independent.dependencies.clear();
-    let path = sign_test_manifest(root, &independent, "independent", &key);
-    let other = writer
-        .enqueue_install_cluster(install_req(path.display().to_string()), Default::default())
-        .await
-        .unwrap();
-    run(&writer, &other.id).await;
-    peer.reconcile_from_cluster_once().await.unwrap();
-    let peers = [activation(&writer), activation(&peer)];
-    let previous_patch = peer.patch_revision().unwrap();
-    let stale = writer
-        .enqueue_update_cluster(
-            id,
-            request.clone(),
-            ClusterUpdateOptions {
-                review: Some(review),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(stale.contains("review again"), "{stale}");
-    for pm in [&writer, &peer] {
-        assert_eq!(pm.parallel_entry(id).as_ref(), Some(&previous));
-        assert!(pm.kernel().execution_model_handle::<u64>().is_some());
+fn activation(pm: &PluginManager) -> [u64; 2] {
+    [CONSUMER, INDEPENDENT].map(|row| pm.kernel().execution_activation(row).unwrap())
+}
+
+impl Replicas {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let key = root.join("publisher.key");
+        agipkg::keygen(&key).unwrap();
+        let mut old = paired_manifest(SERVICE);
+        old.permissions.required.push("llm:bind".into());
+        let state = MockStateStore::new("proj-test", "cloud");
+        let blobs = Arc::new(MockBlobStore::default());
+        let broker = MockSyncBroker::new();
+        let shared = Arc::new(InMemKvAndSecrets::default());
+        let replica = |name: &str| {
+            let kernel = HostKernel::new("cloud");
+            kernel.attach_storage_port(shared.clone());
+            kernel.attach_secret_port(shared.clone());
+            let adapter = Notes(old.clone());
+            kernel
+                .register_guest_adapter(old.clone(), move || Arc::new(adapter))
+                .unwrap();
+            let pm = PluginManager::new(
+                "cloud",
+                &root.join(name),
+                kernel,
+                Arc::new(WasmtimePtcRuntime::new()),
+            );
+            attach_backend(&pm, name, state.clone(), blobs.clone(), broker.clone());
+            pm
+        };
+        let writer = replica("writer");
+        let peer = replica("peer");
+
+        Self {
+            writer,
+            peer,
+            old,
+            key,
+            dir,
+            state,
+            blobs,
+        }
     }
-    let review = writer
-        .inspect_spec(&spec)
-        .await
-        .unwrap()
-        .update_review
+
+    async fn install(&self) -> PluginManifestV2 {
+        let Self {
+            writer,
+            peer,
+            key,
+            old,
+            dir,
+            ..
+        } = self;
+        let id = old.id.as_str();
+        let root = dir.path();
+        let publisher = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+        writer
+            .add_trusted_publisher_cluster(&publisher, None)
+            .await
+            .unwrap();
+
+        let initial = writer
+            .enqueue_install_cluster(package(root, old, key), Default::default())
+            .await
+            .unwrap();
+        run(writer, &initial.id).await;
+        writer
+            .cluster_update_plugin_permissions(id, old.permissions.required.clone(), None)
+            .await
+            .unwrap();
+        let consumer: PluginManifestV2 = serde_json::from_value(json!({
+            "schema_version":"2.1", "id":CONSUMER, "name":"Consumer", "version":"1.0.0",
+            "runtime":{"kind":"declarative","parallel":true}, "assets":{"ui_dir":"ui"},
+            "dependencies":[{"target":id,"optional":false}]
+        }))
         .unwrap();
-    let task = writer
-        .enqueue_update_cluster(
+        let path = sign_test_manifest(root, &consumer, "consumer", key);
+        let dep = writer
+            .enqueue_install_cluster(install_req(path.display().to_string()), Default::default())
+            .await
+            .unwrap();
+        run(writer, &dep.id).await;
+        reconcile(peer).await.unwrap();
+
+        consumer
+    }
+
+    async fn publish(
+        &self,
+        mut independent: PluginManifestV2,
+    ) -> (PluginManifestV2, [[u64; 2]; 2]) {
+        let Self {
+            writer,
+            peer,
+            key,
+            old,
+            dir,
+            blobs,
+            ..
+        } = self;
+        let id = old.id.as_str();
+        let root = dir.path();
+        let resolve = || peer.kernel().execution_model_handle::<u64>();
+        let mut next = paired_manifest("event:request:host.task");
+        next.version = "1.1.0".into();
+        next.schema_version = "3.0".into();
+        next.delivery = Some(
+            serde_json::from_value(json!({
+                "abi_major":3,"data_read_min":1,"data_read_max":1,"data_write":1
+            }))
+            .unwrap(),
+        );
+        let spec = package(root, &next, key).spec;
+        let review = writer
+            .inspect_spec(&spec)
+            .await
+            .unwrap()
+            .update_review
+            .unwrap();
+        let request = PluginUpdateRequest {
+            local_spec: Some(spec.clone()),
+            expected_sha256: Some(review.expected_sha256.clone()),
+            ..Default::default()
+        };
+        // A concurrent publication changes the reviewed profile. Stale consent
+        // must not pause either replica, revoke the old grants or move its slot.
+        let previous = peer.parallel_entry(id).unwrap();
+        independent.id = INDEPENDENT.into();
+        independent.dependencies.clear();
+        let path = sign_test_manifest(root, &independent, "independent", key);
+        let other = writer
+            .enqueue_install_cluster(install_req(path.display().to_string()), Default::default())
+            .await
+            .unwrap();
+        run(writer, &other.id).await;
+        reconcile(peer).await.unwrap();
+        let peers = [activation(writer), activation(peer)];
+        let stale = writer
+            .enqueue_update_cluster(
+                id,
+                request.clone(),
+                ClusterUpdateOptions {
+                    review: Some(review),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(stale.contains("review again"), "{stale}");
+        for pm in [writer, peer] {
+            assert_eq!(pm.parallel_entry(id).as_ref(), Some(&previous));
+            assert!(pm.kernel().execution_model_handle::<u64>().is_some());
+        }
+        let review = writer
+            .inspect_spec(&spec)
+            .await
+            .unwrap()
+            .update_review
+            .unwrap();
+        let task = writer
+            .enqueue_update_cluster(
+                id,
+                request,
+                ClusterUpdateOptions {
+                    review: Some(review),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        run(writer, &task.id).await;
+        assert_eq!(writer.kernel().active_manifest(id).unwrap(), next);
+        assert_eq!(activation(writer), peers[0]);
+
+        // A failed download must not turn the removal of service grants into an
+        // early deactivation, even when those grants were explicitly persisted.
+        let snapshot = writer.cluster_load_snapshot().await.unwrap();
+        let pkg = snapshot
+            .packages
+            .iter()
+            .find(|p| p.plugin_id == id)
+            .unwrap();
+        let row = snapshot.rows.iter().find(|p| p.row_id == id).unwrap();
+        assert_eq!(
+            row.granted_permissions_json,
+            Some(json!(next.permissions.required))
+        );
+        let sha = &pkg.current_archive_sha256;
+        let generation = writer
+            .cluster_backend()
+            .unwrap()
+            .state
+            .get_artifact(sha)
+            .await
+            .unwrap()
+            .unwrap()
+            .storage_generation;
+        blobs.tamper(sha, generation, vec![0]);
+        assert!(reconcile(peer).await.is_err());
+        assert!(resolve().is_some());
+        assert_eq!(activation(peer), peers[1]);
+        blobs.tamper(sha, generation, std::fs::read(spec).unwrap());
+
+        (next, peers)
+    }
+
+    async fn verify_timeout(&self, peers: [[u64; 2]; 2]) {
+        let Self {
+            writer, peer, old, ..
+        } = self;
+        let id = old.id.as_str();
+        let previous = peer.parallel_entry(id).unwrap();
+        let previous_patch = peer.patch_revision().unwrap();
+        let resolve = || peer.kernel().execution_model_handle::<u64>();
+        // Use the production reconcile path with a shorter drain budget. The
+        // desired revision moved, but the local revision, grants and activation
+        // must stay unchanged and old admission must reopen for a later retry.
+        let timed_out = peer
+            .reconcile_with_drain_timeout(Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(timed_out.contains("active calls"), "{timed_out}");
+        assert!(resolve().is_some());
+        assert_eq!(peer.kernel().active_manifest(id).unwrap(), *old);
+        assert_eq!(
+            peer.kernel().permissions().plugin_grants(id),
+            old.permissions.required
+        );
+        assert_eq!(peer.patch_revision().unwrap(), previous_patch);
+        assert_eq!(peer.parallel_entry(id).as_ref(), Some(&previous));
+        assert_eq!(peer.adapter_usage().await.unwrap()["complete"], false);
+        assert_eq!([activation(writer), activation(peer)], peers);
+    }
+
+    async fn rollback(&self) {
+        let writer = &self.writer;
+        let id = self.old.id.as_str();
+        let revision = writer.parallel_release(id).await.unwrap().revision;
+        let review = writer.rollback_review(id, revision).unwrap();
+        let task = writer
+            .enqueue_rollback_cluster(id, revision, Some(review), None)
+            .await
+            .unwrap();
+        run(writer, &task.id).await;
+    }
+
+    async fn check_inventory(&self) {
+        let Self {
+            writer, peer, old, ..
+        } = self;
+        let id = old.id.as_str();
+        let resolve = || peer.kernel().execution_model_handle::<u64>();
+        // A safe-mode replica deliberately has no external projection. Its
+        // empty report must never be considered proof of adapter retirement.
+        peer.external_disabled
+            .store(true, std::sync::atomic::Ordering::Release);
+        reconcile(peer).await.unwrap();
+        let hidden = peer.adapter_usage().await.unwrap();
+        assert_eq!(hidden["slots"], json!([]));
+        assert_eq!(hidden["complete"], false);
+        assert!(resolve().is_none());
+        let report = writer.adapter_usage().await.unwrap();
+        assert_eq!(report["complete"], true);
+        assert!(report["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["plugin_id"] == id && s["slot"] == "current" && s["service"] == "notes"));
+        peer.external_disabled
+            .store(false, std::sync::atomic::Ordering::Release);
+        reconcile(peer).await.unwrap();
+        let restored = peer.adapter_usage().await.unwrap();
+        assert_eq!(restored["complete"], true);
+        assert_eq!(restored["revision"], report["revision"]);
+        assert_eq!(restored["mounted"], report["mounted"]);
+        assert_eq!(peer.parallel_entry(id), writer.parallel_entry(id));
+    }
+
+    async fn check_emergency_disable(&self) {
+        let Self {
+            peer, old, state, ..
+        } = self;
+        let id = old.id.as_str();
+        let resolve = || peer.kernel().execution_model_handle::<u64>();
+        // Another approved cutover is now waiting on this replica. A newer
+        // emergency disable must win even before the old stream is released.
+        let stream = resolve().unwrap();
+        let before_disable = peer.parallel_entry(id).unwrap();
+        let unaffected = peer.kernel().execution_activation(INDEPENDENT).unwrap();
+
+        Box::pin(self.rollback()).await;
+        let mut sync = reconcile(peer);
+        await_drain(peer, &mut sync).await;
+        state.set_row_enabled(
             id,
-            request,
-            ClusterUpdateOptions {
-                review: Some(review),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    run(&writer, &task.id).await;
-    assert_eq!(writer.kernel().active_manifest(id).unwrap(), next);
-    assert_eq!(activation(&writer), peers[0]);
+            id,
+            crate::cluster_backend::ClusterRowSource::Installed,
+            false,
+        );
+        let error = tokio::time::timeout(Duration::from_secs(5), sync)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("superseded"), "{error}");
+        assert_eq!(peer.parallel_entry(id), Some(before_disable));
+        assert!(peer.kernel().active_manifest(id).is_none());
+        assert!(peer.kernel().permissions().plugin_grants(id).is_empty());
+        assert_eq!(
+            peer.kernel().execution_activation(INDEPENDENT),
+            Some(unaffected)
+        );
+        drop(stream);
+    }
+}
 
-    // A failed download must not turn the removal of service grants into an
-    // early deactivation, even when those grants were explicitly persisted.
-    let snapshot = writer.cluster_load_snapshot().await.unwrap();
-    let pkg = snapshot
-        .packages
-        .iter()
-        .find(|p| p.plugin_id == id)
-        .unwrap();
-    let row = snapshot.rows.iter().find(|p| p.row_id == id).unwrap();
-    assert_eq!(
-        row.granted_permissions_json,
-        Some(json!(next.permissions.required))
-    );
-    let sha = &pkg.current_archive_sha256;
-    let generation = writer
-        .cluster_backend()
-        .unwrap()
-        .state
-        .get_artifact(sha)
-        .await
-        .unwrap()
-        .unwrap()
-        .storage_generation;
-    blobs.tamper(sha, generation, vec![0]);
-    assert!(peer.reconcile_from_cluster_once().await.is_err());
-    assert!(resolve().is_some());
-    assert_eq!(activation(&peer), peers[1]);
-    blobs.tamper(sha, generation, std::fs::read(spec).unwrap());
-
-    // Use the production reconcile path with a shorter drain budget. The
-    // desired revision moved, but the local revision, grants and activation
-    // must stay unchanged and old admission must reopen for a later retry.
-    let timed_out = peer
-        .reconcile_with_drain_timeout(Duration::from_millis(20))
-        .await
-        .unwrap_err();
-    assert!(timed_out.contains("active calls"), "{timed_out}");
-    assert!(resolve().is_some());
-    assert_eq!(peer.kernel().active_manifest(id).unwrap(), old);
-    assert_eq!(
-        peer.kernel().permissions().plugin_grants(id),
-        old.permissions.required
-    );
-    assert_eq!(peer.patch_revision().unwrap(), previous_patch);
-    assert_eq!(peer.parallel_entry(id).as_ref(), Some(&previous));
-    assert_eq!(peer.adapter_usage().await.unwrap()["complete"], false);
-    assert_eq!([activation(&writer), activation(&peer)], peers);
-
-    let mut sync = Box::pin(peer.reconcile_from_cluster_once());
+async fn await_drain(peer: &PluginManager, sync: &mut SyncAttempt<'_>) {
+    let resolve = || peer.kernel().execution_model_handle::<u64>();
     tokio::select! {
-        done = &mut sync => panic!("cutover passed a live stream: {done:?}"),
+        done = sync => panic!("cutover passed a live stream: {done:?}"),
         _ = tokio::time::timeout(Duration::from_secs(10), async {
             while resolve().is_some() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }) => assert!(resolve().is_none(), "model admission was not closed"),
     }
-    assert_eq!(activation(&peer), peers[1]);
-    assert_eq!(peer.kernel().active_manifest(id).unwrap(), old);
+}
+
+#[tokio::test]
+async fn signed_cluster_cutover_keeps_the_consumer_and_drains_the_old_service() {
+    let replicas = Replicas::new();
+    let Replicas {
+        writer, peer, old, ..
+    } = &replicas;
+    let id = old.id.as_str();
+    let consumer = Box::pin(replicas.install()).await;
+    let stream = peer.kernel().execution_model_handle::<u64>().unwrap();
+    let previous = peer.parallel_entry(id).unwrap();
+    let (next, peers) = Box::pin(replicas.publish(consumer)).await;
+    let previous_patch = peer.patch_revision().unwrap();
+    Box::pin(replicas.verify_timeout(peers)).await;
+
+    let mut sync = reconcile(peer);
+    await_drain(peer, &mut sync).await;
+    assert_eq!(activation(peer), peers[1]);
+    assert_eq!(peer.kernel().active_manifest(id).unwrap(), *old);
     assert_eq!(peer.patch_revision().unwrap(), previous_patch);
     assert_eq!(peer.parallel_entry(id).as_ref(), Some(&previous));
     drop(stream);
     sync.await.unwrap();
     assert_eq!(peer.kernel().active_manifest(id).unwrap(), next);
-    assert_eq!(activation(&peer), peers[1]);
+    assert_eq!(activation(peer), peers[1]);
 
     assert_eq!(peer.parallel_entry(id), writer.parallel_entry(id));
-    for pm in [&writer, &peer] {
+    for pm in [writer, peer] {
         let report = pm.adapter_usage().await.unwrap();
         assert_eq!(report["complete"], true, "{report}");
         let slots = report["slots"].as_array().unwrap();
@@ -268,80 +440,10 @@ async fn signed_cluster_cutover_keeps_the_consumer_and_drains_the_old_service() 
         assert_eq!(slot("previous")["service"], "notes");
     }
 
-    let revision = writer.parallel_release(id).await.unwrap().revision;
-    let review = writer.rollback_review(id, revision).unwrap();
-    let task = writer
-        .enqueue_rollback_cluster(id, revision, Some(review), None)
-        .await
-        .unwrap();
-    run(&writer, &task.id).await;
-    peer.reconcile_from_cluster_once().await.unwrap();
-    assert!(resolve().is_some());
-    assert_eq!([activation(&writer), activation(&peer)], peers);
-
-    // A safe-mode replica deliberately has no external projection. Its
-    // empty report must never be considered proof of adapter retirement.
-    peer.external_disabled
-        .store(true, std::sync::atomic::Ordering::Release);
-    peer.reconcile_from_cluster_once().await.unwrap();
-    let hidden = peer.adapter_usage().await.unwrap();
-    assert_eq!(hidden["slots"], json!([]));
-    assert_eq!(hidden["complete"], false);
-    assert!(resolve().is_none());
-    let report = writer.adapter_usage().await.unwrap();
-    assert_eq!(report["complete"], true);
-    assert!(report["slots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s["plugin_id"] == id && s["slot"] == "current" && s["service"] == "notes"));
-    peer.external_disabled
-        .store(false, std::sync::atomic::Ordering::Release);
-    peer.reconcile_from_cluster_once().await.unwrap();
-    let restored = peer.adapter_usage().await.unwrap();
-    assert_eq!(restored["complete"], true);
-    assert_eq!(restored["revision"], report["revision"]);
-    assert_eq!(restored["mounted"], report["mounted"]);
-    assert_eq!(peer.parallel_entry(id), writer.parallel_entry(id));
-
-    // Another approved cutover is now waiting on this replica. A newer
-    // emergency disable must win even before the old stream is released.
-    let stream = resolve().unwrap();
-    let before_disable = peer.parallel_entry(id).unwrap();
-    let unaffected = peer.kernel().execution_activation(INDEPENDENT).unwrap();
-    let revision = writer.parallel_release(id).await.unwrap().revision;
-    let review = writer.rollback_review(id, revision).unwrap();
-    let task = writer
-        .enqueue_rollback_cluster(id, revision, Some(review), None)
-        .await
-        .unwrap();
-    run(&writer, &task.id).await;
-    let mut sync = Box::pin(peer.reconcile_from_cluster_once());
-    tokio::select! {
-        done = &mut sync => panic!("cutover passed a live stream: {done:?}"),
-        _ = tokio::time::timeout(Duration::from_secs(10), async {
-            while resolve().is_some() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }) => assert!(resolve().is_none(), "model admission was not closed"),
-    }
-    state.set_row_enabled(
-        id,
-        id,
-        crate::cluster_backend::ClusterRowSource::Installed,
-        false,
-    );
-    let error = tokio::time::timeout(Duration::from_secs(5), sync)
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert!(error.contains("superseded"), "{error}");
-    assert_eq!(peer.parallel_entry(id), Some(before_disable));
-    assert!(peer.kernel().active_manifest(id).is_none());
-    assert!(peer.kernel().permissions().plugin_grants(id).is_empty());
-    assert_eq!(
-        peer.kernel().execution_activation(INDEPENDENT),
-        Some(unaffected)
-    );
-    drop(stream);
+    Box::pin(replicas.rollback()).await;
+    reconcile(peer).await.unwrap();
+    assert!(peer.kernel().execution_model_handle::<u64>().is_some());
+    assert_eq!([activation(writer), activation(peer)], peers);
+    Box::pin(replicas.check_inventory()).await;
+    Box::pin(replicas.check_emergency_disable()).await;
 }
