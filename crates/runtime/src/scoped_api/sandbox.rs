@@ -288,18 +288,9 @@ impl ScopedHostApi {
     /// Read the currently bound active cloud sandbox provider handle (requires `"sandbox:exec"`).
     pub fn sandbox_provider_current<T: Send + Sync + 'static>(
         &self,
-    ) -> RuntimeResult<Option<(crate::host_ports::HostSandboxProviderMetadata, Arc<T>)>> {
+    ) -> RuntimeResult<Option<crate::host_ports::AdmittedSandbox<T>>> {
         self.require_capability(self.mount_tenant(), "sandbox:exec")?;
-        let Some(binding) = self.kernel.active_sandbox_provider_binding() else {
-            return Ok(None);
-        };
-        let handle = binding.downcast::<T>().ok_or_else(|| {
-            RuntimeError::Other(format!(
-                "bound sandbox provider owned by '{}' does not match requested type",
-                binding.metadata.owner_plugin
-            ))
-        })?;
-        Ok(Some((binding.metadata, handle)))
+        self.kernel.try_active_sandbox_provider_handle()
     }
 
     pub async fn sandbox_image_available(

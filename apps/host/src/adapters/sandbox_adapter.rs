@@ -138,13 +138,12 @@ impl HostScopedSandboxAdapter {
 
     fn bound_cloud_sandbox(
         &self,
-    ) -> Option<(
-        agistack_runtime::HostSandboxProviderMetadata,
-        Arc<BoundCloudSandboxHandle>,
-    )> {
-        self.provider_kernel
-            .as_ref()
-            .and_then(|k| k.active_sandbox_provider_handle::<BoundCloudSandboxHandle>())
+    ) -> RuntimeResult<Option<agistack_runtime::host_ports::AdmittedSandbox<BoundCloudSandboxHandle>>>
+    {
+        let Some(kernel) = &self.provider_kernel else {
+            return Ok(None);
+        };
+        kernel.try_active_sandbox_provider_handle()
     }
 }
 
@@ -212,7 +211,7 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
         }
 
         // Provider failures must never fall back to a local process.
-        if let Some((_meta, handle)) = self.bound_cloud_sandbox() {
+        if let Some((_meta, handle)) = self.bound_cloud_sandbox()? {
             let session_id = request.session_id.clone();
             return handle
                 .0
@@ -336,7 +335,7 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
         _plugin_id: &str,
         request: SandboxFsRequest,
     ) -> RuntimeResult<SandboxFsResult> {
-        let Some((_meta, handle)) = self.bound_cloud_sandbox() else {
+        let Some((_meta, handle)) = self.bound_cloud_sandbox()? else {
             return Err(RuntimeError::Other(
                 "no active cloud sandbox provider bound for remote filesystem".into(),
             ));
@@ -350,8 +349,10 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
     }
 
     fn uses_remote_fs(&self, _session_id: Option<&str>) -> bool {
-        self.bound_cloud_sandbox()
-            .is_some_and(|(meta, _)| meta.remote_fs_enabled)
+        self.provider_kernel
+            .as_ref()
+            .and_then(HostKernel::active_sandbox_provider_metadata)
+            .is_some_and(|meta| meta.remote_fs_enabled)
     }
 
     async fn docker_image_available(&self, image: &str) -> RuntimeResult<bool> {
@@ -392,7 +393,7 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
                 .await
                 .is_ok()
         };
-        let (active_provider, providers) = match self.bound_cloud_sandbox() {
+        let (active_provider, providers) = match self.bound_cloud_sandbox()? {
             Some((meta, handle)) => (Some(meta.provider_id), handle.0.registry().ids()),
             None => (None, Vec::new()),
         };

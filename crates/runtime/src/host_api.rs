@@ -420,7 +420,7 @@ impl HostKernel {
     pub(crate) fn set_active_sandbox_provider(
         &self,
         effects: &crate::effect::EffectStack,
-        binding: HostSandboxProviderBinding,
+        mut binding: HostSandboxProviderBinding,
     ) -> RuntimeResult<()> {
         let mut guard = self
             .active_sandbox_provider
@@ -432,15 +432,9 @@ impl HostKernel {
                 binding.metadata.owner_plugin
             )));
         }
+        binding.admissions = effects.admissions.clone();
         *guard = Some(binding);
         Ok(())
-    }
-
-    pub(crate) fn active_sandbox_provider_binding(&self) -> Option<HostSandboxProviderBinding> {
-        self.active_sandbox_provider
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
     }
 
     /// Return metadata for the currently bound active cloud sandbox provider.
@@ -451,13 +445,31 @@ impl HostKernel {
             .and_then(|g| g.as_ref().map(|b| b.metadata.clone()))
     }
 
-    /// Return both metadata and downcast handle for the currently bound active cloud sandbox provider.
+    /// Background maintenance can skip a pass if the provider is draining.
     pub fn active_sandbox_provider_handle<T: Send + Sync + 'static>(
         &self,
-    ) -> Option<(HostSandboxProviderMetadata, Arc<T>)> {
-        let binding = self.active_sandbox_provider_binding()?;
-        let typed = binding.downcast::<T>()?;
-        Some((binding.metadata, typed))
+    ) -> Option<crate::host_ports::AdmittedSandbox<T>> {
+        self.try_active_sandbox_provider_handle().ok().flatten()
+    }
+
+    /// Only an absent provider permits fallback. A draining provider rejects work.
+    pub fn try_active_sandbox_provider_handle<T: Send + Sync + 'static>(
+        &self,
+    ) -> RuntimeResult<Option<crate::host_ports::AdmittedSandbox<T>>> {
+        let selected = self
+            .active_sandbox_provider
+            .read()
+            .map_err(|_| RuntimeError::Other("active sandbox provider lock poisoned".into()))?
+            .as_ref()
+            .map(HostSandboxProviderBinding::admit::<T>)
+            .transpose()?;
+        if let Some((meta, _)) = &selected {
+            let tenant = self.events.execution_tenant().unwrap_or_else(|| "*".into());
+            self.permissions
+                .check_plugin_capability(&meta.owner_plugin, &tenant, "sandbox:provider:bind")
+                .map_err(RuntimeError::Other)?;
+        }
+        Ok(selected)
     }
 
     /// Clear the active cloud sandbox provider binding if it is owned by `plugin_id`.

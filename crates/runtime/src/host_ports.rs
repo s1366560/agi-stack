@@ -292,6 +292,7 @@ pub struct HostSandboxProviderMetadata {
 /// `Arc<dyn Any + Send + Sync>` so `agistack-runtime` stays 100% `wasm32-unknown-unknown` clean.
 #[derive(Clone)]
 pub struct HostSandboxProviderBinding {
+    pub(crate) admissions: crate::upgrade::Admissions,
     pub(crate) generation: u64,
     pub metadata: HostSandboxProviderMetadata,
     handle: Arc<dyn Any + Send + Sync>,
@@ -315,6 +316,7 @@ impl HostSandboxProviderBinding {
     ) -> Self {
         Self {
             generation: 0,
+            admissions: Default::default(),
             metadata: HostSandboxProviderMetadata {
                 owner_plugin: owner_plugin.into(),
                 provider_id: provider_id.into(),
@@ -325,8 +327,17 @@ impl HostSandboxProviderBinding {
         }
     }
 
-    pub fn downcast<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        Arc::clone(&self.handle).downcast::<T>().ok()
+    pub(crate) fn admit<T: Send + Sync + 'static>(&self) -> RuntimeResult<AdmittedSandbox<T>> {
+        let handle = Arc::clone(&self.handle).downcast::<T>().map_err(|_| {
+            RuntimeError::Other(format!(
+                "bound sandbox provider owned by '{}' does not match requested type",
+                self.metadata.owner_plugin
+            ))
+        })?;
+        Ok((
+            self.metadata.clone(),
+            AdmittedProvider::new(handle, &self.admissions)?,
+        ))
     }
 }
 
@@ -459,14 +470,17 @@ pub struct HostModelBinding {
     handle: Arc<dyn Any + Send + Sync>,
 }
 
-/// A model selected for one turn. The provider owns the admission gate even
-/// when a different plugin is handling the transport or executing tools.
-pub struct AdmittedModel<T> {
+pub type AdmittedModel<T> = AdmittedProvider<T>;
+pub type AdmittedSandbox<T> = (HostSandboxProviderMetadata, AdmittedProvider<T>);
+
+/// Hold the provider's activation open for an entire turn or sandbox operation,
+/// even when a different plugin is handling the transport or executing tools.
+pub struct AdmittedProvider<T> {
     handle: Arc<T>,
     _invocation: crate::upgrade::Invocation,
 }
 
-impl<T> AdmittedModel<T> {
+impl<T> AdmittedProvider<T> {
     pub(crate) fn new(
         handle: Arc<T>,
         admissions: &crate::upgrade::Admissions,
@@ -478,13 +492,13 @@ impl<T> AdmittedModel<T> {
     }
 }
 
-impl<T> std::fmt::Debug for AdmittedModel<T> {
+impl<T> std::fmt::Debug for AdmittedProvider<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AdmittedModel").finish_non_exhaustive()
+        f.debug_struct("AdmittedProvider").finish_non_exhaustive()
     }
 }
 
-impl<T> std::ops::Deref for AdmittedModel<T> {
+impl<T> std::ops::Deref for AdmittedProvider<T> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.handle
