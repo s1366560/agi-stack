@@ -64,6 +64,84 @@ fn tool_code(code: &str) -> &str {
     }
 }
 
+pub(super) struct DesktopResume {
+    receipt_seq: u64,
+    note: String,
+}
+
+/// A desktop successor is admitted only after the runtime rechecks the
+/// original target. Match its exact checkpoint, never a historical error
+/// or text from a tool. The note describes the check without granting access.
+pub(super) fn desktop_resume_note(session: &SessionLog, turn: u32) -> Option<DesktopResume> {
+    let mut events = session.iter_events().rev();
+    let binding = events.next()?;
+    let Event::PluginCustom {
+        plugin_id,
+        event_type,
+        payload,
+    } = &binding.payload
+    else {
+        return None;
+    };
+    let parent = &payload["parent"];
+    if plugin_id != super::model::RUNTIME
+        || event_type != "operation.bound.v1"
+        || payload["turn"] != turn
+        || parent["tail"] != binding.seq
+    {
+        return None;
+    }
+    let Event::TurnEnd {
+        turn: prior,
+        reason: TurnEndReason::Error,
+    } = events.next()?.payload
+    else {
+        return None;
+    };
+    if prior >= turn || parent["turn"] != prior {
+        return None;
+    }
+    for event in events {
+        match &event.payload {
+            Event::TurnStart { .. } | Event::TurnEnd { .. } | Event::UserMessage { .. } => break,
+            Event::ToolResult {
+                turn: t,
+                step,
+                is_error: true,
+                error: Some(err),
+                meta: Some(meta),
+                ..
+            } if *t == prior
+                && err.desktop_permission()
+                && parent["step"] == step.checked_add(1)?
+                && meta["desktop_permission"]["target"].is_object() =>
+            {
+                let permission = &meta["desktop_permission"];
+                let scope = match (err.code.as_str(), permission["target"]["access"].as_str()) {
+                    ("CUA_APP_CONSENT_REQUIRED", Some("view")) => "view only",
+                    ("CUA_APP_CONSENT_REQUIRED", Some("control")) => "view and control",
+                    _ => "the requested permission",
+                };
+                let action = if permission["progress"] == false {
+                    "The blocked call made no progress. Reacquire the original target through the tool, verify its current state and carry out the blocked step."
+                } else {
+                    "The blocked call may have made progress. Inspect current state first and perform only the remaining work."
+                };
+                let note = format!(
+                    "Desktop permission rechecked. Access confirmed for {scope} on the original target. This resolves the previous {} block. Continue the original task now. {action} Tool checks still apply. Never repeat completed or uncertain effects. Report the fresh result or any new blocker.\n",
+                    err.code
+                );
+                return Some(DesktopResume {
+                    receipt_seq: event.seq,
+                    note,
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 // Only an explicit leased resume inherits recovery mode. A new user request
 // may legitimately ask for the same action again.
 pub(super) fn resumed_limit(session: &SessionLog) -> Option<String> {
@@ -271,6 +349,7 @@ pub(super) fn include(
     messages: &mut Vec<DerivedModelMessage>,
     header: &EpochHeader,
     recovery: Option<&str>,
+    desktop_resume: Option<&DesktopResume>,
     turn: u32,
     limits: impl Iterator<Item = (&'static str, u64, u64)>,
 ) {
@@ -295,6 +374,20 @@ pub(super) fn include(
     }
     if let Some(facts) = previous {
         note.push_str(&format!("Previous turn execution evidence: {facts}. Distinguish the terminal failure from earlier probes. A tool return is not proof of delivery. Verify existing effects before resuming. For OUTPUT_LIMIT split remaining work into small independently verified parts; never replay completed writes.\n"));
+    }
+    if let Some(resume) = desktop_resume {
+        note.push_str(&resume.note);
+        // In a long history the last receipt can otherwise look like a
+        // current denial. Keep its error and call ID intact in the projection.
+        if let Some(receipt) = messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.seq == resume.receipt_seq && m.role == DerivedRole::Tool && m.is_error)
+        {
+            receipt.content.push(ContentBlock::Text {
+                text: format!("\n[Runtime update after this result] {}", resume.note),
+            });
+        }
     }
     if delivery_visible && !recorded {
         note.push_str("Before your final answer, use report_delivery alone to assess the original goal against actual results, including timeouts, nested failures, expected denials and missing deliverables.\n");
