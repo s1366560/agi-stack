@@ -183,7 +183,7 @@ pub(super) fn standalone_to_stream_rollback(
         && all_new_required_approved(before, next, approved)
 }
 
-pub(super) fn is_shrinking_surface(before: &PluginManifestV2, next: &PluginManifestV2) -> bool {
+fn surface_changed(before: &PluginManifestV2, next: &PluginManifestV2) -> bool {
     !same_ui_contract(&before.ui, &next.ui)
         || before.routes != next.routes
         || before.events != next.events
@@ -276,12 +276,12 @@ pub(crate) fn classify_replacement(
     {
         return Ok(ReplacementMode::Normal);
     }
-    if restoring && is_shrinking_surface(before, next) {
-        return if is_valid_shrinking_rollback(before, next, approved) {
-            Ok(ReplacementMode::ShrinkingRollback)
-        } else {
-            Err(CONTRACT_CHANGED)
-        };
+    // After rollback the retained slot can point to the newer version.
+    // Its digest proves provenance, but does not tell us the direction of
+    // the interface change. Reapply the normal additive checks below.
+    let changed_slot = restoring && surface_changed(before, next);
+    if changed_slot && is_valid_shrinking_rollback(before, next, approved) {
+        return Ok(ReplacementMode::ShrinkingRollback);
     }
     if before.runtime.kind == PluginRuntimeKind::WasmModule
         && !agistack_runtime::session_module(before)
@@ -296,6 +296,9 @@ pub(crate) fn classify_replacement(
         } else {
             Err(CONTRACT_CHANGED)
         };
+    }
+    if changed_slot {
+        return Err(CONTRACT_CHANGED);
     }
     Ok(ReplacementMode::Normal)
 }
