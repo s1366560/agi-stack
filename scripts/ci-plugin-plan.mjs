@@ -41,9 +41,9 @@ export function inventoryForBuild(repoRoot) {
         || !lstatSync(path.join(repoRoot, plugin.dir, 'agistack-plugin.toml')).isFile()) {
       throw new Error('Unsafe official plugin ID or manifest');
     }
+    const error = restrictedMcpError(plugin.manifest);
+    if (error) throw new Error(error);
     if (restrictedMcp(plugin.manifest)) {
-      const error = restrictedMcpError(plugin.manifest);
-      if (error) throw new Error(error);
       if (nativeIds.has(plugin.id) || plugin.uiCompanionProgram || plugin.desktopHelperProgram) {
         throw new Error('Restricted MCP cannot share a desktop program matrix for ' + plugin.id);
       }

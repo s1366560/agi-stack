@@ -35,6 +35,8 @@ import {
   verifyNoSameVersionDrift,
 } from './desktop-host-contracts.mjs';
 import { verifyClientReleaseReadiness } from './plugin-governance/client-readiness.mjs';
+import { parseToml } from './plugin-governance/toml.mjs';
+import { DESKTOP_STDIO } from './plugin-governance/restricted-mcp.mjs';
 
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CONTRACTS_CLI = path.join(SCRIPTS_DIR, 'desktop-host-contracts.mjs');
@@ -708,7 +710,7 @@ test('v3 signed desktop receipts allow zero legacy adapters and bind restricted 
   t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
   const version = '0.6.0';
   const port = 'host_port:restricted_stdio';
-  const common = ['execution:process', 'host_port:sandbox:v1'];
+  const common = ['execution:process', DESKTOP_STDIO, 'host_port:sandbox:v1'];
   const exportOverrides = Object.fromEntries(DESKTOP_REQUIRED_PLATFORMS.map(plat => [plat, {
     max_schema_version: '3.0', service_contracts: {},
     capabilities: plat.startsWith('linux-') ? [...common, port] : common,
@@ -731,6 +733,12 @@ test('v3 signed desktop receipts allow zero legacy adapters and bind restricted 
   assert.equal(ready().ready, true, JSON.stringify(ready()));
   assert.equal(ready({ requiredContracts: { bot: '^2.0.0' } }).ready, false);
   assert.equal(ready({ targetManifest: null }).ready, false);
+  for (const plugin of ['browser', 'lsp']) {
+    const targetManifest = parseToml(fs.readFileSync(new URL(
+      `../plugins/agistack.${plugin}/agistack-plugin.toml`, import.meta.url), 'utf8'));
+    assert.equal(ready({ targetManifest, requiredCapabilities: [DESKTOP_STDIO] }).ready, true);
+    assert.equal(ready({ targetManifest, requiredCapabilities: [port] }).ready, false);
+  }
   for (const mutate of [
     d => { delete d.platforms['linux-aarch64'].capabilities; },
     d => { d.platforms['windows-x86_64'].capabilities = [port]; },

@@ -4,12 +4,48 @@ import test from 'node:test';
 
 import { checkStaticElf } from './build-restricted-mcp.mjs';
 import { inventoryForBuild, planPluginBuild } from './ci-plugin-plan.mjs';
-import { affectedPluginsForFiles, resolvePluginGraph } from './plugin-governance/dependency-graph.mjs';
+import { affectedPluginsForFiles, MULTI_PLATFORM_TARGETS, resolvePluginGraph } from './plugin-governance/dependency-graph.mjs';
 import { createSyntheticWorkspace } from './plugin-governance/fixtures.mjs';
-import { restrictedMcpError } from './plugin-governance/restricted-mcp.mjs';
+import { restrictedMcp, restrictedMcpError } from './plugin-governance/restricted-mcp.mjs';
 import { parseToml } from './plugin-governance/toml.mjs';
 
 const source = readFileSync('scripts/examples/restricted-mcp/agistack-plugin.toml', 'utf8');
+
+test('desktop v3 MCP profiles keep the native matrix and reject launch overrides before planning', t => {
+  const fx = createSyntheticWorkspace(t, { includeCurated: false });
+  for (const profile of ['browser', 'lsp']) {
+    const id = 'agistack.' + profile;
+    const file = `plugins/${id}/agistack-plugin.toml`;
+    const source = readFileSync(file, 'utf8');
+    fx.write(file, source);
+    const manifest = parseToml(source);
+    assert.equal(manifest.schema_version, '3.0');
+    assert.equal(restrictedMcpError(manifest), null);
+    assert.equal(restrictedMcp(manifest), false);
+    const graph = resolvePluginGraph(fx.root, inventoryForBuild(fx.root));
+    assert.deepEqual(graph.nodes.get(id).targetVariants, MULTI_PLATFORM_TARGETS);
+    const plan = planPluginBuild({ repoRoot: fx.root, plugins: id });
+    assert.deepEqual(plan.native_ids, [id]);
+    for (const edit of [
+      m => { m.id = 'agistack.other'; },
+      m => { m.compatibility.platforms = ['*']; },
+      m => { m.compatibility.required_capabilities = []; },
+      m => { m.settings.defaults.sidecar_bin = 'other'; },
+      m => { m.runtime.mcp_servers[0].desktop_profile = 'other'; },
+      m => { m.runtime.mcp_servers[0].workspace_snapshot = profile === 'browser'; },
+      m => { m.runtime.mcp_servers[0].args = ['--other']; },
+      m => { m.runtime.mcp_servers[0].required = true; },
+      m => { m.runtime.mcp_servers.push(m.runtime.mcp_servers[0]); },
+    ]) {
+      const bad = structuredClone(manifest);
+      edit(bad);
+      assert.match(restrictedMcpError(bad), /desktop stdio/);
+    }
+    fx.write(file, source.replace('enabled = true', 'enabled = false'));
+    assert.throws(() => inventoryForBuild(fx.root), /desktop stdio/);
+    fx.write(file, source);
+  }
+});
 
 test('restricted MCP cannot inherit a local command, environment or working directory', () => {
   const manifest = parseToml(source);
