@@ -723,7 +723,17 @@ mod tests {
             .await
             .unwrap();
         let host = slot.lock().unwrap().take().unwrap();
-        let state = Arc::new(OpenskyState::new(host.clone(), None));
+        // The capture plugin above uses the legacy manifest. Give it the
+        // command callback normally supplied by the activated package.
+        let mut state = OpenskyState::new(host.clone(), None);
+        state.legacy_policy = Some(|operation, input| {
+            assert_eq!(operation, "opensky.parse_command");
+            serde_json::to_value(crate::policy::parse_protocol_command(
+                input["text"].as_str()?,
+            ))
+            .ok()
+        });
+        let state = Arc::new(state);
         let principal = PrincipalContext::local_desktop();
 
         // 1. Exact ID must take precedence over another workflow whose name equals that ID.

@@ -68,7 +68,7 @@ pub(crate) async fn session<T: DeserializeOwned>(
     operation: &str,
     input: Value,
 ) -> Result<T, String> {
-    #[cfg(feature = "legacy")]
+    #[cfg(any(feature = "legacy", test))]
     if state.host().manifest().delivery.is_none() {
         let value = state
             .legacy_policy
