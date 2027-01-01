@@ -24,6 +24,52 @@ pub(crate) async fn decide<T: DeserializeOwned>(
     serde_json::from_value(value).map_err(|_| format!("invalid response for {operation}"))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VoicePolicy {
+    pub instruction: String,
+    pub tool: Value,
+}
+
+impl VoicePolicy {
+    fn validate(self) -> Result<Self, String> {
+        // The guest describes the model interface. It cannot add executable tools,
+        // change the action limits, or bypass host consent and input validation.
+        let params = &self.tool["parameters"];
+        let actions = &params["properties"]["actions"];
+        if self.instruction.trim().is_empty()
+            || self.instruction.len() > 16 * 1024
+            || self.tool["name"] != agistack_opensky_contracts::TOOL_DESKTOP
+            || self.tool.to_string().len() > 32 * 1024
+            || params["type"] != "object"
+            || actions["type"] != "array"
+            || !actions["maxItems"]
+                .as_u64()
+                .is_some_and(|n| (1..=crate::policy::MAX_BATCH_SIZE as u64).contains(&n))
+        {
+            return Err("invalid voice interface".into());
+        }
+        Ok(self)
+    }
+}
+
+pub(crate) async fn voice(
+    host: &ScopedHostApi,
+    caller: &PrincipalContext,
+    locale: &str,
+) -> Result<VoicePolicy, String> {
+    #[cfg(any(feature = "legacy", test))]
+    if host.manifest().delivery.is_none() {
+        return Ok(VoicePolicy {
+            instruction: crate::legacy_voice::build_voice_system_prompt(locale),
+            tool: crate::legacy_voice::voice_desktop_tool_declaration(),
+        });
+    }
+    let policy: VoicePolicy =
+        decide(host, caller, "opensky.voice", json!({"locale":locale})).await?;
+    policy.validate()
+}
+
 pub(crate) async fn command(
     host: &ScopedHostApi,
     principal: &PrincipalContext,
@@ -157,6 +203,21 @@ pub(crate) async fn schedule(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_interfaces_can_change_text_but_cannot_change_the_driver() {
+        let policy = || VoicePolicy {
+            instruction: "A different locale or wording".into(),
+            tool: crate::legacy_voice::voice_desktop_tool_declaration(),
+        };
+        assert!(policy().validate().is_ok());
+        let mut other = policy();
+        other.tool["name"] = json!("different");
+        assert!(other.validate().is_err());
+        let mut oversized = policy();
+        oversized.tool["parameters"]["properties"]["actions"]["maxItems"] = json!(17);
+        assert!(oversized.validate().is_err());
+    }
 
     #[test]
     fn layout_cannot_retarget_or_rename_a_control() {

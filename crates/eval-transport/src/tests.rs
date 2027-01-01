@@ -159,6 +159,19 @@ impl ZeroPrivilegePlugin for Guest {
                         if req.relative_path == "/credentials" || req.body.len() > 512 * 1024 {
                             assert!(guest.body.is_empty());
                         }
+                        if guest.relative_path == "/guest/version" {
+                            let origin = host.guest_caller_from_request(&req);
+                            assert!(host
+                                .events_request_with_origin(
+                                    &req.principal,
+                                    PORT,
+                                    json!({"operation":"catalog"}),
+                                    origin.resource_origin()
+                                )
+                                .await
+                                .is_err());
+                            return Response::ok_json(&json!({"version":1}));
+                        }
                         let op = match agistack_evals::plan(&guest) {
                             Ok(op) => op,
                             Err(reply) => return reply.into(),
@@ -205,6 +218,39 @@ async fn replica(url: String, vault: Arc<TestVault>) -> HostKernel {
         .await
         .unwrap();
     host
+}
+
+#[tokio::test]
+async fn pure_guest_route_cannot_reuse_the_control_transport() {
+    let kernel = HostKernel::new("cloud");
+    register(&kernel, "project".into(), None, None).unwrap();
+    let mut manifest = agistack_evals::manifest();
+    let mut route = manifest
+        .routes
+        .iter()
+        .find(|r| r.path == "/catalog")
+        .unwrap()
+        .clone();
+    route.path = "/guest/version".into();
+    manifest
+        .permissions
+        .required
+        .push(format!("route:register:{}", route.path));
+    manifest.routes.push(route);
+    kernel
+        .mount_plugin(Arc::new(Guest(manifest)), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &kernel,
+            caller("tenant", "admin"),
+            "/guest/version",
+            Value::Null
+        )
+        .await,
+        (200, json!({"version":1}))
+    );
 }
 
 #[tokio::test]

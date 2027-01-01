@@ -6,6 +6,8 @@ mod commands;
 pub mod guard;
 mod hud;
 mod learning;
+#[cfg(any(feature = "legacy", test))]
+mod legacy_voice;
 mod permission_wait;
 mod plugin;
 mod policies;

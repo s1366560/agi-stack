@@ -70,7 +70,14 @@ impl Transport {
     fn bind(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         for route in &host.manifest().routes {
             let unsupported = || RuntimeError::Other("invalid evaluation operation".into());
-            let (op, permission) = operation(&route.method, &route.path).ok_or_else(unsupported)?;
+            let Some((op, permission)) = operation(&route.method, &route.path) else {
+                // Guest-only endpoints never register a privileged handler.
+                // A v2 adapter has no guest implementation for unknown paths.
+                if host.manifest().delivery.is_some() && route.auth == RouteAuthMode::Required {
+                    continue;
+                }
+                return Err(unsupported());
+            };
             if route.auth != RouteAuthMode::Required
                 || route.permission.as_deref() != Some(permission)
             {

@@ -32,14 +32,24 @@ impl AgiStackPlugin for AgentRuntimeGuest {
         if env.source_plugin == "host"
             && matches!(
                 env.topic.as_str(),
-                "agent.command" | "agent.permission" | "agent.presets" | "agent.recover"
+                "agent.command"
+                    | "agent.permission"
+                    | "agent.presets"
+                    | "agent.recover"
+                    | "agent.schedule_title"
             )
         {
             return crate::policy::dispatch(&env.topic, env.payload)
                 .ok_or_else(|| PluginError::new("INVALID_OPERATION", "invalid session evidence"));
         }
         match operation("EVENT", &env.topic) {
-            Some(op) => host.resource_event(PORT, op).await,
+            Some(op) => host.resource_event(PORT, op).await.map_err(|err| {
+                if op == "session.authorize" && err.message.contains("not found") {
+                    PluginError::new("not_found", "not found")
+                } else {
+                    err
+                }
+            }),
             None if matches!(
                 env.topic.as_str(),
                 "llm.model.rebound"

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "20270101-opensky-resource",
-  "summary": "Move desktop assistant policies and event streaming to the independently signed Opensky guest.",
+  "summary": "Move desktop assistant policies, voice instructions, tool descriptions and event streaming to the independently signed Opensky guest.",
   "changes": [
     {
       "plugin_id": "agistack.opensky",

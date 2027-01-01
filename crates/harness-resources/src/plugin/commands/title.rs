@@ -55,8 +55,33 @@ impl HarnessResources {
                     if !available || prompt.trim().is_empty() {
                         return Err(RuntimeError::Other("title unavailable".into()));
                     }
+                    // Only the locale crosses the policy boundary. Preserve the caller's
+                    // exact instruction, structured tool and output limits in the driver.
+                    let task = if scoped.manifest().delivery.is_some() {
+                        let answer = scoped
+                            .resource_policy(
+                                &caller,
+                                "agent.schedule_title",
+                                json!({"locale":locale}),
+                            )
+                            .await?;
+                        answer
+                            .as_str()
+                            .ok_or_else(|| RuntimeError::Other("invalid title instruction".into()))?
+                            .to_owned()
+                    } else {
+                        #[cfg(any(feature = "legacy-services", test))]
+                        {
+                            crate::legacy_policy::schedule_title(locale).to_owned()
+                        }
+                        #[cfg(not(any(feature = "legacy-services", test)))]
+                        return Err(RuntimeError::Other("title policy unavailable".into()));
+                    };
+                    scoped.check_principal_permission(&caller, "agistack.orchestration:write")?;
+                    scoped.check_principal_permission(&caller, "agistack.agent-runtime:write")?;
+                    scoped.require_capability(&caller.tenant_id, "llm:use")?;
                     let title = rt
-                        .suggest_schedule_title(prompt, locale)
+                        .suggest_schedule_title(prompt, &task)
                         .await
                         .ok_or_else(|| RuntimeError::Other("title unavailable".into()))?;
                     scoped.check_principal_permission(&caller, "agistack.orchestration:write")?;

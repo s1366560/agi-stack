@@ -26,23 +26,43 @@ pub(super) fn register(kernel: &HostKernel, defaults: &super::Resources) -> Runt
             let driver = shared.clone();
             async move {
                 for route in &host.manifest().routes {
-                    let permission = if route.method == "GET" {
-                        "agistack.agent-runtime:read"
-                    } else {
-                        "agistack.agent-runtime:write"
-                    };
-                    if route.auth != RouteAuthMode::Required
-                        || route.permission.as_deref() != Some(permission)
-                        || operation(&route.method, &route.path).is_none()
-                    {
-                        return Err(RuntimeError::Other(
-                            "invalid session route authority".into(),
-                        ));
-                    }
+                    check_route(route)?;
                 }
                 driver.mount(&host).await?;
                 host.resource_operations(|private| driver.declare(private), operation)
             }
         },
     )
+}
+
+// Unknown paths can be handled entirely in Wasm. Only routes declared by
+// HarnessResources have a native handler and can consume a resource proof.
+fn check_route(route: &agistack_runtime::PluginRouteSpec) -> RuntimeResult<()> {
+    let permission = if route.method == "GET" {
+        "agistack.agent-runtime:read"
+    } else {
+        "agistack.agent-runtime:write"
+    };
+    if route.auth != RouteAuthMode::Required || route.permission.as_deref() != Some(permission) {
+        return Err(RuntimeError::Other(
+            "invalid session route authority".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn authenticated_guest_only_routes_need_no_harness_operation() {
+    let mut route: agistack_runtime::PluginRouteSpec = serde_json::from_value(serde_json::json!({
+        "method":"GET", "path":"/guest/version", "permission":"agistack.agent-runtime:read"
+    }))
+    .unwrap();
+    assert!(operation(&route.method, &route.path).is_none());
+    check_route(&route).unwrap();
+    route.auth = RouteAuthMode::Public;
+    assert!(check_route(&route).is_err());
+    route.auth = RouteAuthMode::Required;
+    route.method = "POST".into();
+    assert!(check_route(&route).is_err());
 }

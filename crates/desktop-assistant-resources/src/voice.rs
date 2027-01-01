@@ -22,10 +22,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
 
 use crate::plugin::OpenskyState;
-use crate::voice_loop::{
-    build_voice_system_prompt, now_ms, run_voice_loop, voice_desktop_tool_declaration,
-    VoiceLoopCommand, VoiceLoopContext,
-};
+use crate::voice_loop::{now_ms, run_voice_loop, VoiceLoopCommand, VoiceLoopContext};
 
 const VOICE_STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -359,10 +356,13 @@ impl LiveVoiceController {
         } else {
             req.window_only
         };
+        let voice = crate::policies::voice(host, principal, &locale)
+            .await
+            .map_err(|e| (503, e))?;
         let session_config = RealtimeSessionConfig {
             model: model.clone(),
-            system_instruction: Some(build_voice_system_prompt(&locale)),
-            tools: vec![voice_desktop_tool_declaration()],
+            system_instruction: Some(voice.instruction),
+            tools: vec![voice.tool],
             resumption_handle: None,
             audio_sample_rate_hz: sample_rate_hz,
         };

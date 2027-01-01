@@ -592,3 +592,18 @@ fn workflow_scheduler_retains_checkpoints_and_bounded_waits() {
     )
     .is_none());
 }
+
+#[test]
+fn voice_policy_uses_the_selected_locale_and_a_single_desktop_tool() {
+    let plan = super::dispatch("opensky.voice", json!({"locale":"zh-CN"})).unwrap();
+    assert!(plan["instruction"].as_str().unwrap().contains("zh-CN"));
+    assert_eq!(
+        plan["tool"]["name"],
+        agistack_opensky_contracts::TOOL_DESKTOP
+    );
+    assert_eq!(
+        plan["tool"]["parameters"]["properties"]["actions"]["maxItems"],
+        16
+    );
+    assert!(super::dispatch("opensky.voice", json!({})).is_none());
+}
