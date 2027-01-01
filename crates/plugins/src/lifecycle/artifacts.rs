@@ -371,11 +371,14 @@ impl PluginManager {
                         .packages
                         .get(id)
                         .ok_or("missing automation component")?;
+                    // A workflow-only release leaves the sibling at its
+                    // earlier revision. The current envelope signs the exact
+                    // expected bytes of both components independently.
                     if reserved.contains(id)
                         || ledger
                             .parallel
                             .get(id)
-                            .is_none_or(|r| r.revision != revision)
+                            .is_none_or(|r| r.revision == 0 || r.revision > revision)
                         || (id != ID
                             && (row.source != SOURCE
                                 || row.sha256 != automations::component_digest(&archive, id)?))

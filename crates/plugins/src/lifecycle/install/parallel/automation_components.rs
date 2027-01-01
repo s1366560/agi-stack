@@ -170,6 +170,15 @@ impl PluginManager {
             let (dir, manifest, trust, digest) = self
                 .open_component(&archive, id, signer, next, outer.rollback)
                 .await?;
+            // The envelope and both signed children have been reverified.
+            // An already managed, byte-identical sibling is not a release:
+            // keep its activation, revision, previous slot and grants intact.
+            // Adoption still changes ownership even when the digest matches.
+            if next.packages.get(id).is_some_and(|record| {
+                record.source == agipkg::automations::SOURCE && record.sha256 == digest
+            }) {
+                continue;
+            }
             if !next.packages.contains_key(id) {
                 // Taking over an installation must not switch on a new service.
                 tx.next.set_enabled(id, false, true);

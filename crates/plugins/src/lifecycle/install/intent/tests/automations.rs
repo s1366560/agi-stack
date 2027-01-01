@@ -499,3 +499,85 @@ async fn signed_distribution_keeps_the_automation_envelope_and_rejects_divergent
         .contains("different signed bytes"));
     assert!(!conflict.exists());
 }
+
+#[tokio::test]
+async fn managed_workflow_update_preserves_sibling_activation_and_rollback_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pm = manager(root);
+    let key = publisher(root, &pm);
+    let [schedules, workflow] = COMPONENTS;
+    let a = build(root, &key, schedules, "1.0.0");
+    let later = build(root, &key, schedules, "1.1.0");
+    let b = build(root, &key, workflow, "1.0.0");
+    let b2 = build(root, &key, workflow, "1.2.0");
+
+    // Adopt a standalone component that has already rolled back once.
+    for file in [&a, &later] {
+        finish(
+            &pm,
+            pm.enqueue_install(request(file)).unwrap(),
+            PluginTaskStatus::Done,
+        )
+        .await;
+    }
+    let revision = pm.parallel_release(schedules).await.unwrap().revision;
+    let rollback = pm.enqueue_rollback(schedules, revision).unwrap();
+    finish(&pm, rollback, PluginTaskStatus::Done).await;
+    let saved = pm.parallel_release(schedules).await.unwrap();
+    assert_eq!(saved.previous_version.as_deref(), Some("1.1.0"));
+    let owner = pm.parallel_installation(schedules);
+    let first = release(root, &key, "2.0.0", [&a, &b]);
+    finish(
+        &pm,
+        pm.enqueue_install(first).unwrap(),
+        PluginTaskStatus::Done,
+    )
+    .await;
+    pm.toggle_plugin(workflow, true, false).await.unwrap();
+    let before = pm.parallel_release(schedules).await.unwrap();
+    assert_eq!(before.artifact, saved.artifact);
+    assert_eq!(before.previous_artifact, saved.previous_artifact);
+    let activation = pm.kernel().execution_activation(schedules).unwrap();
+
+    let second = release(root, &key, "2.0.1", [&a, &b2]);
+    finish(
+        &pm,
+        pm.enqueue_install(second).unwrap(),
+        PluginTaskStatus::Done,
+    )
+    .await;
+    assert_eq!(
+        pm.kernel().active_manifest(workflow).unwrap().version,
+        "1.2.0"
+    );
+    assert_eq!(
+        pm.kernel().execution_activation(schedules),
+        Some(activation)
+    );
+    assert_eq!(pm.parallel_release(schedules).await.unwrap(), before);
+    drop(pm);
+
+    // A sibling's earlier release revision must remain valid at boot.
+    let pm = manager(root);
+    pm.bootstrap_all(&[]).await;
+    assert_eq!(pm.parallel_release(schedules).await.unwrap(), before);
+    assert_eq!(
+        pm.kernel().active_manifest(workflow).unwrap().version,
+        "1.2.0"
+    );
+    let activation = pm.kernel().execution_activation(schedules).unwrap();
+    let revision = pm.parallel_release(automations::ID).await.unwrap().revision;
+    let rollback = pm.enqueue_rollback(automations::ID, revision).unwrap();
+    finish(&pm, rollback, PluginTaskStatus::Done).await;
+    assert_eq!(
+        pm.kernel().active_manifest(workflow).unwrap().version,
+        "1.0.0"
+    );
+    assert_eq!(
+        pm.kernel().execution_activation(schedules),
+        Some(activation)
+    );
+    assert_eq!(pm.parallel_release(schedules).await.unwrap(), before);
+    assert_eq!(pm.parallel_installation(schedules), owner);
+}
