@@ -75,7 +75,13 @@ impl HarnessRuntime {
         .discovered_definitions()
     }
 
-    pub async fn recommend_starter(&self, available: &[String]) -> Option<String> {
+    pub async fn recommend_starter(
+        &self,
+        available: &[String],
+        system: &str,
+        input: &str,
+        description: &str,
+    ) -> Option<String> {
         if available.is_empty() {
             return None;
         }
@@ -83,19 +89,15 @@ impl HarnessRuntime {
         choices.push("skip".to_string());
         let tool = ToolDefinition::new(
             CHOOSE,
-            "Select one available action or skip.",
+            description,
             json!({
                 "type":"object", "additionalProperties":false, "required":["action"],
                 "properties":{"action":{"type":"string","enum":choices}}
             }),
         );
-        let task = "Recommend a first task for a new workspace conversation. The available enum values are verified capabilities. files means list files, diff means inspect Git changes, test means check the Rust project test environment, memory means search project memory. Use choose_starter once. Skip when there is insufficient context. Do not execute anything.";
-        self.suggest(
-            tool,
-            task,
-            "Select only from the available actions.".into(),
-            |calls| chosen(calls, available),
-        )
+        self.suggest(tool, system, input.to_owned(), |calls| {
+            chosen(calls, available)
+        })
         .await
     }
 

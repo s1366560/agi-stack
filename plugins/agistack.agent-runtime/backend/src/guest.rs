@@ -36,6 +36,7 @@ impl AgiStackPlugin for AgentRuntimeGuest {
                     | "agent.permission"
                     | "agent.presets"
                     | "agent.recover"
+                    | "agent.starters"
                     | "agent.schedule_title"
             )
         {

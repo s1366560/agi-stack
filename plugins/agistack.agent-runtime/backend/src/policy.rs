@@ -6,6 +6,7 @@ const USER_MESSAGE_PREFIX: &str = "";
 
 pub(crate) fn dispatch(op: &str, input: Value) -> Option<Value> {
     match op {
+        "agent.starters" => starters(&input),
         "agent.schedule_title" => {
             let locale = input["locale"].as_str()?;
             Some(Value::from(if locale.starts_with("zh") {
@@ -37,6 +38,61 @@ pub(crate) fn dispatch(op: &str, input: Value) -> Option<Value> {
         "agent.recover" => recover(&input).map(Value::from),
         _ => None,
     }
+}
+
+// Only opaque action IDs and a suggestion prompt are returned. A starter
+// drafts a message in the UI. It never executes the named tool.
+fn starters(input: &Value) -> Option<Value> {
+    let tools = input["tools"].as_array()?;
+    let markers = input["markers"].as_array()?;
+    let mut items = Vec::new();
+    for (id, tool, eligible) in [
+        ("files", "list", true),
+        ("diff", "bash", input["git"].as_bool()?),
+        ("test", "bash", markers.iter().any(|m| m == "Cargo.toml")),
+        ("memory", "memory_search", true),
+    ] {
+        if eligible && tools.iter().any(|name| name == tool) {
+            items.push(json!({"id":id,"tool":tool}));
+        }
+    }
+    let recommendation = (input["recommend"].as_bool()? && items.len() > 1).then(|| json!({
+        "system": "Recommend a first task for a new workspace conversation. The available enum values are verified capabilities. files means list files, diff means inspect Git changes, test means check the Rust project test environment, memory means search project memory. Use choose_starter once. Skip when there is insufficient context. Do not execute anything.",
+        "input": "Select only from the available actions.",
+        "description": "Select one available action or skip."
+    }));
+    Some(json!({"items":items,"recommendation":recommendation}))
+}
+
+#[test]
+fn starter_policy_uses_only_available_tools_and_project_facts() {
+    let policy = |tools: Value, git: bool, markers: Value, recommend: bool| {
+        dispatch(
+            "agent.starters",
+            json!({"tools":tools,"git":git,"markers":markers,"recommend":recommend}),
+        )
+        .unwrap()
+    };
+    let tools = json!(["list", "bash"]);
+    let one = policy(tools.clone(), false, json!(["package.json"]), true);
+    assert_eq!(one["items"], json!([{"id":"files","tool":"list"}]));
+    assert!(one["recommendation"].is_null());
+    let many = policy(tools.clone(), true, json!(["Cargo.toml"]), true);
+    assert_eq!(many["items"][1]["id"], "diff");
+    assert_eq!(many["items"][2]["id"], "test");
+    assert!(many["recommendation"]["system"]
+        .as_str()
+        .unwrap()
+        .contains("choose_starter"));
+    assert!(policy(tools, true, json!([]), false)["recommendation"].is_null());
+    assert_eq!(
+        policy(json!(["memory_search"]), true, json!(["Cargo.toml"]), true)["items"],
+        json!([{"id":"memory","tool":"memory_search"}])
+    );
+    assert_eq!(
+        policy(json!([]), true, json!(["Cargo.toml"]), true)["items"],
+        json!([])
+    );
 }
 
 fn command(input: &Value) -> Option<Value> {
