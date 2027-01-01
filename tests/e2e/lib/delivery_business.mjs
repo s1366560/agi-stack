@@ -9,7 +9,7 @@ import {createServer} from 'node:http';
 import {startMockLlm} from './mock_llm.mjs';
 import {businessProbe} from './public_upgrade_probes.mjs';
 import {processProbe} from './public_upgrade_process.mjs';
-import {findToolResults} from './scenario_helpers.mjs';
+import {approveFixtureTools,findToolResults} from './scenario_helpers.mjs';
 
 const base = '/api/v1/p/agistack.';
 
@@ -73,7 +73,10 @@ export async function exerciseBusiness({host,auth}, mock, name, workspaceDir) {
   async function invoke(tool,args) {
     const call = randomUUID();
     mock.enqueueTurns([{toolCalls:[{id:call,name:tool,arguments:args}]},{text:'done'}]);
-    const turn = await post(session + '/messages',{message:'Exercise ' + call});
+    const [turn] = await Promise.all([
+      post(session + '/messages',{message:'Exercise ' + call}),
+      tool === 'cua' ? approveFixtureTools(host,sessionId,[[call,tool]],{auth,timeoutMs:60000}) : undefined,
+    ]);
     assert.equal(turn.reason,'completed',tool);
     const rows = findToolResults(await get(session + '/events'),call);
     assert.equal(rows.length,1,tool);
