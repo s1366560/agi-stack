@@ -1,4 +1,4 @@
-.PHONY: help init build build-operator build-admin generate-crds dev dev-web dev-admin dev-desktop headless plugin-seeds plugin-local test test-rust test-scripts-node test-k8s test-web test-admin test-admin-e2e test-desktop test-quickjs test-plugin-cli test-plugin-process-native test-plugin-packages test-plugin-clients test-plugin-desktop-dual test-plugin-desktop-public test-plugin-cloud-public test-plugin-standalone test-plugin-history test-plugin-soak test-plugin-delivery lint fmt wasm export-ts check-export-ts check-workspace check-plugins check-arch check-i18n bench ci ci-plan clean disk-usage
+.PHONY: help init build build-operator build-admin generate-crds dev dev-web dev-admin dev-desktop headless plugin-seeds plugin-local test test-rust test-scripts-node test-k8s test-web test-admin test-admin-e2e test-desktop test-quickjs test-plugin-cli test-plugin-process-native test-plugin-packages test-plugin-clients test-plugin-desktop-dual test-plugin-desktop-public test-plugin-cloud-public test-plugin-standalone test-plugin-roundtrip test-plugin-history test-plugin-soak test-plugin-delivery lint fmt wasm export-ts check-export-ts check-workspace check-plugins check-arch check-i18n bench ci ci-plan clean disk-usage
 
 # The Host resolves the worker alongside its own executable, including CLI checks.
 HOST_PACKAGES := -p agistack-host -p agistack-plugin-host
@@ -42,6 +42,7 @@ help:
 	@echo "  make test-plugin-desktop-public - Verify signed public upgrades and rollback in Electron"
 	@echo "  make test-plugin-cloud-public - Verify signed public upgrades in Chrome with PostgreSQL and MinIO"
 	@echo "  make test-plugin-standalone - Check standalone Wasm without native continuations"
+	@echo "  make test-plugin-roundtrip - Sign, publish, upgrade and roll back the full catalog on one Host"
 	@echo "  make test-plugin-history - Verify signed historical GitHub releases and their UI"
 	@echo "  make test-plugin-soak - Run repeated signed upgrades and rollbacks in Chrome"
 	@echo "  make test-plugin-delivery - Run the standalone, CLI, package, native, client and soak tests"
@@ -252,6 +253,10 @@ test-plugin-standalone: check-plugin-host-deps cua-helper
 	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	AGISTACK_HOST_BIN="$${CARGO_TARGET_DIR:-target}/debug/agistack-host" node --test tests/e2e/plugin_standalone.mjs
 
+test-plugin-roundtrip: check-plugin-host-deps cua-helper
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
+	AGISTACK_HOST_BIN="$${CARGO_TARGET_DIR:-target}/debug/agistack-host" node --test tests/e2e/plugin_delivery_roundtrip.mjs
+
 test-plugin-history: plugin-test-host plugin-test-web
 	node --test tests/e2e/plugin_history.mjs
 
@@ -261,7 +266,7 @@ test-plugin-soak: plugin-test-host plugin-test-web
 # One prebuilt release for all signed package trials. Keep the standalone
 # build separate, and run the browser benchmark after other clients exit.
 test-plugin-delivery:
-	$(MAKE) test-plugin-standalone
+	$(MAKE) test-plugin-standalone test-plugin-roundtrip
 	$(MAKE) -j1 test-plugin-cli test-plugin-packages test-plugin-process-native test-plugin-clients test-plugin-desktop-dual test-plugin-soak
 
 test-quickjs:
