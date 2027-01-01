@@ -181,3 +181,9 @@ gh api "repos/{owner}/{repo}/actions/runs/$run/attempts/$attempt/jobs?per_page=1
 这三次的中位数为 13 分 43 秒和 54.17 Runner 分钟，分别下降 7.2% 和 12.3%。其中 #223 的四组签名测试在共享构建完成后 6 到 14 秒内开始，PR 上的最长等待接近 6 分钟。#225 的 Rust 作业精确命中缓存，#224 改动了依赖锁文件，仍可能部分恢复缓存。待验证的改动、排队和缓存状态均不同，PR 提效仍需用后续同类 PR 判断。
 
 同时检查独立的发布结果。[#223 的市场发布](https://github.com/s1366560/agi-demos/actions/runs/50776725723)完成了索引验证和 Pages 部署。[#224 的市场发布](https://github.com/s1366560/agi-demos/actions/runs/50779392453)在 `agistack.agent-runtime@0.3.6` 的同版本比较处失败。主 CI 通过只能说明表中对应的检查完成。
+
+## 独立交付验证
+
+`standalone-delivery` 与签名套件并行，使用关闭旧服务特性的宿主。历史迁移测试使用的宿主保留旧服务，不能覆盖这一检查。作业内单次构建 Desktop 和两个 Cloud 进程共享的可执行文件，两个发布者分别生成密钥、签名、发布和验证索引。只有本作业同次构建的未签名制品可共享。Cloud 额外使用独立 PostgreSQL 16 服务和临时 MinIO，缺少服务时作业失败。
+
+本地运行 `make test-plugin-matrix` 需要一次性空数据库的 `TEST_DATABASE_URL`、Docker、psql 和 clangd。脚本在指定测试库执行迁移并写入测试数据，使用回环地址和随机凭据启动临时对象存储。只执行桌面检查可用 `make test-plugin-roundtrip`。

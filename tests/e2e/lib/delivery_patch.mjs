@@ -7,7 +7,9 @@ import {copyFileSync, cpSync, existsSync, readFileSync, readdirSync, writeFileSy
 import {join} from 'node:path';
 import {parseToml} from '../../../scripts/plugin-governance/toml.mjs';
 import {fixtureSource, writeFixtureManifest} from './packaged_fixture.mjs';
+import {compileProgram} from './delivery_native.mjs';
 import {publicManifest, publicProbe} from './delivery_inputs.mjs';
+import {patchPolicy} from './delivery_policy.mjs';
 import {REPO_ROOT} from './env.mjs';
 
 export const probeKey = 'delivery_probe';
@@ -37,11 +39,13 @@ export function patchSource(stage, id) {
     const manifest = join(source, 'agistack-plugin.toml');
     writeFileSync(manifest, update(readFileSync(manifest, 'utf8'))
       .replace(/^name = ".*"$/m, 'name = "' + base.name + ' ' + version + '"'));
+    compileProgram(stage,source,id,version);
     return source;
   }
   const {dir, backend, manifest, read} = fixtureSource(stage, id);
   writeFixtureManifest(dir, publicManifest(id,update(read(manifest))));
   const root = join(backend, 'src');
+  patchPolicy(root, id);
   const files = readdirSync(root, {recursive:true}).filter(name => name.endsWith('.rs'))
     .map(name => join(root, name))
     .filter(path => readFileSync(path, 'utf8').includes('impl AgiStackPlugin for'));

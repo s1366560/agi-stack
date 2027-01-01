@@ -1,4 +1,4 @@
-.PHONY: help init build build-operator build-admin generate-crds dev dev-web dev-admin dev-desktop headless plugin-seeds plugin-local test test-rust test-scripts-node test-k8s test-web test-admin test-admin-e2e test-desktop test-quickjs test-plugin-cli test-plugin-process-native test-plugin-packages test-plugin-clients test-plugin-desktop-dual test-plugin-desktop-public test-plugin-cloud-public test-plugin-standalone test-plugin-roundtrip test-plugin-history test-plugin-soak test-plugin-delivery lint fmt wasm export-ts check-export-ts check-workspace check-plugins check-arch check-i18n bench ci ci-plan clean disk-usage
+.PHONY: help init build build-operator build-admin generate-crds dev dev-web dev-admin dev-desktop headless plugin-seeds plugin-local test test-rust test-scripts-node test-k8s test-web test-admin test-admin-e2e test-desktop test-quickjs test-plugin-cli test-plugin-process-native test-plugin-packages test-plugin-clients test-plugin-desktop-dual test-plugin-desktop-public test-plugin-cloud-public test-plugin-standalone test-plugin-roundtrip test-plugin-matrix test-plugin-history test-plugin-soak test-plugin-delivery lint fmt wasm export-ts check-export-ts check-workspace check-plugins check-arch check-i18n bench ci ci-plan clean disk-usage
 
 # The Host resolves the worker alongside its own executable, including CLI checks.
 HOST_PACKAGES := -p agistack-host -p agistack-plugin-host
@@ -257,6 +257,11 @@ test-plugin-roundtrip: check-plugin-host-deps cua-helper
 	cargo build --locked $(HOST_PACKAGES) -p agistack-plugin-cli $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	AGISTACK_PLUGIN_WASM_TARGET_DIR="$(abspath $(or $(AGISTACK_PLUGIN_WASM_TARGET_DIR),target/plugin-wasm))" \
 	AGISTACK_HOST_BIN="$${CARGO_TARGET_DIR:-target}/debug/agistack-host" node --test tests/e2e/plugin_delivery_roundtrip.mjs
+
+test-plugin-matrix: check-plugin-host-deps cua-helper
+	cargo build --locked $(HOST_PACKAGES) -p agistack-plugin-cli $(MCP_PACKAGES) $(COMPANION_PACKAGES)
+	cargo fetch --locked --target wasm32-unknown-unknown
+	bash scripts/test-delivery-matrix.sh
 
 test-plugin-history: plugin-test-host plugin-test-web
 	node --test tests/e2e/plugin_history.mjs

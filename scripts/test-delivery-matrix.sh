@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# One job-local binary set, two independent publishers and three host processes.
+set -euo pipefail
+umask 077
+: "${TEST_DATABASE_URL:?supply a dedicated disposable PostgreSQL database}"
+export AGISTACK_HOST_BIN="${CARGO_TARGET_DIR:-target}/debug/agistack-host"
+export AGISTACK_PLUGIN_WASM_TARGET_DIR="${AGISTACK_PLUGIN_WASM_TARGET_DIR:-$PWD/target/plugin-wasm}"
+export AGISTACK_E2E_PACK_TIMEOUT_MS="${AGISTACK_E2E_PACK_TIMEOUT_MS:-1200000}"
+export AGISTACK_E2E_HOST_TIMEOUT_MS="${AGISTACK_E2E_HOST_TIMEOUT_MS:-180000}"
+export AGISTACK_E2E_TIMEOUT_MS="${AGISTACK_E2E_TIMEOUT_MS:-180000}"
+unset AGISTACK_E2E_UNSIGNED_CACHE
+stage=$(mktemp -d)
+container=''
+cleanup() {
+  if [[ -n "$container" ]]; then docker stop --time 5 "$container" >/dev/null; fi
+  rm -rf -- "$stage"
+}
+trap cleanup EXIT
+export AGISTACK_E2E_DELIVERY_INPUTS="$stage/unsigned"
+node tests/e2e/lib/prepare_delivery.mjs
+node --test tests/e2e/plugin_delivery_roundtrip.mjs
+
+DATABASE_URL="$TEST_DATABASE_URL" "$AGISTACK_HOST_BIN" migrate
+AGISTACK_MINIO_FIXTURE_ACCESS=$(openssl rand -hex 10)
+AGISTACK_MINIO_FIXTURE_SECRET=$(openssl rand -hex 24)
+export AGISTACK_MINIO_FIXTURE_ACCESS AGISTACK_MINIO_FIXTURE_SECRET
+container=$(MINIO_ROOT_USER="$AGISTACK_MINIO_FIXTURE_ACCESS" MINIO_ROOT_PASSWORD="$AGISTACK_MINIO_FIXTURE_SECRET" \
+  docker run --rm -d --tmpfs /data:rw,size=512m -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD \
+  -e MINIO_BROWSER=off -p 127.0.0.1::9000 pgsty/minio:latest server /data)
+AGISTACK_MINIO_FIXTURE_ENDPOINT="http://$(docker port "$container" 9000/tcp | head -1)"
+export AGISTACK_MINIO_FIXTURE_ENDPOINT
+curl --silent --fail --retry 15 --retry-all-errors --retry-delay 1 "$AGISTACK_MINIO_FIXTURE_ENDPOINT/minio/health/ready"
+node --test tests/e2e/plugin_cloud_delivery.mjs
