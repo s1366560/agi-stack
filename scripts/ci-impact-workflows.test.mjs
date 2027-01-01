@@ -253,6 +253,22 @@ test('workspace build feeds repeatable exports and still runs nextest and doctes
   assert.match(steps, /cargo test --locked --doc --quiet "\${DOC_ARGS\[@\]}"/);
 });
 
+test('standalone delivery runs when only the matrix driver or a fixture changes', () => {
+  const workflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const job = workflow.split(/^  standalone-delivery:/m)[1]?.split(/^  [\w-]+:/m)[0];
+  assert.ok(job?.includes("needs.plan.outputs.run_plugin_host == 'true'"));
+  assert.ok(job.includes('make test-plugin-matrix'));
+  for (const file of [
+    'scripts/test-delivery-matrix.sh',
+    'tests/e2e/lib/prepare_delivery.mjs',
+    'tests/e2e/plugin_delivery_roundtrip.mjs',
+    'tests/e2e/plugin_cloud_delivery.mjs',
+  ]) {
+    const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(plan.run_plugin_host, true, file);
+  }
+});
+
 test('packaged desktop bridge, startup and stage changes exercise signed tools only', () => {
   for (const file of [
     'apps/desktop/electron/main.ts',

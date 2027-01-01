@@ -411,7 +411,6 @@ export function planCiImpact({
       runContainers = true;
       classified = true;
     }
-
     if (/^scripts\//.test(file)) {
       runScriptTests = true;
       classified = true;
@@ -429,6 +428,7 @@ export function planCiImpact({
       }
       if (
         file === 'scripts/check-market-publication.mjs'
+        || file === 'scripts/test-delivery-matrix.sh'
         || file === 'scripts/plugin-local.mjs'
         || file === 'scripts/lib/profile-defaults.mjs'
         || file === 'scripts/desktop-update-manifest.mjs'
