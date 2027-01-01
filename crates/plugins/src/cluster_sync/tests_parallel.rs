@@ -516,3 +516,55 @@ async fn disabling_a_cluster_component_revokes_only_its_grants_even_when_staging
         ["storage:kv:self"]
     );
 }
+
+#[tokio::test]
+async fn compatible_cluster_metadata_update_keeps_dependents_and_inflight_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (writer, key, _) = signed_writer(tmp.path()).await;
+    let id = "test.provider";
+    let client = "test.client";
+    let manifest = |id: &str| -> PluginManifestV2 {
+        serde_json::from_value(json!({
+            "schema_version":"2.1","id":id,"name":id,"version":"1.0.0",
+            "runtime":{"kind":"declarative","parallel":true},"assets":{"ui_dir":"ui"}
+        }))
+        .unwrap()
+    };
+    let install = async |m: &PluginManifestV2| {
+        let file = sign_test_manifest(tmp.path(), m, &m.name, &key);
+        let task = writer
+            .enqueue_install_cluster(install_req(file.display().to_string()), Default::default())
+            .await
+            .unwrap();
+        assert!(writer.run_cluster_task_once().await.unwrap());
+        let done = writer.get_task_cluster(&task.id).await.unwrap().unwrap();
+        assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
+        writer.reconcile_from_cluster_once().await.unwrap();
+    };
+    let mut service = manifest(id);
+    install(&service).await;
+    let mut consumer = manifest(client);
+    consumer.dependencies =
+        serde_json::from_value(json!([{"target":id,"optional":false}])).unwrap();
+    install(&consumer).await;
+    let kernel = writer.kernel();
+    let old = kernel.execution_activation(id).unwrap();
+    let downstream = kernel.execution_activation(client).unwrap();
+    let admitted = kernel
+        .events()
+        .bind_execution(kernel.scope(), &PrincipalContext::local_desktop())
+        .unwrap();
+    service.name = "Renamed provider".into();
+    service.version = "1.0.1".into();
+    install(&service).await;
+    assert_ne!(kernel.execution_activation(id).unwrap(), old);
+    assert_eq!(kernel.execution_activation(client), Some(downstream));
+    assert_eq!(
+        admitted
+            .run(async { kernel.execution_activation(id) })
+            .await,
+        Some(old)
+    );
+    drop(admitted);
+    assert!(!kernel.has_retired_executions(id));
+}
