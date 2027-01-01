@@ -19,7 +19,7 @@ import {
 } from './lib/delivery_catalog.mjs';
 
 import {connectDeliveryMarket} from './lib/delivery_remote.mjs';
-import {exerciseBusiness,fixtureModel} from './lib/delivery_business.mjs';
+import {exerciseBusiness,fixtureModel,evaluationService} from './lib/delivery_business.mjs';
 import {verifyFaults,verifyRecovery} from './lib/delivery_faults.mjs';
 
 const timeoutMs = 180000;
@@ -79,6 +79,7 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
 }, async t => {
   const {kit,lifecycle,binary,frozen,order,current,next,old,patch,siblingPatch} = publishCatalog(t,'cloud');
   const invalid = incompatibleConsumer(kit);
+  Object.assign(kit.options.env,await evaluationService(lifecycle));
   const store = {...pgFixture(),AGISTACK_REQUIRE_SHARED_VAULT:'1',AGISTACK_VAULT_MASTER_KEY:randomSecret(32)};
   const adminPassword = fixtureAdminPassword(store);
   const secretKey = randomSecret(32);
@@ -181,12 +182,13 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   async function appliedFromLocal(spec) {
     await applied(await post(api+'/install',{spec}),spec);
   }
-  await verifyFaults(scenario);
+  await install(current.get(prefix('llm-router')));
+  const mock = await fixtureModel(lifecycle,replicas);
+  await verifyFaults({...scenario,mock});
   const fixed = replicas.map(r=>r.pid);
   for (const id of order) {
-    if (!['agent-runtime','workflows'].includes(id)) await install(current.get(prefix(id)));
+    if (!['agent-runtime','workflows','llm-router'].includes(id)) await install(current.get(prefix(id)));
   }
-  const mock = await fixtureModel(lifecycle,replicas);
   const grants = new Map((await primary.rows()).map(p=>[p.id,[...p.permissions_granted].sort()]));
   const {session_id} = await host.createSession({title:'Cloud release continuity'},auth);
   const sourceFor = (id,patched) => id===envelope ? (patched?patch:old) : (patched?next:current).get(prefix(id));

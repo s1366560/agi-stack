@@ -5,12 +5,50 @@ import assert from 'node:assert/strict';
 import {realpathSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {createServer} from 'node:http';
 import {startMockLlm} from './mock_llm.mjs';
 import {businessProbe} from './public_upgrade_probes.mjs';
 import {processProbe} from './public_upgrade_process.mjs';
 import {findToolResults} from './scenario_helpers.mjs';
 
 const base = '/api/v1/p/agistack.';
+
+// A real credential-free evaluation catalog round trip. Only the external
+// evaluation control service is substituted. The host supplies the identity.
+export async function evaluationService(lifecycle) {
+  const token = randomUUID();
+  const control = createServer(async (req,res) => {
+    if (req.method !== 'POST' || req.url !== '/internal/v1/evals' ||
+        req.headers.authorization !== 'Bearer ' + token) {
+      res.writeHead(403).end();
+      return;
+    }
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const payload = JSON.parse(raw);
+    if (payload.path === '/credentials/active') {
+      res.writeHead(200,{'content-type':'application/json'});
+      res.end(JSON.stringify({deepseek:null,openai:null}));
+      return;
+    }
+    if (payload.path !== '/catalog' || payload.method !== 'GET' || !payload.user_id ||
+        !payload.project_id || payload.tenant_id === 'untrusted' || raw.includes(token)) {
+      res.writeHead(400).end();
+      return;
+    }
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({request_id:randomUUID(),user_id:payload.user_id}));
+  });
+  await new Promise((resolve,reject) => control.once('error',reject).listen(0,'127.0.0.1',resolve));
+  lifecycle.after(() => new Promise(resolve => {
+    control.close(resolve);
+    control.closeAllConnections();
+  }));
+  return {
+    AGISTACK_EVALS_CONTROL_URL:'http://127.0.0.1:' + control.address().port,
+    AGISTACK_EVALS_CONTROL_TOKEN:token,
+  };
+}
 
 export async function fixtureModel(lifecycle, replicas) {
   const mock = await startMockLlm();
@@ -43,6 +81,16 @@ export async function exerciseBusiness({host,auth}, mock, name, workspaceDir) {
     return rows[0].content[0].text;
   }
   switch (name) {
+    case 'evals': {
+      if (!auth) return businessProbe(ctx);
+      const seen = new Set();
+      return async () => {
+        const catalog = await host.json('GET',base + 'evals/catalog',{auth,query:{tenant_id:'untrusted'}});
+        assert.ok(catalog.user_id);
+        assert.ok(catalog.request_id && !seen.has(catalog.request_id));
+        seen.add(catalog.request_id);
+      };
+    }
     case 'agent-runtime':
     case 'llm-router':
       return async stage => {
