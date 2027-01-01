@@ -49,7 +49,7 @@ impl Presentation {
         let skill = &result.skill;
         if skill["name"] != "opensky-desktop"
             || skill["allowed_tools"] != json!([agistack_opensky_contracts::TOOL_DESKTOP])
-            || !skill.as_object().is_some_and(|object| object.len() == 5)
+            || skill.as_object().is_none_or(|object| object.len() != 5)
             || !["description", "when_to_use", "body"]
                 .iter()
                 .all(|key| skill[*key].as_str().is_some_and(|s| !s.trim().is_empty()))

@@ -375,7 +375,7 @@ fn staged_policy_inspects_grants_without_enabling_desktop_input() {
                 },
             )
             .unwrap();
-        let batch = kernel.defer_lifecycle([ID]).unwrap();
+        let batch = kernel.defer_lifecycle(std::iter::once(ID)).unwrap();
         let _fiber = batch
             .view()
             .run(kernel.mount_plugin(Arc::new(Module::default()), None, None))

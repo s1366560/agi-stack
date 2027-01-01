@@ -356,6 +356,7 @@ pub(crate) fn spawn_prompt_submitted_event(state: &Arc<OpenskyState>, payload: &
             return;
         }
         let principal = PrincipalContext::local_desktop();
+        let is_directive = text.starts_with('/');
         let req = OpenskyCommandRequest {
             text,
             locale: None,
@@ -388,7 +389,7 @@ pub(crate) fn spawn_prompt_submitted_event(state: &Arc<OpenskyState>, payload: &
                 if st.cancel_epoch() != submitted_cancel_epoch {
                     return;
                 }
-                if is_local || status == 400 {
+                if is_directive || status == 400 {
                     let code = format!("command_error_{status}");
                     publish_hud_note(&st, &principal, "trouble", Some(&code), &msg, false).await;
                     publish_hud_state(&st, &principal).await;
