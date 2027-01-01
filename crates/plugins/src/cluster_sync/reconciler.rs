@@ -40,18 +40,7 @@ impl PluginManager {
             .ok_or_else(|| "cluster backend is not attached".to_string())?;
         let _reconcile_guard = rt.reconcile_lock.lock().await;
 
-        let snap = match rt.backend.state.get_desired_snapshot().await? {
-            Some(s) => s,
-            None => {
-                rt.backend.state.ensure_head().await?;
-                rt.backend
-                    .state
-                    .get_desired_snapshot()
-                    .await?
-                    .ok_or_else(|| "cluster desired snapshot unavailable".to_string())?
-            }
-        };
-
+        let snap = self.cluster_load_snapshot().await?;
         let cur_readiness = rt.readiness_snapshot();
         rt.update_readiness(|r| {
             r.desired_revision = snap.head.desired_revision;
@@ -65,11 +54,6 @@ impl PluginManager {
         });
 
         // Apply trust and authorization changes before fetching artifacts from S3.
-        let trusted_keys_set: BTreeSet<String> = snap
-            .trusted_publishers
-            .iter()
-            .map(|p| p.key_id.clone())
-            .collect();
         self.sync_local_trusted_publishers(&snap)?;
         self.sync_local_compat_exemptions(&snap.compat_exemptions);
         self.sync_local_market_indexes(&snap.market_indexes, snap.head.desired_revision);
@@ -78,7 +62,7 @@ impl PluginManager {
             self.artifact_cache.bump_trust_store_generation();
         }
         let next_patch = build_patch_from_snapshot(&snap);
-        self.enforce_security_first_revocations(&snap, &trusted_keys_set, &next_patch)
+        self.enforce_security_first_revocations(&snap, &next_patch)
             .await;
 
         // If first-boot bootstrap is Pending/Running/Failed and no desired revision exists yet,
@@ -240,9 +224,13 @@ impl PluginManager {
     async fn enforce_security_first_revocations(
         &self,
         snap: &ClusterDesiredSnapshot,
-        trusted_keys: &BTreeSet<String>,
         next_patch: &ProfilePatchFile,
     ) {
+        let trusted_keys: BTreeSet<String> = snap
+            .trusted_publishers
+            .iter()
+            .map(|p| p.key_id.clone())
+            .collect();
         let desired_pkgs: BTreeSet<&str> =
             snap.packages.iter().map(|p| p.plugin_id.as_str()).collect();
         let desired_rows: BTreeMap<&str, &crate::cluster_backend::ClusterDesiredRowRecord> =
@@ -409,15 +397,24 @@ impl PluginManager {
         // Acquire profile lock first, then commit deferred non-parallel directory swaps and
         // atomically swap local patch + ledger + packages projection.
         let serial = self.lock_profile().await?;
-        let drains = self
+        let Some(drains) = self
             .drain_cluster_migrations(
                 &next_packages,
                 &next_ledger,
                 &prev_dir_shas,
                 &next_patch,
+                &snap.head,
                 drain_timeout,
             )
-            .await?;
+            .await?
+        else {
+            drop(serial);
+            rt.trigger_reconcile();
+            let latest = self.cluster_load_snapshot().await?;
+            self.enforce_security_first_revocations(&latest, &build_patch_from_snapshot(&latest))
+                .await;
+            return Err("adapter migration superseded by newer cluster state".into());
+        };
         for swap in pending_swaps {
             self.commit_non_parallel_swap(swap)?;
         }

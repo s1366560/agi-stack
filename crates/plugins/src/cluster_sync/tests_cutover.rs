@@ -303,5 +303,45 @@ async fn signed_cluster_cutover_keeps_the_consumer_and_drains_the_old_service() 
     assert_eq!(restored["revision"], report["revision"]);
     assert_eq!(restored["mounted"], report["mounted"]);
     assert_eq!(peer.parallel_entry(id), writer.parallel_entry(id));
-    assert!(resolve().is_some());
+
+    // Another approved cutover is now waiting on this replica. A newer
+    // emergency disable must win even before the old stream is released.
+    let stream = resolve().unwrap();
+    let before_disable = peer.parallel_entry(id).unwrap();
+    let unaffected = peer.kernel().execution_activation(INDEPENDENT).unwrap();
+    let revision = writer.parallel_release(id).await.unwrap().revision;
+    let review = writer.rollback_review(id, revision).unwrap();
+    let task = writer
+        .enqueue_rollback_cluster(id, revision, Some(review), None)
+        .await
+        .unwrap();
+    run(&writer, &task.id).await;
+    let mut sync = Box::pin(peer.reconcile_from_cluster_once());
+    tokio::select! {
+        done = &mut sync => panic!("cutover passed a live stream: {done:?}"),
+        _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while resolve().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => assert!(resolve().is_none(), "model admission was not closed"),
+    }
+    state.set_row_enabled(
+        id,
+        id,
+        crate::cluster_backend::ClusterRowSource::Installed,
+        false,
+    );
+    let error = tokio::time::timeout(Duration::from_secs(5), sync)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("superseded"), "{error}");
+    assert_eq!(peer.parallel_entry(id), Some(before_disable));
+    assert!(peer.kernel().active_manifest(id).is_none());
+    assert!(peer.kernel().permissions().plugin_grants(id).is_empty());
+    assert_eq!(
+        peer.kernel().execution_activation(INDEPENDENT),
+        Some(unaffected)
+    );
+    drop(stream);
 }

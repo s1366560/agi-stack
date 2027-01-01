@@ -10,7 +10,7 @@ use super::reconciler::build_patch_from_snapshot;
 use crate::agipkg::PackageTrust;
 use crate::cluster_backend::{
     ClusterArtifactGcState, ClusterDesiredPackageRecord, ClusterDesiredRowRecord,
-    ClusterDesiredSnapshot, ClusterTaskRecord,
+    ClusterDesiredSnapshot, ClusterHeadRecord, ClusterTaskRecord,
 };
 use crate::config::patch::ProfilePatchFile;
 use crate::fiber_bridge::{InstalledPackageState, PluginUpdateReviewDto};
@@ -260,8 +260,9 @@ impl PluginManager {
         ledger: &crate::log_store::InstalledVersionsLedger,
         mounted: &BTreeMap<String, String>,
         patch: &ProfilePatchFile,
+        head: &ClusterHeadRecord,
         drain_timeout: Duration,
-    ) -> Result<BTreeMap<String, PluginDrain>, String> {
+    ) -> Result<Option<BTreeMap<String, PluginDrain>>, String> {
         let mut guards = BTreeMap::new();
         for (id, pkg) in packages {
             let Some(before) = self.kernel.active_manifest(id) else {
@@ -298,12 +299,44 @@ impl PluginManager {
             {
                 return Err("plugin_manager/parallel_slots_busy".into());
             }
-            let guard = tokio::time::timeout(drain_timeout, self.kernel.drain_plugin(id))
-                .await
-                .map_err(|_| "plugin_manager/parallel_slots_busy: active calls")?
-                .map_err(|err| err.to_string())?;
+            let Some(guard) =
+                tokio::time::timeout(drain_timeout, self.drain_current_snapshot(id, head))
+                    .await
+                    .map_err(|_| "plugin_manager/parallel_slots_busy: active calls")??
+            else {
+                return Ok(None);
+            };
             guards.insert(id.clone(), guard);
         }
-        Ok(guards)
+        Ok(Some(guards))
+    }
+
+    // Only adapter migrations poll. A reconcile holds the single-flight lock
+    // while waiting for existing calls, so LISTEN cannot deliver a later
+    // disable in this interval. Check once more at drain completion.
+    async fn drain_current_snapshot(
+        &self,
+        id: &str,
+        head: &ClusterHeadRecord,
+    ) -> Result<Option<PluginDrain>, String> {
+        let rt = self.cluster_runtime().ok_or(STALE)?;
+        let drain = self.kernel.drain_plugin(id);
+        tokio::pin!(drain);
+        loop {
+            let drained = tokio::select! {
+                guard = &mut drain => Some(guard.map_err(|e| e.to_string())?),
+                _ = tokio::time::sleep(Duration::from_millis(250)) => None,
+            };
+            let current = rt.backend.state.get_head().await?.ok_or(STALE)?;
+            if current.desired_revision != head.desired_revision
+                || current.trust_generation != head.trust_generation
+                || self.external_plugins_disabled()
+            {
+                return Ok(None);
+            }
+            if drained.is_some() {
+                return Ok(drained);
+            }
+        }
     }
 }
