@@ -157,3 +157,23 @@ fn component_files(package: &VerifiedPackage, id: &str) -> Result<super::Files, 
             .ok_or("missing automation component")?,
     )
 }
+
+/// Consume the nested bytes only after verify() has checked both member identities
+/// and their signatures against this authenticated envelope.
+pub(crate) fn take_components(
+    package: &mut VerifiedPackage,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if package.manifest.id != ID {
+        return Ok(Vec::new());
+    }
+    COMPONENTS
+        .into_iter()
+        .map(|id| {
+            let bytes = package
+                .files
+                .remove(&path(id))
+                .ok_or("missing automation component")?;
+            Ok((id.to_owned(), bytes))
+        })
+        .collect()
+}

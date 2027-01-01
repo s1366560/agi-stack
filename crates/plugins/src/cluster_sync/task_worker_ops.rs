@@ -9,8 +9,7 @@ use super::task_worker::MAX_COMMIT_RETRIES;
 use crate::agipkg;
 use crate::cluster_backend::{
     ClusterArtifactGcState, ClusterBootstrapStatus, ClusterCommitOutcome, ClusterDesiredMutation,
-    ClusterDesiredPackageRecord, ClusterDesiredRowRecord, ClusterEnqueueTaskInput,
-    ClusterRowSource, ClusterTaskOperation, ClusterTaskRecord,
+    ClusterDesiredPackageRecord, ClusterEnqueueTaskInput, ClusterTaskOperation, ClusterTaskRecord,
 };
 use crate::lifecycle::permissions::declares_notifications;
 use crate::manager::PluginManager;
@@ -61,6 +60,7 @@ impl PluginManager {
 
         for _attempt in 0..MAX_COMMIT_RETRIES {
             let snap = self.cluster_load_snapshot().await?;
+            super::components::standalone(&snap, plugin_id)?;
             let pkg = snap
                 .packages
                 .iter()
@@ -121,7 +121,7 @@ impl PluginManager {
                 return Err("rollback artifact SHA-256 verification failed".into());
             }
             let trusted_for_verify = trusted_path.clone();
-            let verified = tokio::task::spawn_blocking(move || {
+            let mut verified = tokio::task::spawn_blocking(move || {
                 agipkg::verify(&prev_bytes, Some(&trusted_for_verify))
             })
             .await
@@ -137,6 +137,20 @@ impl PluginManager {
                 || prev_art.dir_sha256 != prev_dir
             {
                 return Err("rollback identity mismatch".into());
+            }
+            let children = agipkg::automations::take_components(&mut verified)?;
+            if !children.is_empty() {
+                self.check_envelope_transition(
+                    pkg,
+                    verified
+                        .signer_key_id
+                        .as_deref()
+                        .ok_or("missing publisher")?,
+                    &prev_ver,
+                    &prev_dir,
+                    true,
+                )
+                .await?;
             }
             let trust = agipkg::PackageTrust {
                 portable: true,
@@ -169,8 +183,9 @@ impl PluginManager {
             if !retain_notifications {
                 for mut row in snap
                     .rows
-                    .into_iter()
+                    .iter()
                     .filter(|row| row.plugin_id == *plugin_id && row.row_id != *plugin_id)
+                    .cloned()
                 {
                     let Some(grants) = row
                         .granted_permissions_json
@@ -206,13 +221,23 @@ impl PluginManager {
                 unavailable_optional_json: pkg.unavailable_optional_json.clone(),
                 updated_at_ms: now_millis(),
             };
-            let mutation = ClusterDesiredMutation {
+            let mut mutation = ClusterDesiredMutation {
                 expected_desired_revision: snap.head.desired_revision,
                 artifact_gc_grace_ms: rt.backend.config.artifact_gc_grace_ms,
                 upsert_packages: vec![swapped],
                 upsert_rows,
                 ..Default::default()
             };
+            let members = self
+                .include_components(&snap, task, &children, &mut mutation)
+                .await?;
+            self.finish_release_batch(
+                &snap,
+                &mut mutation,
+                &members.iter().collect::<Vec<_>>(),
+                Some(&verified.manifest),
+            )
+            .await?;
             match rt.backend.state.commit_desired_mutation(&mutation).await? {
                 ClusterCommitOutcome::Committed(head) => {
                     let summary = format!(
@@ -262,6 +287,7 @@ impl PluginManager {
 
         for _attempt in 0..MAX_COMMIT_RETRIES {
             let snap = self.cluster_load_snapshot().await?;
+            super::components::standalone(&snap, plugin_id)?;
             let Some(pkg) = snap.packages.iter().find(|p| p.plugin_id == *plugin_id) else {
                 return Err(format!("plugin '{plugin_id}' is not installed"));
             };
@@ -299,6 +325,11 @@ impl PluginManager {
             let mutation = ClusterDesiredMutation {
                 expected_desired_revision: snap.head.desired_revision,
                 artifact_gc_grace_ms: rt.backend.config.artifact_gc_grace_ms,
+                upsert_packages: if plugin_id == agipkg::automations::ID {
+                    super::components::detach(&snap)?
+                } else {
+                    Vec::new()
+                },
                 delete_packages: vec![plugin_id.clone()],
                 delete_rows: vec![plugin_id.clone()],
                 delete_compat_exemptions: vec![plugin_id.clone()],
@@ -386,58 +417,38 @@ impl PluginManager {
             })
             .unwrap_or_default();
 
-        let mut activate_artifacts = Vec::new();
-        let mut upsert_packages = Vec::new();
-        let mut upsert_rows = Vec::new();
-        let mut installed = Vec::new();
-
-        for spec in &specs {
-            let payload = self.stage_and_verify_spec_for_cluster(spec, None).await?;
-            if let Some(pair) = self.reserve_and_upload_artifact(&payload, rt).await? {
-                activate_artifacts.push(pair);
-            }
-            let pid = payload.manifest.id.clone();
-            upsert_packages.push(ClusterDesiredPackageRecord {
-                plugin_id: pid.clone(),
-                installation_id: format!("inst-{}", uuid::Uuid::new_v4().simple()),
-                parallel_revision: 1,
-                current_archive_sha256: payload.archive_sha256,
-                current_dir_sha256: payload.dir_sha256,
-                current_version: payload.manifest.version,
-                previous_archive_sha256: None,
-                previous_dir_sha256: None,
-                previous_version: None,
-                source: payload.source_label,
-                unavailable_optional_json: json!([]),
-                updated_at_ms: now_millis(),
-            });
-            upsert_rows.push(ClusterDesiredRowRecord {
-                row_id: pid.clone(),
-                plugin_id: pid.clone(),
-                instance_key: None,
-                source: ClusterRowSource::Installed,
-                enabled: true,
-                config_json: json!({}),
-                config_revision: 1,
-                granted_permissions_json: None,
-                updated_at_ms: now_millis(),
-            });
-            installed.push(pid);
-        }
-
-        let mutation = ClusterDesiredMutation {
+        let mut releases = Vec::new();
+        let mut mutation = ClusterDesiredMutation {
             expected_desired_revision: snap.head.desired_revision,
             bootstrap_status: Some(ClusterBootstrapStatus::Completed),
             prevent_retained_reclaim: true,
-            bootstrap_meta_json: Some(json!({
-                "provisioned_by": rt.backend.replica_id,
-                "installed_plugins": installed,
-            })),
-            activate_artifacts,
-            upsert_packages,
-            upsert_rows,
             ..Default::default()
         };
+        for spec in &specs {
+            let payload = self.stage_and_verify_spec_for_cluster(spec, None).await?;
+            if snap.head.trust_generation != payload.trust_generation {
+                return Err("publisher trust changed during bootstrap".into());
+            }
+            mutation.upsert_packages.push(payload.desired(None)?);
+            mutation.upsert_rows.push(payload.initial_row());
+            releases.extend(
+                self.include_components(&snap, task, &payload.children, &mut mutation)
+                    .await?,
+            );
+            releases.push(payload);
+        }
+        let installed: Vec<_> = releases.iter().map(|p| &p.manifest.id).collect();
+        mutation.bootstrap_meta_json = Some(json!({
+            "provisioned_by": rt.backend.replica_id,
+            "installed_plugins": installed,
+        }));
+        self.finish_release_batch(
+            &snap,
+            &mut mutation,
+            &releases.iter().collect::<Vec<_>>(),
+            None,
+        )
+        .await?;
         match rt.backend.state.commit_desired_mutation(&mutation).await? {
             ClusterCommitOutcome::Committed(head) => Ok((
                 head.desired_revision,

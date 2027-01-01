@@ -76,3 +76,9 @@ node scripts/plugin-governance/cli.mjs release-pr --plugin agistack.workflows \
 1. 根据计划中的组件 ID 和版本，从对应 GitHub Release 下载原始 `.agipkg`。运行 `agistack-host plugin verify <原归档> --trusted-keys market/trusted-publishers.json`，将输出的标签、签名者和 SHA-256 与 `market/release-state.json` 中同一版本的受信发布记录逐项比对。缺少记录、制品损坏或任何一项不符时，暂停发布并查明原因。不要重签同一版本或手改摘要。
 2. 使用无待发布项的受信主线版本单独运行 [Plugin Market Index](../.github/workflows/plugin-market-index.yml)。有待发布计划时，可重跑计划合入前、仍适用的主线索引任务。确认调度结果为 `INDEX_ONLY_REUSE_PUBLISHED` 或 `PLAN_ALREADY_FULFILLED_INDEX_ONLY`，`publish_targets` 为空。工作流从原始签名制品重建索引，验签后部署到 Pages。只读预览不会部署。若无法保证保留所有已发布版本，停止修复。
 3. 重新下载线上 `v3/index.json` 和同目录的 `index.json.sig`，运行 `agistack-plugin plugin index-verify v3/index.json --trusted-keys market/trusted-publishers.json`。尚未首次发布 v3 索引的市场可使用已签名的 v2 索引。确认组件版本唯一且摘要和签名者与原记录一致，再重跑合包发布。若发现版本漂移，重新制定发布计划。
+
+### 动态 Cloud
+
+工作副本在同一个期望修订上检查发布者、组件版本、授权及服务依赖。三份已验签归档分别存为内容寻址制品，再在一个 PostgreSQL 事务中激活制品并提交包、行和配置。回退从保留的外层签名包读取两个原始归档，按当前信任重新验证。字节未变的已接管组件不会推进修订或改写回退槽。
+
+每个副本先验证选中的组件与签名外层相符，再发布本地运行代。组件的修订号随自己的安装递增，不能拿来与外层修订号相比较。客户端等待任务完成后还要确认所有在线副本均已同步。解除管理只修改成员归属和修订号，版本、配置、授权和业务数据保持不变。旧版 Cloud 如仅写入外层记录，显式重装同一份可信完整包可补上组件。已有组件与归档冲突时先解除旧包管理。

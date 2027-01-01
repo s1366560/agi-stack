@@ -568,3 +568,52 @@ async fn compatible_cluster_metadata_update_keeps_dependents_and_inflight_calls(
     drop(admitted);
     assert!(!kernel.has_retired_executions(id));
 }
+
+#[tokio::test]
+async fn desired_revision_never_advances_for_an_unsatisfied_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (writer, key, _) = signed_writer(tmp.path()).await;
+    let install = async |id: &str, version: &str, deps: serde_json::Value| {
+        let manifest: PluginManifestV2 = serde_json::from_value(json!({
+            "schema_version":"2.1","id":id,"name":"Dependency test","version":version,
+            "runtime":{"kind":"declarative","parallel":true},
+            "assets":{"ui_dir":"ui"}, "dependencies":deps
+        }))
+        .unwrap();
+        let archive = sign_test_manifest(tmp.path(), &manifest, version, &key);
+        let task = writer
+            .enqueue_install_cluster(
+                install_req(archive.display().to_string()),
+                crate::ClusterInstallOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(writer.run_cluster_task_once().await.unwrap());
+        writer.get_task_cluster(&task.id).await.unwrap().unwrap()
+    };
+    let need = json!([{"target":"test.provider","optional":false,"version_range":"^1.0.0"}]);
+    let before = writer.cluster_load_snapshot().await.unwrap();
+    let result = install("test.consumer", "1.0.0", need.clone()).await;
+    assert_eq!(result.status, PluginTaskStatus::Failed, "{result:?}");
+    assert_eq!(writer.cluster_load_snapshot().await.unwrap(), before);
+    for (id, deps) in [("test.provider", json!([])), ("test.consumer", need)] {
+        let result = install(id, "1.0.0", deps).await;
+        assert_eq!(result.status, PluginTaskStatus::Done, "{result:?}");
+    }
+    let before = writer.cluster_load_snapshot().await.unwrap();
+    for (id, deps) in [
+        (
+            "test.consumer",
+            json!([{"target":"test.absent","optional":false}]),
+        ),
+        ("test.provider", json!([])),
+    ] {
+        let result = install(id, "2.0.0", deps).await;
+        assert_eq!(result.status, PluginTaskStatus::Failed, "{result:?}");
+        assert_eq!(writer.cluster_load_snapshot().await.unwrap(), before);
+        assert_eq!(
+            writer.kernel().active_manifest(id).unwrap().version,
+            "1.0.0"
+        );
+    }
+}

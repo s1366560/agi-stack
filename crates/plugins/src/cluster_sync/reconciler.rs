@@ -274,6 +274,7 @@ impl PluginManager {
                     },
                 );
             }
+            super::components::verify_component_selection(snap, &next_packages)?;
         }
 
         // Acquire profile lock first, then commit deferred non-parallel directory swaps and

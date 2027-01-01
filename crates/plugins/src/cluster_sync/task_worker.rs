@@ -13,10 +13,10 @@ use super::install_review::{notification_choice, notification_grants, update_bas
 use super::{now_millis, sanitize_cluster_error};
 use crate::agipkg;
 use crate::cluster_backend::{
-    ClusterCommitOutcome, ClusterDesiredMutation, ClusterDesiredPackageRecord,
-    ClusterDesiredRowRecord, ClusterFinishTaskInput, ClusterReserveArtifactInput,
-    ClusterReserveArtifactOutcome, ClusterRowSource, ClusterSyncHintKind, ClusterTaskOperation,
-    ClusterTaskRecord, ClusterTaskStatus, ERR_REVISION_CONFLICT, MAX_CLUSTER_ARCHIVE_BYTES,
+    ClusterCommitOutcome, ClusterDesiredMutation, ClusterDesiredRowRecord, ClusterFinishTaskInput,
+    ClusterReserveArtifactInput, ClusterReserveArtifactOutcome, ClusterRowSource,
+    ClusterSyncHintKind, ClusterTaskOperation, ClusterTaskRecord, ClusterTaskStatus,
+    ERR_REVISION_CONFLICT, MAX_CLUSTER_ARCHIVE_BYTES,
 };
 use crate::diagnostics::compute_dir_sha256;
 use crate::lifecycle::install::{
@@ -29,6 +29,7 @@ use crate::market_download::download_remote_archive;
 pub(super) const MAX_COMMIT_RETRIES: usize = 4;
 
 pub(super) struct VerifiedUploadPayload {
+    pub(super) children: Vec<(String, Vec<u8>)>,
     pub(super) archive_bytes: Vec<u8>,
     pub(super) archive_sha256: String,
     pub(super) dir_sha256: String,
@@ -37,7 +38,7 @@ pub(super) struct VerifiedUploadPayload {
     pub(super) binding: String,
     pub(super) trust: agipkg::PackageTrust,
     pub(super) source_label: String,
-    trust_generation: i64,
+    pub(super) trust_generation: i64,
 }
 
 impl PluginManager {
@@ -305,7 +306,6 @@ impl PluginManager {
             })
             .collect();
         agipkg::TrustedPublisherStore::for_profile(&self.profile_dir).replace(&entries)?;
-        let trusted_path = self.profile_dir.join("trusted_publishers.json");
 
         let (archive_bytes, source_label) = if let Some(id) = member {
             let path = std::path::PathBuf::from(spec);
@@ -321,6 +321,23 @@ impl PluginManager {
             self.fetch_archive_bytes_for_cluster(spec, is_update)
                 .await?
         };
+        self.verify_cluster_bytes(
+            archive_bytes,
+            source_label,
+            expected,
+            snap.head.trust_generation,
+        )
+        .await
+    }
+
+    pub(super) async fn verify_cluster_bytes(
+        &self,
+        archive_bytes: Vec<u8>,
+        source_label: String,
+        expected: Expected<'_>,
+        trust_generation: i64,
+    ) -> Result<VerifiedUploadPayload, String> {
+        let trusted_path = self.profile_dir.join("trusted_publishers.json");
         if archive_bytes.is_empty() || archive_bytes.len() > MAX_CLUSTER_ARCHIVE_BYTES {
             return Err("plugin archive size out of bounds".into());
         }
@@ -338,8 +355,8 @@ impl PluginManager {
         let dest = staging_dir.clone();
         let trusted_for_verify = trusted_path.clone();
 
-        let (manifest, signer_key_id, dir_sha256) = tokio::task::spawn_blocking(move || {
-            let verified = agipkg::verify(&bytes_for_verify, Some(&trusted_for_verify))?;
+        let (manifest, signer_key_id, dir_sha256, children) = tokio::task::spawn_blocking(move || {
+            let mut verified = agipkg::verify(&bytes_for_verify, Some(&trusted_for_verify))?;
             let Some(signer) = verified.signer_key_id.clone() else {
                 return Err("unsigned .agipkg rejected in Cloud mode".into());
             };
@@ -351,7 +368,8 @@ impl PluginManager {
             agipkg::extract(&bytes_for_verify, &dest, true)?;
             verify_package_entries(&dest, &verified.manifest)?;
             let dir_sha = compute_dir_sha256(&dest)?;
-            Ok::<_, String>((verified.manifest, signer, dir_sha))
+            let children=agipkg::automations::take_components(&mut verified)?;
+            Ok::<_, String>((verified.manifest, signer, dir_sha,children))
         })
         .await
         .map_err(|e| format!("cluster verify task failed: {e}"))??;
@@ -378,7 +396,8 @@ impl PluginManager {
         Ok(VerifiedUploadPayload {
             binding,
             trust,
-            trust_generation: snap.head.trust_generation,
+            trust_generation,
+            children,
             archive_bytes,
             archive_sha256,
             dir_sha256,
@@ -581,6 +600,7 @@ impl PluginManager {
                     return Err("reviewed installation changed, preview again".into());
                 }
             }
+            super::components::standalone(&snap, &plugin_id)?;
             let existing_pkg = snap.packages.iter().find(|p| p.plugin_id == plugin_id);
             if is_update
                 && !existing_pkg.is_some_and(|pkg| {
@@ -604,8 +624,24 @@ impl PluginManager {
             let grants =
                 notification_grants(rt, existing_pkg, &payload.manifest, previous, choice).await?;
             if let Some(old) = existing_pkg {
+                if !payload.children.is_empty() {
+                    self.check_envelope_transition(
+                        old,
+                        &payload.signer_key_id,
+                        &payload.manifest.version,
+                        &payload.dir_sha256,
+                        false,
+                    )
+                    .await?;
+                }
                 // [I4] Enforce downgrade & idempotent up-to-date guards matching local install.rs.
                 if old.current_archive_sha256 == payload.archive_sha256
+                    && (payload.children.is_empty()
+                        || payload.children.iter().all(|(id, _)| {
+                            snap.packages.iter().any(|p| {
+                                p.plugin_id == *id && p.source == agipkg::automations::SOURCE
+                            })
+                        }))
                     && !force
                     && grants.as_ref() == previous
                 {
@@ -654,32 +690,6 @@ impl PluginManager {
                     .await?;
             }
 
-            let activate = self.reserve_and_upload_artifact(&payload, rt).await?;
-            let (prev_arch, prev_dir, prev_ver, inst_id, parallel_rev) = match existing_pkg {
-                Some(old) if old.current_archive_sha256 != payload.archive_sha256 => (
-                    Some(old.current_archive_sha256.clone()),
-                    Some(old.current_dir_sha256.clone()),
-                    Some(old.current_version.clone()),
-                    old.installation_id.clone(),
-                    old.parallel_revision
-                        .checked_add(1)
-                        .ok_or("release revision overflow")?,
-                ),
-                Some(old) => (
-                    old.previous_archive_sha256.clone(),
-                    old.previous_dir_sha256.clone(),
-                    old.previous_version.clone(),
-                    old.installation_id.clone(),
-                    old.parallel_revision,
-                ),
-                None => (
-                    None,
-                    None,
-                    None,
-                    format!("inst-{}", uuid::Uuid::new_v4().simple()),
-                    1,
-                ),
-            };
             let row = replacement.unwrap_or_else(|| ClusterDesiredRowRecord {
                 row_id: plugin_id.clone(),
                 plugin_id: plugin_id.clone(),
@@ -693,29 +703,21 @@ impl PluginManager {
                 granted_permissions_json: grants,
                 updated_at_ms: now_millis(),
             });
-            let desired_pkg = ClusterDesiredPackageRecord {
-                plugin_id: plugin_id.clone(),
-                installation_id: inst_id,
-                parallel_revision: parallel_rev,
-                current_archive_sha256: payload.archive_sha256.clone(),
-                current_dir_sha256: payload.dir_sha256.clone(),
-                current_version: payload.manifest.version.clone(),
-                previous_archive_sha256: prev_arch,
-                previous_dir_sha256: prev_dir,
-                previous_version: prev_ver,
-                source: payload.source_label.clone(),
-                unavailable_optional_json: json!([]),
-                updated_at_ms: now_millis(),
-            };
-            let mutation = ClusterDesiredMutation {
+            let desired_pkg = payload.desired(existing_pkg)?;
+            let mut mutation = ClusterDesiredMutation {
                 expected_desired_revision: snap.head.desired_revision,
                 artifact_gc_grace_ms: rt.backend.config.artifact_gc_grace_ms,
-                activate_artifacts: activate.into_iter().collect(),
                 upsert_packages: vec![desired_pkg],
                 prevent_retained_reclaim: only_missing,
                 upsert_rows: vec![row],
                 ..Default::default()
             };
+            let children = self
+                .include_components(&snap, task, &payload.children, &mut mutation)
+                .await?;
+            let uploads: Vec<_> = std::iter::once(&payload).chain(&children).collect();
+            self.finish_release_batch(&snap, &mut mutation, &uploads, None)
+                .await?;
             match rt.backend.state.commit_desired_mutation(&mutation).await? {
                 ClusterCommitOutcome::Committed(head) => {
                     let summary = format!(

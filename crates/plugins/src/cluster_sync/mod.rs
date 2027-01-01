@@ -3,9 +3,11 @@
 //! (RFC 0001 Phases 2–3).
 
 pub mod catchup;
+mod components;
 pub mod control_plane;
 pub mod control_plane_ops;
 mod delivery;
+mod dependencies;
 pub mod gc;
 pub mod heartbeat;
 mod install_review;
