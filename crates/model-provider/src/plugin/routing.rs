@@ -60,7 +60,7 @@ pub(super) async fn defaults(
                 "openai_compatible" | "ollama" => None,
                 _ => Some(catalog.provider(id).ok_or_else(unavailable)?),
             };
-            #[cfg(feature = "legacy")]
+            #[cfg(any(feature = "legacy", test))]
             if policy.is_none() {
                 result.push(
                     super::policy::legacy_default(id, source)

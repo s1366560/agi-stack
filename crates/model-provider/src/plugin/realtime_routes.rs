@@ -21,10 +21,21 @@ use crate::plugin::realtime::{
     RealtimeRebindEvent, RealtimeSlotState, REALTIME_BINDING_STORAGE_KEY,
 };
 
+// Resolve the complete response policy before mutating either storage or
+// the live binding. A rejected selection cannot produce a partial commit.
+async fn defaults(host: &ScopedHostApi) -> RuntimeResult<Vec<(RealtimeProvider, String)>> {
+    let mut rows = Vec::with_capacity(RealtimeProvider::ALL.len());
+    for provider in RealtimeProvider::ALL {
+        rows.push((provider, provider.default_model(host).await?));
+    }
+    Ok(rows)
+}
+
 async fn build_realtime_status_dto(
     deps: &LlmRouteDeps,
     host: &ScopedHostApi,
     can_configure: bool,
+    defaults: Vec<(RealtimeProvider, String)>,
 ) -> RealtimeModelStatusDto {
     let snapshot = deps
         .realtime_state
@@ -33,12 +44,12 @@ async fn build_realtime_status_dto(
         .clone();
 
     let mut providers = Vec::with_capacity(RealtimeProvider::ALL.len());
-    for prov in RealtimeProvider::ALL {
+    for (prov, default_model) in defaults {
         let key_available = has_realtime_vault_key(host, prov).await.unwrap_or(false);
         providers.push(RealtimeProviderStatusDto {
             id: prov.canonical_id().to_string(),
             name: prov.display_name().to_string(),
-            default_model: prov.default_model().to_string(),
+            default_model,
             default_base_url: prov.default_base_url().to_string(),
             key_available,
             key_source: if key_available { "vault" } else { "none" }.to_string(),
@@ -144,8 +155,11 @@ pub fn register_realtime_routes(
                             "agistack.llm-router:configure",
                         )
                         .is_ok();
+                    let Ok(choices) = defaults(&h).await else {
+                        return PluginHttpResponse::error(503, "realtime model policy unavailable");
+                    };
                     PluginHttpResponse::ok_json(
-                        &build_realtime_status_dto(&d_c, &h, can_configure).await,
+                        &build_realtime_status_dto(&d_c, &h, can_configure, choices).await,
                     )
                 }
             }),
@@ -169,6 +183,9 @@ pub fn register_realtime_routes(
                     let body: ConfigureRealtimeModelRequest = match req.json_body() {
                         Ok(v) => v,
                         Err(e) => return PluginHttpResponse::error(400, e),
+                    };
+                    let Ok(choices) = defaults(&h).await else {
+                        return PluginHttpResponse::error(503, "realtime model policy unavailable");
                     };
                     let writer = d_c.write_gate.lock().await;
                     if !h.is_current() {
@@ -260,7 +277,7 @@ pub fn register_realtime_routes(
                         publish_realtime_rebound(&h, &req.principal, &RealtimeRebindEvent::Unbound)
                             .await;
                         return PluginHttpResponse::ok_json(
-                            &build_realtime_status_dto(&d_c, &h, true).await,
+                            &build_realtime_status_dto(&d_c, &h, true, choices).await,
                         );
                     }
 
@@ -311,9 +328,10 @@ pub fn register_realtime_routes(
                         );
                     }
 
-                    let model = model_trimmed
-                        .unwrap_or_else(|| provider.default_model())
-                        .to_string();
+                    let Some((_, default)) = choices.iter().find(|(p, _)| *p == provider) else {
+                        return PluginHttpResponse::error(503, "realtime provider unavailable");
+                    };
+                    let model = model_trimmed.unwrap_or(default).to_string();
                     let persisted = PersistedRealtimeBinding {
                         provider: provider.canonical_id().to_string(),
                         model,
@@ -409,7 +427,7 @@ pub fn register_realtime_routes(
                         &RealtimeRebindEvent::Bound(persisted),
                     )
                     .await;
-                    PluginHttpResponse::ok_json(&build_realtime_status_dto(&d_c, &h, true).await)
+                    PluginHttpResponse::ok_json(&build_realtime_status_dto(&d_c, &h, true, choices).await)
                 }
             }),
         )?;

@@ -22,6 +22,7 @@ export function patchPolicy(root, id) {
     writeFileSync(source, next);
   };
   if (id === 'llm-router') {
+    patch('routing.rs', 'Ok(json!("gpt-realtime"))', 'Ok(json!("realtime-fixture"))');
     patch('routing.rs', 'rank(a).cmp(&rank(b))',
       '(a.id == "deepseek-chat", rank(a)).cmp(&(b.id == "deepseek-chat", rank(b)))');
   }
@@ -47,6 +48,9 @@ export async function verifyPolicy(host, id, patched, auth) {
     assert.equal(auto.ok, true, 'broker construction with the signed routing plan');
     assert.equal(auto.connection_verified, false);
     assert.equal(auto.model, 'auto-broker');
+    const live = await host.json('GET', api + id + '/realtime', {auth});
+    assert.equal(live.providers.find(p => p.id === 'openai')?.default_model,
+      patched ? 'realtime-fixture' : 'gpt-realtime');
     return;
   }
   // Local workspace bindings are a desktop-only capability.

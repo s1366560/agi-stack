@@ -45,7 +45,9 @@ fn declares_realtime(host: &ScopedHostApi) -> bool {
     })
 }
 
+#[cfg(any(feature = "legacy", test))]
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-2.5-flash-native-audio-preview";
+#[cfg(any(feature = "legacy", test))]
 pub const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-realtime";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,11 +88,32 @@ impl RealtimeProvider {
         }
     }
 
-    pub fn default_model(self) -> &'static str {
-        match self {
-            Self::Gemini => DEFAULT_GEMINI_LIVE_MODEL,
-            Self::OpenAi => DEFAULT_OPENAI_REALTIME_MODEL,
+    pub(super) async fn default_model(self, host: &ScopedHostApi) -> RuntimeResult<String> {
+        use super::llm_secrets::ProviderKeys;
+        let invalid = || {
+            agistack_plugin_sdk::native::RuntimeError::Other(
+                "realtime model policy unavailable".into(),
+            )
+        };
+        #[cfg(any(feature = "legacy", test))]
+        if host.manifest().delivery.is_none() {
+            return Ok(match self {
+                Self::Gemini => DEFAULT_GEMINI_LIVE_MODEL,
+                Self::OpenAi => DEFAULT_OPENAI_REALTIME_MODEL,
+            }
+            .into());
         }
+        let reply = host
+            .decision_policy()
+            .ok_or_else(invalid)?
+            .apply("model.realtime", json!(self.canonical_id()))
+            .await
+            .map_err(|_| invalid())?;
+        let model = reply.as_str().map(str::trim).ok_or_else(invalid)?;
+        if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+            return Err(invalid());
+        }
+        Ok(model.into())
     }
 
     pub fn default_base_url(self) -> &'static str {
@@ -307,7 +330,7 @@ pub async fn hydrate_realtime_on_activate(
         return Ok((RealtimeSlotState::default(), None));
     };
     let model = if parsed.model.trim().is_empty() {
-        provider.default_model().to_string()
+        provider.default_model(host).await?
     } else {
         parsed.model.trim().to_string()
     };

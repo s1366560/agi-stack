@@ -59,6 +59,11 @@ fn route(candidates: &[Candidate]) -> Option<RouterPlan> {
 
 pub(super) fn decide(operation: &str, input: Value) -> Result<Value, &'static str> {
     match operation {
+        "model.realtime" => match input.as_str() {
+            Some("google") => Ok(json!("gemini-2.5-flash-native-audio-preview")),
+            Some("openai") => Ok(json!("gpt-realtime")),
+            _ => Err("unsupported realtime provider"),
+        },
         "model.defaults" | "model.auto" => {
             let rows: Vec<Provider> =
                 serde_json::from_value(input).map_err(|_| "invalid providers")?;
@@ -115,6 +120,19 @@ mod tests {
                 json!([["beta"], ["llama3.2"], []])
             );
         }
+    }
+
+    #[test]
+    fn realtime_defaults_are_distinct_from_chat_catalog_entries() {
+        assert_eq!(
+            decide("model.realtime", json!("google")).unwrap(),
+            "gemini-2.5-flash-native-audio-preview"
+        );
+        assert_eq!(
+            decide("model.realtime", json!("openai")).unwrap(),
+            "gpt-realtime"
+        );
+        assert!(decide("model.realtime", json!("other")).is_err());
     }
 
     #[test]

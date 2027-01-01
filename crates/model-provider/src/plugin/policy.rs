@@ -54,13 +54,21 @@ pub fn ordered_catalog_provider_ids(catalog: &ModelsDevCatalog) -> Vec<String> {
 }
 
 // Frozen behavior for bootstrapping v2 service bindings only.
-#[cfg(feature = "legacy")]
+#[cfg(any(feature = "legacy", test))]
 pub(super) fn legacy_default(
     id: &str,
     provider: Option<&agistack_llm::ModelsDevProvider>,
 ) -> Option<String> {
+    use super::llm_catalog_dto::model_sort_key;
+    // The archived catalog stores model IDs in lexical order. Equal ranks
+    // select the last key, matching the original ID tie breaker.
     provider
-        .and_then(|p| p.default_model_id())
+        .and_then(|p| {
+            p.models
+                .iter()
+                .max_by(|(_, a), (_, b)| model_sort_key(a).cmp(&model_sort_key(b)))
+        })
+        .map(|(id, _)| id.clone())
         .or_else(|| match id {
             "ollama" => Some("llama3.2".into()),
             "openai_compatible" => Some("default".into()),
