@@ -483,3 +483,26 @@ const DESKTOP_RELEASE_INPUTS = new Set([
 export function affectsDesktopRelease(file) {
   return file.startsWith('scripts/desktop-') || DESKTOP_RELEASE_INPUTS.has(file);
 }
+
+// This case needs a real packaged Linux shell and runs beside the CUA fixtures
+// in Tools E2E. It imports the desktop transport and its public-market helpers.
+export const PACKAGED_MCP_INPUTS = new Set([
+  'tests/e2e/desktop_mcp_first_run.mjs',
+  'scripts/desktop-stage-resources.mjs',
+  'scripts/lib/profile-defaults.mjs',
+  'scripts/check-market-publication.mjs',
+  'scripts/plugin-governance/automation-bundle.mjs',
+  'scripts/plugin-governance/contract-continuity.mjs',
+  'scripts/plugin-governance/market-policy.mjs',
+  'scripts/plugin-governance/release-dependencies.mjs',
+  'scripts/plugin-governance/payload-probe.mjs',
+  'scripts/plugin-governance/semver.mjs',
+  'apps/desktop/electron-builder.yml',
+  'apps/desktop/tsconfig.json',
+  'apps/desktop/electron/main.ts',
+  'apps/desktop/electron/desktopBridge.ts',
+  'apps/desktop/electron/chromeBridge.ts',
+  'apps/desktop/electron/hostProcess.ts',
+  'apps/desktop/electron/loginShellEnv.ts',
+  'apps/desktop/electron/updaterConfig.ts',
+]);
