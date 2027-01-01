@@ -5,6 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 import {api, children, control, digest, envelope, prefix} from './delivery_catalog.mjs';
 import {waitUntil} from './env.mjs';
+import {findEventsByType} from './scenario_helpers.mjs';
 
 const agent = 'agent-runtime';
 const workflows = 'workflows';
@@ -29,8 +30,72 @@ async function finishLocally(primary, job, expected) {
   return result;
 }
 
+async function whilePaused(peer, publish) {
+  const child = peer.host.child;
+  assert.equal(child.exitCode, null);
+  assert.ok(child.kill('SIGSTOP'));
+  try {
+    return await publish();
+  } finally {
+    child.kill('SIGCONT');
+  }
+}
+
+// Hold a real HTTP turn open on the lagging replica. The upstream has written
+// one SSE delta before the pause and cannot finish until both replicas converge.
+async function whileAgentStreams({host,auth,get}, mock, cutover) {
+  const {session_id:id} = await host.createSession({title:'Cloud catch-up'},auth);
+  const session = '/api/v1/p/' + prefix(agent) + '/sessions/' + id;
+  const message = 'continue-' + id;
+  const text = ['started-' + id, '-completed'];
+  const from = mock.requests.length;
+  const gate = Promise.withResolvers();
+  const sent = [];
+  let blocked = false;
+  mock.enqueueTurn({
+    text,
+    onChunkSent: i => sent.push(i),
+    beforeChunk(i) {
+      if (i !== 1) return;
+      blocked = true;
+      return gate.promise;
+    },
+  });
+  // Capture early transport errors even if they happen during the cutover.
+  let outcome;
+  const request = host.json('POST',session + '/messages',{auth,json:{message},timeoutMs})
+    .then(result => { outcome = {result}; }, error => { outcome = {error}; });
+  function assertHeld() {
+    if (outcome?.error) throw outcome.error;
+    assert.ok(!outcome,'Agent turn ended before the second chunk was released');
+    assert.deepEqual(sent,[0]);
+  }
+  try {
+    await waitUntil(() => blocked || outcome,{timeoutMs:30000,label:'first model delta on peer'});
+    assertHeld();
+    await cutover();
+    assertHeld();
+  } finally {
+    gate.resolve();
+    await request;
+  }
+  if (outcome.error) throw outcome.error;
+  assert.deepEqual(sent,[0,1]);
+  assert.equal(outcome.result.reason,'completed');
+  assert.equal(outcome.result.final_text,text.join(''));
+  const calls = mock.requests.slice(from).filter(r => r.body?.messages);
+  assert.equal(calls.length,1,'the admitted turn must not be retried');
+  assert.equal(calls[0].body.stream,true);
+  assert.ok(JSON.stringify(calls[0].body.messages).includes(message));
+  const events = await get(session + '/events');
+  assert.equal(findEventsByType(events,'turn_end').length,1);
+  const answers = findEventsByType(events,'assistant_message');
+  assert.equal(answers.length,1);
+  assert.ok(JSON.stringify(answers[0]).includes(text.join('')));
+}
+
 export async function verifyFaults({
-  store, replicas, post, update, synced, applied, rejected, desired, version, current, next, invalid,
+  store, replicas, post, update, synced, applied, rejected, desired, version, current, next, invalid, mock,
 }) {
   const [primary, peer] = replicas;
   const {host, auth} = primary;
@@ -51,11 +116,7 @@ export async function verifyFaults({
   }
 
   const config = preset => host.json('PUT', control(agent) + '/config', {auth,json:{config:{preset}}});
-  let target;
-  const processB = peer.host.child;
-  assert.equal(processB.exitCode, null);
-  assert.ok(processB.kill('SIGSTOP'));
-  try {
+  const added = await whilePaused(peer, async () => {
     const extra = current.get(prefix(ptc));
     const add = await finishLocally(primary, await post(api+'/install',{spec:extra}), 'done');
     await waitUntil(async () => (await row(primary,ptc)).state === 'active',
@@ -66,34 +127,38 @@ export async function verifyFaults({
     assert.match(failed.error,/session releases must share one interface and authority/);
     assert.deepEqual(desired(store),stable);
     assert.equal(await revision(), add.target_desired_revision);
+    return add.target_desired_revision;
+  });
+  await synced(added);
 
-    await config('read_only');
-    const changed = await finishLocally(primary,
-      await update(agent,next.get(prefix(agent)),version(agent,true)), 'done');
-    target = changed.target_desired_revision;
-    assert.ok(target > add.target_desired_revision + 1);
-  } finally {
-    processB.kill('SIGCONT');
-  }
-  // Exercise the real consumer route throughout catch-up. The matching Rust
-  // test also holds an admitted call and checks both activation identities.
-  let converged = false;
-  const sync = synced(target).finally(() => { converged = true; });
-  async function readWhileCatchingUp() {
-    do {
-      await peer.get('/api/v1/p/' + wf + '/workflows');
-      await delay(150);
-    } while (!converged);
-  }
-  await Promise.all([sync,readWhileCatchingUp()]);
-  for (const replica of replicas) {
-    const provider = await row(replica, agent);
-    assert.equal(provider.config.preset,'read_only');
-    assert.equal(provider.version,version(agent,true));
-    assert.equal((await row(replica,ptc)).state,'active');
-    assert.equal((await row(replica,workflows)).state,'active');
-    await replica.get('/api/v1/p/' + wf + '/workflows');
-  }
+  await whileAgentStreams(peer,mock,async () => {
+    await peer.get('/api/v1/p/' + wf + '/workflows');
+    const target = await whilePaused(peer, async () => {
+      await config('read_only');
+      const changed = await finishLocally(primary,
+        await update(agent,next.get(prefix(agent)),version(agent,true)), 'done');
+      assert.ok(changed.target_desired_revision > added + 1);
+      return changed.target_desired_revision;
+    });
+    // A failed consumer read is never retried, including during activation.
+    let converged = false;
+    const sync = synced(target).finally(() => { converged = true; });
+    async function readWhileCatchingUp() {
+      do {
+        await peer.get('/api/v1/p/' + wf + '/workflows');
+        await delay(150);
+      } while (!converged);
+    }
+    await Promise.all([sync,readWhileCatchingUp()]);
+    for (const replica of replicas) {
+      const provider = await row(replica, agent);
+      assert.equal(provider.config.preset,'read_only');
+      assert.equal(provider.version,version(agent,true));
+      assert.equal((await row(replica,ptc)).state,'active');
+      assert.equal((await row(replica,workflows)).state,'active');
+      await replica.get('/api/v1/p/' + wf + '/workflows');
+    }
+  });
   const release = await primary.view(agent);
   await applied(await post(control(agent)+'/rollback/'+release.revision),'restore agent after lag');
   await config('workspace_write');
