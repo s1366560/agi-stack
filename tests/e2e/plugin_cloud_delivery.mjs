@@ -102,21 +102,25 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   assert.notEqual(primary.pid,peer.pid);
   await kit.install(host,[],auth);
   const post = (path,json) => host.json('POST',path,{auth,json});
-  async function synced(target=0) {
+  async function synced(target=0,budgetMs=timeoutMs) {
     await waitUntil(async()=>{
       for (const replica of replicas) {
         assert.equal(replica.host.child.pid,replica.pid);
         assert.equal(replica.host.child.exitCode,null);
         const {cluster_sync:sync} = await replica.get(api);
         if (sync.status!=='synced' || sync.active_replicas!==2 || sync.synced_replicas!==2 ||
-            sync.desired_revision<target || !sync.replicas.every(r=>r.applied_revision===sync.desired_revision)) return false;
+            sync.desired_revision<target || sync.replicas.length!==2 ||
+            !sync.replicas.every(r=>r.applied_revision===sync.desired_revision)) {
+          // waitUntil retains the last mismatch for the timeout report.
+          const states = sync.replicas.map(r=>[r.replica_id,r.sync_phase,r.applied_revision,r.last_error]);
+          throw new Error(JSON.stringify({desired:sync.desired_revision,status:sync.status,states}));
+        }
       }
       return true;
-    }, {timeoutMs,intervalMs:250,label:'both live replicas serving revision '+target});
+    }, {timeoutMs:budgetMs,intervalMs:250,label:'both live replicas serving revision '+target});
   }
   await synced();
-  const remote = await connectDeliveryMarket(kit,lifecycle,replicas);
-  await synced();
+  const remote = await connectDeliveryMarket(kit,lifecycle,replicas,synced);
   async function applied(job,label) {
     const done = await host.pollPluginTask(job.id,{auth,timeoutMs});
     assert.equal(done.status,'done',label+' '+done.error);

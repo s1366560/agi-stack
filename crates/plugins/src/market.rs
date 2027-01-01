@@ -138,8 +138,12 @@ impl PluginMarketService {
             .write()
             .map_err(|_| "market settings unavailable")?;
         crate::agipkg::write_atomic(&self.config_path, body.as_bytes())?;
-        self.requests.invalidate();
-        *guard = next.clone();
+        // Cluster reconciliation replays the same configuration on every
+        // revision. Only an actual change invalidates in-flight downloads.
+        if *guard != next {
+            self.requests.invalidate();
+            *guard = next.clone();
+        }
         if self.local.get().is_some() {
             next.push(local::config());
         }

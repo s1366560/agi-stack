@@ -265,7 +265,9 @@ export async function verifyRecovery({
   for (const id of children) assert.equal(desired(store)[prefix(id)],undefined);
   replicas[0] = await start('legacy-envelope-first');
   replicas[1] = await start('legacy-envelope-second');
-  await synced(legacy+1);
+  // Both empty data directories require a full Wasm compilation and
+  // object-store restore on one runner. Allocate one cold start per process.
+  await synced(legacy+1,replicas.length * timeoutMs);
   const repaired = desired(store);
   assert.deepEqual(repaired[prefix(envelope)],parent);
   for (const replica of replicas) {

@@ -74,12 +74,15 @@ async function publish(kit, lifecycle) {
   } };
 }
 
-export async function connectDeliveryMarket(kit, lifecycle, replicas) {
+export async function connectDeliveryMarket(kit, lifecycle, replicas, synced) {
   const { index, count, fetched, downloads } = await publish(kit, lifecycle);
   const { host, auth } = replicas[0];
   for (const replica of replicas) await allowDeliveryMarket(replica);
   const indexes = api + '/market/indexes';
   await host.json('PUT', indexes, { auth, json: [index] });
+  // Cloud's index listing reads desired state. Fetching uses each local
+  // replica's applied configuration, which can still be one revision behind.
+  if (synced) await synced();
   async function refresh(replica) {
     await waitUntil(async () => {
       const rows = await replica.host.json('GET', indexes, { auth: replica.auth });
