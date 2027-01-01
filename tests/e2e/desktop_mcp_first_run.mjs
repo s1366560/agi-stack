@@ -73,17 +73,26 @@ async function recoverPeer({ host, page, app }) {
     .filter(([, parent, ...args]) => Number(parent) === pid && /\/agistack-lsp-mcp$/.test(args.join(' ')));
   assert.equal(peer.length, 1, 'one auto-discovered language peer');
   process.kill(Number(peer[0][0]), 'SIGTERM');
-  await waitUntil(async () => !(await host.json('GET', prefix + 'lsp/status')).connected,
-    { label: 'LSP process stopped' });
+  await waitUntil(async () => {
+    const {connected, servers} = await host.json('GET', prefix + 'lsp/status');
+    const peer = servers[0];
+    return !connected && !peer.connected && peer.retryable && peer.error !== 'reconnecting';
+  }, { label: 'stopped LSP process is available for manual reconnect' });
   await page.getByTestId('nav-host:plugins').click();
   await page.getByRole('tab', { name: /Installed|已安装/ }).click();
   const status = id => page.getByTestId('installed-plugin-agistack.' + id)
     .getByTestId('sidecar-status-agistack.' + id);
   const ready = id => status(id).and(page.locator('[data-state=ready]')).waitFor();
   await ready('browser');
-  const response = page.waitForResponse(r => new URL(r.url()).pathname === prefix + 'lsp/reconnect');
-  await status('lsp').getByRole('button', { name: /Reconnect|重新连接/ }).click();
-  assert.equal((await response).status(), 200);
+  const retry = status('lsp').getByRole('button', { name: /Reconnect|重新连接/ });
+  // Finish rendering and scrolling the Installed list before timing the POST.
+  await retry.click({trial:true});
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.request().method() === 'POST' &&
+      new URL(r.url()).pathname === prefix + 'lsp/reconnect'),
+    retry.click(),
+  ]);
+  assert.equal(response.status(), 200);
   await ready('lsp');
   host.alive();
 }
