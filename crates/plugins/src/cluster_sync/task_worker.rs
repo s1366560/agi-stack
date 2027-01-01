@@ -637,9 +637,11 @@ impl PluginManager {
                 // [I4] Enforce downgrade & idempotent up-to-date guards matching local install.rs.
                 if old.current_archive_sha256 == payload.archive_sha256
                     && (payload.children.is_empty()
-                        || payload.children.iter().all(|(id, _)| {
+                        || payload.children.iter().all(|(id, bytes)| {
                             snap.packages.iter().any(|p| {
-                                p.plugin_id == *id && p.source == agipkg::automations::SOURCE
+                                p.plugin_id == *id
+                                    && p.source == agipkg::automations::SOURCE
+                                    && p.current_archive_sha256 == agipkg::sha256(bytes)
                             })
                         }))
                     && !force

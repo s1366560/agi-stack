@@ -185,6 +185,14 @@ impl PluginManager {
                 )
                 .await?;
                 if old.source == SOURCE && old.current_dir_sha256 == child.dir_sha256 {
+                    // The envelope selects the exact archive, including its
+                    // encoding. Reject a repack before committing a revision
+                    // the replicas cannot mount or losing the rollback slot.
+                    if old.current_archive_sha256 != child.archive_sha256 {
+                        return Err(format!(
+                            "component archive changed without a new version: {id}"
+                        ));
+                    }
                     continue;
                 }
                 self.check_cluster_parallel_slots(old, &child.manifest, &child.dir_sha256)
