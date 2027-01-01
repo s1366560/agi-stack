@@ -101,6 +101,27 @@ export function pinPublishedEdges(inventory, versions, baseline, items, inspectP
       }
     }
   }
+
+  // A retained caller may have dropped (or added) a constraint in this
+  // checkout. Use only available, verified archives and pin just the callers
+  // affected by a published provider. Index generation also checks the full
+  // signed catalog, including callers absent from the local archive cache.
+  if (!view.published.size || !inspectPublished.hasLocal) return;
+  const changed = new Set();
+  for (const [target, ids] of providers.ids) {
+    if ([...ids].some(id => view.published.has(id))) changed.add(target);
+  }
+  const affected = dep => !dep.optional && changed.has(dep.target);
+  for (const item of items) {
+    const id = item.plugin_id;
+    const version = view.shipping.get(id);
+    const pkg = baseline.packages[id];
+    if (!version || !view.retained.has(id) || pending.has(id) || pkg?.dependency_metadata?.[version]
+        || !inspectPublished.hasLocal(id, version)) continue;
+    const archive = inspectPublished(id, version, pkg);
+    if (archive && (archive.dependency_metadata.dependencies.some(affected)
+        || providers.plugins.get(id)?.dependencies?.some(affected))) item.retained_archive = archive;
+  }
 }
 
 // Recheck a retained archive against the currently visible version and digest
@@ -201,6 +222,33 @@ export function unavailableCatalogConsumers(index, targets = []) {
   }
   const providers = indexProviders({ byId }, id => versions.get(id), new Set());
   return unusableProviders(providers, versions, opaque);
+}
+
+// Compare against previously published versions that are still visible in
+// this same signed index. This isolates regressions from a provider update,
+// allowing independent repairs and emergency withdrawals to proceed.
+export function checkCatalogReleases(index, added, state) {
+  if (!added.length) return;
+  const unavailable = unavailableCatalogConsumers(index, added);
+  const previous = [];
+  for (const { id, version } of added) {
+    if (unavailable.has(id)) throw new Error(`${id}@${version} requires unavailable provider ${unavailable.get(id)}`);
+    const known = state?.packages?.[id]?.exported_versions;
+    if (!known?.length) continue;
+    const visible = index.packages.find(pkg => pkg.id === id).versions
+      .map(asset => asset.version).filter(v => known.includes(v));
+    const stable = maxSemver(visible.filter(v => !isPrerelease(v)));
+    const prior = isPrerelease(version) ? maxSemver(visible.filter(isPrerelease)) ?? stable : stable;
+    if (prior) previous.push({ id, version: prior });
+  }
+  if (!previous.length || !unavailable.size) return;
+  const before = unavailableCatalogConsumers(index, previous);
+  for (const [id, target] of unavailable) {
+    const version = index.packages.find(pkg => pkg.id === id).version;
+    if (!before.has(id) && state.packages[id]?.exported_versions?.includes(version)) {
+      throw new Error(`${id}@${version} requires unavailable provider ${target}`);
+    }
+  }
 }
 
 // Construct the least set with a valid installation order. Removing only

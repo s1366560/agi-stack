@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { AUTOMATIONS, AUTOMATIONS_CAPABILITY } from './plugin-governance/automation-bundle.mjs';
 import { compareSemver, isPrerelease, trySatisfiesRange } from './plugin-governance/semver.mjs';
 import { EMPTY_POLICY, fullyRetired, hiddenRelease, indexMarketPolicy, readMarketPolicy } from './plugin-governance/market-policy.mjs';
-import { unavailableCatalogConsumers } from './plugin-governance/release-dependencies.mjs';
+import { checkCatalogReleases } from './plugin-governance/release-dependencies.mjs';
 import { parseToml } from './plugin-governance/toml.mjs';
 import {
   baselineSupportsRequirements,
@@ -632,10 +632,7 @@ export function checkDualIndexPublication({
       // An emergency withdrawal must still be publishable. Check new
       // releases against the actual signed assets, even on a retry.
       const added = visible.filter(({ id, version }) => !releaseState?.packages[id]?.exported_versions?.includes(version));
-      const unavailable = unavailableCatalogConsumers(v3, added);
-      for (const { id, version } of added) {
-        if (unavailable.has(id)) throw new Error(`${id}@${version} requires unavailable provider ${unavailable.get(id)}`);
-      }
+      checkCatalogReleases(v3, added, releaseState);
     }
     const legacy = v3 ? visible.filter(({ id, version }) => v2ById.get(id)?.verMap.has(version)) : visible;
     checkVersions(v2, legacy);

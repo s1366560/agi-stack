@@ -230,3 +230,51 @@ test('a first scoped release must verify legacy providers even when it has no pa
       issue.plugin_id === lsp && issue.code === 'BLOCK_MISSING_DEPENDENCY'));
   assert.equal(fx.plan().status, 'READY');
 });
+
+test('a locally available legacy consumer keeps its real reverse constraint after a checkout edit', t => {
+  const fx = fixture(t, { selected: [agent], snapshot: false });
+  const rel = 'plugins/' + bot + '/agistack-plugin.toml';
+  const source = readFileSync(join(fx.ws.root, rel), 'utf8');
+  fx.ws.write(rel, source.replace('optional = false', 'optional = true'));
+  const before = readFileSync(join(fx.ws.root, '.changesets/patch.json'), 'utf8');
+  assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(issue =>
+    issue.plugin_id === bot && issue.code === 'BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE'));
+  assert.equal(readFileSync(join(fx.ws.root, '.changesets/patch.json'), 'utf8'), before);
+});
+
+test('a pending tighter reverse constraint and an unrelated invalid archive do not block a compatible patch', t => {
+  const fx = fixture(t, { selected: [agent], snapshot: false, range: '^0.3.0' });
+  const rel = 'plugins/' + bot + '/agistack-plugin.toml';
+  const source = readFileSync(join(fx.ws.root, rel), 'utf8');
+  assert.match(source, /\^0\.3\.0/);
+  fx.ws.write(rel, source.replace('^0.3.0', '=0.3.13'));
+  fx.ws.write('target/published/' + lsp + '-' + fx.ledger.packages[lsp].latest_stable_version + '.agipkg', 'invalid');
+  const plan = fx.plan();
+  assert.equal(plan.status, 'READY');
+  assert.equal(plan.items.find(i => i.plugin_id === lsp).retained_archive, undefined);
+  fx.apply(plan);
+  assert.equal(fx.dispatch(fx.old).status, 'READY');
+});
+
+test('the signed index rejects a replacement that newly strands a retained consumer', t => {
+  const fx = fixture(t, { selected: [agent] });
+  const releaseState = JSON.parse(readFileSync(join(fx.ws.root, 'market/release-state.json'), 'utf8'));
+  const marketPolicy = { schema_version: 1, releases: [] };
+  const v3 = { ...fx.old, version: 3, schema_version: 3, release_policy: marketPolicy };
+  const pkg = v3.packages.find(p => p.id === agent);
+  pkg.version = '0.3.14';
+  pkg.versions.unshift({ ...pkg.versions[0], version: pkg.version, sha256: 'd'.repeat(64),
+    download_url: pkg.versions[0].download_url.replaceAll('0.3.13', pkg.version) });
+  const v2 = { ...v3, version: 2, schema_version: 2 };
+  delete v2.release_policy;
+  const v1 = { ...v2, version: 1 };
+  delete v1.schema_version;
+  const check = () => checkDualIndexPublication({ v1, v2, v3, policy, releases: v3.packages, marketPolicy, releaseState });
+  assert.throws(check, /agistack.bot.*requires unavailable provider agistack.agent-runtime/);
+  const dep = v3.packages.find(p => p.id === bot).versions[0].dependencies[0];
+  dep.version_range = '^0.3.0';
+  check();
+  // An already broken historical release should not veto an independent repair.
+  dep.target = 'withdrawn';
+  check();
+});

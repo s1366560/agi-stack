@@ -75,10 +75,13 @@ export function createPayloadProbe({ root, publishedDir, candidateDir, cli = 'ta
   };
   // Reused inputs have no new candidate. Verify the original package against
   // its receipt and read edges from the very bytes authenticated by the CLI.
-  compare.published = (id, version, base) => {
+  function archivePath(id, version) {
     const filename = `${id}-${version}.agipkg`;
-    if (/[\\/]/.test(filename)) return null;
-    const file = path.resolve(root, publishedDir, filename);
+    return /[\\/]/.test(filename) ? null : path.resolve(root, publishedDir, filename);
+  }
+  compare.published = (id, version, base) => {
+    const file = archivePath(id, version);
+    if (!file) return null;
     try {
       const entry = inspect(file, true);
       const metadata = entry.dependency_metadata;
@@ -89,6 +92,12 @@ export function createPayloadProbe({ root, publishedDir, candidateDir, cli = 'ta
     } catch {
       return null;
     }
+  };
+  // Reverse consumers are not inputs to the build. Only probe those whose
+  // original archives already exist locally, without fetching other packages.
+  compare.published.hasLocal = (id, version) => {
+    const file = archivePath(id, version);
+    return file !== null && existsSync(file);
   };
   return compare;
 }
