@@ -75,7 +75,7 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
 }, async t => {
   const {kit,lifecycle,binary,frozen,order,current,next,old,patch} = publishCatalog(t,'cloud');
   const invalid = incompatibleConsumer(kit);
-  const store = pgFixture();
+  const store = {...pgFixture(),AGISTACK_REQUIRE_SHARED_VAULT:'1',AGISTACK_VAULT_MASTER_KEY:randomSecret(32)};
   const adminPassword = fixtureAdminPassword(store);
   const secretKey = randomSecret(32);
   async function start(name) {

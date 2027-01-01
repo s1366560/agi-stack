@@ -280,7 +280,7 @@ node --test --test-concurrency=1 tests/e2e/plugin_stream_upgrade.mjs \
 
 ### 集群数据保留
 
-动态 Cloud 需要迁移至 [PG 0022](../crates/storage-pg/migrations/0022_plugin_release_fences.sql)，包括 [0021 的数据退役记录](../crates/storage-pg/migrations/0021_plugin_data_retirement.sql) 和共享凭据库。旧队列中缺少安装实例标识的任务需重新发起。卸载只撤销本项目和配置实例的授权与配置密钥。仍有其他所有者时保留共享凭据和 KV。最后一个所有者退出后，在同一个事务内撤销共享凭据并登记数据代次。重装和彻底删除都会检查归属、数据版本及副本进度。存在会话、UI 引用、未退役策略、队列任务或过期的删除预览时拒绝删除。PG 路径不使用本地清理重试接口。只读种子部署无权清除共享数据。部署细节见 [Kubernetes 说明](kubernetes-operator.md)。
+动态 Cloud 需要迁移至 [PG 0022](../crates/storage-pg/migrations/0022_plugin_release_fences.sql)，包括 [0021 的数据退役记录](../crates/storage-pg/migrations/0021_plugin_data_retirement.sql) 和共享凭据库。所有副本应设置 `AGISTACK_REQUIRE_SHARED_VAULT=1`，并通过部署的密钥管理系统提供相同的 `AGISTACK_VAULT_MASTER_KEY`。如果副本退回本地凭据库，宿主会拒绝需要跨副本协调的卸载。旧队列中缺少安装实例标识的任务需重新发起。卸载只撤销本项目和配置实例的授权与配置密钥。仍有其他所有者时保留共享凭据和 KV。最后一个所有者退出后，在同一个事务内撤销共享凭据并登记数据代次。重装和彻底删除都会检查归属、数据版本及副本进度。存在会话、UI 引用、未退役策略、队列任务或过期的删除预览时拒绝删除。PG 路径不使用本地清理重试接口。只读种子部署无权清除共享数据。部署细节见 [Kubernetes 说明](kubernetes-operator.md)。
 
 ### 纯计算路由的公开输入
 
