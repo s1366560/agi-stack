@@ -27,15 +27,17 @@
 | dev-workspace | 工作区请求、终端参数和会话清理 | 挂载路径、Git、PTY 和终端连接 |
 | tools-workspace | 工具目录、请求和结果策略 | 沙箱和受限网络操作 |
 | mcp | 工具发现、调用策略和响应格式 | 连接、权限、凭据和租约 |
-| llm-router | 模型协议、流式结果和目录筛选 | 模型连接、凭据、绑定和探测 |
-| agent-runtime | 命令准入、预设和恢复决策 | 会话执行、日志、附件和并发控制 |
+| llm-router | 模型协议、流式结果、目录查询、排序和分页 | 模型连接、凭据、绑定和探测 |
+| agent-runtime | 命令准入、预设、定时任务标题提示词和恢复决策 | 会话执行、日志、附件和并发控制 |
 | bot | 对话、委派、审批和任务推进 | 工作日志、调度租约、工具访问和用量 |
 | bot-acp | ACP 握手、消息和审批 | 受限双工端点和进程 |
 | cloud-sandbox | 配置、探测和提供方选择 | 沙箱提供方、配额和密钥 |
 | cloud-edge | 设备操作、目标选择和调度策略 | 设备连接、隧道、任务回执和转发 |
 | cua | 技能目录、激活和操作选择 | 设备同意、输入仲裁和签名助手 |
-| opensky | 桌面命令、工作流策略和流式显示 | 授权、窗口、录制、语音和工作流执行 |
+| opensky | 桌面命令、语音提示词和工具声明、工作流策略和流式显示 | 授权、窗口、录制、语音和工作流执行 |
 | evals | 评测命令准入、请求校验和界面 | 绑定原请求的 Cloud 控制面传输、租户身份和凭据 |
+
+[模型目录](../plugins/agistack.llm-router/backend/src/catalog.rs)由当前请求所属的 Wasm 版本选择展示项并给出排序键与数量上限。宿主按批投影公开元数据，拒绝重复或越界的行号，合并后才应用全局上限。Agent 和 Evals 可以在清单中新增经授权的纯 Wasm 路由，仍需声明并取得路由注册权限。扩展路由不能向原生端口借用其他路由的身份或操作。
 
 端口以及受保护的操作集合也有兼容边界。修改能力实现、增加宿主尚不支持的操作或扩大受信任范围，仍需先发布宿主。CUA 助手和 Opensky 桌面程序沿用各自的签名程序、包标识和平台校验，不开放任意原生插件入口。
 
@@ -149,7 +151,7 @@ node scripts/build-restricted-mcp.mjs "$work/echo" --target linux-x86_64 --insta
 ./target/debug/agistack-plugin pack "$work/echo" --locked --out-dir "$work/releases"
 ```
 
-签名和验证沿用单包流程。宿主对每次启动读取的程序字节重新验摘要，只向受限进程提供只读可执行映像和标准输入输出。它没有工作区挂载、网络、环境变量透传或程序路径覆盖，禁止派生进程并限制内存、CPU 时间和响应大小。隔离失败则停止启动。现有需访问浏览器或工作区的 v2 程序仍使用原有契约。
+签名和验证沿用单包流程。宿主对每次启动读取的程序字节重新验摘要，只向受限进程提供只读可执行映像和标准输入输出。它没有工作区挂载、网络、环境变量透传或程序路径覆盖，禁止派生进程并限制内存、CPU 时间和响应大小。隔离失败则停止启动。历史 v2 程序在升级或回退时沿用原契约。
 
 在开启用户命名空间的 Linux 环境里，可用静态探针检查沙箱中的进程、网络、文件和资源限制。
 
@@ -158,6 +160,21 @@ work=$(mktemp -d)
 cc -static -s crates/mcp/tests/fixtures/restricted-probe.c -o "$work/probe"
 AGISTACK_RESTRICTED_PROBE="$work/probe" cargo test --locked -p agistack-mcp --lib restricted -- --include-ignored
 ```
+
+### Browser 与 LSP 的桌面进程
+
+[Browser](../plugins/agistack.browser/agistack-plugin.toml) 和 [LSP](../plugins/agistack.lsp/agistack-plugin.toml) 的 v3 包要求 Desktop 的 `host_port:desktop_stdio:v1`。发布时各自签入 Linux、macOS 和 Windows 的 x86_64、AArch64 六个变体。包名、服务器名、程序名、默认设置和 `desktop_profile` 必须匹配。清单不能添加启动参数、环境变量、工作目录或启动器路径。每次启动都重新核对程序摘要，使用独立的环境变量白名单，并限制单帧响应为 4 MiB。
+
+- Browser 的桥接地址须为本机回环 WebSocket。桌面隔离浏览器的票据只用于默认地址映射出的专用端口。运维配置的桥接凭据另需匹配已配对的程序摘要和原地址。
+- LSP 的目录与修订号来自工作区租约。可选择本机可信语言服务器和语言，禁止用工作区内的程序作为启动命令。未挂载工作区、未安装语言服务器或浏览器尚未就绪时，可通过插件的 `/status` 查看原因。替换健康实例时，新程序必须能建立连接。
+
+[启动器](../crates/mcp/src/stdio/desktop.rs)按操作系统执行以下限制。部署前仍需信任原生程序发布者和本机语言服务器。
+
+| 操作系统 | 执行限制 |
+| --- | --- |
+| Linux | 设置 `no_new_privs`、文件大小和描述符上限，退出时回收进程组。内核支持 Landlock 时限制可读路径和文件写入。ABI 4 起禁止 LSP 的 TCP 连接，Browser 仅允许连接指定 TCP 端口。Landlock 按端口过滤，回环地址校验由启动器执行 |
+| macOS | 通过 `sandbox-exec` 限制文件访问。Browser 只可连接指定本机端口，LSP 禁用网络，允许派生语言服务器 |
+| Windows | Job Object 限制进程数并随会话关闭回收进程。文件和网络权限仍取决于当前 Windows 账户与系统策略 |
 
 ### UI 组合
 
