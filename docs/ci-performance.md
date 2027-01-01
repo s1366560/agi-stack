@@ -184,6 +184,6 @@ gh api "repos/{owner}/{repo}/actions/runs/$run/attempts/$attempt/jobs?per_page=1
 
 ## 独立交付验证
 
-`standalone-delivery` 与签名套件并行，使用关闭旧服务特性的宿主。历史迁移测试使用的宿主保留旧服务，不能覆盖这一检查。作业内单次构建 Desktop 和两个 Cloud 进程共享的可执行文件，两个发布者分别生成密钥、签名、发布和验证索引。只有本作业同次构建的未签名制品可共享。Cloud 额外使用独立 PostgreSQL 16 服务和临时 MinIO，缺少服务时作业失败。
+`standalone-delivery` 与签名套件并行。默认构建关闭旧服务特性，另一项以 Linux 发行特性和 release 配置构建，在隔离目录执行同一矩阵。两项各自构建宿主和插件，发布工具与运行目录分离。历史迁移测试使用的宿主保留旧服务，不能覆盖这一检查。作业内单次构建 Desktop 和两个 Cloud 进程共享的可执行文件，两个发布者分别生成密钥、签名、发布和验证索引。只有本作业同次构建的未签名制品可共享。Cloud 额外使用独立 PostgreSQL 16 服务和临时 MinIO，缺少服务时作业失败。
 
 本地运行 `make test-plugin-matrix` 需要一次性空数据库的 `TEST_DATABASE_URL`、Docker、psql 和 clangd。脚本在指定测试库执行迁移并写入测试数据，使用回环地址和随机凭据启动临时对象存储。只执行桌面检查可用 `make test-plugin-roundtrip`。
