@@ -169,3 +169,19 @@ export function selectReleaseScope(inventory, changesets, pluginId, group) {
   if (overlap) throw new Error(`Cannot split overlapping release groups ${group} and ${overlap.release_group}`);
   return { release_group: group, plugin_ids: [...members].sort() };
 }
+
+export function selectOnlyScope(inventory, changesets, only) {
+  if (!Array.isArray(only) || !only.length || only.some(id => !id)) {
+    throw new Error('--only requires a non-empty list of plugin IDs');
+  }
+  const selected = new Set(only);
+  for (const id of selected) {
+    if (!inventory.byId.has(id)) throw new Error(`Unknown plugin in --only: ${id}`);
+  }
+  if (inventory.byId.has(AUTOMATIONS) && COMPONENTS.some(id => selected.has(id))) selected.add(AUTOMATIONS);
+  const grouped = changesets.files.flatMap(f => f.changes).filter(c => c.release_group && c.bump !== 'none');
+  const groups = new Set(grouped.filter(c => selected.has(c.plugin_id)).map(c => c.release_group));
+  const missing = grouped.find(c => groups.has(c.release_group) && !selected.has(c.plugin_id));
+  if (missing) throw new Error(`Cannot partially select release group ${missing.release_group} with --only`);
+  return { only: [...new Set(only)], plugin_ids: [...selected] };
+}

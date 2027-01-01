@@ -59,7 +59,7 @@ test('an envelope waits for both signed components to pass the client gate', () 
   }));
   const inventory = { byId: new Map(items.map((item) => [item.plugin_id, {}])) };
   const { deferredPluginIds } = evaluatePluginsClientReadiness({ items, inventory });
-  assert.deepEqual(deferredPluginIds, new Set([AUTOMATIONS, COMPONENTS[0]]));
+  assert.deepEqual(deferredPluginIds, new Set([AUTOMATIONS, ...COMPONENTS]));
 });
 
 test('a v2-only envelope still needs the capability and a compatible signed client', () => {

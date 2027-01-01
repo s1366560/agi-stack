@@ -5,7 +5,8 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import { createSyntheticWorkspace } from './fixtures.mjs';
-import { buildReleasePlan, computePlanSha256 } from './version-planner.mjs';
+import { selectOnlyScope } from './changesets.mjs';
+import { computePlanSha256 } from './version-planner.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 
 const agent = 'agistack.agent-runtime';
@@ -85,13 +86,16 @@ test('scoped releases reject invalid selections, split changesets and missing or
   assert.throws(() => plan([agent, bot].join(',')), e => JSON.parse(e.stdout).blockers[0].code === 'BLOCK_SIGNER_MISMATCH');
 });
 
-test('the automation package and both component IDs must be selected together', () => {
+test('--only regenerates the envelope without splitting explicit atomic groups', () => {
   const bundle = [AUTOMATIONS, ...COMPONENTS];
   const inventory = { byId: new Map(bundle.map(id => [id, {}])) };
-  for (const excluded of bundle) {
-    const only = bundle.filter(id => id !== excluded);
-    assert.throws(() => buildReleasePlan({ inventory, only }), /both components together/);
+  const changes = COMPONENTS.map(plugin_id => ({ plugin_id, release_group: 'atomic', bump: 'patch' }));
+  const changesets = { files: [{ changes }] };
+  for (const id of COMPONENTS) {
+    assert.throws(() => selectOnlyScope(inventory, changesets, [id]), /partially select release group/);
+    assert.deepEqual(selectOnlyScope(inventory, { files: [] }, [id]).plugin_ids, [id, AUTOMATIONS]);
   }
+  assert.deepEqual(selectOnlyScope(inventory, changesets, COMPONENTS).plugin_ids, [...COMPONENTS, AUTOMATIONS]);
 });
 
 test('scoped release cannot substitute a pending dependency range for the published one', (t) => {

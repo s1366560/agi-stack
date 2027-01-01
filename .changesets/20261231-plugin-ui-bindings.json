@@ -43,15 +43,13 @@
       "plugin_id": "agistack.workflows",
       "bump": "patch",
       "prerelease_tag": null,
-      "reason": "Declare the package-owned workflows UI binding for existing sandbox exports and retained leases.",
-      "release_group": "automations"
+      "reason": "Declare the package-owned workflows UI binding for existing sandbox exports and retained leases."
     },
     {
       "plugin_id": "agistack.orchestration",
       "bump": "patch",
       "prerelease_tag": null,
-      "reason": "Declare the package-owned schedules UI binding for existing sandbox exports and retained leases.",
-      "release_group": "automations"
+      "reason": "Declare the package-owned schedules UI binding for existing sandbox exports and retained leases."
     },
     {
       "plugin_id": "agistack.subagent-team",

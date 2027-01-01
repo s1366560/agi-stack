@@ -5,9 +5,9 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
+import { AUTOMATIONS, COMPONENTS, checkAutomationRelease } from './automation-bundle.mjs';
 import { VERDICT } from './change-detector.mjs';
-import { remainingChangeset } from './changesets.mjs';
+import { remainingChangeset, selectOnlyScope } from './changesets.mjs';
 import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
 import { auditPluginContractChange } from './contract-audit.mjs';
 import { validatePolicyPackageOverrides } from './contract-continuity.mjs';
@@ -142,24 +142,10 @@ function resolveAggregatedBump(pluginChanges) {
   return { level: 'patch', prereleaseTag: null, targetLevel: 'patch', bumpSource: 'transitive' };
 }
 
-// A scoped release holds back whole changesets. The live dispatch still
-// verifies each retained archive against the signed index and release state.
+// Archive-only comparisons predate the signed component envelope. Keep
+// their whole-file and archive checks for legacy non-component plans.
 function validateSelection(only, inventory, changesets) {
-  if (!Array.isArray(only) || !only.length || only.some(id => !id)) {
-    throw new Error('--only requires a non-empty list of plugin IDs');
-  }
-  const selected = new Set(only);
-  for (const id of selected) {
-    if (!inventory.byId.has(id)) throw new Error(`Unknown plugin in --only: ${id}`);
-  }
-  const bundle = [AUTOMATIONS, ...COMPONENTS];
-  if (inventory.byId.has(AUTOMATIONS) && bundle.some(id => selected.has(id)) && !bundle.every(id => selected.has(id))) {
-    throw new Error(`Select the automation package and both components together: ${bundle.join(',')}`);
-  }
-  const grouped = changesets.files.flatMap(f => f.changes).filter(c => c.release_group && c.bump !== 'none');
-  const groups = new Set(grouped.filter(c => selected.has(c.plugin_id)).map(c => c.release_group));
-  const missing = grouped.find(c => groups.has(c.release_group) && !selected.has(c.plugin_id));
-  if (missing) throw new Error(`Cannot partially select release group ${missing.release_group} with --only`);
+  const selected = new Set(selectOnlyScope(inventory, changesets, only).plugin_ids);
   for (const file of changesets.files) {
     const included = file.changes.filter(c => selected.has(c.plugin_id));
     if (included.length && included.length !== file.changes.length) {
@@ -204,6 +190,10 @@ export function buildReleasePlan({
   publishedDir = null,
 }) {
   if (scope && only !== null) throw new Error('Conflicting release scope');
+  if (only && inventory.byId.has(AUTOMATIONS) && [AUTOMATIONS, ...COMPONENTS].some(id => only.includes(id))) {
+    scope = selectOnlyScope(inventory, changesets, only);
+    only = null;
+  }
   const selected = only === null ? null : validateSelection(only, inventory, changesets);
   if (scope && inventory.byId.has(AUTOMATIONS)) {
     if (COMPONENTS.some(id => scope.plugin_ids.includes(id)) && !scope.plugin_ids.includes(AUTOMATIONS)) {
@@ -235,7 +225,8 @@ export function buildReleasePlan({
     // Reusing the envelope when a component ships would strand adopted profiles
     // on their old version. Never override a blocking detection or an explicit bump.
     if (plugin.id === AUTOMATIONS && [VERDICT.REUSE_PUBLISHED, VERDICT.REUSE_NOOP_DIFF].includes(det.verdict)
-      && COMPONENTS.some((id) => [VERDICT.PLAN_BUMP, VERDICT.PLAN_INITIAL, VERDICT.PLAN_TRANSITIVE_PATCH].includes(detections.get(id)?.verdict))) {
+      && COMPONENTS.some((id) => (!scope || scope.plugin_ids.includes(id))
+        && [VERDICT.PLAN_BUMP, VERDICT.PLAN_INITIAL, VERDICT.PLAN_TRANSITIVE_PATCH].includes(detections.get(id)?.verdict))) {
       det = { ...det, verdict: VERDICT.PLAN_TRANSITIVE_PATCH, checksumsSha256: null,
         reasons: ['A signed automation component is being released'] };
     }
@@ -603,6 +594,7 @@ export function buildReleasePlan({
     }
   }
   for (const item of unselected) deferredPluginIds.add(item.plugin_id);
+  if (inventory.byId.has(AUTOMATIONS)) blockers.push(...checkAutomationRelease(items));
   blockers.push(...checkReleaseDependencies(inventory, plannedVersions, deferredPluginIds, baseline));
 
   items.sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));

@@ -4,6 +4,15 @@ export const AUTOMATIONS = 'agistack.automations';
 export const AUTOMATIONS_CAPABILITY = 'package:automations-v1';
 export const COMPONENTS = ['agistack.orchestration', 'agistack.workflows'];
 
+// Reject an old or partial plan even if it was created before the client
+// readiness pass learned to defer a component together with the envelope.
+export function checkAutomationRelease(items) {
+  const publishing = new Set(items.filter(item => item.action === 'publish').map(item => item.plugin_id));
+  if (publishing.has(AUTOMATIONS) || !COMPONENTS.some(id => publishing.has(id))) return [];
+  return [{ code: 'BLOCK_MISSING_AUTOMATION_ENVELOPE', plugin_id: AUTOMATIONS,
+    message: `A component release must regenerate ${AUTOMATIONS}` }];
+}
+
 export function automationArchiveDigest(verifiedIndex, id, version) {
   const packages = Array.isArray(verifiedIndex?.packages) ? verifiedIndex.packages.filter((p) => p?.id === id) : [];
   const versions = packages.length === 1 ? packages[0].versions : null;

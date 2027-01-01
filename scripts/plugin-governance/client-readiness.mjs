@@ -618,7 +618,11 @@ export function evaluatePluginsClientReadiness({
       const dep = !noOp && plugin.dependencies?.find((d) => !d.optional
         && [...(providers.ids.get(d.target) ?? [])].some((id) => deferredPluginIds.has(id))
         && !compatibleProviders(providers, d, version, plugin.id).length);
-      const deferredByDep = (item.plugin_id === AUTOMATIONS && COMPONENTS.find(id => deferredPluginIds.has(id))) || dep?.target;
+      // A component version and its generated envelope must ship together.
+      // An unselected sibling is supplied by the signed archive as before.
+      const deferredByDep = (item.plugin_id === AUTOMATIONS && COMPONENTS.find(id => deferredPluginIds.has(id)))
+        || (COMPONENTS.includes(item.plugin_id) && deferredPluginIds.has(AUTOMATIONS) && AUTOMATIONS)
+        || dep?.target;
       if (deferredByDep) {
         deferItem(item, { blocked_by_dependency: deferredByDep }, `waiting_for_deferred_dependency:${deferredByDep}`);
         changed = true;

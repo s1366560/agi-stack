@@ -3,12 +3,13 @@
 // Updates agistack-plugin.toml, backend/Cargo.toml, ui/package.json, Cargo.lock,
 // optional consumer dependency version_range overrides, removes consumed changesets,
 // and writes market/release-plan.json with full rollback on any I/O failure.
+import { AUTOMATIONS, checkAutomationRelease } from './automation-bundle.mjs';
 import { checkReleaseDependencies } from './release-dependencies.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { resolvePluginGraph } from './dependency-graph.mjs';
-import { isDeferred, loadChangesets, remainingChangeset, selectReleaseScope } from './changesets.mjs';
+import { isDeferred, loadChangesets, remainingChangeset, selectOnlyScope, selectReleaseScope } from './changesets.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { isPrerelease } from './semver.mjs';
 import { computePlanSha256 } from './version-planner.mjs';
@@ -146,8 +147,11 @@ function stageTransaction({ repoRoot, plan, inventory, planPath }) {
   const plannedVersions = new Map(plan.items.map((item) => [item.plugin_id, item.to_version]));
   const activeInventory = freshInventory ?? inventory;
   if (plan.scope) {
-    const scope = selectReleaseScope(activeInventory, loadChangesets(repoRoot),
-      plan.scope.release_group ? undefined : plan.scope.plugin_ids[0], plan.scope.release_group);
+    const changesets = loadChangesets(repoRoot);
+    const scope = plan.scope.only
+      ? selectOnlyScope(activeInventory, changesets, plan.scope.only)
+      : selectReleaseScope(activeInventory, changesets,
+        plan.scope.release_group ? undefined : plan.scope.plugin_ids[0], plan.scope.release_group);
     if (!scope || JSON.stringify(scope) !== JSON.stringify(plan.scope)
       || plan.items.some(item => scope.plugin_ids.includes(item.plugin_id) === (item.action === 'deferred_not_selected'))) {
       throw new Error('Stale or conflicting release scope');
@@ -220,6 +224,8 @@ function stageTransaction({ repoRoot, plan, inventory, planPath }) {
   );
   const statePath = path.join(repoRoot, 'market/release-state.json');
   const retained = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
+  const [envelopeError] = activeInventory.byId.has(AUTOMATIONS) ? checkAutomationRelease(plan.items) : [];
+  if (envelopeError) throw new Error(`Transaction rejected: ${envelopeError.message}`);
   const [dependencyError] = checkReleaseDependencies(activeInventory, plannedVersions, deferredIds, retained);
   if (dependencyError) throw new Error(`Transaction rejected: ${dependencyError.message}`);
 

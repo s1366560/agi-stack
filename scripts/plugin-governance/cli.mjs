@@ -6,7 +6,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDigestlessBaseline, buildSnapshotBaseline, loadBaseline } from './baseline.mjs';
-import { loadChangesets, selectReleaseScope } from './changesets.mjs';
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
+import { loadChangesets, selectOnlyScope, selectReleaseScope } from './changesets.mjs';
 import { detectChanges } from './change-detector.mjs';
 import { auditPluginContractChange } from './contract-audit.mjs';
 import { affectedPluginsForFiles, resolvePluginGraph } from './dependency-graph.mjs';
@@ -224,14 +225,21 @@ function runPlanMode(root, opts, mode) {
   }
 
   const changesets = loadChangesets(root, { knownPluginIds: new Set(inv.byId.keys()) });
-  const scope = selectReleaseScope(inv, changesets, opts.plugin, opts['release-group']);
+  if (opts.only !== undefined && (mode !== 'plan' || typeof opts.only !== 'string')) {
+    throw new Error('plan --only requires a comma-separated list of plugin IDs');
+  }
+  const only = opts.only?.split(',').map(id => id.trim());
+  let scope = selectReleaseScope(inv, changesets, opts.plugin, opts['release-group']);
+  if (scope && only) throw new Error('--only cannot be combined with --plugin or --release-group');
+  if (only && (opts['candidate-dir'] !== undefined || [AUTOMATIONS, ...COMPONENTS].some(id => only.includes(id)))) {
+    scope = selectOnlyScope(inv, changesets, only);
+  }
   const diffBaseRef = typeof opts['base-ref'] === 'string' ? opts['base-ref'] : null;
   const changedFilesImpact = changedFilesList !== null
     ? affectedPluginsForFiles(graph, changedFilesList, { baseRef: diffBaseRef })
     : null;
   let payloadProbe = null;
-  if (scope && opts.only !== undefined) throw new Error('--only cannot be combined with --plugin or --release-group');
-  if (opts['candidate-dir'] !== undefined || (opts['published-dir'] !== undefined && opts.only === undefined)) {
+  if (opts['candidate-dir'] !== undefined || (opts['published-dir'] !== undefined && (!only || scope))) {
     if (typeof opts['candidate-dir'] !== 'string' || typeof opts['published-dir'] !== 'string') {
       throw new Error('Payload comparison requires --published-dir and --candidate-dir');
     }
@@ -242,7 +250,7 @@ function runPlanMode(root, opts, mode) {
   const detections = detectChanges({
     scope,
     payloadProbe,
-    requirePayload: mode === 'plan' && opts.only === undefined,
+    requirePayload: mode === 'plan' && (!only || scope !== null),
     inventory: inv,
     graph,
     baseline,
@@ -258,12 +266,9 @@ function runPlanMode(root, opts, mode) {
   const hostCompatibilityPolicy = existsSync(policyPath)
     ? JSON.parse(readFileSync(policyPath, 'utf8'))
     : null;
-  if (opts.only !== undefined && (mode !== 'plan' || typeof opts.only !== 'string')) {
-    throw new Error('plan --only requires a comma-separated list of plugin IDs');
-  }
   const plan = buildReleasePlan({
     scope,
-    only: opts.only?.split(',').map(id => id.trim()),
+    only: scope ? null : only,
     publishedDir: typeof opts['published-dir'] === 'string' ? path.resolve(root, opts['published-dir']) : null,
     inventory: inv,
     graph,

@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AUTOMATIONS, COMPONENTS, resolveAutomationInputs } from './automation-bundle.mjs';
+import { makeSignedDesktopRelease } from './desktop-release-fixture.mjs';
 import { archiveFixtureArgs, createSyntheticWorkspace } from './fixtures.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { DISPATCH_MODE, evaluatePublishDispatch } from './publish-dispatch.mjs';
@@ -21,8 +22,8 @@ function runCliJson(args) {
   return JSON.parse(out);
 }
 
-for (const single of [null, ...COMPONENTS]) {
-  test(`automation release (${single ?? 'unified'}) derives the envelope and requires a signed sibling`, (t) => {
+for (const [flag, single] of [[null, null], ...COMPONENTS.flatMap(id => [['--only', id], ['--plugin', id]])]) {
+  test(`automation release (${flag ? flag + ' ' + single : 'unified'}) derives the envelope and requires a signed sibling`, (t) => {
     const fx = createSyntheticWorkspace(t, { automations: true });
     const kp = makeSigner();
     const changed = single ?? COMPONENTS[0];
@@ -65,7 +66,7 @@ for (const single of [null, ...COMPONENTS]) {
       });
     }
     const archives = archiveFixtureArgs(fx, state, { missing: single ? [reused, AUTOMATIONS] : [] });
-    const selector = single ? ['--plugin', single] : ['--changed-files', `${changedFile},.changesets/schedule.json`];
+    const selector = single ? [flag, single] : ['--changed-files', `${changedFile},.changesets/schedule.json`];
     const plan = runCliJson(['plan', ...archives, '--root', fx.root, '--format', 'json', ...selector]);
     assert.equal(plan.status, 'READY', JSON.stringify(plan.blockers));
     applyReleasePlanTransaction({ repoRoot: fx.root, plan, inventory: loadWorkspaceInventory(fx.root) });
@@ -102,3 +103,69 @@ for (const single of [null, ...COMPONENTS]) {
     assert.ok(dispatch(original).blockers.some(b => b.code === 'BLOCK_INVALID_PAYLOAD_COMPARISON'));
   });
 }
+
+test('client deferral of the envelope preserves the component until the published desktop supports both', (t) => {
+  const fx = createSyntheticWorkspace(t, { includeCurated: false, automations: true });
+  const [reused, changed] = COMPONENTS;
+  const kp = makeSigner();
+  const policy = {
+    schema_version: 1, legacy_v1_caps: {}, legacy_v1_excluded: [AUTOMATIONS, ...COMPONENTS],
+    legacy_v1_allowed_versions: {}, legacy_v1_upgrade_notes: {}, package_overrides: {},
+    host_releases: [{ id: 'desktop-0.2.0', host_version: '0.2.0', client_version: '0.2.0',
+      host_api: '0.2.0', max_schema_version: '2.2', channel: 'stable',
+      capabilities: ['execution:process'], service_contracts: {} }],
+  };
+  const required = id => id === AUTOMATIONS ? 'package:automations-v1' : 'host_port:task';
+  fx.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));
+  fx.write('market/host-compatibility.json', JSON.stringify(policy));
+  for (const id of [AUTOMATIONS, ...COMPONENTS]) {
+    fx.write(`plugins/${id}/agistack-plugin.toml`, [
+      'schema_version = "2.1"', `id = "${id}"`, `name = "${id}"`, 'version = "1.0.0"',
+      '[compatibility]', 'host_api = "^0.2.0"', `required_capabilities = ["${required(id)}"]`,
+      '[runtime]', id === AUTOMATIONS ? 'kind = "declarative"' : 'kind = "wasm_module"', 'parallel = true',
+      id === AUTOMATIONS ? '' : 'entry = "backend/plugin.wasm"',
+    ].join('\n'));
+  }
+  const live = makeLiveV2(fx, kp.keyId);
+  live.host_releases = policy.host_releases;
+  for (const pkg of live.packages.filter(p => [AUTOMATIONS, ...COMPONENTS].includes(p.id))) {
+    pkg.versions[0].contracts.required_capabilities = [required(pkg.id)];
+  }
+  const v2Bytes = Buffer.from(JSON.stringify(live));
+  const signed = { v2Bytes, v2SigBytes: kp.signBytes(v2Bytes) };
+  const state = buildReleaseStateFromLiveIndex({ repoRoot: fx.root, ...signed, requireSignature: true });
+  fx.write('market/release-state.json', JSON.stringify(state));
+  fx.writeChangeset('wf.json', { schema_version: 1, id: 'wf', summary: 'patch',
+    changes: [{ plugin_id: changed, bump: 'patch' }] });
+  fx.write(`plugins/${changed}/ui/src/index.tsx`, 'export const App = () => "changed";');
+  const archives = archiveFixtureArgs(fx, state, { missing: [reused, AUTOMATIONS] });
+  function planFor(capabilities) {
+    const { trustedKeys, release } = makeSignedDesktopRelease({ capabilities });
+    fx.write('clients.json', JSON.stringify([release]));
+    fx.write('apps/desktop/update-trusted-keys.json', JSON.stringify(trustedKeys));
+    return runCliJson(['plan', '--root', fx.root, '--plugin', changed, '--client-releases', 'clients.json',
+      '--trusted-client-keys', 'apps/desktop/update-trusted-keys.json', ...archives]);
+  }
+  const caps = ['execution:process', required(changed)];
+  const waiting = planFor(caps);
+  assert.equal(waiting.status, 'DEFERRED_WAITING_FOR_CLIENT');
+  assert.equal(waiting.items.find(i => i.plugin_id === changed).blocked_by_dependency, AUTOMATIONS);
+  assert.equal(waiting.items.find(i => i.plugin_id === reused).action, 'deferred_not_selected');
+  assert.deepEqual(waiting.consumed_changesets, []);
+  assert.equal(waiting.deferred_changesets[0].id, 'wf');
+  const plan = planFor([...caps, required(AUTOMATIONS)]);
+  assert.equal(plan.status, 'READY');
+  const partial = structuredClone(plan);
+  partial.items.find(item => item.plugin_id === AUTOMATIONS).action = 'deferred_waiting_for_client';
+  partial.plan_sha256 = computePlanSha256(partial);
+  assert.throws(() => applyReleasePlanTransaction({
+    repoRoot: fx.root, plan: partial, inventory: loadWorkspaceInventory(fx.root),
+  }), /must regenerate/);
+  applyReleasePlanTransaction({ repoRoot: fx.root, plan, inventory: loadWorkspaceInventory(fx.root) });
+  const githubReleases = live.packages.map(({ id, version }) => ({
+    tag_name: `${id}@${version}`, assets: [{ name: `${id}-${version}.agipkg` }],
+  }));
+  const dispatch = evaluatePublishDispatch({ repoRoot: fx.root, githubReleases, ...signed,
+    requireV2Signature: true, requirePayload: true, hostCompatibilityPolicy: policy });
+  assert.deepEqual(dispatch.publish_targets.map(t => t.plugin_id), [AUTOMATIONS, changed]);
+});
