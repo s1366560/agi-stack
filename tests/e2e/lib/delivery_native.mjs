@@ -25,7 +25,7 @@ export function compileProgram(stage, source, id, version) {
     .filter(line=>line.startsWith('[') || (line.includes(' = ') &&
       draft.includes(line.split(' = ')[0] + '.workspace = true'))).join('\n');
   const manifest = join(dir,'Cargo.toml');
-  writeFileSync(manifest,draft + '\n[workspace]\n[workspace.package]' + dependencies +
+  writeFileSync(manifest,draft + '\n[workspace]\n[workspace.package]\n' + dependencies +
     '\n[profile.dev]\ndebug = 0\nincremental = false\n[profile.dev.package."'+program+'"]\nstrip = "symbols"\n');
   const target = resolve(process.env.CARGO_TARGET_DIR ?? join(REPO_ROOT,'target'));
   execFileSync('cargo',['build','--offline','--manifest-path',manifest,'--target-dir',target],
