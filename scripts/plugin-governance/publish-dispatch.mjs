@@ -4,6 +4,7 @@
 // (building/signing/publishing strictly unfulfilled action=publish targets) or reuse all
 // verified published packages without re-packing unpublished dev-PR workspace changes.
 import { restrictedMcp } from './restricted-mcp.mjs';
+import { availableVersion } from './release-dependencies.mjs';
 import { isDeferred } from './changesets.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -48,7 +49,8 @@ function allocationBaseline(live, state, distribution) {
       latest_prerelease_version: maxSemver(versions.filter(v => isPrerelease(v))),
     };
   }
-  return { ...live, packages };
+  // Keep the signed download set separate from historical version floors.
+  return { ...live, packages, visiblePackages: live.packages };
 }
 
 function buildPublishedAssetIndex(githubReleases) {
@@ -569,9 +571,11 @@ export function evaluatePublishDispatch({
       continue;
     }
     if (item.action === 'reuse' || (isDeferred(item) && item.from_version !== null)) {
+      const preferred = isDeferred(item) ? item.from_version : item.to_version;
+      const retained = availableVersion(statePkg, item.plugin_id, preferred, desired);
       const versions = item.origin === 'curated' && Array.isArray(statePkg?.exported_versions)
         ? [...new Set(statePkg.exported_versions)].sort((a, b) => compareSemver(b, a))
-        : [isDeferred(item) ? item.from_version : item.to_version];
+        : [retained].filter(Boolean);
       for (const ver of versions) {
         const tag = `${item.plugin_id}@${ver}`;
         reuseByTag.set(tag, {

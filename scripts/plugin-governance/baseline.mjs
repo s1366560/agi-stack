@@ -101,9 +101,10 @@ function normalizeDshV1Index(doc, trustedKeyIds) {
       ? entryContracts.verified_baselines.filter((b) => typeof b === 'string' && b.trim().length > 0)
       : null;
 
-    // Both channels may be retained independently during a scoped release.
+    // A policy change can make an older visible release active again. Keep
+    // the dependencies of each signed version, including both channels.
     const edges = Object.fromEntries(versions.filter(v =>
-      [latestStable, latestPre].includes(v.version) && Array.isArray(v.dependencies) && Array.isArray(v.provides))
+      v?.version && Array.isArray(v.dependencies) && Array.isArray(v.provides))
       .map(v => [v.version, { dependencies: v.dependencies, provides: v.provides,
         ...(v.delivery ? { delivery: v.delivery } : {}) }]));
     packages[pkg.id] = {

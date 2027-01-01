@@ -226,7 +226,7 @@ function stageTransaction({ repoRoot, plan, inventory, planPath }) {
   const retained = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
   const [envelopeError] = activeInventory.byId.has(AUTOMATIONS) ? checkAutomationRelease(plan.items) : [];
   if (envelopeError) throw new Error(`Transaction rejected: ${envelopeError.message}`);
-  const [dependencyError] = checkReleaseDependencies(activeInventory, plannedVersions, deferredIds, retained);
+  const [dependencyError] = checkReleaseDependencies(activeInventory, plannedVersions, deferredIds, retained, plan.items);
   if (dependencyError) throw new Error(`Transaction rejected: ${dependencyError.message}`);
 
   const lockRel = 'Cargo.lock';

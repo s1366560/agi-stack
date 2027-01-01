@@ -3,6 +3,8 @@
 // release verification, and baseline rollback-coverage auditing.
 import { UNIFIED_MANIFEST_NAMES } from '../desktop-update-manifest.mjs';
 import { AUTOMATIONS, AUTOMATIONS_CAPABILITY } from './automation-bundle.mjs';
+import { normalizeBaselineDocument } from './baseline.mjs';
+import { checkReleaseDependencies } from './release-dependencies.mjs';
 import { findReadyClientRelease, parseDesktopReleaseTag } from './client-readiness.mjs';
 import { auditPluginContractChange, baselineSupportsRequirements } from './contract-audit.mjs';
 import { validatePolicyPackageOverrides } from './contract-continuity.mjs';
@@ -356,6 +358,16 @@ export function evaluatePublisherGate({
   );
   const distribution = indexMarketPolicy(v2Index?.version === 3 ? v2Index.release_policy : EMPTY_POLICY, releaseState);
   blockers.push(...validatePolicyReceiptsAgainstPublishedIndex(policy, v2ById, distribution));
+  if (plannedPublishIds.size && Array.isArray(v2Index?.packages)) {
+    const active = releasePlan.items.some(item => item.action === 'publish'
+      && !hiddenRelease(distribution, item.plugin_id, item.to_version)
+      && !v2ById.get(item.plugin_id)?.versions?.some(v => v.version === item.to_version));
+    if (active) {
+      const baseline = normalizeBaselineDocument(v2Index, { trustedKeyIds: inventory.trustedPublisherKeyIds });
+      const versions = new Map(releasePlan.items.map(item => [item.plugin_id, item.to_version]));
+      blockers.push(...checkReleaseDependencies(inventory, versions, null, baseline, releasePlan.items));
+    }
+  }
   const legacyBaseline = (policy?.host_releases ?? []).find((r) => r.id === 'desktop-0.2.0')
     ?? (policy?.host_releases ?? [])[0]
     ?? null;

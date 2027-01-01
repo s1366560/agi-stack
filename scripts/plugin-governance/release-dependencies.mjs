@@ -1,6 +1,8 @@
 // Resolve dependencies against the versions that will actually ship. The same
 // rules apply before and after the release transaction, including client deferral.
-import { trySatisfiesRange, validateSemverRange } from './semver.mjs';
+import { join } from 'node:path';
+import { hiddenRelease, indexMarketPolicy, readMarketPolicy } from './market-policy.mjs';
+import { isPrerelease, maxSemver, trySatisfiesRange, validateSemverRange } from './semver.mjs';
 
 export function indexProviders(inventory, getVersion, retained, baseline) {
   const ids = new Map();
@@ -43,19 +45,65 @@ export function compatibleProviders(providers, dep, getVersion, consumerId) {
   });
 }
 
-export function checkReleaseDependencies(inventory, versions, deferredIds, baseline = null) {
-  const version = id => versions.get(id);
-  const providers = indexProviders(inventory, version, deferredIds, baseline);
+// A receipt reserves a version forever. It is a usable provider only while
+// visible in the signed catalog and in the prospective distribution policy.
+export function availableVersion(pkg, id, preferred, policy) {
+  if (!preferred) return null;
+  const versions = [...(pkg?.exported_versions ?? [preferred]), ...Object.keys(pkg?.version_digests ?? {})];
+  const visible = versions.filter(v => !hiddenRelease(policy, id, v));
+  if (visible.includes(preferred)) return preferred;
+  const stable = maxSemver(visible.filter(v => !isPrerelease(v)));
+  return isPrerelease(preferred) ? maxSemver(visible.filter(isPrerelease)) ?? stable : stable;
+}
+
+export function shippingView(inventory, versions, items, baseline) {
+  const policy = indexMarketPolicy(readMarketPolicy(inventory.repoRoot && join(inventory.repoRoot, 'plugins/market-policy.json')));
+  const published = new Set(items.filter(i => i.action === 'publish').map(i => i.plugin_id));
+  const retained = new Set();
+  const shipping = new Map();
+  const packages = baseline?.visiblePackages ?? baseline?.packages;
+  for (const [id, target] of versions) {
+    if (published.has(id)) {
+      shipping.set(id, target);
+    } else {
+      retained.add(id);
+      const pkg = packages?.[id];
+      shipping.set(id, pkg ? availableVersion(pkg, id, target, policy) : null);
+    }
+  }
+  return { shipping, retained, published, policy };
+}
+
+export function checkReleaseDependencies(inventory, versions, deferredIds, baseline = null, items = null) {
+  const view = items && shippingView(inventory, versions, items, baseline);
+  const version = id => (view?.shipping ?? versions).get(id);
+  const retained = view?.retained ?? deferredIds;
+  const providers = indexProviders(inventory, version, retained, baseline);
+  // A retained provider may itself rely on a withdrawn archive. Follow
+  // signed edges to a fixed point before accepting any new consumer.
+  const unavailable = new Set();
+  if (view) {
+    const signed = new Set([...retained].filter(id => baseline?.packages?.[id]?.dependency_metadata?.[version(id)]));
+    for (const id of unusableProviders(providers, new Map(view.shipping), signed).keys()) unavailable.add(id);
+  }
+  const usable = id => unavailable.has(id) ? null : version(id);
   const issues = [];
   for (const { id } of inventory.officialPlugins) {
     const plugin = providers.plugins.get(id);
-    if (deferredIds.has(id) && !version(id)) continue;
-    for (const dep of plugin.dependencies) {
-      // Legacy catalogs cannot describe unrelated pending edges. Only use
-      // the checkout as a fallback for constraints on a selected provider.
-      if (deferredIds.has(id) && !baseline?.packages?.[id]?.dependency_metadata?.[version(id)]) {
+    if (retained.has(id) && !version(id)) continue;
+    if (view?.published.has(id) && hiddenRelease(view.policy, id, version(id))) {
+      issues.push({ code: 'BLOCK_HIDDEN_RELEASE', plugin_id: id, message: `Cannot publish hidden version ${version(id)}` });
+    }
+    for (const dep of plugin.dependencies ?? []) {
+      // Keep reverse constraints for changed providers, including capabilities
+      // removed by the new version. Unrelated changes must remain releasable
+      // after an emergency withdrawal has stranded an existing consumer.
+      if (retained.has(id)) {
         const candidates = providers.ids.get(dep.target) ?? [];
-        if (![...candidates].some(provider => !deferredIds.has(provider))) continue;
+        const removed = view && [...view.published].some(provider =>
+          Object.values(baseline?.packages?.[provider]?.dependency_metadata ?? {})
+            .some(snapshot => snapshot.provides?.includes(dep.target)));
+        if (!removed && ![...candidates].some(provider => !retained.has(provider))) continue;
       }
       if (dep.version_range) {
         try {
@@ -69,8 +117,8 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
           continue;
         }
       }
-      if (dep.optional || compatibleProviders(providers, dep, version, plugin.id).length) continue;
-      const candidates = [...(providers.ids.get(dep.target) ?? [])].map((id) => `${id}@${versions.get(id) ?? 'unreleased'}`);
+      if (dep.optional || compatibleProviders(providers, dep, usable, plugin.id).length) continue;
+      const candidates = [...(providers.ids.get(dep.target) ?? [])].filter(usable).map(id => `${id}@${version(id)}`);
       issues.push({
         code: candidates.length ? 'BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE' : 'BLOCK_MISSING_DEPENDENCY',
         plugin_id: plugin.id,
@@ -79,4 +127,43 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
     }
   }
   return issues;
+}
+
+// Validate the signed projection without consulting unreleased workspace
+// manifests. Remove unavailable providers transitively for the download page.
+export function unavailableCatalogConsumers(index, targets = []) {
+  const preferred = new Map(targets.map(({ id, version }) => [id, version]));
+  const versions = new Map();
+  const byId = new Map();
+  for (const pkg of index.packages) {
+    const version = preferred.get(pkg.id) ?? pkg.version;
+    const asset = pkg.versions.find(v => v.version === version);
+    if (!asset) continue;
+    versions.set(pkg.id, version);
+    byId.set(pkg.id, { id: pkg.id, manifest: asset, dependencies: asset.dependencies ?? [] });
+  }
+  const providers = indexProviders({ byId }, id => versions.get(id), new Set());
+  return unusableProviders(providers, versions, byId.keys());
+}
+
+function unusableProviders(providers, versions, ids) {
+  const checked = [...ids];
+  const version = id => versions.get(id);
+  const unavailable = new Map();
+  let changed;
+  do {
+    changed = false;
+    for (const id of checked) {
+      if (!version(id)) continue;
+      const plugin = providers.plugins.get(id);
+      const missing = plugin.dependencies.find(dep => !dep.optional
+        && !compatibleProviders(providers, dep, version, id).length);
+      if (missing) {
+        versions.delete(id);
+        unavailable.set(id, missing.target);
+        changed = true;
+      }
+    }
+  } while (changed);
+  return unavailable;
 }

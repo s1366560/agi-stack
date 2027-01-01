@@ -595,7 +595,7 @@ export function buildReleasePlan({
   }
   for (const item of unselected) deferredPluginIds.add(item.plugin_id);
   if (inventory.byId.has(AUTOMATIONS)) blockers.push(...checkAutomationRelease(items));
-  blockers.push(...checkReleaseDependencies(inventory, plannedVersions, deferredPluginIds, baseline));
+  blockers.push(...checkReleaseDependencies(inventory, plannedVersions, deferredPluginIds, baseline, items));
 
   items.sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));
   const consumedChangesets = [];

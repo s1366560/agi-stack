@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { AUTOMATIONS, AUTOMATIONS_CAPABILITY } from './plugin-governance/automation-bundle.mjs';
 import { compareSemver, isPrerelease, trySatisfiesRange } from './plugin-governance/semver.mjs';
 import { EMPTY_POLICY, fullyRetired, hiddenRelease, indexMarketPolicy, readMarketPolicy } from './plugin-governance/market-policy.mjs';
+import { unavailableCatalogConsumers } from './plugin-governance/release-dependencies.mjs';
 import { parseToml } from './plugin-governance/toml.mjs';
 import {
   baselineSupportsRequirements,
@@ -515,7 +516,9 @@ function checkV3Publication(v3, v2, v2ById, policy, marketPolicy, distribution) 
   checkV2ContractContinuity(v3ById, policy);
 }
 
-export function checkDualIndexPublication({ v1, v2, v3 = null, policy, releases = null, marketPolicy = EMPTY_POLICY }) {
+export function checkDualIndexPublication({
+  v1, v2, v3 = null, policy, releases = null, marketPolicy = EMPTY_POLICY, releaseState = null,
+}) {
   checkAtomicDualParity(v1, v2, policy);
   const distribution = indexMarketPolicy(marketPolicy);
   if (!v3 && distribution.size) throw new Error('Market policy requires v3');
@@ -624,7 +627,16 @@ export function checkDualIndexPublication({ v1, v2, v3 = null, policy, releases 
 
   if (Array.isArray(releases)) {
     const visible = releases.filter(({ id, version }) => !hiddenRelease(distribution, id, version));
-    if (v3) checkVersions(v3, visible);
+    if (v3) {
+      checkVersions(v3, visible);
+      // An emergency withdrawal must still be publishable. Check new
+      // releases against the actual signed assets, even on a retry.
+      const added = visible.filter(({ id, version }) => !releaseState?.packages[id]?.exported_versions?.includes(version));
+      const unavailable = unavailableCatalogConsumers(v3, added);
+      for (const { id, version } of added) {
+        if (unavailable.has(id)) throw new Error(`${id}@${version} requires unavailable provider ${unavailable.get(id)}`);
+      }
+    }
     const legacy = v3 ? visible.filter(({ id, version }) => v2ById.get(id)?.verMap.has(version)) : visible;
     checkVersions(v2, legacy);
     // v1 MUST publish every uncapped workspace official plugin at its current stable version.
@@ -703,7 +715,8 @@ export function verifyDualIndexPublication({
   }
   const policy = loadCompatibilityPolicy(policyPath);
   const releases = requireWorkspaceReleases ? publishedOfficialPlugins(plugins, releaseState, releasePlan, policyPath, marketPolicy) : null;
-  checkDualIndexPublication({ v1, v2, v3, policy, releases, marketPolicy });
+  const ledger = releaseState && existsSync(releaseState) ? JSON.parse(readFileSync(releaseState, 'utf8')) : null;
+  checkDualIndexPublication({ v1, v2, v3, policy, releases, marketPolicy, releaseState: ledger });
 }
 
 export function verifyPublication(options) {

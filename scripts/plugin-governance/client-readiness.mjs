@@ -5,7 +5,7 @@
 // releases (for stable plugins) as release readiness.
 import { DESKTOP_REQUIRED_PLATFORMS, verifiedTargetCapabilities } from '../desktop-target-capabilities.mjs';
 import { restrictedMcp } from './restricted-mcp.mjs';
-import { compatibleProviders, indexProviders } from './release-dependencies.mjs';
+import { compatibleProviders, indexProviders, shippingView } from './release-dependencies.mjs';
 import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import {
   UNIFIED_MANIFEST_NAMES,
@@ -596,7 +596,6 @@ export function evaluatePluginsClientReadiness({
 
   // Group membership is explicit and can span files. A consumer waits only
   // when no shipping provider can satisfy its required dependency.
-  const version = id => byId.get(id)?.to_version;
   const groups = new Map();
   for (const file of changesets?.files ?? []) {
     for (const change of file.changes) {
@@ -608,7 +607,10 @@ export function evaluatePluginsClientReadiness({
   let changed = true;
   while (changed) {
     changed = false;
-    const providers = indexProviders(inventory, version, deferredPluginIds, baseline);
+    const view = baseline?.packages && shippingView(inventory,
+      new Map(items.map(item => [item.plugin_id, item.to_version])), items, baseline);
+    const version = id => view ? view.shipping.get(id) : byId.get(id)?.to_version;
+    const providers = indexProviders(inventory, version, view?.retained ?? deferredPluginIds, baseline);
     for (const item of items) {
       // Retain a no-op entry as well when its atomic group cannot ship yet.
       const noOp = item.action === 'reuse' && item.verdict === 'REUSE_NOOP_DIFF';

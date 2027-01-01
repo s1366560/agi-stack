@@ -1,0 +1,141 @@
+// Synthetic signed indexes and desktop policy. Archive comparisons use the
+// same deterministic payload probe fixture as release-scope.test.mjs.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { checkDualIndexPublication } from '../check-market-publication.mjs';
+import { createSyntheticWorkspace, archiveFixtureArgs } from './fixtures.mjs';
+import { loadWorkspaceInventory } from './inventory.mjs';
+import { makeSigner, makeLiveV2 } from './market-fixtures.mjs';
+import { marketProducts } from './market-products.mjs';
+import { evaluatePublishDispatch } from './publish-dispatch.mjs';
+import { evaluatePublisherGate } from './publisher-gate.mjs';
+import { buildReleaseStateFromLiveIndex } from './release-state.mjs';
+import { applyReleasePlanTransaction } from './tx-sync.mjs';
+
+const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
+const agent = 'agistack.agent-runtime';
+const bot = 'agistack.bot';
+const lsp = 'agistack.lsp';
+const policy = {
+  schema_version: 1, legacy_v1_caps: {}, legacy_v1_excluded: [],
+  legacy_v1_allowed_versions: {}, legacy_v1_upgrade_notes: {}, package_overrides: {},
+  host_releases: [{ id: 'desktop-0.2.0', host_version: '0.2.0', client_version: '0.2.0',
+    host_api: '0.2.0', max_schema_version: '2.2', channel: 'stable',
+    capabilities: ['execution:process'], service_contracts: {} }],
+};
+
+function fixture(t, { range = '=0.3.13', previous = false, selected = [bot] } = {}) {
+  const ws = createSyntheticWorkspace(t, { includeCurated: false, botDepRange: range });
+  const kp = makeSigner();
+  const signed = index => {
+    const v2Bytes = Buffer.from(JSON.stringify(index));
+    return { v2Bytes, v2SigBytes: kp.signBytes(v2Bytes) };
+  };
+  ws.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));
+  const old = makeLiveV2(ws, kp.keyId, previous ? { [agent]: { versions: ['0.3.13', '0.3.12'] } } : {});
+  old.host_releases = policy.host_releases;
+  const inventory = () => loadWorkspaceInventory(ws.root);
+  const plugins = inventory().byId;
+  for (const pkg of old.packages) {
+    for (const asset of pkg.versions) {
+      asset.provides = [];
+      asset.dependencies = plugins.get(pkg.id).dependencies;
+    }
+  }
+  const receipts = buildReleaseStateFromLiveIndex({ repoRoot: ws.root, ...signed(old), requireSignature: true });
+  const marketPolicy = { schema_version: 1, releases: [{
+    plugin_id: agent, version: '0.3.13', archive_sha256: receipts.packages[agent].archive_sha256,
+    state: 'revoked', reason: 'withdraw test provider',
+  }] };
+  const live = { ...structuredClone(old), version: 3, schema_version: 3, release_policy: marketPolicy };
+  const provider = live.packages.find(p => p.id === agent);
+  provider.versions.shift();
+  if (previous) provider.version = '0.3.12';
+  else live.packages = live.packages.filter(p => p.id !== agent);
+  const ledger = buildReleaseStateFromLiveIndex({
+    repoRoot: ws.root, ...signed(live), requireSignature: true, prevState: receipts,
+  });
+  const setPolicy = revoked => {
+    ws.write('plugins/market-policy.json', JSON.stringify(revoked ? marketPolicy : { schema_version: 1, releases: [] }));
+    ws.write('market/release-state.json', JSON.stringify(revoked ? ledger : receipts));
+  };
+  setPolicy(false);
+  ws.writeChangeset('patch.json', { schema_version: 1, id: 'patch', summary: 'patch',
+    changes: selected.map(plugin_id => ({ plugin_id, bump: 'patch' })) });
+  for (const id of selected) ws.write(`plugins/${id}/backend/src/lib.rs`, 'pub fn updated() {}');
+  const githubReleases = old.packages.flatMap(p => p.versions.map(v => ({
+    tag_name: p.id + '@' + v.version,
+    assets: [{ name: p.id + '-' + v.version + '.agipkg', state: 'uploaded' }],
+  })));
+  const archives = archiveFixtureArgs(ws, ledger, { missing: [...plugins.keys()].filter(id => !selected.includes(id)) });
+  const selector = selected.length === 1 ? ['--plugin', selected[0]] : ['--only', selected.join(',')];
+  const plan = () => JSON.parse(execFileSync(process.execPath, [cli, 'plan', '--root', ws.root, ...selector, ...archives],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  const apply = proposal => applyReleasePlanTransaction({ repoRoot: ws.root, plan: proposal, inventory: inventory() });
+  const gate = proposal => evaluatePublisherGate({ inventory: inventory(), v2Index: live,
+    releaseState: ledger, releasePlan: proposal, policy, clientReleases: [], trustedClientKeys: {} });
+  const dispatch = (index = live) => evaluatePublishDispatch({ repoRoot: ws.root, githubReleases, ...signed(index),
+    requireV2Signature: true, requirePayload: true, hostCompatibilityPolicy: policy });
+  return { old, live, setPolicy, plan, apply, gate, dispatch, ledger, marketPolicy, kp };
+}
+
+test('a revoked sole provider cannot satisfy a new release at plan, apply, gate or live dispatch', t => {
+  const fx = fixture(t);
+  const proposal = fx.plan();
+  const missing = issue => issue.plugin_id === bot && issue.code === 'BLOCK_MISSING_DEPENDENCY';
+  assert.equal(proposal.status, 'READY');
+  fx.setPolicy(true);
+  assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(missing));
+  assert.throws(() => fx.apply(proposal), /missing provider/);
+  fx.setPolicy(false);
+  fx.apply(proposal);
+  assert.equal(fx.dispatch(fx.old).status, 'READY');
+  // Signed policy drift alone suffices even if this checkout still allows the version.
+  assert.ok(fx.gate(proposal).blockers.some(missing));
+  fx.setPolicy(true);
+  const blocked = fx.dispatch();
+  assert.ok(blocked.blockers.some(missing), JSON.stringify(blocked.blockers));
+  assert.deepEqual(blocked.publish_targets, []);
+});
+
+test('index regeneration remains possible after withdrawal but new broken downloads are rejected', t => {
+  const { live: v3, ledger, marketPolicy, kp } = fixture(t);
+  const check = () => {
+    const v2 = { ...v3, version: 2, schema_version: 2 };
+    delete v2.release_policy;
+    const v1 = { ...v2, version: 1 };
+    delete v1.schema_version;
+    checkDualIndexPublication({ v1, v2, v3, policy, releases: v3.packages, marketPolicy, releaseState: ledger });
+  };
+  check();
+  const pkg = v3.packages.find(p => p.id === bot);
+  pkg.version = '0.3.7';
+  pkg.versions.unshift({ ...pkg.versions[0], version: pkg.version, sha256: 'd'.repeat(64),
+    download_url: pkg.versions[0].download_url.replaceAll('0.3.6', pkg.version) });
+  assert.throws(check, /requires unavailable provider/);
+  const { products } = marketProducts({ index: v3, releases: v3.packages, families: [],
+    repository: 's1366560/agi-stack', trusted: new Set([kp.keyId]), releaseState: ledger });
+  assert.deepEqual(products.map(p => p.id), [lsp]);
+});
+
+for (const [name, options] of [
+  ['an older compatible visible archive', { range: '^0.3.0', previous: true }],
+  ['a replacement provider staged in the same plan', { range: '^0.3.0', selected: [agent, bot] }],
+  ['an unrelated independent release', { selected: [lsp] }],
+]) {
+  test('withdrawal permits ' + name, t => {
+    const fx = fixture(t, options);
+    fx.setPolicy(true);
+    const plan = fx.plan();
+    assert.equal(plan.status, 'READY');
+    fx.apply(plan);
+    const result = fx.dispatch();
+    assert.equal(result.status, 'READY', JSON.stringify(result.blockers));
+    assert.deepEqual(result.publish_targets.map(p => p.plugin_id), options.selected ?? [bot]);
+    const reused = result.reuse_targets.filter(p => p.plugin_id === agent);
+    assert.deepEqual(reused.map(p => p.version), options.previous ? ['0.3.12'] : []);
+    if (options.selected?.includes(agent)) assert.equal(result.publish_targets[0].version, '0.3.14');
+  });
+}

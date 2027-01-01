@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkVersions, publishedOfficialPlugins } from '../check-market-publication.mjs';
 import { buildProducts, planProducts, readProductFamilies } from './products.mjs';
+import { unavailableCatalogConsumers } from './release-dependencies.mjs';
 import { fullyRetired, hiddenRelease, indexMarketPolicy } from './market-policy.mjs';
 import { expectedStateArchiveSha } from './publish-dispatch.mjs';
 import { loadReleaseState, loadTrustedKeyBuffers, verifyDetachedEd25519Signature } from './release-state.mjs';
@@ -16,13 +17,19 @@ export function marketProducts({ index, releases, families, repository, trusted,
   if (index.version !== 3 || index.schema_version !== 3) throw new Error('Expected a v3 index');
   const policy = indexMarketPolicy(index.release_policy, releaseState);
   const hidden = new Set(releases.filter(({ id, version }) => hiddenRelease(policy, id, version)).map(p => p.id));
+  const unavailable = unavailableCatalogConsumers(index);
   for (const id of families.flat()) {
     const pkg = releaseState?.packages[id];
     if (pkg && fullyRetired(policy, id, pkg) && !releases.some(p => p.id === id)) hidden.add(id);
   }
   // Never distribute a partial bundle or an envelope containing a hidden member.
   // Unaffected modules remain independently available in the signed index.
-  const excluded = new Set(families.filter(group => group.some(id => hidden.has(id))).flat());
+  const excluded = new Set(unavailable.keys());
+  for (const family of families) {
+    if (family.some(id => hidden.has(id) || unavailable.has(id))) {
+      for (const id of family) excluded.add(id);
+    }
+  }
   const visible = releases.filter(({ id }) => !hidden.has(id));
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error('Expected a GitHub repository');
   checkVersions(index, visible);

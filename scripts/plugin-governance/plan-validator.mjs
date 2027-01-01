@@ -489,7 +489,7 @@ export function verifyReleasePlan({
     plan.items.filter(isDeferred).map((item) => item.plugin_id),
   );
   if (inventory.byId.has(AUTOMATIONS)) issues.push(...checkAutomationRelease(plan.items));
-  issues.push(...checkReleaseDependencies(inventory, targetVersions, deferredIds, liveBaseline));
+  issues.push(...checkReleaseDependencies(inventory, targetVersions, deferredIds, liveBaseline, plan.items));
 
   const status = classifyIssuesStatus(issues);
   return {

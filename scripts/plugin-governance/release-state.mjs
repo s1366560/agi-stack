@@ -225,7 +225,13 @@ export function buildReleaseStateFromLiveIndex({
     if (!planItem && prevPkg && prevPkg.exported_versions?.some(ver => hiddenRelease(distribution, plugin.id, ver))) {
       // A policy update changes distribution, never the original publication receipt or version floor.
       const digests = verifiedHistory(plugin, rawPkg, prevPkg, distribution, prevPkg.exported_versions, null, trustedKeyIds);
-      packages[plugin.id] = Object.keys(digests).length > 1 ? { ...prevPkg, version_digests: digests } : prevPkg;
+      packages[plugin.id] = {
+        ...prevPkg,
+        ...(Object.keys(digests).length > 1 ? { version_digests: digests } : {}),
+        ...(livePkg?.dependency_metadata ? {
+          dependency_metadata: { ...prevPkg.dependency_metadata, ...livePkg.dependency_metadata },
+        } : {}),
+      };
       if (prevPkg.content_digest) withDigestCount += 1;
       continue;
     }
