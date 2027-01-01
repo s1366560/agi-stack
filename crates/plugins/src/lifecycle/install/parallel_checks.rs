@@ -172,7 +172,7 @@ pub(super) fn standalone_to_stream_rollback(
         && before.id == next.id
         && before.runtime.kind == PluginRuntimeKind::WasmModule
         && next.runtime.kind == PluginRuntimeKind::WasmModule
-        && !stream_service(before)
+        && matches!(service_name(before), Ok(None))
         && stream_service(next)
         && service_name(next).is_ok()
         && !agistack_runtime::session_module(before)
@@ -222,6 +222,21 @@ pub(crate) fn classify_replacement(
         };
     }
     if !stream_service(before) && stream_service(next) {
+        // A serial guest may already own this service. Opting into parallel
+        // execution keeps its adapter, unlike restoring one after migration.
+        if matches!(service_name(before), Ok(Some(_))) {
+            return if before.id == next.id
+                && before.runtime.kind == PluginRuntimeKind::WasmModule
+                && next.runtime.kind == PluginRuntimeKind::WasmModule
+                && compatible_cutover_contract(before, next, approved)
+                && all_added_permissions_approved(before, next, approved)
+                && can_drain_legacy(before, next, approved)
+            {
+                Ok(ReplacementMode::Normal)
+            } else {
+                Err(CONTRACT_CHANGED)
+            };
+        }
         return if standalone_to_stream_rollback(before, next, approved, restoring) {
             Ok(ReplacementMode::StandaloneToStreamRollback)
         } else {
@@ -417,7 +432,11 @@ pub(super) fn can_drain_legacy(
         return true;
     }
     let mut before = next.permissions.clone();
-    before.required.retain(|p| !approved.contains(&p.as_str()));
+    // Replicas receive the final grants. Remove only approved additions
+    // when comparing against the signed predecessor's authority.
+    before
+        .required
+        .retain(|p| old.permissions.required.contains(p) || !approved.contains(&p.as_str()));
     !approved.is_empty()
         && !old.runtime.parallel
         && before.same_backend_permissions(&old.permissions)

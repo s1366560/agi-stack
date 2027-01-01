@@ -282,10 +282,22 @@ async fn skipped_service_with_contract_range_mismatch_preserves_reviewed_repair_
 
 #[tokio::test]
 async fn serial_adapter_rejects_a_reviewed_incompatible_first_upgrade() {
+    incompatible_serial_upgrade(false).await;
+    incompatible_serial_upgrade(true).await;
+}
+
+async fn incompatible_serial_upgrade(remove_route: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut old = paired_manifest(SERVICE);
     old.runtime.parallel = false;
+    if remove_route {
+        old.routes =
+            serde_json::from_value(serde_json::json!([{"method":"GET","path":"/notes"}])).unwrap();
+        old.permissions
+            .required
+            .push("route:register:/notes".into());
+    }
     let original = Notes {
         contract: old.clone(),
         activations: Default::default(),
@@ -306,7 +318,9 @@ async fn serial_adapter_rejects_a_reviewed_incompatible_first_upgrade() {
         }))
         .unwrap(),
     );
-    next.settings.defaults = serde_json::json!({"changed":true});
+    if !remove_route {
+        next.settings.defaults = serde_json::json!({"changed":true});
+    }
     let candidate = package(root, &next, &key);
     let preview = pm.inspect_spec(&candidate.spec).await.unwrap();
     let request = PluginUpdateRequest {

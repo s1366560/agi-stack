@@ -154,6 +154,28 @@ fn draining_a_legacy_provider_requires_an_exact_authorized_extension() {
     assert!(!can_drain_legacy(&old, &new, &[]));
     assert!(!can_drain_legacy(&old, &new, &["other"]));
     assert!(can_drain_legacy(&old, &new, &[added]));
+    assert!(classify_replacement(&old, &new, &[], false).is_err());
+    assert_eq!(
+        classify_replacement(&old, &new, &[added], false),
+        Ok(ReplacementMode::Normal)
+    );
+    // A replica sees the final grant set, including unchanged permissions.
+    let grants: Vec<_> = new
+        .permissions
+        .required
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        classify_replacement(&old, &new, &grants, true),
+        Ok(ReplacementMode::Normal)
+    );
+    let mut routes = old.clone();
+    routes.routes = serde_json::from_value(json!([{"method":"GET","path":"/notes"}])).unwrap();
+    assert!(classify_replacement(&routes, &new, &grants, true).is_err());
+    let mut renamed = old.clone();
+    renamed.permissions.required[0] = "event:request:host.service.other".into();
+    assert!(classify_replacement(&renamed, &new, &grants, true).is_err());
     new.permissions.required.remove(1);
     assert!(!can_drain_legacy(&old, &new, &[added]));
 }
