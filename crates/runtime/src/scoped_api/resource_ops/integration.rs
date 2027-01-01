@@ -21,7 +21,7 @@ impl ZeroPrivilegePlugin for Module {
             "schema_version":"3.0", "id":ID, "name":"Harness", "version":"1.0.0",
             "runtime":{"kind":"wasm_module","entry":"backend/plugin.wasm","parallel":true},
             "delivery":{"abi_major":3,"data_read_min":1,"data_read_max":1,"data_write":1},
-            "permissions":{"required":["event:request:host.harness","llm:use","storage:journal:self",
+            "permissions":{"required":["event:request:host.harness","llm:use","storage:journal:self","desktop:input",
                 "event:handle:session.run","route:register:/sessions/{id}",
                 "event:request:cua.permission.review"]},
             "events":{"handles":[{"topic":"session.run"}]},
@@ -339,5 +339,56 @@ fn staged_resource_policy_binds_before_commit_and_cannot_publish_a_rejected_choi
             .mount_plugin(Arc::new(Module::default()), None, None)
             .await
             .unwrap();
+    });
+}
+
+#[test]
+fn staged_policy_inspects_grants_without_enabling_desktop_input() {
+    futures::executor::block_on(async {
+        let kernel = HostKernel::new("desktop");
+        let prepared = Arc::new(OnceLock::new());
+        let saved = prepared.clone();
+        kernel
+            .register_policy_resource_port(
+                ID,
+                PORT,
+                "host_port:harness:v1",
+                &["desktop:input"],
+                move |host| {
+                    let saved = saved.clone();
+                    async move {
+                        let caller = PrincipalContext::system();
+                        assert!(host.private_candidate());
+                        assert!(host
+                            .require_capability(&caller.tenant_id, "desktop:input")
+                            .is_err());
+                        let choice = host
+                            .resource_policy(&caller, "choose.command", json!({"name":"test"}))
+                            .await?;
+                        assert_eq!(choice, json!({"choice":"test"}));
+                        assert!(host
+                            .require_capability(&caller.tenant_id, "desktop:input")
+                            .is_err());
+                        assert!(saved.set(host.clone()).is_ok());
+                        host.resource_operations(|_| Ok(()), |_, _| None)
+                    }
+                },
+            )
+            .unwrap();
+        let batch = kernel.defer_lifecycle([ID]).unwrap();
+        let _fiber = batch
+            .view()
+            .run(kernel.mount_plugin(Arc::new(Module::default()), None, None))
+            .await
+            .unwrap();
+        let host = prepared.get().unwrap();
+        let caller = PrincipalContext::system();
+        let choose = || host.resource_policy(&caller, "choose.command", json!({"name":"test"}));
+        // Mount privilege expires immediately, even before the commit runs.
+        assert!(batch.view().run(choose()).await.is_err());
+        batch.commit().await;
+        assert!(choose().await.is_ok());
+        kernel.permissions().revoke_plugin_grants(ID);
+        assert!(choose().await.is_err());
     });
 }

@@ -195,12 +195,17 @@ impl ScopedHostApi {
         let port = self.resources.port.ok_or_else(denied)?;
         let cap = format!("event:request:{port}");
         let check = || {
-            if !self.resource_execution_active() && !self.resources.mounting_policy() {
+            let active = self.resource_execution_active();
+            let mounting = self.resources.mounting_policy();
+            if !active && !mounting {
                 return Err(denied());
             }
             self.require_capability(&caller.tenant_id, &cap)?;
+            // A staged, import-free policy only inspects the grants. It
+            // cannot invoke the underlying resources before publication.
+            let probe = mounting && !active && self.private_candidate();
             for grant in self.resources.preparing {
-                self.require_capability(&caller.tenant_id, grant)?;
+                self.check_grant(&caller.tenant_id, grant, probe)?;
             }
             Ok(())
         };

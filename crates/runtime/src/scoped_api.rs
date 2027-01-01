@@ -250,7 +250,16 @@ impl ScopedHostApi {
 
     /// Validate a live grant before accessing a private native resource.
     pub fn require_capability(&self, tenant_id: &str, capability: &str) -> RuntimeResult<()> {
-        self.check_scope(tenant_id, capability)?;
+        self.check_grant(tenant_id, capability, false)
+    }
+
+    fn check_grant(
+        &self,
+        tenant_id: &str,
+        capability: &str,
+        allow_candidate_probe: bool,
+    ) -> RuntimeResult<()> {
+        self.check_scope_with_candidate(tenant_id, capability, None, allow_candidate_probe)?;
         self.kernel
             .permissions()
             .check_plugin_capability(&self.plugin_id, tenant_id, capability)
@@ -261,7 +270,7 @@ impl ScopedHostApi {
             })?;
         // A concurrent publication can swap grants after the first ownership
         // check. A previous row must never consume its successor's grant.
-        self.check_scope(tenant_id, capability)
+        self.check_scope_with_candidate(tenant_id, capability, None, allow_candidate_probe)
     }
 
     // ---- Routes API ----
