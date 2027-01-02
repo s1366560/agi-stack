@@ -367,7 +367,14 @@ test('automations can land before a compatible signed desktop ships, but cannot 
   const root = path.resolve(import.meta.dirname, '../..');
   const workspace = loadWorkspaceInventory(root);
   const envelope = workspace.byId.get(AUTOMATIONS);
-  const inventory = { ...workspace, officialPlugins: [envelope] };
+  // This fixture's entire market is the envelope and its two previously
+  // published components. The dependency check also visits curated packages
+  // through byId, so don't leak the rest of the checkout into that market.
+  const allPlugins = [envelope, ...COMPONENTS.map(id => workspace.byId.get(id))];
+  const inventory = {
+    ...workspace, officialPlugins: allPlugins, curatedPlugins: [], allPlugins,
+    byId: new Map(allPlugins.map(plugin => [plugin.id, plugin])),
+  };
   const read = file => JSON.parse(fs.readFileSync(path.join(root, 'market', file), 'utf8'));
   const previous = read('release-state.json');
   const policy = read('host-compatibility.json');
