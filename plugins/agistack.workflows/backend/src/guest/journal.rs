@@ -170,7 +170,11 @@ pub(super) async fn commit_run(
 ) -> Result<i64, PluginError> {
     let payload = serde_json::to_string(record)
         .map_err(|_| PluginError::new("storage", "failed to encode workflow checkpoint"))?;
-    for _ in 0..16 {
+    let expires_at_ms = (record.status == "running")
+        .then_some(record.lease_expires_at_ms)
+        .flatten();
+    let mut claim = crate::contention::CheckpointRetry::new(expected_seq);
+    loop {
         let loaded = host.journal_load(perm).await?;
         let (rev, state_body) = match loaded {
             Some(l) => (l.revision, l.body),
@@ -179,9 +183,7 @@ pub(super) async fn commit_run(
         let current_seq = read_run_entry(host, perm, &record.run_id, None)
             .await?
             .map_or(0, |(s, _)| s);
-        if current_seq != expected_seq {
-            return Err(PluginError::new("conflict", "stale workflow claim"));
-        }
+        claim.validate_claim(current_seq)?;
         let seq = rev
             .checked_add(1)
             .ok_or_else(|| PluginError::new("storage", "workflow journal sequence overflow"))?;
@@ -210,17 +212,15 @@ pub(super) async fn commit_run(
                     append,
                     trim: Vec::new(),
                     admit_policy,
-                    expires_at_ms: (record.status == "running")
-                        .then_some(record.lease_expires_at_ms)
-                        .flatten(),
+                    expires_at_ms,
                 },
             )
             .await?;
         if res.committed {
             return Ok(seq);
         }
+        claim.after_miss(host.clock_now_ms().await?, expires_at_ms)?;
     }
-    Err(PluginError::new("conflict", "workflow journal contention"))
 }
 
 pub(super) fn is_orphaned_running(
