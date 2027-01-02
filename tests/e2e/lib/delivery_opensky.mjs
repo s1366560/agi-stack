@@ -1,6 +1,7 @@
 // Observe the same control preference that the text guest includes in its
 // system prompt through the runtime skill. No display or microphone required.
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -109,4 +110,14 @@ async function verifyLearning(host, patched, auth) {
   assert.equal(saved.description, patched ? lessonUpdated : lessonOriginal);
   assert.deepEqual(saved.steps.map(step=>step.raw_line),['click Save','click_control Save']);
   assert.deepEqual(await host.json('GET',root+'workflows/'+saved.id,{auth}),saved);
+}
+
+// Use the same two signed, verified archives as the desktop matrix. Only
+// hardware and the approval dialog are simulated in this second kernel.
+export function verifyRecordedOpensky(base, patch) {
+  execFileSync('cargo', ['test', '--locked', '-p', 'agistack-guest-adapters',
+    '--test', 'opensky_learning', '--', '--ignored'], {
+    stdio:'inherit',
+    env:{...process.env, AGISTACK_LESSON_BASE:base, AGISTACK_LESSON_PATCH:patch},
+  });
 }

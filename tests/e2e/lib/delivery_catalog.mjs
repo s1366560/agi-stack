@@ -12,6 +12,7 @@ import {descriptor, packRelease, patchVersion, probeKey} from './delivery_patch.
 import {projectsInputs, probeInputs, publicGrant} from './delivery_inputs.mjs';
 import {publicProbeEnv} from './public_upgrade_probes.mjs';
 import {policyEnv,verifyPolicy} from './delivery_policy.mjs';
+import {verifyRecordedOpensky} from './delivery_opensky.mjs';
 
 export const envelope = 'automations';
 export const children = ['orchestration', 'workflows'];
@@ -99,6 +100,9 @@ export function publishCatalog(t, profile) {
     current.set(prefix(id), publish(packRelease(kit, id, false)));
     next.set(prefix(id), publish(packRelease(kit, id, true)));
     const {runtime} = descriptor(id);
+    if (id === 'opensky' && process.env.AGISTACK_DELIVERY_BUILD === 'standalone') {
+      verifyRecordedOpensky(current.get(prefix(id)), next.get(prefix(id)));
+    }
     if (runtime.kind === 'wasm_module') {
       const wasm = archive => createHash('sha256').update(execFileSync('tar',
         ['-xzOf',archive,runtime.entry],{maxBuffer:64*1024*1024})).digest('hex');
