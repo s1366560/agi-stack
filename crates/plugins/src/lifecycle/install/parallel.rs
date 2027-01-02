@@ -666,11 +666,6 @@ impl PluginManager {
             validate_consumers(old, manifest, &all)?;
         }
         all.retain(|m| m.id != manifest.id);
-        for provided in &manifest.provides {
-            if all.iter().any(|other| provides(other, provided)) {
-                return Err(format!("conflicting provider for {provided}"));
-            }
-        }
         all.push(manifest.clone());
         let mut missing = BTreeSet::new();
         check_dependencies(

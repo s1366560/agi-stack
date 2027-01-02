@@ -21,7 +21,6 @@ use super::{
 };
 use crate::log_store::ParallelRelease;
 use crate::manifest::CompatibilityState;
-use crate::market_packs::provides;
 use crate::task_queue::PreparedTask;
 use crate::{PluginUpdateReviewDto, ResolvedRemotePackage};
 
@@ -462,14 +461,6 @@ impl PluginManager {
         }
         for member in &prepared {
             if member.intent.enabled {
-                for provided in &member.manifest.provides {
-                    if combined_active
-                        .iter()
-                        .any(|other| other.id != member.id && provides(other, provided))
-                    {
-                        return Err(format!("conflicting provider for {provided}"));
-                    }
-                }
                 let mut visiting = BTreeSet::new();
                 let mut done = BTreeSet::new();
                 let mut missing = BTreeSet::new();

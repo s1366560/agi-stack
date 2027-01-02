@@ -8,7 +8,7 @@ use crate::cluster_backend::{
     ClusterArtifactGcState, ClusterDesiredMutation, ClusterDesiredSnapshot,
 };
 use crate::lifecycle::install::parallel::parallel_checks::{
-    check_dependencies, validate_consumers,
+    accepts_dependency, check_dependencies, validate_consumers,
 };
 use crate::manager::PluginManager;
 use crate::market_packs::provides;
@@ -132,31 +132,7 @@ impl PluginManager {
             }
             return Ok(affected);
         }
-        // Expand only the reverse closure of this removal. Unrelated failures
-        // and emergency publisher revocations must not gate retirement.
-        let mut cursor = 0;
-        while cursor < affected.len() {
-            if let Some(provider) = catalog.get(&affected[cursor]) {
-                for consumer in catalog.values() {
-                    if !affected.contains(&consumer.id)
-                        && consumer
-                            .dependencies
-                            .iter()
-                            .any(|d| !d.optional && provides(provider, &d.target))
-                    {
-                        if !cascade {
-                            return Err(format!(
-                                "required dependency: {} depends on {}",
-                                consumer.id, provider.id
-                            ));
-                        }
-                        affected.push(consumer.id.clone());
-                    }
-                }
-            }
-            cursor += 1;
-        }
-        Ok(affected)
+        removal_scope(&catalog, affected, cascade)
     }
 
     // A batch may disable the entire closure together. Validate its final
@@ -238,14 +214,6 @@ impl PluginManager {
             if let Some(old) = replaced.get(&candidate.id) {
                 validate_consumers(old, candidate, &all)?;
             }
-            for target in &candidate.provides {
-                if all
-                    .iter()
-                    .any(|other| other.id != candidate.id && provides(other, target))
-                {
-                    return Err(format!("conflicting provider for {target}"));
-                }
-            }
             let mut missing = BTreeSet::new();
             check_dependencies(
                 candidate,
@@ -272,5 +240,84 @@ impl PluginManager {
             }
         }
         Ok(())
+    }
+}
+
+// Only remove consumers that would lose their last compatible provider. An
+// older writer may have admitted two providers; allow a repair that removes
+// one without cascading into consumers of the surviving implementation.
+fn removal_scope(
+    catalog: &BTreeMap<String, PluginManifestV2>,
+    mut affected: Vec<String>,
+    cascade: bool,
+) -> Result<Vec<String>, String> {
+    let mut cursor = 0;
+    while cursor < affected.len() {
+        if let Some(provider) = catalog.get(&affected[cursor]) {
+            for consumer in catalog.values() {
+                if !affected.contains(&consumer.id)
+                    && consumer.dependencies.iter().any(|d| {
+                        !d.optional
+                            && provides(provider, &d.target)
+                            && !catalog.values().any(|candidate| {
+                                !affected.contains(&candidate.id)
+                                    && candidate.id != consumer.id
+                                    && provides(candidate, &d.target)
+                                    && accepts_dependency(consumer, d, candidate)
+                            })
+                    })
+                {
+                    if !cascade {
+                        return Err(format!(
+                            "required dependency: {} depends on {}",
+                            consumer.id, provider.id
+                        ));
+                    }
+                    affected.push(consumer.id.clone());
+                }
+            }
+        }
+        cursor += 1;
+    }
+    Ok(affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agistack_runtime::{PluginDependencySpec, PluginRuntimeKind};
+
+    #[test]
+    fn repair_an_ambiguous_graph_without_retiring_a_supported_consumer() {
+        let plugin =
+            |id: &str| PluginManifestV2::new(id, id, "1.0.0", PluginRuntimeKind::Declarative);
+        let target = "capability:notes";
+        let mut a = plugin("test.alpha");
+        a.provides.push(target.into());
+        let mut b = plugin("test.beta");
+        b.provides.push(target.into());
+        let mut consumer = plugin("test.consumer");
+        consumer.dependencies.push(PluginDependencySpec {
+            target: target.into(),
+            version_range: Some("^1.0".into()),
+            optional: false,
+        });
+        let mut catalog = BTreeMap::from([
+            (a.id.clone(), a.clone()),
+            (b.id.clone(), b.clone()),
+            (consumer.id.clone(), consumer.clone()),
+        ]);
+        for cascade in [false, true] {
+            assert_eq!(
+                removal_scope(&catalog, vec![a.id.clone()], cascade).unwrap(),
+                [a.id.as_str()]
+            );
+        }
+        catalog.get_mut(&b.id).unwrap().version = "2.0.0".into();
+        assert!(removal_scope(&catalog, vec![a.id.clone()], false).is_err());
+        assert_eq!(
+            removal_scope(&catalog, vec![a.id.clone()], true).unwrap(),
+            [a.id, consumer.id]
+        );
     }
 }

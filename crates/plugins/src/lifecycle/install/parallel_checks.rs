@@ -303,6 +303,18 @@ pub(crate) fn classify_replacement(
     Ok(ReplacementMode::Normal)
 }
 
+pub(crate) fn accepts_dependency(
+    consumer: &PluginManifestV2,
+    dep: &agistack_runtime::PluginDependencySpec,
+    provider: &PluginManifestV2,
+) -> bool {
+    consumer.accepts_protocol(&dep.target, provider)
+        && dep
+            .version_range
+            .as_ref()
+            .is_none_or(|v| crate::semver_matches_range(&provider.version, v).unwrap_or(false))
+}
+
 // A provider may keep its callers running only when every existing
 // required edge still resolves to that provider under the new version.
 pub(crate) fn validate_consumers(
@@ -316,12 +328,7 @@ pub(crate) fn validate_consumers(
             .iter()
             .filter(|dep| !dep.optional && provides(old, &dep.target))
         {
-            if !provides(next, &dep.target)
-                || !consumer.accepts_protocol(&dep.target, next)
-                || dep.version_range.as_ref().is_some_and(|range| {
-                    !crate::semver_matches_range(&next.version, range).unwrap_or(false)
-                })
-            {
+            if !provides(next, &dep.target) || !accepts_dependency(consumer, dep, next) {
                 return Err(format!(
                     "{} requires compatible provider for {}",
                     consumer.id, dep.target
@@ -345,19 +352,24 @@ pub(crate) fn check_dependencies<'a>(
     if !visiting.insert(&m.id) {
         return Err(format!("circular dependency on {}", m.id));
     }
+    // A provider conflict is invalid even before any consumer is installed.
+    // Apply this to the prospective graph on install, batch change, activation
+    // and rollback, independent of the current replica's active registry.
+    for target in &m.provides {
+        if all
+            .iter()
+            .any(|other| other.id != m.id && provides(other, target))
+        {
+            return Err(format!("conflicting provider for {target}"));
+        }
+    }
     for dep in &m.dependencies {
         let mut found = all.iter().filter(|p| provides(p, &dep.target));
         let first = found.next();
         if found.next().is_some() {
             return Err(format!("conflicting providers for {}", dep.target));
         }
-        let selected = first.filter(|p| {
-            m.accepts_protocol(&dep.target, p)
-                && dep
-                    .version_range
-                    .as_ref()
-                    .is_none_or(|v| crate::semver_matches_range(&p.version, v).unwrap_or(false))
-        });
+        let selected = first.filter(|p| accepts_dependency(m, dep, p));
         if let Some(provider) = selected {
             check_dependencies(provider, all, visiting, done, missing)?;
         } else if dep.optional {
