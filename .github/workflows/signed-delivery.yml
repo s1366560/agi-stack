@@ -97,6 +97,9 @@ jobs:
           echo "AGISTACK_HISTORY_WRITER=$PWD/target/delivery-history/agistack-host" >> "$GITHUB_ENV"
       - name: Verify signed releases, convergence and retirement
         env:
+          # Keep the runtime scheduler identical across runners while both
+          # replicas serve the fixed-rate workload and reconcile releases.
+          TOKIO_WORKER_THREADS: "4"
           AGISTACK_DELIVERY_BUILD: ${{ matrix.build }}
           AGISTACK_IMAGE_INPUT: ${{ matrix.build == 'release' && 'target/delivery-image' || '' }}
         run: make test-plugin-matrix

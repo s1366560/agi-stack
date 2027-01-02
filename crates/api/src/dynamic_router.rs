@@ -150,6 +150,39 @@ pub async fn dispatch_plugin_subpath(
     dispatch_plugin_route_inner(state, plugin_id, relative, method, headers, query, body).await
 }
 
+pub(crate) fn unpinned(headers: &HeaderMap, query: &BTreeMap<String, String>) -> bool {
+    !headers.contains_key("x-agistack-plugin-generation")
+        && !headers.contains_key("x-agistack-ui-lease")
+        && !query.contains_key("__agistack_generation")
+        && !query.contains_key("__agistack_lease")
+}
+
+/// Reauthorize before a first dispatch when the local handler changed during
+/// authentication, or a caller's explicit generation needs cluster catch-up.
+/// Never replay the request or consume its credentials a second time.
+pub(crate) async fn refresh_execution(
+    state: &ApiState,
+    resolved: &mut ResolvedPrincipal,
+    catch_up: bool,
+) -> Result<agistack_runtime::ExecutionBinding, Response> {
+    if catch_up {
+        use agistack_plugins::CatchUpOutcome;
+        match crate::plugin_sync_catchup::try_data_plane_catchup(state).await {
+            CatchUpOutcome::Converged => {}
+            CatchUpOutcome::TimedOut | CatchUpOutcome::Degraded => {
+                return Err(crate::plugin_sync_catchup::plugin_syncing_503_response());
+            }
+            CatchUpOutcome::AlreadyCurrent => return Err(StatusCode::CONFLICT.into_response()),
+        }
+    }
+    revalidate_post_catchup_membership_and_governance(state, resolved).await?;
+    state
+        .kernel
+        .events()
+        .bind_execution(&ScopePath::Global, &resolved.principal)
+        .map_err(|_| StatusCode::FORBIDDEN.into_response())
+}
+
 pub(crate) async fn revalidate_post_catchup_membership_and_governance(
     state: &ApiState,
     resolved: &mut ResolvedPrincipal,
@@ -419,17 +452,22 @@ async fn dispatch_plugin_route_inner(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let mut unchanged = binding
+    let same_contract = |route: &agistack_runtime::MatchedRoute| {
+        route.info == matched.info && route.path_params == matched.path_params
+    };
+    let current = binding
         .run(async {
             state
                 .kernel
                 .routes()
                 .match_route(&plugin_id, &method_str, &relative_path)
-                .is_some_and(|current| {
-                    current.info == matched.info && Arc::ptr_eq(&current.handler, &matched.handler)
-                })
         })
         .await;
+    let compatible = current.as_ref().filter(|route| same_contract(route));
+    let mut unchanged =
+        compatible.is_some_and(|route| Arc::ptr_eq(&route.handler, &matched.handler));
+    let replacement = compatible.is_some() && !unchanged && unpinned(&headers, &query);
+    drop(current);
     let require_session =
         state.plugin_manager.session_ui(&plugin_id) && headers.contains_key("x-agistack-ui-lease");
     let mut activation = resolve_activation(
@@ -441,98 +479,77 @@ async fn dispatch_plugin_route_inner(
         matched.path_params.get("id").map(String::as_str),
         require_session,
     );
-    // [I6][R1-C1] Post-auth stale generation catch-up in cluster mode: drop the old binding first
-    // so unload/reload does not conflict, re-verify membership/governance, re-bind, and re-verify
-    // the converged route's auth mode, permission, superadmin gate, and activation.
-    if matches!(activation, ActivationResolution::Stale) && state.plugin_manager.is_cluster_mode() {
+    let catch_up =
+        matches!(activation, ActivationResolution::Stale) && state.plugin_manager.is_cluster_mode();
+    if replacement || catch_up {
         drop(binding);
-        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
-            agistack_plugins::CatchUpOutcome::Converged => {
-                if let Err(resp) =
-                    revalidate_post_catchup_membership_and_governance(&state, &mut resolved).await
-                {
-                    return resp;
-                }
-                let Ok(next_binding) = state
+        binding = match refresh_execution(&state, &mut resolved, catch_up).await {
+            Ok(next) => next,
+            Err(resp) => return resp,
+        };
+        let refreshed = binding
+            .run(async {
+                state
                     .kernel
-                    .events()
-                    .bind_execution(&ScopePath::Global, &resolved.principal)
-                else {
-                    return StatusCode::FORBIDDEN.into_response();
-                };
-                binding = next_binding;
-                let refreshed = binding
-                    .run(async {
-                        state
-                            .kernel
-                            .routes()
-                            .match_route(&plugin_id, &method_str, &relative_path)
-                    })
-                    .await;
-                if let Some(next_matched) = refreshed {
-                    if let Err(resp) = check_post_catchup_auth_mode(
-                        &state,
-                        &resolved.principal,
-                        next_matched.info.auth,
-                        &headers,
-                        None,
-                    ) {
-                        return resp;
-                    }
-                    if let Err(resp) = check_route_permission(
-                        &state,
-                        &resolved.principal,
-                        next_matched.info.permission.as_ref(),
-                        true,
-                    ) {
-                        return resp;
-                    }
-                    if crate::governance::requires_cloud_platform_superadmin(
-                        state.require_auth,
-                        &plugin_id,
-                        &method_str,
-                        &relative_path,
-                    ) && !resolved.principal.is_platform_superadmin()
-                    {
-                        state.metrics.record_auth_failure(
-                            crate::metrics::AuthMethodLabel::from_auth_method(
-                                &resolved.principal.auth_method,
-                            ),
-                            crate::metrics::AuthFailureReason::Forbidden,
-                        );
-                        return (
-                            StatusCode::FORBIDDEN,
-                            Json(json!({
-                                "error": "forbidden",
-                                "message": "global cloud-sandbox provider configuration requires platform superadmin"
-                            })),
-                        )
-                            .into_response();
-                    }
-                    let next_req_session = state.plugin_manager.session_ui(&plugin_id)
-                        && headers.contains_key("x-agistack-ui-lease");
-                    activation = resolve_activation(
-                        &state,
-                        &plugin_id,
-                        &resolved.principal,
-                        &headers,
-                        &query,
-                        next_matched.path_params.get("id").map(String::as_str),
-                        next_req_session,
-                    );
-                    matched = next_matched;
-                    unchanged = true;
-                } else {
-                    unchanged = false;
-                }
+                    .routes()
+                    .match_route(&plugin_id, &method_str, &relative_path)
+            })
+            .await;
+        if let Some(next_matched) = refreshed.filter(|route| !replacement || same_contract(route)) {
+            if let Err(resp) = check_post_catchup_auth_mode(
+                &state,
+                &resolved.principal,
+                next_matched.info.auth,
+                &headers,
+                None,
+            ) {
+                return resp;
             }
-            agistack_plugins::CatchUpOutcome::TimedOut
-            | agistack_plugins::CatchUpOutcome::Degraded => {
-                return crate::plugin_sync_catchup::plugin_syncing_503_response();
+            if let Err(resp) = check_route_permission(
+                &state,
+                &resolved.principal,
+                next_matched.info.permission.as_ref(),
+                true,
+            ) {
+                return resp;
             }
-            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {
-                return StatusCode::CONFLICT.into_response();
+            if crate::governance::requires_cloud_platform_superadmin(
+                state.require_auth,
+                &plugin_id,
+                &method_str,
+                &relative_path,
+            ) && !resolved.principal.is_platform_superadmin()
+            {
+                state.metrics.record_auth_failure(
+                    crate::metrics::AuthMethodLabel::from_auth_method(
+                        &resolved.principal.auth_method,
+                    ),
+                    crate::metrics::AuthFailureReason::Forbidden,
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "forbidden",
+                        "message": "global cloud-sandbox provider configuration requires platform superadmin"
+                    })),
+                )
+                    .into_response();
             }
+            let next_req_session = state.plugin_manager.session_ui(&plugin_id)
+                && headers.contains_key("x-agistack-ui-lease");
+            activation = resolve_activation(
+                &state,
+                &plugin_id,
+                &resolved.principal,
+                &headers,
+                &query,
+                next_matched.path_params.get("id").map(String::as_str),
+                next_req_session,
+            );
+            matched = next_matched;
+            unchanged = true;
+        } else {
+            unchanged = false;
         }
     }
     let principal = resolved.principal;

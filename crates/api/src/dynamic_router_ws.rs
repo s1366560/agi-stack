@@ -22,8 +22,9 @@ use futures::{SinkExt, StreamExt};
 use serde_json::json;
 
 use crate::dynamic_router::{
-    check_post_catchup_auth_mode, check_route_permission,
+    check_post_catchup_auth_mode, check_route_permission, refresh_execution,
     revalidate_post_catchup_membership_and_governance, sanitize_query_params, stale_activation,
+    unpinned,
 };
 use crate::state::{ApiState, ResolvedPrincipal, ShutdownSignal, WsAuthSessionOutcome};
 
@@ -471,79 +472,53 @@ pub async fn dispatch_plugin_ws(
         else {
             return StatusCode::FORBIDDEN.into_response();
         };
-        let mut unchanged = binding
-            .run(async {
-                state
-                    .kernel
-                    .ws_routes()
-                    .match_ws(&plugin_id, &relative)
-                    .is_some_and(|current| {
-                        current.info == matched.info
-                            && Arc::ptr_eq(&current.handler, &matched.handler)
-                    })
-            })
+        let same_contract = |route: &MatchedWsRoute| {
+            route.info == matched.info && route.path_params == matched.path_params
+        };
+        let current = binding
+            .run(async { state.kernel.ws_routes().match_ws(&plugin_id, &relative) })
             .await;
+        let compatible = current.as_ref().filter(|route| same_contract(route));
+        let mut unchanged =
+            compatible.is_some_and(|route| Arc::ptr_eq(&route.handler, &matched.handler));
+        let replacement = compatible.is_some() && !unchanged && unpinned(&headers, &query);
+        drop(current);
         let mut stale = stale_activation(&state, &plugin_id, &resolved.principal, &headers, &query);
-        // [I6][R1-C1] Post-auth stale generation catch-up in cluster mode.
-        if stale && state.plugin_manager.is_cluster_mode() {
+        let catch_up = stale && state.plugin_manager.is_cluster_mode();
+        if replacement || catch_up {
             drop(binding);
-            match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
-                agistack_plugins::CatchUpOutcome::Converged => {
-                    if let Err(resp) =
-                        revalidate_post_catchup_membership_and_governance(&state, &mut resolved)
-                            .await
-                    {
-                        return resp;
-                    }
-                    let Ok(next_binding) = state
-                        .kernel
-                        .events()
-                        .bind_execution(&ScopePath::Global, &resolved.principal)
-                    else {
-                        return StatusCode::FORBIDDEN.into_response();
-                    };
-                    binding = next_binding;
-                    let refreshed = binding
-                        .run(async { state.kernel.ws_routes().match_ws(&plugin_id, &relative) })
-                        .await;
-                    if let Some(next_matched) = refreshed {
-                        if let Err(resp) = check_post_catchup_auth_mode(
-                            &state,
-                            &resolved.principal,
-                            next_matched.info.auth,
-                            &headers,
-                            query.get("ticket").map(String::as_str),
-                        ) {
-                            return resp;
-                        }
-                        if let Err(resp) = check_route_permission(
-                            &state,
-                            &resolved.principal,
-                            next_matched.info.permission.as_ref(),
-                            false,
-                        ) {
-                            return resp;
-                        }
-                        matched = next_matched;
-                        unchanged = true;
-                        stale = stale_activation(
-                            &state,
-                            &plugin_id,
-                            &resolved.principal,
-                            &headers,
-                            &query,
-                        );
-                    } else {
-                        unchanged = false;
-                    }
+            binding = match refresh_execution(&state, &mut resolved, catch_up).await {
+                Ok(next) => next,
+                Err(resp) => return resp,
+            };
+            let refreshed = binding
+                .run(async { state.kernel.ws_routes().match_ws(&plugin_id, &relative) })
+                .await;
+            if let Some(next_matched) =
+                refreshed.filter(|route| !replacement || same_contract(route))
+            {
+                if let Err(resp) = check_post_catchup_auth_mode(
+                    &state,
+                    &resolved.principal,
+                    next_matched.info.auth,
+                    &headers,
+                    query.get("ticket").map(String::as_str),
+                ) {
+                    return resp;
                 }
-                agistack_plugins::CatchUpOutcome::TimedOut
-                | agistack_plugins::CatchUpOutcome::Degraded => {
-                    return crate::plugin_sync_catchup::plugin_syncing_503_response();
+                if let Err(resp) = check_route_permission(
+                    &state,
+                    &resolved.principal,
+                    next_matched.info.permission.as_ref(),
+                    false,
+                ) {
+                    return resp;
                 }
-                agistack_plugins::CatchUpOutcome::AlreadyCurrent => {
-                    return StatusCode::CONFLICT.into_response();
-                }
+                matched = next_matched;
+                unchanged = true;
+                stale = stale_activation(&state, &plugin_id, &resolved.principal, &headers, &query);
+            } else {
+                unchanged = false;
             }
         }
         if !unchanged || stale {
