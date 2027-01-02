@@ -7,10 +7,10 @@ import {dirname, join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {promisify} from 'node:util';
 import {assertBinaryExists, REPO_ROOT} from './env.mjs';
-import {patchSource} from './delivery_patch.mjs';
+import {patchSource,descriptor} from './delivery_patch.mjs';
 import {packTimeout} from './signed_packages.mjs';
 
-const cli = join(dirname(assertBinaryExists('host')), 'agistack-plugin');
+const cli = process.env.AGISTACK_E2E_PUBLISHER_BIN ?? join(dirname(assertBinaryExists('host')), 'agistack-plugin');
 const inputs = process.env.AGISTACK_E2E_DELIVERY_INPUTS;
 assert.ok(inputs);
 mkdirSync(inputs, {mode:0o700});
@@ -24,12 +24,19 @@ async function pack() {
     const stage = mkdtempSync(join(tmpdir(),'delivery-source-'));
     try {
       copyFileSync(join(REPO_ROOT,'rust-toolchain.toml'),join(stage,'rust-toolchain.toml'));
-      for (const variant of ['base','patch']) {
+      for (const variant of id==='workflows' ? ['base','patch','negative'] : ['base','patch']) {
         const dir = join(inputs,variant,id);
-        const source = variant==='base' ? join(REPO_ROOT,'plugins','agistack.'+id) : patchSource(stage,id);
+        const source = variant==='base' ? join(REPO_ROOT,'plugins','agistack.'+id) : patchSource(stage,id,variant==='negative');
+        if (variant!=='base' && descriptor(id).runtime.kind==='wasm_module') {
+          // Convert the monorepo lock to this one guest's temporary workspace
+          // before the locked publisher build. Never resolve new versions online.
+          await promisify(execFile)('cargo',['metadata','--format-version=1','--offline','--no-default-features',
+            '--filter-platform','wasm32-unknown-unknown','--manifest-path',join(source,'backend/Cargo.toml')],
+          {maxBuffer:64*1024*1024});
+        }
         mkdirSync(dir,{recursive:true});
         console.log('Building',variant,id);
-        await promisify(execFile)(cli,['pack',source,'--out-dir',dir],
+        await promisify(execFile)(cli,['pack',source,'--locked','--out-dir',dir],
           {timeout:packTimeout('pack'),maxBuffer:16*1024*1024});
       }
     } finally {

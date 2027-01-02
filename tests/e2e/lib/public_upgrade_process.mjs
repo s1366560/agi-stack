@@ -223,7 +223,9 @@ export async function processProbe(ctx) {
         const content = 'isolated-' + stage;
         const path = 'probe-' + stage + '.txt';
         writeFileSync(join(workspaceDir, path), content);
-        assert.ok((await tool(stage, 'read', { path })).includes(content));
+        const result = await tool(stage, 'read', { path });
+        assert.ok(result.includes(content));
+        if (ctx.delivery) assert.equal(result.includes('[delivery-v2]'),stage==='updated');
       };
     case 'agistack.cua':
       return async stage => {

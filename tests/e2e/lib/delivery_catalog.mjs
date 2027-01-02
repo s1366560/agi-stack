@@ -69,11 +69,14 @@ export function publishCatalog(t, profile) {
   });
   const lifecycle = {after:cleanup=>cleanups.push(cleanup)};
   const {dir, publish, verifyIndex} = market(kit);
-  const contract = JSON.parse(execFileSync(binary, ['export-contracts', '--require-plugin-host']));
-  if (process.env.AGISTACK_DELIVERY_BUILD === 'release') {
-    assert.ok(Object.keys(contract.service_contracts).length, 'release must exercise the migration features');
+  const args = ['export-contracts', '--require-plugin-host'];
+  const image = process.env.AGISTACK_DELIVERY_IMAGE;
+  if (process.env.AGISTACK_DELIVERY_BUILD==='release' && profile==='cloud') assert.ok(image);
+  const contract = JSON.parse(image ? execFileSync('docker',['run','--rm',image,...args]) : execFileSync(binary,args));
+  if (process.env.AGISTACK_DELIVERY_BUILD==='migration') {
+    assert.ok(Object.keys(contract.service_contracts).length>0,'missing migration adapters');
   } else {
-    assert.deepEqual(contract.service_contracts, {}, 'standalone distribution must omit legacy services');
+    assert.deepEqual(contract.service_contracts, {}, 'shipping binaries must omit migration adapters');
   }
   const ids = readdirSync(join(REPO_ROOT,'plugins'), {withFileTypes:true})
     .filter(d => d.isDirectory() && d.name.startsWith('agistack.'))
@@ -112,8 +115,13 @@ export function publishCatalog(t, profile) {
   changed.set(prefix('orchestration'), next.get(prefix('orchestration')));
   const siblingPatch = publish(buildAutomationRelease(kit, changed, kit.stage,
     patchVersion(patchVersion(descriptor(envelope).version))));
-  verifyIndex([...current.values(), ...next.values(), old, patch, siblingPatch]);
-  return {kit, lifecycle, binary, frozen, ids, order, dir, current, next, old, patch, siblingPatch};
+  const broken = publish(packRelease(kit,'workflows','negative'));
+  const brokenMembers = new Map(current);
+  brokenMembers.set(prefix('workflows'),broken);
+  const brokenEnvelope = publish(buildAutomationRelease(kit,brokenMembers,kit.stage,
+    patchVersion(patchVersion(patchVersion(descriptor(envelope).version)))));
+  verifyIndex([...current.values(), ...next.values(), old, patch, siblingPatch, broken, brokenEnvelope]);
+  return {kit, lifecycle, binary, frozen, ids, order, dir, current, next, old, patch, siblingPatch, broken, brokenEnvelope};
 }
 
 export function livePeers(rows, except) {
@@ -121,9 +129,9 @@ export function livePeers(rows, except) {
     [r.id,[r.state,r.enabled,r.version,[...r.permissions_granted].sort()]]));
 }
 
-export async function probeRelease(host, auth, row, id, patched, grants, sessionId) {
+export async function probeRelease(host, auth, row, id, patched, grants, sessionId, overrideVersion) {
   const manifest = descriptor(id);
-  const v = patched ? patchVersion(manifest.version) : manifest.version;
+  const v = overrideVersion ?? (patched ? patchVersion(manifest.version) : manifest.version);
   assert.equal(row?.state, 'active', id);
   assert.equal(row.version, v, id);
   assert.equal(row.enabled, true, id);
@@ -151,7 +159,7 @@ export async function probeRelease(host, auth, row, id, patched, grants, session
   const url = '/api/v1/p/' + manifest.id + route.path.replace('{id}', sessionId);
   const reply = await host.request('GET',url,{auth,query:{[probeKey]:1,...(id==='rightbar'?{width:768}:{})}});
   assert.equal(reply.status,200,id + " GET " + route.path);
-  assert.equal(reply.text === manifest.id + '@' + patchVersion(manifest.version), patched,
+  assert.equal(reply.text === manifest.id + '@' + (overrideVersion ?? patchVersion(manifest.version)), patched,
     id + ' guest probe returned HTTP ' + reply.status);
   return reply.status;
 }

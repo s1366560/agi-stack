@@ -37,9 +37,14 @@ export function publicProbeEnv(workspaceDir) {
   };
 }
 
-function botProbe({ id, profile, get, post, mock, botTimeoutMs = 20000 }) {
+function botProbe({ id, profile, get, post, mock, onRestore, delivery, botTimeoutMs = 20000 }) {
   const target = id === 'agistack.bot-acp' ? acpTarget : id === 'agistack.bot-agent-bridge' ? 'agent:default' : null;
   const completed = new Map();
+  onRestore?.(async get => {
+    if (!completed.size) return;
+    const {tasks}=await get(bot+'/snapshot');
+    for (const [key,text] of completed) assert.ok(tasks.find(t=>t.task_id===key)?.result.includes(text),key);
+  });
   return async stage => {
     const caps = await get(bot + '/capabilities');
     if (target === acpTarget && profile === 'cloud') {
@@ -58,12 +63,14 @@ function botProbe({ id, profile, get, post, mock, botTimeoutMs = 20000 }) {
     const objective = 'objective-' + tag;
     let assigned = false;
     const privateRequests = [];
+    const decisions = [];
     mock.setDefaultTurn(({ body }) => {
       const tool = body.tools?.find(t => t.function?.name === 'bot_decide');
       if (!tool) {
         privateRequests.push(JSON.stringify(body.messages));
         return { text:'Agent received ' + objective };
       }
+      decisions.push(JSON.stringify(body.messages));
       const actions = tool.function.parameters.properties.action.enum;
       if (target && !assigned && actions.includes('delegate')) {
         assigned = true;
@@ -81,6 +88,13 @@ function botProbe({ id, profile, get, post, mock, botTimeoutMs = 20000 }) {
         return ['completed', 'failed', 'unknown', 'cancelled'].includes(root?.state) && tasks;
       }, { timeoutMs:botTimeoutMs, label:id + ' ' + stage + ' response' });
       assert.equal(privateRequests.length, target === 'agent:default' ? 1 : 0);
+      if (delivery && !target) {
+        assert.ok(decisions.length);
+        assert.equal(decisions[0].includes('[delivery-v2]'), stage==='updated');
+      }
+      if (delivery && target==='agent:default') {
+        assert.equal(privateRequests[0].includes('[delivery-v2]'),stage==='updated');
+      }
       if (privateRequests.length) {
         assert.ok(privateRequests[0].includes(objective));
         for (const prior of completed.values()) assert.ok(!privateRequests[0].includes(prior));
@@ -90,6 +104,9 @@ function botProbe({ id, profile, get, post, mock, botTimeoutMs = 20000 }) {
         const children = tasks.filter(t => t.root_task_id === receipt.task_id && t.target === target);
         assert.equal(children.length, 1);
         assert.ok(children[0].last_heartbeat_ms > 0, 'bridge push persisted');
+        if (delivery && target===acpTarget) {
+          assert.equal(children[0].result.includes('[delivery-v2]'),stage==='updated');
+        }
         completed.set(children[0].task_id, objective);
       }
       for (const [key, text] of completed) {
@@ -177,6 +194,10 @@ export async function businessProbe(options) {
     case 'agistack.bot-acp':
       return botProbe(options);
     case 'agistack.deliverables':
+      options.onRestore?.(async get => {
+        const rows = await get(plugin + '/sessions/' + sessionId + '/deliverables');
+        for (const [title,content] of records) assert.ok(rows.some(r => r.title===title && r.content===content));
+      });
       return async stage => {
         const title = 'Report ' + stage;
         await invoke('present_deliverable', { kind:'report', title, content:'Text ' + stage });
@@ -186,10 +207,19 @@ export async function businessProbe(options) {
         for (const row of rows) assert.equal(row.content, records.get(row.title));
       };
     case 'agistack.memory-graph':
+      options.onRestore?.(async get => {
+        const rows = await get(plugin + '/memories');
+        for (const [key,item] of records) {
+          const row=rows.find(r=>r.id===key);
+          assert.equal(row?.title,item.title);
+          assert.equal(row.content,item.content);
+        }
+      });
       return async stage => {
         const memory = { title:'Memory ' + stage, content:'Note ' + stage };
         const saved = await post(plugin + '/memories', memory);
         assert.ok(saved.id && !records.has(saved.id));
+        if (options.delivery) assert.equal(saved.title,(stage==='updated'?'[delivery-v2] ':'')+memory.title);
         // The prior signed guest only declares DELETE on this path. Rollback
         // must remove the edit route while retaining previously edited rows.
         const edit = { ...memory, content:'Edited ' + stage };
@@ -198,7 +228,9 @@ export async function businessProbe(options) {
         });
         const editable = options.editableMemory || stage === 'updated';
         assert.equal(response.status, editable ? 200 : 404);
-        records.set(saved.id, editable ? edit : memory);
+        const expected = editable ? edit : memory;
+        if (options.delivery && stage==='updated' && editable) expected.title='[delivery-v2] '+memory.title;
+        records.set(saved.id,expected);
         const rows = await get(plugin + '/memories');
         for (const [key, item] of records) {
           const row = rows.find(r => r.id === key);
@@ -217,6 +249,10 @@ export async function businessProbe(options) {
         assert.ok(Array.isArray(panel.audit));
       };
     case 'agistack.orchestration':
+      options.onRestore?.(async get => {
+        const rows = await get(plugin + '/schedules?scope=' + encodeURIComponent(sessionId));
+        for (const [key,title] of records) assert.equal(rows.find(r=>r.id===key)?.title,title);
+      });
       return async stage => {
         const path = plugin + '/schedules';
         const saved = await post(path, {
@@ -226,8 +262,35 @@ export async function businessProbe(options) {
         records.set(saved.id, stage);
         const rows = await get(path + '?scope=' + encodeURIComponent(sessionId));
         for (const [key, title] of records) assert.equal(rows.find(r => r.id === key)?.title, title);
+        if (options.delivery) {
+          const {session_id:sid}=await host.createSession({title:'Schedule '+stage},auth);
+          const job=await waitUntil(async()=>{
+            const reply=await host.request('POST',path,{auth,json:{
+              scope_id:sid,kind:'after',after_seconds:1,title:stage,prompt:'send '+sid,
+            }});
+            if (reply.status===409 && reply.json?.error==='runtime error: schedule writer changed') return false;
+            assert.equal(reply.status,200);
+            return reply.json;
+          },{label:'schedule writer',timeoutMs:20000});
+          const events=async get=>get(api+'agent-runtime/sessions/'+sid+'/events');
+          const check=async get=>{
+            const all=await events(get);
+            const messages=findEventsByType(all,'user_message');
+            assert.equal(messages.length,1);
+            const body=JSON.stringify(messages[0]);
+            assert.ok(body.includes(job.id+'@'+job.next_fire_at_ms));
+            assert.ok(body.includes(stage==='updated'?'[Delivery Trigger: ':'[Scheduled Trigger: '));
+          };
+          await waitUntil(async()=>findEventsByType(await events(get),'turn_end').length,
+            {label:'completed scheduled message '+sid,timeoutMs:90000});
+          await check(get);
+          options.onRestore(check);
+        }
       };
     case 'agistack.plan-todo': {
+      options.onRestore?.(async get => {
+        for (const [sid,title] of records) assert.equal((await get(plugin+'/sessions/'+sid+'/plan')).title,title);
+      });
       // Plans pin their creating artifact. A new release needs its own
       // session, even while the previous approval is still live.
       return async stage => {
@@ -304,6 +367,7 @@ export async function businessProbe(options) {
         const source = 'return "result-' + stage + '-" + (6 * 7);';
         const text = await invoke('run_code', { source });
         assert.ok(text.includes('result-' + stage + '-42'));
+        if (options.delivery) assert.equal(text.includes('[delivery-v2]'),stage==='updated');
       };
     case 'agistack.skills-rules': {
       const dir = join(workspaceDir, '.agents/skills/public-upgrade');
@@ -328,13 +392,24 @@ export async function businessProbe(options) {
         for (const item of board.tasks) assert.equal(item.subject, records.get(item.id));
       };
     case 'agistack.workflows': {
-      const workflow = 'upgrade-' + randomUUID().slice(0, 8);
       const path = plugin + '/workflows';
-      await post(path, { id:workflow, name:'Compute', steps:[{ kind:'ptc_script', id:'product', source:'return 6 * 7;' }] });
-      return async () => {
-        const run = await post(path + '/' + workflow + '/run', { session_id:sessionId });
-        assert.equal(run.status, 'completed');
-        assert.deepEqual(run.steps.map(step => step.output), ['42']);
+      options.onRestore?.(async get => {
+        const items = await get(path);
+        for (const key of records.keys()) assert.ok(items.some(row => row.id === key), key);
+      });
+      return async stage => {
+        const workflow = 'upgrade-' + randomUUID().slice(0, 8);
+        const value = 42 + records.size;
+        const created = await host.request('POST', path, {auth,json:{
+          id:workflow, name:'Compute ' + stage, steps:[{ kind:'ptc_script', id:'product', source:'return 6 * 7 + ' + records.size + ';' }],
+        }});
+        assert.equal(created.status,200,'create workflow ' + stage + ' HTTP ' + created.status + ' ' + created.text.slice(0,140));
+        records.set(workflow,String(value));
+        for (const [key,expected] of records) {
+          const run = await post(path + '/' + key + '/run', { session_id:sessionId });
+          assert.equal(run.status, 'completed');
+          assert.deepEqual(run.steps.map(step => step.output), [expected]);
+        }
       };
     }
     case 'agistack.opensky': {

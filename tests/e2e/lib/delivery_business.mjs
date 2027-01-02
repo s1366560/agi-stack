@@ -6,12 +6,20 @@ import {realpathSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {createServer} from 'node:http';
+import {startMockCubeSandboxServer} from './phase_mocks.mjs';
 import {startMockLlm} from './mock_llm.mjs';
 import {businessProbe} from './public_upgrade_probes.mjs';
 import {processProbe} from './public_upgrade_process.mjs';
 import {approveFixtureTools,findToolResults} from './scenario_helpers.mjs';
 
 const base = '/api/v1/p/agistack.';
+
+// A deliberate regression must fail the very same business assertion as a
+// normal candidate. A generic HTTP failure or a missing probe cannot pass it.
+export async function exerciseUpdate(run, negative) {
+  if (!negative) return run('updated');
+  await assert.rejects(() => run('updated'), /create workflow updated HTTP 400 .*CREATE_REGRESSION/);
+}
 
 // A real credential-free evaluation catalog round trip. Only the external
 // evaluation control service is substituted. The host supplies the identity.
@@ -50,6 +58,13 @@ export async function evaluationService(lifecycle) {
   };
 }
 
+export async function fixtureWorkspace(lifecycle) {
+  const workspaceFiles=new Map();
+  const cube=await startMockCubeSandboxServer({workspaceFiles});
+  lifecycle.after(()=>cube.close());
+  return {...cube,workspaceFiles};
+}
+
 export async function fixtureModel(lifecycle, replicas) {
   const mock = await startMockLlm();
   lifecycle.after(() => mock.close());
@@ -59,16 +74,38 @@ export async function fixtureModel(lifecycle, replicas) {
   return mock;
 }
 
-export async function exerciseBusiness({host,auth}, mock, name, workspaceDir) {
+export async function exerciseBusiness(replica, mock, name, workspaceDir) {
+  const checks = [];
+  const run = await scenario(replica, mock, name, workspaceDir, check => checks.push(check));
+  run.restore = async ({host,auth}) => {
+    const get = path => host.json('GET',path,{auth});
+    for (const check of checks) await check(get);
+  };
+  return run;
+}
+
+async function scenario({host,auth,cube}, mock, name, workspaceDir, onRestore) {
   const profile = auth ? 'cloud' : 'desktop';
   const get = path => host.json('GET',path,{auth});
   const post = (path,json) => host.json('POST',path,{auth,json,timeoutMs:90000});
   const id = 'agistack.' + name;
+  if (cube && ['tools-workspace','cloud-sandbox'].includes(name)) {
+    const path=base+'cloud-sandbox';
+    const status=await get(path+'/status');
+    if (status.cubesandbox_api_url!==cube.url) {
+      const result=await post(path+'/configure',{active_provider:'cubesandbox',
+        cubesandbox_api_url:cube.url,cubesandbox_proxy_node_ip:cube.proxyNodeIp,
+        cubesandbox_proxy_port:cube.proxyPort});
+      assert.equal(result.ok,true);
+    }
+  }
   const {session_id:sessionId} = await host.createSession({title:'Delivery ' + name},auth);
   const session = base + 'agent-runtime/sessions/' + sessionId;
+  onRestore(async get => { await get(session + '/events'); });
   const ctx = {
+    onRestore,
     profile,host,auth,get,post,id,sessionId,workspaceDir,mock,
-    editableMemory:true,delegatedManagement:true,durableVolume:!!auth,botTimeoutMs:90000,
+    delivery:true,editableMemory:true,delegatedManagement:true,durableVolume:!!auth,botTimeoutMs:90000,
   };
   async function invoke(tool,args) {
     const call = randomUUID();
@@ -80,7 +117,7 @@ export async function exerciseBusiness({host,auth}, mock, name, workspaceDir) {
     assert.equal(turn.reason,'completed',tool);
     const rows = findToolResults(await get(session + '/events'),call);
     assert.equal(rows.length,1,tool);
-    assert.equal(rows[0].is_error,false,tool);
+    assert.equal(rows[0].is_error,false,tool+' '+rows[0].content[0].text.slice(0,200));
     return rows[0].content[0].text;
   }
   switch (name) {
@@ -164,12 +201,29 @@ export async function exerciseBusiness({host,auth}, mock, name, workspaceDir) {
             .includes('Delivery fixture'));
         }
       };
-    case 'tools-workspace':
-      if (!auth) return processProbe(ctx);
-      return async () => {
+    case 'cloud-sandbox':
+    case 'tools-workspace': {
+      if (name==='tools-workspace' && !auth) return processProbe(ctx);
+      const status = name==='cloud-sandbox' ? await businessProbe(ctx) : async () => {
         const {tools} = await get(base + 'tools-workspace/status');
         assert.ok(tools.includes('read'));
       };
+      return async stage => {
+        await status(stage);
+        if (!cube) return;
+        const from=cube.requests.length;
+        const result=await post(base+'cloud-sandbox/test');
+        assert.equal(result.healthy,true,JSON.stringify(result));
+        assert.ok(cube.requests.slice(from).some(r=>r.path==='/sandboxes'));
+        const file='delivery-'+randomUUID()+'.txt';
+        const content='fixture-'+randomUUID();
+        cube.workspaceFiles.set(file,content);
+        const output=await invoke('read',{path:file});
+        assert.ok(output.includes(content),'workspace file missing from sandbox response');
+        assert.ok(cube.requests.slice(from).some(r=>r.path==='/files'));
+        assert.equal(output.includes('[delivery-v2]'),name==='tools-workspace' && stage==='updated');
+      };
+    }
     case 'cua': {
       const path = base + 'cua/access/';
       const decision = {id:'com.demo.blocked',decision:'always_deny'};
@@ -187,8 +241,23 @@ export async function exerciseBusiness({host,auth}, mock, name, workspaceDir) {
         }
       };
     }
-    case 'rightbar':
-      return processProbe(ctx);
+    case 'rightbar': {
+      const checkSlots = await processProbe(ctx);
+      return async stage => {
+        await checkSlots(stage);
+        const {slots} = await get('/api/v1/ui/assembly');
+        const {module_url:entry} = slots.find(s=>s.plugin_id===id && s.slot==='workspace.rightbar');
+        const lease = await post('/api/v1/ui/leases',{plugin_id:id,entry,scope:sessionId});
+        try {
+          const module = await host.request('GET',lease.entry,{auth});
+          assert.equal(module.status,200);
+          assert.ok(module.text.length);
+          assert.equal(await get(base+'rightbar/layout?width=768'),stage==='updated'?2:3);
+        } finally {
+          await host.json('DELETE','/api/v1/ui/leases/'+lease.lease_id,{auth});
+        }
+      };
+    }
     default:
       return businessProbe(ctx);
   }

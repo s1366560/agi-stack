@@ -2,15 +2,15 @@
 // real local market and installation queue, and keep one host running through
 // all switches. No checkout versions or persistent publisher keys are changed.
 import assert from 'node:assert/strict';
-import {accessSync, constants, readFileSync, writeFileSync} from 'node:fs';
+import {accessSync, constants, cpSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {basename, join} from 'node:path';
 import test from 'node:test';
 import {startMockBrowserBridgeServer} from './lib/mcp_stdio.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {releaseTimeout} from './lib/signed_packages.mjs';
 import {connectDeliveryMarket} from './lib/delivery_remote.mjs';
-import {exerciseBusiness,fixtureModel} from './lib/delivery_business.mjs';
-import {descriptor, patchVersion} from './lib/delivery_patch.mjs';
+import {exerciseBusiness,exerciseUpdate,fixtureModel} from './lib/delivery_business.mjs';
+import {brokenVersion,descriptor} from './lib/delivery_patch.mjs';
 import {api, prefix, control, envelope, children, digest, livePeers, publishCatalog, probeRelease} from './lib/delivery_catalog.mjs';
 
 function peerSnapshot(host, except) {
@@ -35,7 +35,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
 }, async t => {
   const clangd = process.env.AGISTACK_TEST_CLANGD || '/usr/bin/clangd';
   accessSync(clangd, constants.X_OK);
-  const {kit,lifecycle,binary,frozen,ids,order,dir,current,next,old,patch,siblingPatch} = publishCatalog(t,'desktop');
+  const {kit,lifecycle,binary,frozen,order,current,next,old,patch,siblingPatch,broken,brokenEnvelope} = publishCatalog(t,'desktop');
   let host, bridge;
   lifecycle.after(async () => {
     await host?.stop();
@@ -67,7 +67,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
       [opensky.id]: {granted_permissions: openskyGrants},
     },
   }), {flag: 'wx'});
-  const options = {...kit.options, skipDefaultPlugins:true, extraArgs:['--local-market-dir', dir]};
+  const options = {...kit.options, skipDefaultPlugins:true};
   host = await startHost(options);
   let pid = host.child.pid;
   const get = path => host.json('GET', path);
@@ -79,12 +79,6 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     assert.equal(task.needs_restart, false, id);
     assert.equal(host.child.pid, pid);
   }
-  // Check local catalog discovery separately before registering the HTTP
-  // market. No installation or replacement receives a publisher file path.
-  const refresh = await post(api + '/market/indexes/refresh', {index_id:'agistack-local'});
-  assert.ok(refresh.some(r => r.id === 'agistack-local' && r.ok));
-  const {items} = await get(api + '/market/search?index_id=agistack-local&page_size=100');
-  assert.equal(items.length, ids.length);
   const remote = await connectDeliveryMarket(kit,lifecycle,[{host}]);
   async function install(file) {
     const job = await remote.install(file);
@@ -96,12 +90,40 @@ test('every signed plugin upgrades and rolls back independently on one standalon
   const {session_id} = await host.createSession({title:'Delivery continuity'});
   const mock = await fixtureModel(lifecycle,[{host}]);
 
-  async function probe(id, patched) {
+  async function probe(id, patched, negative=false) {
     const row = (await programs()).find(p => p.id === prefix(id));
-    return probeRelease(host,undefined,row,id,patched,grants,session_id);
+    return probeRelease(host,undefined,row,id,patched,grants,session_id,negative ? brokenVersion(id) : undefined);
   }
 
-  async function roundTrip(id, member = "workflows") {
+  // Verify the exact rollback point without stopping the long-lived consumer.
+  // Never share the live SQLite, vault, or plugin ledger with the cold reader.
+  async function recover(id,subject,run,originalStatus) {
+    const dir=mkdtempSync(join(kit.stage,'restore-'));
+    const snapshot=peerSnapshot(host,[]);
+    const dataDir=join(dir,'data');
+    let fresh;
+    try {
+      cpSync(host.dataDir,dataDir,{recursive:true,mode:constants.COPYFILE_FICLONE,
+        filter:file=>!lstatSync(file).isSocket() && !file.endsWith('-shm')});
+      fresh=await startHost({...options,dataDir});
+      assert.notEqual(fresh.child.pid,pid);
+      assert.deepEqual(peerSnapshot(fresh,[]),snapshot);
+      const rows=(await fresh.json('GET',api)).plugins;
+      const row=rows.find(p=>p.id===prefix(subject));
+      assert.equal(await probeRelease(fresh,undefined,row,subject,false,grants,session_id),originalStatus);
+      await run.restore({host:fresh});
+      const cold=await exerciseBusiness({host:fresh},mock,subject,kit.options.workspaceDir);
+      await cold('cold');
+      assert.equal(host.child.exitCode,null);
+      assert.deepEqual(peerSnapshot(host,[]),snapshot);
+      console.log('Desktop cold rollback',id,subject);
+    } finally {
+      await fresh?.stop();
+      rmSync(dir,{recursive:true,force:true});
+    }
+  }
+
+  async function roundTrip(id, member = "workflows", negative = false) {
     const bundle = id === envelope;
     const subject = bundle ? member : id;
     const other = children.find(name=>name!==subject);
@@ -114,23 +136,16 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     const run = await exerciseBusiness({host},mock,subject,kit.options.workspaceDir);
     const originalStatus = await probe(subject, false);
     await run('original');
-    const item = items.find(it => it.id === prefix(id));
-    const firstPatch = patchVersion(descriptor(id).version);
     const second = bundle && member === 'orchestration';
-    const target = second ? patchVersion(firstPatch) : firstPatch;
-    const spec = item?.versions.find(it => it.version === target)?.install_spec;
-    assert.ok(spec, 'missing market candidate for ' + id);
-    const packagePath = bundle ? (second ? siblingPatch : patch) : next.get(prefix(id));
-    // Local specs pin archive bytes. Approval binds extracted files and trust.
-    assert.equal(spec.split('#').at(-1), digest(packagePath));
+    const packagePath = negative ? (bundle ? brokenEnvelope : broken) : bundle ? (second ? siblingPatch : patch) : next.get(prefix(id));
     const update = await remote.update(packagePath,host);
     applied(await host.pollPluginTask(update.id,{timeoutMs:120000}), id);
     const live = await view(id);
     assert.equal(live.previous_artifact, before.artifact, id);
     assert.notEqual(live.artifact, before.artifact, id);
     assert.ok(BigInt(live.revision) > BigInt(before.revision), id);
-    const patchedStatus = await probe(subject, true);
-    await run('updated');
+    const patchedStatus = await probe(subject, true, negative);
+    await exerciseUpdate(run,negative);
     if (descriptor(id).runtime.kind === 'mcp') assert.notEqual(patchedStatus,originalStatus,id);
     assert.deepEqual(peerSnapshot(host, changing), fixed);
     assert.deepEqual(await otherLives(), beforeLives, 'other plugin active state changed: '+id);
@@ -147,12 +162,16 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     assert.deepEqual(peerSnapshot(host, changing), fixed);
     assert.deepEqual(await otherLives(), beforeLives, 'other plugin active state changed: '+id);
     if (bundle) assert.deepEqual(await view(other), sibling);
-    console.log('Desktop updated and restored',id);
+    await remote.withdraw(host);
+    await recover(id,subject,run,originalStatus);
+    console.log(negative?'Desktop rejected broken creation and restored':'Desktop updated and restored',id);
   }
   for (const id of order) await roundTrip(id);
+  await roundTrip('workflows','workflows',true);
   await install(old);
   await roundTrip(envelope);
   await roundTrip(envelope, 'orchestration');
+  await roundTrip(envelope,'workflows',true);
   assert.equal(host.child.pid, pid);
   remote.assertDownloaded();
   const restored = peerSnapshot(host, []);
@@ -179,6 +198,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     assert.equal(row.can_uninstall,true);
     await roundTrip(member);
   }
+  await roundTrip('workflows','workflows',true);
   assert.equal(digest(binary), frozen);
   t.diagnostic('detached and independently updated and restored both children');
 });

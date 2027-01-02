@@ -6,6 +6,7 @@ import { createReadStream, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { basename, join } from 'node:path';
 import { makeSigner } from '../../../scripts/plugin-governance/market-fixtures.mjs';
+import {descriptor} from './delivery_patch.mjs';
 import { waitUntil } from './env.mjs';
 
 const api = '/api/v1/plugins';
@@ -60,22 +61,39 @@ async function publish(kit, lifecycle) {
       assert.equal(basename(file), name);
       assert.equal(createHash('sha256').update(readFileSync(file)).digest('hex'), sha256);
       assert.ok(!files.has(path), name);
-      files.set(path, file);
-      downloads.set(name, { id, version, key, path, sha256 });
+      downloads.set(name, { id, version, key, path, sha256, file });
       entry.download_url = origin + path;
     }
   }
-  const bytes = Buffer.from(JSON.stringify(catalog));
-  files.set(indexPath, bytes);
-  files.set(indexPath + '.sig', signer.signBytes(bytes));
-  return { downloads, fetched, count: catalog.packages.length, index: {
+  // The mirror starts with only baseline releases. Expose one candidate,
+  // then withdraw it after rollback. The consumer cannot read unpublished bytes.
+  function select(candidate) {
+    const live = structuredClone(catalog);
+    files.clear();
+    for (const pkg of live.packages) {
+      const base = descriptor(pkg.id.slice('agistack.'.length)).version;
+      pkg.versions = pkg.versions.filter(row => {
+        const item = downloads.get(pkg.id+'-'+row.version+'.agipkg');
+        if (row.version!==base && item!==candidate) return false;
+        files.set(item.path,item.file);
+        return true;
+      });
+      assert.equal(pkg.versions.length,pkg.id===candidate?.id ? 2 : 1,pkg.id);
+      pkg.version = pkg.id===candidate?.id ? candidate.version : base;
+    }
+    const bytes = Buffer.from(JSON.stringify(live));
+    files.set(indexPath, bytes);
+    files.set(indexPath + '.sig', signer.signBytes(bytes));
+  }
+  select();
+  return { select, downloads, fetched, count: catalog.packages.length, index: {
     id: indexId, name: 'Delivery HTTP', kind: 'dsh_v1', public_key: signer.pubB64,
     url: origin + indexPath, enabled: true, priority: 1,
   } };
 }
 
 export async function connectDeliveryMarket(kit, lifecycle, replicas, synced) {
-  const { index, count, fetched, downloads } = await publish(kit, lifecycle);
+  const { index, count, fetched, downloads, select } = await publish(kit, lifecycle);
   const { host, auth } = replicas[0];
   for (const replica of replicas) await allowDeliveryMarket(replica);
   const indexes = api + '/market/indexes';
@@ -99,7 +117,33 @@ export async function connectDeliveryMarket(kit, lifecycle, replicas, synced) {
   for (const replica of replicas) await refresh(replica);
   for (const path of [indexPath, indexPath + '.sig']) assert.ok(fetched.get(path) >= replicas.length);
 
+  let published;
+  async function publishOne(file, targets) {
+    const candidate = file && downloads.get(basename(file));
+    if (file) assert.ok(candidate);
+    const focus = candidate ?? published;
+    assert.ok(focus,'withdraw requires a published candidate');
+    const base = descriptor(focus.id.slice('agistack.'.length)).version;
+    const expected = [base,...(candidate ? [candidate.version] : [])].sort();
+    select(candidate);
+    for (const replica of targets) {
+      const before = fetched.get(indexPath);
+      await refresh(replica);
+      assert.ok(fetched.get(indexPath)>before,'refresh did not fetch new index');
+      const {items}=await replica.host.json('GET',api+'/market/search?index_id='+indexId+'&page_size=100',
+        {auth:replica.auth});
+      const row=items.find(item=>item.id===focus.id);
+      assert.ok(row,'missing refreshed market entry '+focus.id);
+      assert.deepEqual(row.versions.map(v=>v.version).sort(),expected,focus.id);
+      for (const v of row.versions) {
+        assert.equal(v.sha256,downloads.get(focus.id+'-'+v.version+'.agipkg').sha256);
+      }
+    }
+    published=candidate;
+  }
+
   async function submit(file, update, client = host) {
+    if (update) await publishOne(file, auth ? replicas : [{host:client}]);
     const post = (url, json) => client.json('POST', api + url, { auth, json });
     const item = downloads.get(basename(file));
     assert.ok(item, 'unpublished archive ' + basename(file));
@@ -121,6 +165,7 @@ export async function connectDeliveryMarket(kit, lifecycle, replicas, synced) {
   }
   return {
     refresh,
+    withdraw: client => publishOne(null,auth ? replicas : [{host:client}]),
     install: (file, client) => submit(file, false, client),
     update: (file, client) => submit(file, true, client),
     assertDownloaded() {

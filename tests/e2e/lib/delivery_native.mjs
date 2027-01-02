@@ -34,7 +34,10 @@ export function compileProgram(stage, source, id, version) {
     : '[profile.dev]\ndebug = 0\nincremental = false\n[profile.dev.package."'+program+'"]\nstrip = "symbols"';
   writeFileSync(manifest,draft + '\n[workspace]\n[workspace.package]\n' + dependencies + '\n' + profile + '\n');
   const target = resolve(process.env.CARGO_TARGET_DIR ?? join(REPO_ROOT,'target'));
-  execFileSync('cargo',['build',...(release ? ['--release'] : []),'--offline','--manifest-path',manifest,'--target-dir',target],
+  const platform = execFileSync('rustc',['-vV'],{encoding:'utf8'}).match(/^host: (.+)$/m)[1];
+  execFileSync('cargo',['metadata','--format-version=1','--offline','--filter-platform',platform,
+    '--manifest-path',manifest],{stdio:['ignore','ignore','inherit']});
+  execFileSync('cargo',['build',...(release ? ['--release'] : []),'--offline','--locked','--manifest-path',manifest,'--target-dir',target],
     {stdio:['ignore','ignore','inherit']});
   const out = join(source,'programs',os+'-'+arch);
   mkdirSync(out,{recursive:true});

@@ -356,6 +356,7 @@ export async function startMockCubeSandboxServer(options = {}) {
   const requests = [];
   const killSignals = [];
   const sandboxes = new Map();
+  const volumes = new Map();
   let tracker = null;
 
   const server = http.createServer(async (req, res) => {
@@ -390,11 +391,30 @@ export async function startMockCubeSandboxServer(options = {}) {
         sendJson(res, 503, { error: 'CubeSandbox control plane unavailable' });
         return;
       }
+      if (options.workspaceFiles) {
+        if (req.method==='POST' && ['/volumes','/v2/volumes'].includes(pathname)) {
+          const volume = {volumeID:body.name,name:body.name,driver:body.driver};
+          volumes.set(volume.name,volume);
+          return sendJson(res,201,volume);
+        }
+        if (req.method==='GET' && pathname==='/volumes') return sendJson(res,200,[...volumes.values()]);
+        if (req.method==='GET' && pathname.startsWith('/volumes/')) {
+          const volume=volumes.get(pathname.split('/').at(-1));
+          return sendJson(res,volume?200:404,volume||{});
+        }
+        if (req.method==='GET' && pathname==='/files') {
+          const name=new URL(req.url,'http://localhost').searchParams.get('path')?.split('/').at(-1);
+          const bytes=options.workspaceFiles.get(name);
+          res.writeHead(bytes===undefined?404:200).end(bytes);
+          return;
+        }
+      }
       if (req.method === 'GET' && pathname === '/sandboxes') { sendJson(res, 200, [...sandboxes.values()]); return; }
       if (req.method === 'POST' && pathname === '/sandboxes') {
         seq += 1;
         const sandboxID = `cube-sbx-${seq}`;
         const record = { sandboxID, templateID: body?.templateID || 'base', state: 'running', metadata: body?.metadata || {}, envdAccessToken: `cube-tok-${seq}`, domain: 'cube.local' };
+        if (options.workspaceFiles) record.volumeMounts=body.volumeMounts??[];
         sandboxes.set(sandboxID, record);
         sendJson(res, 201, record);
         return;
