@@ -281,11 +281,16 @@ export async function businessProbe(options) {
             const answers=findEventsByType(all,'assistant_message');
             assert.equal(answers.length,1);
             assert.ok(JSON.stringify(answers[0]).includes('mock-default-response'));
-            const messages=findEventsByType(all,'user_message');
+            // Installed skills contribute injected context in a user_message
+            // event. Only the scheduled input itself has the user origin.
+            const messages=findEventsByType(all,'user_message')
+              .filter(row=>getEventData(row).source?.kind!=='injected');
             assert.equal(messages.length,1);
-            const body=JSON.stringify(messages[0]);
-            assert.ok(body.includes(job.id+'@'+job.next_fire_at_ms));
-            assert.ok(body.includes(stage==='updated'?'[Delivery Trigger: ':'[Scheduled Trigger: '));
+            const trigger=stage==='updated'?'Delivery':'Scheduled';
+            const data=getEventData(messages[0]);
+            assert.equal(data.source.kind,'user');
+            assert.equal(data.content[0].text,
+              '['+trigger+' Trigger: '+stage+']\n[Occurrence '+job.id+'@'+job.next_fire_at_ms+']\nsend '+sid);
           };
           await waitUntil(async()=>findEventsByType(await events(get),'turn_end').length,
             {label:'completed scheduled message '+sid,timeoutMs:90000});
