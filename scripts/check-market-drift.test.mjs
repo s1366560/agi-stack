@@ -44,6 +44,8 @@ function makeFixture(signer, { generatedAt = '2026-12-25T01:00:00Z', assetUpdate
     description: 'Demo plugin',
     versions: [{
       version: '1.0.0',
+      dependencies: [],
+      provides: [],
       signer_key_id: signer.keyId,
       sha256: SHA_A,
       download_url: downloadUrl,
@@ -300,6 +302,8 @@ test('evaluateMarketDrift verifies curated 4-source multi-version and prerelease
     `https://github.com/s1366560/agi-stack/releases/download/${encodeURIComponent(`${id}@${ver}`)}/${id}-${ver}.agipkg`;
   const mkVer = (id, ver) => ({
     version: ver,
+    dependencies: [],
+    provides: [],
     signer_key_id: signer.keyId,
     sha256: SHA_A,
     download_url: assetUrl(id, ver),
@@ -485,6 +489,30 @@ test('hidden legacy caps suppress only v1 and hidden allowlist members cannot re
       assert.throws(check, /mismatch|missing|excluded/i);
     }
   }
+});
+
+test('v3 drift distinguishes a historical receipt from a new release with unknown dependencies', () => {
+  const kp = makeSigner();
+  const fx = makeFixture(kp);
+  const v3 = { ...JSON.parse(fx.v2Bytes), version: 3, schema_version: 3,
+    release_policy: { schema_version: 1, releases: [] } };
+  const [pkg] = v3.packages;
+  delete pkg.versions[0].dependencies;
+  delete pkg.versions[0].provides;
+  for (const name of ['v1', 'v2']) {
+    const doc = JSON.parse(fx[name + 'Bytes']);
+    doc.packages[0].versions = pkg.versions;
+    const bytes = Buffer.from(JSON.stringify(doc));
+    fx[name + 'Bytes'] = bytes;
+    fx[name + 'SigBytes'] = kp.sign(bytes);
+  }
+  const v3Bytes = Buffer.from(JSON.stringify(v3));
+  const inspect = exported => evaluateMarketDrift({
+    ...fx, v3Bytes, v3SigBytes: kp.sign(v3Bytes),
+    releaseState: { packages: { [pkg.id]: { exported_versions: exported } } },
+  });
+  assert.equal(inspect([pkg.version]).needsPublish, false);
+  assert.throws(() => inspect(['0.9.0']), /requires unavailable provider metadata/);
 });
 
 test('schema 3.0 stays in v3, with identical generation and signer across indexes', () => {

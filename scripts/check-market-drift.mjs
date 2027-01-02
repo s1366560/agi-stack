@@ -262,6 +262,7 @@ export function evaluateMarketDrift({
   curatedReleases = [],
   githubReleases,
   releasePlan = null,
+  releaseState = null,
 }) {
   const v1Sig = verifyDetachedIndexSignature(v1Bytes, v1SigBytes, trustedKeys);
   const v2Sig = verifyDetachedIndexSignature(v2Bytes, v2SigBytes, trustedKeys);
@@ -278,7 +279,7 @@ export function evaluateMarketDrift({
     }
   }
   const v3 = v3Bytes ? JSON.parse(v3Bytes.toString('utf8')) : null;
-  checkDualIndexPublication({ v1, v2, v3, policy, marketPolicy, releases: officialReleases });
+  checkDualIndexPublication({ v1, v2, v3, policy, marketPolicy, releases: officialReleases, releaseState });
   const current = v3 ?? v2;
   const distribution = indexMarketPolicy(marketPolicy);
 
@@ -549,6 +550,7 @@ async function runCli() {
       curatedReleases,
       githubReleases,
       releasePlan,
+      releaseState: existsSync(releaseStatePath) ? JSON.parse(readFileSync(releaseStatePath, 'utf8')) : null,
     });
   } catch (error) {
     result = {
