@@ -26,13 +26,14 @@ function fixture() {
       return record ? [record] : [];
     },
     host:{
-      async createSession() {
-        assert.ok(index!==1 || !state.paused,'sent fresh session to a stopped peer');
-        return {session_id:'session-'+(++sessions)};
-      },
-      async json(method,path,{json}) {
+      async json(method,path,{json,timeoutMs}) {
         assert.equal(method,'POST');
         if (path.endsWith('/workflows')) return {};
+        if (path.endsWith('/sessions')) {
+          assert.ok(index!==1 || !state.paused,'sent fresh session to a stopped peer');
+          assert.ok(timeoutMs<=30001,'session creation must use the workflow deadline');
+          return {session_id:'session-'+(++sessions)};
+        }
         if (state.paused && index===0) {
           state.writes++;
           await state.gate?.promise;

@@ -26,7 +26,11 @@ export async function workflowContinuity(replicas, mock) {
   async function prepare(index,scheduled=performance.now()) {
     const replica = replicas[index];
     const started = performance.now();
-    const {session_id} = await replica.host.createSession({title:'Handoff'},replica.auth);
+    const budget = scheduled+limit-started;
+    assert.ok(budget>0,'workflow sample missed its deadline');
+    const {session_id} = await post(replica,'/api/v1/p/agistack.agent-runtime/sessions',
+      {title:'Handoff'},budget);
+    assert.ok(session_id);
     const ready = performance.now();
     return async (queued=false) => {
       // Charge the scheduled start, session creation and full workflow to one
