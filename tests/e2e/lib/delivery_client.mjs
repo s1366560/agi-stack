@@ -16,27 +16,57 @@ export function clientArgs() {
 export async function exercisePanels(page,version,{switchLayout=false}={}) {
   await page.getByTestId('nav-view-agistack.agent-runtime:chat').click();
   await chat(page).getByTestId('composer-plus-btn').waitFor();
-  const button = chat(page).getByTestId('toggle-rightbar-btn');
-  const sidebar = layoutFrame(page).getByTestId('right-sidebar-host');
+  const agent = chat(page);
+  const button = agent.getByTestId('toggle-rightbar-btn');
+  // The host reflects each panel state back into the Agent frame after
+  // applying the layout. Wait for that acknowledgement before toggling again.
+  const pressed = state => agent.locator('[data-testid="toggle-rightbar-btn"][aria-pressed="'+state+'"]');
   await button.waitFor();
-  if (!await sidebar.isVisible()) await button.click();
-  await sidebar.waitFor();
-  const frame = page.locator(guestSelector('agistack.rightbar','workspace.rightbar',version));
-  if (switchLayout && !await frame.count()) {
-    // Electron deliberately preserves its workspace across reloads. Follow
-    // the user's explicit switch flow while the original layout is usable.
-    const layout=layoutFrame(page);
-    await layout.getByTestId('rightbar-settings-btn').click();
-    await layout.getByTestId('rightbar-use-published').click();
-    await frame.waitFor();
-    await sidebar.waitFor();
+  if (await button.getAttribute('aria-pressed')==='false') await pressed(false).press('Enter');
+  await pressed(true).waitFor();
+
+  const current = page.locator(guestSelector('agistack.rightbar','workspace.rightbar'));
+  const published = page.locator(guestSelector('agistack.rightbar','workspace.rightbar',version));
+  const visible = layoutFrame(page).getByTestId('right-sidebar-host');
+  await visible.waitFor();
+  const previous = await current.getAttribute('data-lease');
+  assert.ok(previous);
+  const switching = switchLayout && !await published.count();
+  if (switching) {
+    // Electron preserves its workspace across reloads. Keep the old layout
+    // usable until the user explicitly requests the published version.
+    await visible.getByTestId('rightbar-settings-btn').press('Enter');
+    await visible.getByTestId('rightbar-settings').getByTestId('rightbar-use-published').click();
   }
-  assert.ok(await frame.getAttribute('data-lease'));
-  await assertGuestBoundary(sidebar);
-  await button.click();
-  await sidebar.waitFor({state:'hidden'});
-  await button.click();
+
+  // Check the versioned guest itself throughout. A retired frame or a
+  // replacement wrapper cannot acknowledge a successful reopen.
+  const sidebar = published.contentFrame().getByTestId('right-sidebar-host');
   await sidebar.waitFor();
+  await pressed(true).waitFor();
+  const lease = await published.getAttribute('data-lease');
+  assert.ok(lease);
+  if (switching) assert.notEqual(lease,previous);
+  await assertGuestBoundary(sidebar);
+  async function reopen() {
+    await pressed(true).press('Enter');
+    await pressed(false).waitFor();
+    await sidebar.waitFor({state:'hidden'});
+    await pressed(false).press('Enter');
+    await pressed(true).waitFor();
+    await sidebar.waitFor();
+    assert.equal(await published.getAttribute('data-lease'),lease);
+  }
+  const guide = sidebar.getByTestId('rightbar-settings-btn');
+  const settings = sidebar.getByTestId('rightbar-settings');
+  await guide.press('Enter');
+  await settings.waitFor();
+  await reopen();
+  await settings.getByRole('button',{name:/^(Done|完成)$/}).press('Enter');
+  await guide.waitFor();
+  await reopen();
+  await guide.waitFor();
+  return lease;
 }
 
 export async function renderRightbar({host,auth,adminEmail,adminPassword},version) {

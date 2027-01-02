@@ -46,15 +46,21 @@ export async function verifyPackagedUpdates({kit,lifecycle,order,current,next,ol
       const path = control(id);
       const view = () => get(path+'/release');
       const original = await view();
+      let layoutLease;
       const verify = async version => {
         const installed = (await rows()).find(row=>row.id===prefix(id));
         assert.equal(installed.version,version,id);
         assert.equal(installed.state,'active',id);
         if (id==='rightbar') {
           await page.reload();
-          await exercisePanels(page,version,{switchLayout:true});
+          const lease = await exercisePanels(page,version,{switchLayout:true});
+          if (layoutLease) assert.notEqual(lease,layoutLease,'version switch retained the prior layout lease');
+          layoutLease = lease;
         }
       };
+      // Start with a real, pinned layout so both directions exercise the
+      // published-layout switch in the same Electron workspace.
+      if (id==='rightbar') await verify(descriptor(id).version);
       await applied(await remote.update(file),id);
       const updated = await view();
       assert.equal(updated.previous_artifact,original.artifact,id);
