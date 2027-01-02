@@ -146,7 +146,7 @@ impl PluginManager {
         if review.is_some() && self.patch_revision()? != snap.head.desired_revision as u64 {
             Box::pin(self.reconcile_from_cluster_once()).await?;
         }
-        let _lock = self.lock_profile().await?;
+        let _lock = self.lock_cluster_profile().await?;
         let mut approved = Vec::new();
         // An install over an existing release can have a standalone consent
         // decision. The worker already verified the package binding and CAS.

@@ -445,3 +445,89 @@ fn rollback_must_only_remove_an_authenticated_literal_registration_to_skip_drain
         ));
     }
 }
+
+async fn session_replicas() -> Replicas {
+    let mut replicas = Replicas::standalone();
+    replicas.old = paired_manifest("event:request:host.session.document");
+    Box::pin(replicas.install()).await;
+    for pm in [&replicas.writer, &replicas.peer] {
+        pm.kernel()
+            .set_session_artifacts(Arc::new(SessionPins(false)))
+            .unwrap();
+    }
+    replicas
+}
+
+// Observe the lock attempt itself, independent of the speed of archive
+// verification. No other task in this fixture uses the local mutex.
+async fn wait_for_contention(pm: &PluginManager, pending: &mut (impl std::future::Future + Unpin)) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            assert!(futures::poll!(&mut *pending).is_pending());
+            if pm.config_serial.try_lock().is_err() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cluster operation did not reach the profile lock");
+}
+
+#[tokio::test]
+async fn replica_waits_for_document_commit_before_applying_the_next_signed_pair() {
+    let replicas = session_replicas().await;
+    let peer = &replicas.peer;
+    let id = &replicas.old.id;
+    let old = peer.parallel_entry(id).unwrap();
+    let commit = peer.session_write_guard(id, &old.0).await.unwrap();
+    // Interactive management remains fail-fast.
+    assert!(peer.lock_profile().await.is_err());
+    let mut next = replicas.old.clone();
+    next.version = "1.0.1".into();
+    let writer = &replicas.writer;
+    let write = writer.session_write_guard(id, &old.0).await.unwrap();
+    let mut update = Box::pin(replicas.update(&next));
+    wait_for_contention(writer, &mut update).await;
+    assert_eq!(writer.parallel_entry(id).unwrap(), old);
+    drop(write);
+    update.await;
+    let mut pending = reconcile(peer);
+    wait_for_contention(peer, &mut pending).await;
+    let waiting = peer.cluster_readiness().unwrap();
+    assert!(!waiting.degraded);
+    assert!(waiting.applied_revision < waiting.desired_revision);
+    assert_eq!(peer.parallel_entry(id).unwrap(), old);
+    drop(commit);
+    let ready = pending.await.unwrap();
+    assert!(!ready.degraded);
+    assert_eq!(ready.applied_revision, waiting.desired_revision);
+    assert_eq!(peer.kernel().active_manifest(id).unwrap(), next);
+    assert_eq!(
+        peer.release_view(id).unwrap().previous_artifact,
+        Some(old.0)
+    );
+}
+
+#[tokio::test]
+async fn periodic_sync_cancels_cleanly_and_reports_persistent_document_contention() {
+    let replicas = session_replicas().await;
+    let peer = &replicas.peer;
+    let id = &replicas.old.id;
+    let old = peer.parallel_entry(id).unwrap();
+    let commit = peer.session_write_guard(id, &old.0).await.unwrap();
+    let mut pending = reconcile(peer);
+    wait_for_contention(peer, &mut pending).await;
+    drop(pending);
+    assert!(peer.config_serial.try_lock().is_ok());
+    assert!(!peer.cluster_readiness().unwrap().degraded);
+    let failure = tokio::time::timeout(Duration::from_secs(10), reconcile(peer))
+        .await
+        .expect("profile lock wait must be bounded")
+        .unwrap_err();
+    assert_eq!(failure, "plugin_manager/revision_conflict");
+    assert!(peer.cluster_readiness().unwrap().degraded);
+    assert_eq!(peer.parallel_entry(id).unwrap(), old);
+    drop(commit);
+    assert!(!reconcile(peer).await.unwrap().degraded);
+}

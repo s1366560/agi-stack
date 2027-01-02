@@ -302,7 +302,7 @@ impl PluginManager {
 
         // Acquire profile lock first, then commit deferred non-parallel directory swaps and
         // atomically swap local patch + ledger + packages projection.
-        let serial = self.lock_profile().await?;
+        let serial = self.lock_cluster_profile().await?;
         let Some(drains) = self
             .drain_cluster_migrations(
                 &next_packages,
