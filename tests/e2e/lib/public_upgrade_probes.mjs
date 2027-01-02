@@ -152,6 +152,21 @@ export async function businessProbe(options) {
       };
     case 'agistack.cloud-edge': {
       let desktop;
+      async function checkDevices(read) {
+        const { devices } = await read(plugin + '/devices');
+        for (const [key, name] of records) {
+          const matches = devices.filter(d => d.device_id === key);
+          assert.equal(matches.length, 1, 'device ' + key);
+          assert.equal(matches[0].kind, 'web');
+          assert.equal(matches[0].device_name, name, 'device name ' + key);
+        }
+      }
+      options.onRestore?.(async read => {
+        if (options.profile === 'cloud') return checkDevices(read);
+        const status = await read(plugin + '/cloud/status');
+        assert.equal(status.device_id, desktop);
+        assert.equal(status.tunnel_state, 'disconnected');
+      });
       return async stage => {
         const status = await get(plugin + '/cloud/status');
         assert.equal(status.runtime_profile, options.profile);
@@ -164,18 +179,14 @@ export async function businessProbe(options) {
           return;
         }
         assert.equal(status.tunnel_state, 'server_mode');
-        const device_id = 'web-' + stage;
-        const presence = await post(plugin + '/devices/presence', {
-          device_id, device_name:'Probe ' + stage, kind:'web',
-        });
+        // Replicas sharing a user must not overwrite each other's heartbeat.
+        const device_id = 'web-' + stage + '-' + randomUUID();
+        const device_name = 'Probe ' + stage;
+        const presence = await post(plugin + '/devices/presence', { device_id, device_name, kind:'web' });
         assert.equal(presence.device_id, device_id);
-        records.set(device_id, presence.device_name);
-        const { devices } = await get(plugin + '/devices');
-        for (const [key, name] of records) {
-          const row = devices.find(d => d.device_id === key);
-          assert.equal(row?.kind, 'web');
-          assert.equal(row.device_name, name);
-        }
+        assert.equal(presence.device_name, device_name);
+        records.set(device_id, device_name);
+        await checkDevices(get);
       };
     }
     case 'agistack.cloud-sandbox':
@@ -300,12 +311,21 @@ export async function businessProbe(options) {
       };
     case 'agistack.plan-todo': {
       options.onRestore?.(async get => {
-        for (const [sid,title] of records) assert.equal((await get(plugin+'/sessions/'+sid+'/plan')).title,title);
+        for (const [sid, expected] of records) {
+          const saved = await get(plugin + '/sessions/' + sid + '/plan');
+          assert.equal(saved.session_id, sid);
+          assert.equal(saved.version, expected.version);
+          assert.equal(saved.title, expected.title);
+          assert.equal(saved.content_markdown, expected.content_markdown);
+          assert.equal(saved.status, expected.status);
+          assert.equal(saved.receipt?.operation_id, expected.receipt?.operation_id);
+          assert.equal(saved.receipt?.approve, expected.receipt?.approve);
+        }
       });
       // Plans pin their creating artifact. A new release needs its own
       // session, even while the previous approval is still live.
       return async stage => {
-        for (const [sid, title] of records) {
+        for (const [sid, { title }] of records) {
           const path = plugin + '/sessions/' + sid + '/plan';
           const plan = await get(path);
           assert.equal(plan.status, 'pending_approval');
@@ -320,6 +340,8 @@ export async function businessProbe(options) {
             const saved = await get(path);
             assert.equal(saved.status, 'approved');
             assert.equal(saved.receipt.operation_id, receipt.operation_id);
+            assert.equal(saved.receipt.approve, true);
+            records.set(sid, saved);
             // Approval commits the outbox before the agent persists its turn.
             // Do not let the next tool call consume this continuation's reply.
             const rows = await waitUntil(async () => {
@@ -343,7 +365,8 @@ export async function businessProbe(options) {
         assert.equal(plan.status, 'pending_approval');
         assert.equal(plan.title, title);
         assert.equal(plan.version, 1);
-        records.set(sid, title);
+        assert.equal(plan.content_markdown, '- [ ] Check ' + stage);
+        records.set(sid, plan);
         return sid;
       };
     }
@@ -392,21 +415,58 @@ export async function businessProbe(options) {
         assert.equal(rows.find(item => item.name === 'public-upgrade')?.description, description);
       };
     }
-    case 'agistack.subagent-team':
+    case 'agistack.subagent-team': {
+      function checkBoard(tasks) {
+        assert.equal(tasks.length, records.size);
+        for (const [id, subject] of records) {
+          const task = tasks.find(item => item.id === id);
+          assert.equal(task?.subject, subject, 'team task ' + id);
+          assert.equal(task.revision, 1);
+          assert.equal(task.status, 'pending');
+        }
+      }
+      options.onRestore?.(async get => {
+        const snapshot = await get(session);
+        assert.equal(snapshot.session_id, sessionId);
+        checkBoard(snapshot.team_tasks);
+      });
       return async stage => {
         const subject = 'Review ' + stage;
         const task = JSON.parse(await invoke('team_task_create', { id:stage, subject }));
         assert.equal(task.revision, 1);
+        assert.ok(task.id && !records.has(task.id));
         records.set(task.id, subject);
-        const board = JSON.parse(await invoke('team_task_list'));
-        assert.equal(board.tasks.length, records.size);
-        for (const item of board.tasks) assert.equal(item.subject, records.get(item.id));
+        checkBoard(JSON.parse(await invoke('team_task_list')).tasks);
       };
+    }
     case 'agistack.workflows': {
       const path = plugin + '/workflows';
-      options.onRestore?.(async get => {
+      const runs = new Map();
+      const request = { session_id:sessionId };
+      function checkRun(run, key, expected) {
+        assert.equal(run.workflow_id, key);
+        assert.equal(run.session_id, sessionId);
+        assert.equal(run.status, 'completed');
+        assert.deepEqual(run.steps.map(step => step.output), [expected]);
+      }
+      options.onRestore?.(async (get, post) => {
         const items = await get(path);
-        for (const key of records.keys()) assert.ok(items.some(row => row.id === key), key);
+        for (const [key, { definition }] of records) {
+          assert.deepEqual(items.find(row => row.id === key), definition, key);
+        }
+        const saved = await get(plugin + '/runs?session_id=' + encodeURIComponent(sessionId));
+        for (const [runId, key] of runs) {
+          const matches = saved.filter(item => item.run_id === runId);
+          assert.equal(matches.length, 1, 'persisted run ' + runId);
+          checkRun(matches[0], key, records.get(key).expected);
+        }
+        // Execute every stored definition in its original session, using the
+        // cold reader's routes and the same input as the original request.
+        for (const [key, { expected }] of records) {
+          const replay = await post(path + '/' + key + '/run', request);
+          assert.ok(replay.run_id && !runs.has(replay.run_id));
+          checkRun(replay, key, expected);
+        }
       });
       return async stage => {
         const workflow = 'upgrade-' + randomUUID().slice(0, 8);
@@ -415,11 +475,12 @@ export async function businessProbe(options) {
           id:workflow, name:'Compute ' + stage, steps:[{ kind:'ptc_script', id:'product', source:'return 6 * 7 + ' + records.size + ';' }],
         }});
         assert.equal(created.status,200,'create workflow ' + stage + ' HTTP ' + created.status + ' ' + created.text.slice(0,140));
-        records.set(workflow,String(value));
-        for (const [key,expected] of records) {
-          const run = await post(path + '/' + key + '/run', { session_id:sessionId });
-          assert.equal(run.status, 'completed');
-          assert.deepEqual(run.steps.map(step => step.output), [expected]);
+        records.set(workflow,{expected:String(value),definition:created.json});
+        for (const [key,{expected}] of records) {
+          const run = await post(path + '/' + key + '/run', request);
+          checkRun(run, key, expected);
+          assert.ok(run.run_id && !runs.has(run.run_id));
+          runs.set(run.run_id,key);
         }
       };
     }
