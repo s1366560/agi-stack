@@ -1,3 +1,4 @@
+import { legacyChatView } from '@/plugins/packages/surfacePolicy';
 import { useEffect, useRef, type RefObject } from 'react';
 import type { GuardNavigation } from '@/host/settings/navigation';
 import { NAV_GROUP_META, resolveNavGroup, type NavGroupId } from '@/host/layout/navGroups';
@@ -83,7 +84,12 @@ export function resolveRouteToViewId(
   route: Extract<HostParsedRoute, { kind: 'view' }>,
   canvasViews: readonly UiAssemblyViewDto[],
   workflows = false,
+  chatView: string | null = legacyChatView,
 ): string | undefined {
+  // /chat is a stable platform URL, independent of the package-local key.
+  if (route.group === 'work' && route.tab === 'chat') {
+    return canvasViews.find(view => view.plugin_id === 'agistack.agent-runtime' && view.full_view_id === chatView)?.full_view_id;
+  }
   const groupViews = canvasViews.filter((view) => resolveNavGroup(view) === route.group);
   if (route.scheduleTab) {
     return groupViews.some(view=>view.full_view_id === schedulesView)
@@ -117,6 +123,7 @@ export function resolveRouteToViewId(
 }
 
 export interface HostRouteFormatInput {
+  chatView?: string | null;
   activeViewId: string;
   scheduleTab?: ScheduleTab;
   activePluginView?: UiAssemblyViewDto;
@@ -129,6 +136,7 @@ export interface HostRouteFormatInput {
 }
 
 export function formatHostRoute({
+  chatView = legacyChatView,
   activeViewId,
   scheduleTab,
   activePluginView,
@@ -152,12 +160,13 @@ export function formatHostRoute({
   if (activePluginView) {
     const group = resolveNavGroup(activePluginView);
     const prefix = NAV_GROUP_META[group].routePrefix;
-    if (group === 'work' && activePluginView.view.id === 'chat') {
+    if (activePluginView.plugin_id === 'agistack.agent-runtime' && activePluginView.full_view_id === chatView) {
       const suffix = resultId ? '/results/' + encodeURIComponent(resultId) : '';
       return activeSessionId ? `/chat/${encodeURIComponent(activeSessionId)}` + suffix : '/chat';
     }
     const session = group === 'work' && activeSessionId ? '/' + encodeURIComponent(activeSessionId) : '';
-    return `${prefix}/${encodeURIComponent(activePluginView.view.id)}${session}`;
+    const tab = group === 'work' && activePluginView.view.id === 'chat' ? activePluginView.full_view_id : activePluginView.view.id;
+    return `${prefix}/${encodeURIComponent(tab)}${session}`;
   }
   return '/chat';
 }

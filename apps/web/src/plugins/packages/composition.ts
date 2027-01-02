@@ -4,6 +4,7 @@ import { workspacePorts } from './WorkspaceProvider';
 import { planSurfaces } from './PlanSurfaces';
 import { tabMessages, retainedView, type RetainedView, useChangesView } from './retainedViews';
 import type { PackageMessages } from './translations';
+import { navigationAssembly } from './navigationAssembly';
 import { useSurface } from './surfaceBindings';
 import { useViewPages } from './viewPages';
 import { settingsModuleUrl } from '@/host/settings/catalog';
@@ -19,6 +20,7 @@ export type Bindings = {
   pageOwners?: ReadonlySet<string>;
   embedded?: Pick<ClientPluginProviderProps,'sdk'>;
   chat?: ReturnType<typeof agentSurface>;
+  standaloneView?: string | null;
   agent?: typeof import('@agistack/agent-runtime-ui').agistackUi.ports.bindings;
   plan?: ReturnType<typeof planSurfaces> | typeof import('@agistack/plan-todo-ui').agistackUi.ports.bindings;
   workspace?: ReturnType<typeof workspacePorts> | typeof import('@agistack/dev-workspace-ui').agistackUi.ports.bindings;
@@ -85,7 +87,7 @@ export function usePackageComposition(
   // A pending authorized workspace owns the unsent draft, so wait for that
   // module before mounting Agent. Profiles without a workspace boot normally.
   const waitingForWorkspace = w.active && !workspace && (!w.denied || !!w.entry);
-  const frame = useMemo(()=>agentSurface(a.loaded?.component),[a.loaded?.component]);
+  const frame = useMemo(()=>agentSurface(a.loaded?.component,a.key),[a.loaded?.component,a.key]);
   const chat = waitingForWorkspace ? undefined : frame;
   const agentEntry = waitingForWorkspace && frame ? { ...a, loaded: undefined, blockedBy: w.id } : a;
   const llm = l.loaded?.component as Bindings['modelSelector'];
@@ -133,13 +135,14 @@ export function usePackageComposition(
     pages.forEach((lease,id)=>{ values[id]=lease.generation; });
     return values;
   },[pages,assembly.plugin_generations]);
+  const standaloneView = assistant.active && !assistant.denied ? assistant.id + ':' + assistant.key : null;
   const bindings = useMemo(() => ({
-    chat, workspace, modelSelector:llm, deliverables, plan, pages, viewPages, pageOwners,
+    standaloneView, chat, workspace, modelSelector:llm, deliverables, plan, pages, viewPages, pageOwners,
     messages: {
       [w.id]: workspace && w.loaded?.messages,
       [p.id]: plan && p.loaded?.messages,
     },
-  }), [chat, workspace, llm, deliverables, plan, pages, viewPages, pageOwners,
+  }), [standaloneView, chat, workspace, llm, deliverables, plan, pages, viewPages, pageOwners,
     w.loaded?.messages, p.loaded?.messages]);
   const labels = planLabels && planLabels.entry === p.loaded?.component ? planLabels.labels : undefined;
   const tabWorkspace = workspaceLabels && workspaceLabels.entry === w.loaded?.component ? workspaceLabels.labels : undefined;
@@ -170,7 +173,9 @@ export function usePackageComposition(
   // capability must not tear down the agent transport and the rest of the UI.
   const embedded = llm ? l.id : undefined;
   const pageUpdates = Array.from(new Set(status.filter(item => item.bound && item.pageUpdate).map(item => item.id)));
-  return { bindings, tabLabels, visible, pages, retained, standalone, scheduleViews, embedded, generations, sections, sources, unavailable, status,
+  const navigation = useMemo(() => navigationAssembly(assembly, a.denied ? undefined : a.lease,
+    assistant.denied ? undefined : assistant.lease), [assembly,a.denied,a.lease,assistant.denied,assistant.lease]);
+  return { navigation, bindings, tabLabels, visible, pages, retained, standalone, scheduleViews, embedded, generations, sections, sources, unavailable, status,
     pageUpdates,
     sessionEntries:providers.filter(item => item.scoped).map(item=>({...item,
       controller:item.id === p.id ? plan?.PlanProvider : undefined})) };

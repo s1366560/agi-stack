@@ -43,23 +43,20 @@ function RemoteSidebar({chat,sdk,host}:ClientPluginViewProps & {chat:Chat}) {
   const navigation:SidebarProps['navigation']={
     ...list,search:q=>chat.invoke('search',q),
     handleNewSession:root=>chat.invoke('new',root),
-    selectAndHydrate:id=>chat.invoke('select',id),
+    selectAndHydrate:id=>{ host.onNavigateView(chat.view); return chat.invoke('select',id); },
     openSessionMenu,
   };
   return <>
     {workspace && 'controller' in workspace ? <workspace.WorkspaceTreeSidebar navigation={navigation} host={host}/> :
     <div style={{flex:1,minHeight:0,display:'flex'}}>
-      <chat.Frame sdk={sdk} channel={{kind:'agent-sidebar',state:list,
+      <chat.Frame sdk={sdk} channel={{agentKey:chat.key,kind:'agent-sidebar',state:list,
         connect:(_post,_signal,element)=>{frame.current=element;},
         request(method,[a,b,c],gesture) {
           if(method==='search' && typeof a==='string' && a.length<=4096) return navigation.search(a);
           if(!gesture) return;
           if(method==='new') return navigation.handleNewSession();
           if(typeof a!=='string'||!list.sessions.includes(a)) return;
-          if(method==='select') {
-            host.onNavigateView(sdk.pluginId+':chat');
-            return navigation.selectAndHydrate(a);
-          }
+          if(method==='select') return navigation.selectAndHydrate(a);
           if(method==='menu' && frame.current && typeof b==='number' && typeof c==='number' &&
               Number.isFinite(b) && Number.isFinite(c)) {
             const rect=frame.current.getBoundingClientRect();
@@ -70,7 +67,7 @@ function RemoteSidebar({chat,sdk,host}:ClientPluginViewProps & {chat:Chat}) {
     {menu && list.sessions.includes(menu.id) && createPortal(<div style={{position:'fixed',zIndex:75,
       width:'min(240px,95vw)',height,maxHeight:'90vh',left:Math.max(4,Math.min(window.innerWidth-244,menu.x-226)),
       top:Math.max(4,Math.min(window.innerHeight-height-6,menu.y+4))}}>
-      <chat.Frame key={menu.id} sdk={sdk} channel={{kind:'agent-menu',
+      <chat.Frame key={menu.id} sdk={sdk} channel={{agentKey:chat.key,kind:'agent-menu',
         state:{id:menu.id,summary:list.sessionSummaries[menu.id],
           name:sessionNames(list.sessions,list.sessionSummaries,locale)(menu.id)},
         connect:(_post,_signal,element)=>{menuFrame.current=element;focusSurface(element);},

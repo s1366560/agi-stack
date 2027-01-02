@@ -1,3 +1,4 @@
+import { legacyChatView } from './surfacePolicy';
 import type { PrincipalDto } from '@/generated/PrincipalDto';
 import { principalPermission } from '@/host/principalPermission';
 
@@ -6,7 +7,7 @@ const destinations = [
   { command: 'automation.workflows', plugin: 'agistack.workflows', view: 'host:workflows' },
   { command: 'automation.team', plugin: 'agistack.subagent-team', view: 'agistack.subagent-team:team' },
   { command: 'automation.remote', plugin: 'agistack.cloud-edge', view: 'agistack.cloud-edge:cloud-edge-devices' },
-  { command: 'automation.chat', plugin: 'agistack.agent-runtime', view: 'agistack.agent-runtime:chat' },
+  { command: 'automation.chat', plugin: 'agistack.agent-runtime', view: legacyChatView },
 ] as const;
 
 export const recordCommands = destinations.map(d => d.command);
@@ -26,12 +27,14 @@ type Ports = {
 /** A link can only reveal another view in the current session. No caller-
  * supplied URL, request payload, session switch or remote session is accepted. */
 export class AutomationNavigation {
+  private chatView: string | null = legacyChatView;
   private views = new Set<string>();
   private listeners = new Set<() => void>();
 
-  update(views: readonly string[]) {
+  update(views: readonly string[], chatView: string | null = legacyChatView) {
     const next = new Set(views);
-    if (next.size === this.views.size && views.every(view => this.views.has(view))) return;
+    if (this.chatView === chatView && next.size === this.views.size && views.every(view => this.views.has(view))) return;
+    this.chatView = chatView;
     this.views = next;
     this.listeners.forEach(listener => listener());
   }
@@ -44,7 +47,8 @@ export class AutomationNavigation {
       return this.views.has(view) && active(plugin) && principalPermission(principal(), provider + ':read');
     };
     const resolve = (command: string) => {
-      const target = destinations.find(d => d.command === command);
+      const entry = destinations.find(d => d.command === command);
+      const target = entry?.command === 'automation.chat' ? {...entry,view:this.chatView ?? ''} : entry;
       return target && target !== source && !lifetime.aborted && session() && active('agistack.agent-runtime') &&
         principalPermission(principal(), 'agistack.agent-runtime:read') && allowed(source) && allowed(target)
         ? target : undefined;

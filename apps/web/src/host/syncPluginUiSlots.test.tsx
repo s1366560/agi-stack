@@ -496,7 +496,7 @@ it('hides even older Bot launchers without use permission while preserving other
   const user = {user_id:'user',tenant_id:'tenant',email:'',role:'viewer',permissions:['agistack.bot:admin'],auth_method:'jwt'};
   const sdkFor = (id:string) => createPluginUiSdk(id,{navigate,notify:vi.fn(),getPrincipal:()=>user});
   try {
-    syncPluginUiSlots(registry,[header('agistack.bot'),header('demo.other')],navigate,sdkFor);
+    syncPluginUiSlots(registry,[header('agistack.bot'),{...header('agistack.bot'),id:'new',action_view:'agistack.bot:inbox'},header('demo.other')],navigate,sdkFor);
     render(<SlotRegistryProvider registry={registry}><SlotHost name="header.actions" props={{}}/></SlotRegistryProvider>);
     expect(screen.queryByRole('button',{name:'agistack.bot'})).toBeNull();
     expect(screen.getByRole('button',{name:'demo.other'})).toBeVisible();

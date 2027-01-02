@@ -1,4 +1,4 @@
-import { surfaceSlot } from '@/plugins/packages/surfacePolicy';
+import { botOwner, surfaceSlot, surfaceViewId } from '@/plugins/packages/surfacePolicy';
 import { usePackageBindings } from '@/plugins/packages/composition';
 import { WorkspacePanel } from '@/plugins/packages/WorkspaceProvider';
 import { PluginSurface } from './PluginSurface';
@@ -39,7 +39,7 @@ function SlotModule({ item, context, props, next, children, load, lease, shared,
   load?: ModuleLoader;
 }) {
   const sdk = usePluginSdk();
-  const {openSkills, openBrowserSettings} = usePackageBindings();
+  const {openSkills, openBrowserSettings, standaloneView} = usePackageBindings();
   const mount = useId();
   const local = useMemo<Pick<PluginSlotProps, 'inject' | 'outlet'>>(() => {
     const key = (name: string) => sdk.pluginId + ':' + mount + ':' + name;
@@ -60,8 +60,11 @@ function SlotModule({ item, context, props, next, children, load, lease, shared,
   const header = item.slot === 'header.actions' && !!item.action_view;
   const skills = surfaceSlot(lease?.assembly,'resources',item);
   const page = shared && header ? lease : undefined;
+  const target = header && item.plugin_id === botOwner
+    ? (page ? surfaceViewId(page.assembly,'standalone') : standaloneView === undefined ? item.action_view : standaloneView)
+    : item.action_view;
   const indicator = usePageIndicator(sdk,!!page && header && page.assembly.views.some(v=>
-    v.full_view_id === item.action_view));
+    v.plugin_id === item.plugin_id && v.full_view_id === target));
   const state = useClientModule(item.plugin_id, item.module_url ?? undefined, item.export_name ?? 'default',
     load, undefined, lease?.generation, lease, item.slot,
     skills ? 'SkillsProvider' :
@@ -88,7 +91,6 @@ function SlotModule({ item, context, props, next, children, load, lease, shared,
     return <LayoutFrame Frame={Component} sdk={scoped} props={props as RightbarLayoutProps}/>;
   if (!load && item.slot==='workspace.bottom')
     return <BottomFrame Frame={Component} sdk={scoped} props={props as {mount:(node:HTMLDivElement|null)=>void}}/>;
-  const target = item.action_view;
   const browser = item.slot === 'rightbar.tab.body' && item.id === 'browser-live' && sdk.pluginId === 'agistack.browser';
   const open = skills ? openSkills : browser ? openBrowserSettings : target?.startsWith(sdk.pluginId + ':') ? () => sdk.ui.navigate(target) : undefined;
   const extraProps =
@@ -231,7 +233,7 @@ export function syncPluginUiSlots(
       scope: full?.scope,
       render: (props, next, children, context) => {
         // Older Bot packages can render a launcher before obtaining a page lease.
-        if (item.slot === 'header.actions' && owner === 'agistack.bot' && target === 'agistack.bot:workspace' &&
+        if (item.slot === 'header.actions' && owner === botOwner &&
             !principalPermission(makeSdk?.(owner).auth.getPrincipal() ?? null,'agistack.bot:use')) {
           return children ?? next?.() ?? null;
         }

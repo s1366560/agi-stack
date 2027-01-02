@@ -33,7 +33,7 @@ export function useSurface(
   const active = enabled && !onDemand && assembly.active_plugins.includes(id) &&
     (!viewOnly || role === 'chat' || standalone || parallel);
   const unsupported = !live.valid ||
-    (active && standalone && !!view && (scoped || !parallel || !isStandalone(view)));
+    (active && standalone && !!view && (scoped || !parallel || !isStandalone(view,assembly)));
   const authorized = live.legacy || (url && isAllowedPluginModuleUrl(url,id));
   const current = entry && active && authorized && !unsupported ? url : undefined;
   const page = !scoped && role !== 'plan' && active && parallel;
@@ -49,9 +49,11 @@ export function useSurface(
     row.slot === selected.slot && row.id === selected.key && row.renderer === 'client_module' &&
     row.module_url === lease.entry) : slot;
   const missingSlot = !!selected.slot && !!lease && !boundSlot;
-  const missingView = !!lease && !pinned.legacy && selected.target === 'view' &&
-    !lease.assembly.views?.some(row => row.plugin_id === id && row.full_view_id === id + ':' + selected.key &&
-      row.view.id === selected.key && row.view.renderer === 'client_module' && row.module_url === lease.entry);
+  const missingView = !!lease && selected.target === 'view' && (!pinned.legacy || standalone) &&
+    (lease.plugin_id !== id || !lease.assembly.views?.some(row => row.plugin_id === id && row.full_view_id === id + ':' + selected.key &&
+      row.view.id === selected.key && row.view.renderer === 'client_module' && (pinned.legacy || row.module_url === lease.entry) &&
+      (!standalone || (isStandalone(row,lease.assembly) && !lease.assembly.session_plugins?.includes(id) &&
+        lease.assembly.parallel_plugins?.includes(id)))));
   const incompatible = unsupported || !pinned.valid || missingView ||
     (!!lease && !pinned.legacy && !lease.graph.plugins.some(row => row.plugin_id === id && row.sandbox));
   const selector = role === 'model-selector';

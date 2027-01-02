@@ -5,6 +5,7 @@ import type { Chat,AgentState } from '@/host/frame/agentSurface';
 import type { Anchor,Placement } from '@/host/frame/agentAnchors';
 import { box as rectangle,clip,intersect,valid } from '@/host/frame/layoutGeometry';
 import { agentRecovery } from '@/host/frame/agentRecovery';
+import { legacyChatView } from './surfacePolicy';
 import { openChatLink } from '@/host/frame/chatLinks';
 import { TurnTails, useTurnTails } from '@/host/frame/agentTurnTails';
 import { SlotHost } from '@/slots/SlotRegistry';
@@ -150,7 +151,7 @@ export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsV
     {plan && <PlanBridge module={plan} publish={publish}/>}
     <div data-chat-surface="" style={{display:active?'flex':'none',flex:'1 1 auto',minWidth:0,minHeight:0,
       position:'relative',overflow:'clip',isolation:'isolate'}}>
-      <chat.Frame sdk={sdk} visible={active && !covered} channel={{kind:'agent',state,connect(post,signal) {
+      <chat.Frame sdk={sdk} visible={active && !covered} channel={{agentKey:chat.key,kind:'agent',state,connect(post,signal) {
         chat.connect(post,signal);
         signal.addEventListener('abort',()=>{place({});connectedTails.current?.clear();runtime?.setRuntimeError(null);runtime?.setActiveScopeKey(null);},{once:true});
       },request(method,args,gesture) {
@@ -161,7 +162,7 @@ export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsV
           case 'result':return chat.result(a,b,c);
           case 'connected':if(typeof a==='boolean') return runtime?.setConnectionStatus(a);break;
           case 'error':return runtime?.setRuntimeError(a===true?'agent':null);
-          case 'navigate':if(a===sdk.pluginId+':chat') return runtime?.navigate(a);break;
+          case 'navigate':if(a===chat.view || a===legacyChatView) return runtime?.navigate(chat.view);break;
           case 'recovery':return agentRecovery(sdk,args,active && !covered);
           case 'confirmLocalTarget':return confirmLocalTarget(cloudEdgeSdk,chat.activeSession.getSnapshot().sessionId,a);
           case 'tail':

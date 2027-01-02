@@ -46,3 +46,12 @@ export function surfaceSlot(assembly:UiAssemblyDto | undefined, role:Role, item:
   return valid && item.plugin_id === owner && item.slot === surface.slot && item.id === surface.key &&
     item.renderer === 'client_module';
 }
+
+export const legacyChatKey = bridges.chat.legacy.key;
+export const legacyChatView = bridges.chat.owner + ':' + legacyChatKey;
+export const botOwner = bridges.standalone.owner;
+
+export function surfaceViewId(assembly: UiAssemblyDto | undefined, role: 'chat' | 'standalone') {
+  const {owner, valid, surface} = resolveSurface(assembly, role);
+  return valid ? owner + ':' + surface.key : undefined;
+}

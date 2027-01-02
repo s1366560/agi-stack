@@ -1,3 +1,4 @@
+import { legacyChatKey } from '@/plugins/packages/surfacePolicy';
 import { sessionNames } from '@agistack/plugin-ui-sdk/session-names';
 import { useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import type { AgentPorts } from '@agistack/agent-runtime-ui/ports';
@@ -91,11 +92,12 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
   const {sdk,send,request,boot}=env;
   const plugin=env.module as Agent;
   const ui=plugin.agistackUi;
-  if (sdk.pluginId!=='agistack.agent-runtime' || boot.name!=='chat' || ui?.ports?.version!==1 ||
-    !plugin.useAgentRuntime || !plugin.SessionActions || !plugin.useTimelinePreferences || !ui.views?.chat) return {};
+  if (sdk.pluginId!=='agistack.agent-runtime' || boot.surface!=='views' || boot.name!==(boot.agentKey ?? legacyChatKey) || ui?.ports?.version!==1 ||
+    !plugin.useAgentRuntime || !plugin.SessionActions || !plugin.useTimelinePreferences || !ui.views || !Object.hasOwn(ui.views,boot.name)) return {};
   if (!transport) return auxiliary(env,plugin);
   const {AgentPortsProvider:Ports,AgentRuntimeProvider:Provider,RecoveryProvider,activeSession}=ui.ports.bindings;
-  const Chat=ui.views.chat;
+  const Chat=ui.views[boot.name as keyof typeof ui.views];
+  if (!Chat) return {};
   const state=()=>env.getState() as AgentState;
   const anchors=agentAnchors(env);
   const resume=new Set<(id:string)=>void>();

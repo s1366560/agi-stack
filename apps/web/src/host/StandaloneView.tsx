@@ -27,7 +27,7 @@ type SurfaceProps = Omit<HostCanvasRendererProps,'activePluginView'|'activeViewI
 
 export function StandaloneSurfaces({overlay,retained,...props}:SurfaceProps & {overlay?:UiAssemblyViewDto}) {
   const { pages, viewPages } = usePackageBindings();
-  const page = retained && props.assembly.views.find(v=>v.full_view_id === retained.view && isStandalone(v));
+  const page = retained && props.assembly.views.find(v=>v.full_view_id === retained.view && isStandalone(v,props.assembly));
   const overlayLease = overlay ? viewPages?.get(overlay.full_view_id) ?? pages?.get(overlay.plugin_id) : undefined;
   return <>
     {page && <StandaloneView key={retained.key} {...props} retained={retained} active={overlay === page}

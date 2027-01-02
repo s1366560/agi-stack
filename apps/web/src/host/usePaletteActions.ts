@@ -1,3 +1,4 @@
+import { botOwner, surfaceViewId } from '@/plugins/packages/surfacePolicy';
 import { useMemo } from 'react';
 import type { CommandAction } from '@/components/CommandPalette';
 import { canOpen, categoryOf } from '@/host/settings/catalog';
@@ -64,7 +65,7 @@ export function usePaletteActions({
         keywords: `session chat ${session.id}`,
         run: () => {
           onSelectSession(session.id);
-          const chatView = canvasViews.find((v) => v.full_view_id === 'agistack.agent-runtime:chat');
+          const chatView = canvasViews.find((v) => v.full_view_id === surfaceViewId(assembly,'chat'));
           if (chatView) onSelectView(chatView.full_view_id);
         },
       });
@@ -72,7 +73,7 @@ export function usePaletteActions({
 
     const pages = new Map<string, CommandAction>();
     for (const { full_view_id: id, view, plugin_id } of assembly.views) {
-      if (id === 'agistack.bot:workspace' && !availableBot) continue;
+      if (plugin_id === botOwner && !availableBot) continue;
       const combined = combinedSchedules && id === 'agistack.orchestration:schedules';
       pages.set(id, {
         id: `view:${id}`,
@@ -245,6 +246,7 @@ export function usePaletteActions({
 
     return items;
   }, [
+    assembly.surface_bindings, assembly.sandbox_plugins,
     assembly.commands,
     assembly.host_access,
     assembly.views,
