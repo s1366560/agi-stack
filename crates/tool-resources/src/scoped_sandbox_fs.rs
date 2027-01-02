@@ -65,12 +65,20 @@ pub(crate) async fn invoke_remote_fs_tool(
                 .decode(res.content_base64.as_deref().unwrap_or(""))
                 .map_err(|e| RuntimeError::Other(format!("invalid sandbox file encoding: {e}")))?;
             let content = String::from_utf8_lossy(&bytes).into_owned();
+            // Preserve explicit legacy aliases ahead of the signed plan's
+            // defaults for offset_line and limit_lines.
             let offset = args
                 .get("offset")
+                .or_else(|| args.get("offset_line"))
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .max(1) as usize;
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2000) as usize;
+            let limit = args
+                .get("limit")
+                .or_else(|| args.get("limit_lines"))
+                .and_then(Value::as_u64)
+                .unwrap_or(2000)
+                .min(2000) as usize;
             let lines: Vec<String> = content
                 .lines()
                 .enumerate()

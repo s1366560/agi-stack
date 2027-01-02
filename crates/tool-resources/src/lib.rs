@@ -446,7 +446,7 @@ impl Session {
                 &args,
             )
             .await?;
-            return Ok(json!({ "output": selected.present(output)? }));
+            return Ok(json!({ "output": selected.present_remote(output) }));
         }
 
         let snapshot = tools_c.workspace_roots();

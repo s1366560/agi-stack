@@ -59,6 +59,16 @@ pub(super) fn validate_plan(name: &str, args: &mut Value, response: Value) -> Ru
 
 pub(super) struct Plan(String);
 impl Plan {
+    // Remote reads already contain the line-numbered text. Never parse a
+    // sandbox file as the local tool's structured metadata envelope.
+    pub(super) fn present_remote(self, raw: String) -> String {
+        if self.0.is_empty() {
+            raw
+        } else {
+            self.0 + &raw
+        }
+    }
+
     pub(super) fn present(self, raw: String) -> RuntimeResult<String> {
         if self.0.is_empty() {
             return Ok(raw);
@@ -93,6 +103,22 @@ pub(super) fn guarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_read_format_preserves_remote_text_and_requires_local_metadata() {
+        let raw = "    2 | {\"content\":\"file data\"}";
+        let plan = |prefix| {
+            validate_plan(
+                "read",
+                &mut json!({"path":"a"}),
+                json!({"defaults":{},"content_prefix":prefix}),
+            )
+            .unwrap()
+        };
+        assert_eq!(plan("").present_remote(raw.into()), raw);
+        assert_eq!(plan("V2 ").present_remote(raw.into()), format!("V2 {raw}"));
+        assert!(plan("V2 ").present(raw.into()).is_err());
+    }
 
     #[test]
     fn package_cannot_substitute_approved_targets_or_discard_versions() {

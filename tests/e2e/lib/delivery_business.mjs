@@ -230,9 +230,11 @@ async function scenario({host,auth,cube}, mock, name, workspaceDir, onRestore) {
         assert.ok(cube.requests.slice(from).some(r=>r.path==='/sandboxes'));
         const file='delivery-'+randomUUID()+'.txt';
         const content='fixture-'+randomUUID();
-        cube.workspaceFiles.set(file,content);
-        const output=await invoke('read',{path:file});
-        assert.ok(output.includes(content),'workspace file missing from sandbox response');
+        cube.workspaceFiles.set(file,'before-'+content+'\n'+content+'\nafter-'+content);
+        const output=await invoke('read',{path:file,offset_line:2,limit_lines:1});
+        assert.ok(output.includes('2 | '+content),'requested sandbox line missing');
+        assert.ok(!output.includes('before-'+content) && !output.includes('after-'+content),
+          'read returned data outside the requested sandbox lines');
         assert.ok(cube.requests.slice(from).some(r=>r.path==='/files'));
         assert.equal(output.includes('[delivery-v2]'),name==='tools-workspace' && stage==='updated');
       };
