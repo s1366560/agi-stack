@@ -459,3 +459,101 @@ fn retired_policy_uses_the_admitted_session_tenant_even_without_a_public_princip
         .await;
     });
 }
+
+#[test]
+fn private_routes_survive_staging_abort_and_a_retained_execution() {
+    async fn read(api: &ScopedHostApi, caller: &PrincipalContext) -> RuntimeResult<Value> {
+        let route = Arc::new(PluginHttpRequest {
+            principal: caller.clone(),
+            method: "GET".into(),
+            plugin_id: ID.into(),
+            relative_path: "/sessions/a".into(),
+            full_path: format!("/api/v1/p/{ID}/sessions/a"),
+            path_params: [("id".into(), "a".into())].into(),
+            trace_id: "test".into(),
+            query: Default::default(),
+            headers: Default::default(),
+            body: Vec::new(),
+        });
+        api.events_request_with_origin(
+            caller,
+            PORT,
+            json!({"operation":"session.read"}),
+            ResourceOrigin::Route(route),
+        )
+        .await
+    }
+
+    futures::executor::block_on(async {
+        let kernel = HostKernel::new("test");
+        kernel
+            .register_resource_port(
+                ID,
+                PORT,
+                "host_port:harness:v1",
+                &["llm:use", "storage:journal:self"],
+                |host| async move {
+                    host.resource_operations(
+                        |api| {
+                            api.routes_register(
+                                "GET",
+                                "/sessions/{id}",
+                                crate::route_handler(|_| async {
+                                    crate::PluginHttpResponse::ok_json(&json!({"ok":true}))
+                                }),
+                            )?;
+                            Ok(())
+                        },
+                        |_, _| Some("session.read"),
+                    )
+                },
+            )
+            .unwrap();
+        let module = Arc::new(Module::default());
+        let _fiber = kernel
+            .mount_plugin(module.clone(), None, None)
+            .await
+            .unwrap();
+        let old = module.0 .0.get().unwrap();
+        let caller = PrincipalContext::local_desktop();
+        let binding = old.bind_execution(&caller).unwrap();
+        read(old, &caller).await.unwrap();
+
+        let draft = kernel.defer_lifecycle([ID].into_iter()).unwrap();
+        draft.preserve_executions(ID).unwrap();
+        draft
+            .view()
+            .run(async {
+                draft.retire_provider(&module.manifest()).unwrap();
+            })
+            .await;
+        read(old, &caller).await.expect("live route while staging");
+        draft.rollback().await;
+        read(old, &caller).await.expect("live route after abort");
+
+        let next = Arc::new(Module::default());
+        let draft = kernel.defer_lifecycle([ID].into_iter()).unwrap();
+        draft.preserve_executions(ID).unwrap();
+        draft
+            .view()
+            .run(async {
+                draft.retire_provider(&next.manifest()).unwrap();
+                kernel.mount_plugin(next.clone(), None, None).await.unwrap();
+            })
+            .await;
+        draft.commit().await;
+        let current = next.0 .0.get().unwrap();
+        assert!(kernel.routes().list_for_plugin(ID).is_empty());
+        read(current, &caller).await.unwrap();
+        assert!(read(old, &caller).await.is_err());
+        binding
+            .run(read(old, &caller))
+            .await
+            .expect("retained route");
+        assert!(binding.run(read(current, &caller)).await.is_err());
+        kernel.permissions().revoke_plugin_grants(ID);
+        assert!(binding.run(read(old, &caller)).await.is_err());
+        drop(binding);
+        kernel.dispose().await;
+    });
+}

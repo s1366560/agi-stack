@@ -312,7 +312,7 @@ impl ScopedHostApi {
         if let Some(table) = self.private_operations()? {
             return table
                 .routes()
-                .register(&self.plugin_id, spec, handler, &self.effects);
+                .register_private(&self.plugin_id, spec, handler, &self.effects);
         }
         let handler = self.bound_http_handler(cap, handler);
         self.kernel

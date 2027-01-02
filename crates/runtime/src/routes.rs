@@ -407,6 +407,32 @@ impl HostRouteRegistry {
         handler: PluginRouteHandler,
         effects: &EffectStack,
     ) -> RuntimeResult<RegisteredRouteInfo> {
+        let (info, remove) = self.insert(plugin_id, spec, handler)?;
+        effects.push_registration(remove);
+        Ok(info)
+    }
+
+    /// A private operation table belongs to one mount, unlike public routes
+    /// which have a lifecycle draft. Detaching its entries at staging time
+    /// would mutate the live mount even if the replacement were aborted.
+    pub(crate) fn register_private(
+        &self,
+        plugin_id: &str,
+        spec: &PluginRouteSpec,
+        handler: PluginRouteHandler,
+        effects: &EffectStack,
+    ) -> RuntimeResult<RegisteredRouteInfo> {
+        let (info, remove) = self.insert(plugin_id, spec, handler)?;
+        effects.push_sync(remove);
+        Ok(info)
+    }
+
+    fn insert(
+        &self,
+        plugin_id: &str,
+        spec: &PluginRouteSpec,
+        handler: PluginRouteHandler,
+    ) -> RuntimeResult<(RegisteredRouteInfo, impl Fn() + Send + Sync + 'static)> {
         let method = spec.method.trim().to_ascii_uppercase();
         if !matches!(
             method.as_str(),
@@ -463,13 +489,12 @@ impl HostRouteRegistry {
         )?;
 
         let entries = Arc::clone(&self.entries);
-        effects.push_registration(move || {
+        let remove = move || {
             entries.edit(|guard| {
                 guard.retain(|e| e.registration_id != registration_id);
             });
-        });
-
-        Ok(info)
+        };
+        Ok((info, remove))
     }
 
     /// Match an incoming HTTP request targeting `/api/v1/p/{plugin_id}{relative_path}`.
