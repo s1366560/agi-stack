@@ -395,8 +395,11 @@ export async function startHost(opts = {}) {
       );
       if (result.status === 'done' && result.cluster_sync?.status === 'degraded') {
         const sync = result.cluster_sync;
+        const failures = (sync.replicas ?? []).filter(row => row.sync_phase === 'degraded')
+          .map(({replica_id, applied_revision, last_error}) => ({replica_id, applied_revision, last_error}));
         throw new Error(`Plugin task ${taskId} committed but cluster sync degraded: ` +
-          `${sync.degraded_replicas}/${sync.active_replicas} replicas at revision ${sync.desired_revision}`);
+          `${sync.degraded_replicas}/${sync.active_replicas} replicas at revision ${sync.desired_revision} ` +
+          JSON.stringify(failures));
       }
       return result;
     },
