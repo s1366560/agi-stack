@@ -15,6 +15,7 @@ import { evaluatePublishDispatch } from './publish-dispatch.mjs';
 import { evaluatePublisherGate } from './publisher-gate.mjs';
 import { buildReleaseStateFromLiveIndex } from './release-state.mjs';
 import { applyReleasePlanTransaction } from './tx-sync.mjs';
+import { computePlanSha256 } from './version-planner.mjs';
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 const agent = 'agistack.agent-runtime';
@@ -28,8 +29,10 @@ const policy = {
     capabilities: ['execution:process'], service_contracts: {} }],
 };
 
-function fixture(t, { range = '=0.3.13', previous = false, selected = [bot], snapshot = true } = {}) {
-  const ws = createSyntheticWorkspace(t, { includeCurated: false, botDepRange: range });
+function fixture(t, {
+  range = '=0.3.13', previous = false, selected = [bot], snapshot = true, sourceProof = false, includeCurated = false,
+} = {}) {
+  const ws = createSyntheticWorkspace(t, { includeCurated, botDepRange: range });
   const kp = makeSigner();
   const signed = index => {
     const v2Bytes = Buffer.from(JSON.stringify(index));
@@ -46,7 +49,8 @@ function fixture(t, { range = '=0.3.13', previous = false, selected = [bot], sna
       asset.dependencies = plugins.get(pkg.id).dependencies;
     }
   }
-  const receipts = buildReleaseStateFromLiveIndex({ repoRoot: ws.root, ...signed(old), requireSignature: true });
+  const receipts = buildReleaseStateFromLiveIndex({ repoRoot: ws.root, ...signed(old), requireSignature: true,
+    includeWorkspaceDigests: sourceProof, verifySourceShaMatchesHead: false });
   const marketPolicy = { schema_version: 1, releases: [{
     plugin_id: agent, version: '0.3.13', archive_sha256: receipts.packages[agent].archive_sha256,
     state: 'revoked', reason: 'withdraw test provider',
@@ -243,7 +247,7 @@ test('a locally available legacy consumer keeps its real reverse constraint afte
 });
 
 test('a pending tighter reverse constraint and an unrelated invalid archive do not block a compatible patch', t => {
-  const fx = fixture(t, { selected: [agent], snapshot: false, range: '^0.3.0' });
+  const fx = fixture(t, { selected: [agent], snapshot: false, range: '^0.3.0', sourceProof: true });
   const rel = 'plugins/' + bot + '/agistack-plugin.toml';
   const source = readFileSync(join(fx.ws.root, rel), 'utf8');
   assert.match(source, /\^0\.3\.0/);
@@ -301,4 +305,55 @@ test('an optional return edge also closes a cycle through an installed consumer'
     '\n[[dependencies]]\ntarget = "' + bot + '"\noptional = true\n');
   assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(issue =>
     issue.plugin_id === agent && issue.code === 'BLOCK_MISSING_DEPENDENCY'));
+});
+
+function removeBotDependency(ws) {
+  const file = 'plugins/' + bot + '/agistack-plugin.toml';
+  const source = readFileSync(join(ws.root, file), 'utf8');
+  const edited = source.replace(/\n\[\[dependencies\]\]\ntarget = "agistack\.agent-runtime"\noptional = false\nversion_range = ".*"\n/, '\n');
+  assert.notEqual(edited, source);
+  ws.write(file, edited);
+}
+
+test('deleting the entire caller edge cannot make a missing legacy archive look unrelated', t => {
+  const fx = fixture(t, { selected: [agent], snapshot: false, sourceProof: true });
+  removeBotDependency(fx.ws);
+  const blocked = code => error => JSON.parse(error.stdout).blockers.some(b => b.plugin_id === bot && b.code === code);
+  assert.throws(fx.plan, blocked('BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE'));
+  unlinkSync(join(fx.ws.root, 'target/published/' + bot + '-0.3.6.agipkg'));
+  assert.throws(fx.plan, blocked('BLOCK_UNVERIFIED_DEPENDENCY'));
+});
+
+test('apply rejects an older plan that never pinned a changed retained manifest before any writes', t => {
+  const fx = fixture(t, { selected: [agent], snapshot: false, sourceProof: true, range: '^0.3.0' });
+  removeBotDependency(fx.ws);
+  const plan = fx.plan();
+  const caller = plan.items.find(i => i.plugin_id === bot);
+  assert.equal(caller.retained_archive.dependency_metadata.dependencies[0].target, agent);
+  delete caller.retained_archive;
+  plan.plan_sha256 = computePlanSha256(plan);
+  plan.plan_id = 'plan-' + plan.plan_sha256.slice(0, 12);
+  const snapshot = () => ['market/release-state.json', '.changesets/patch.json',
+    'plugins/' + agent + '/agistack-plugin.toml'].map(file => readFileSync(join(fx.ws.root, file)));
+  const before = snapshot();
+  assert.throws(() => fx.apply(plan), /Missing or unverifiable dependency archive for agistack.bot/);
+  assert.deepEqual(snapshot(), before);
+});
+
+test('an apparently unrelated archive with neither a snapshot nor content parity still requires evidence', t => {
+  const fx = fixture(t, { selected: [agent], snapshot: false, range: '^0.3.0' });
+  const version = fx.ledger.packages[lsp].latest_stable_version;
+  unlinkSync(join(fx.ws.root, 'target/published/' + lsp + '-' + version + '.agipkg'));
+  assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(b =>
+    b.plugin_id === lsp && b.code === 'BLOCK_UNVERIFIED_DEPENDENCY'));
+});
+
+test('a curated catalog entry without a parsed manifest still needs its historical edges', t => {
+  const fx = fixture(t, { selected: [agent], snapshot: false, sourceProof: true, includeCurated: true, range: '^0.3.0' });
+  const id = 'agistack-plugin-json-tools';
+  const version = fx.ledger.packages[id].latest_stable_version;
+  assert.equal(fx.plan().status, 'READY');
+  unlinkSync(join(fx.ws.root, 'target/published/' + id + '-' + version + '.agipkg'));
+  assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(b =>
+    b.plugin_id === id && b.code === 'BLOCK_UNVERIFIED_DEPENDENCY'));
 });

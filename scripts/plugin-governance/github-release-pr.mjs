@@ -2,14 +2,15 @@
 // Local previews never instantiate a GitHub client or fetch public metadata.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { reusedComponents } from './automation-bundle.mjs';
 import { resolve } from 'node:path';
-import { loadBaseline } from './baseline.mjs';
+import { loadBaseline, normalizeBaselineDocument } from './baseline.mjs';
 import { fetchLiveIndex } from './fetch-live-index.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
-import { createPayloadProbe } from './payload-probe.mjs';
+import { archiveReceipt, createPayloadProbe } from './payload-probe.mjs';
 import { evaluatePublishDispatch } from './publish-dispatch.mjs';
 import { evaluatePublisherGate, fetchGithubDesktopReleases } from './publisher-gate.mjs';
 import { orchestrateReleasePr } from './release-pr.mjs';
@@ -136,7 +137,7 @@ export function fetchComponentReleases(items, {
 // Before writing a real PR, resolve every unknown historical manifest from
 // the signed archive, including callers which disappeared from this checkout.
 // Offline previews never invoke this adapter.
-export function withPublishedFallback(probe, { root, cli, download = (tag, name, dir) => {
+export function withPublishedFallback(probe, { root, cli, verifiedCatalog, download = (tag, name, dir) => {
   execFileSync('gh', ['release', 'download', tag, '--repo', REPO, '--pattern', name, '--dir', dir],
     { stdio: 'pipe' });
 } }) {
@@ -146,6 +147,12 @@ export function withPublishedFallback(probe, { root, cli, download = (tag, name,
     const tag = id + '@' + version;
     if (seen.has(tag)) return seen.get(tag);
     let receipt = lookup(id, version, pkg);
+    const live = verifiedCatalog?.packages[id];
+    const metadata = live?.dependency_metadata?.[version];
+    const digest = archiveReceipt(pkg, version);
+    if (!receipt && live?.trusted && !live.corrupted && metadata && digest && live.version_digests[version] === digest) {
+      receipt = { version, archive_sha256: digest, dependency_metadata: metadata };
+    }
     if (!receipt) {
       const dir = mkdtempSync(resolve(tmpdir(), 'release-input-'));
       try {
@@ -200,7 +207,7 @@ function publisherGate(options, inventory, index, state, plan) {
 
 export async function runReleasePr(root, opts, {
   fetchCatalog = fetchLiveIndex, fetchClients = fetchGithubDesktopReleases, createClient = createGithubPrClient,
-  fetchComponents = fetchComponentReleases,
+  fetchComponents = fetchComponentReleases, downloadHistorical,
 } = {}) {
   const inputs = ['root', 'plugin', 'release-group', 'candidate-dir', 'published-dir', 'plugin-cli', 'client-releases'];
   for (const [key, value] of Object.entries(opts)) {
@@ -234,12 +241,25 @@ export async function runReleasePr(root, opts, {
     trustedClientKeys: read('apps/desktop/update-trusted-keys.json'),
     hostCompatibilityPolicy: read('market/host-compatibility.json'),
   };
-  if (opts.write) withPublishedFallback(options.payloadProbe, { root, cli: opts['plugin-cli'] });
   if (!Array.isArray(options.clientReleases)) throw new Error('--client-releases must contain a JSON array');
   const preview = () => orchestrateReleasePr({ ...options, dryRun: true });
   let result = preview();
-  if (!opts.write || result.action === 'BLOCKED') return result;
+  const missing = result.plan?.blockers.some(issue => issue.code === 'BLOCK_UNVERIFIED_DEPENDENCY');
+  if (!opts.write || (result.action === 'BLOCKED' && !missing)) return result;
   const index = assertReconciled(root, liveBaseline, await fetchCatalog());
+  // The signed index can be newer than the local ledger. Never download an
+  // unrelated historical archive to reconstruct already signed edges.
+  const verifiedCatalog = normalizeBaselineDocument(index, { trustedKeyIds: inventory.trustedPublisherKeyIds });
+  withPublishedFallback(options.payloadProbe, { root, cli: opts['plugin-cli'], verifiedCatalog, download: downloadHistorical });
+  if (missing) {
+    const before = result.plan;
+    result = preview();
+    const inputs = plan => plan.items.map(i => [i.plugin_id, i.content_digest, i.payload_comparison]);
+    if (!isDeepStrictEqual(inputs(before), inputs(result.plan))) {
+      return { action: 'BLOCKED', reason: 'BLOCK_RELEASE_PLAN_CHANGED', plan: result.plan };
+    }
+    if (result.action === 'BLOCKED') return result;
+  }
   const state = read('market/release-state.json');
   const check = () => publisherGate(options, inventory, index, state, result.plan);
   let gate = check();

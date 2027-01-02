@@ -80,7 +80,7 @@ export function shippingView(inventory, versions, items, baseline) {
 // Resolve both ends of an upgrade. The new manifest alone cannot reveal
 // which capabilities are about to disappear or which old callers require them.
 function previousVersion(pkg, id, next, policy) {
-  if (!pkg) return null;
+  if (!pkg || !next) return null;
   // On retry a prefix of this batch can already be in the live index.
   // The staged version itself is never the predecessor.
   const known = [pkg.latest_stable_version, pkg.latest_prerelease_version,
@@ -90,9 +90,33 @@ function previousVersion(pkg, id, next, policy) {
   return isPrerelease(next) ? maxSemver(versions.filter(isPrerelease)) ?? stable : stable;
 }
 
+// Only an exact ledger binding can rule out a deleted reverse edge without
+// reading the archive. The content digest includes the source manifest and
+// omits the package version, so verify the version and receipt separately.
+function unchangedSource(inventory, item, pkg, version) {
+  const id = item.plugin_id;
+  // The curated inventory only extracts catalog fields. It has no parsed
+  // manifest from which to exclude a reverse dependency.
+  if (!inventory.byId.get(id)?.manifest || pkg?.trusted !== true || pkg.corrupted
+      || !inventory.trustedPublisherKeyIds?.includes(pkg.signer_key_id)
+      || inventory.byId.get(id)?.version !== version || !/^[a-f0-9]{64}$/.test(pkg.content_digest)
+      || pkg.content_digest !== item.content_digest) return false;
+  return pkg.release_tag === `${id}@${version}` && /^[a-f0-9]{64}$/.test(pkg.archive_sha256)
+    && pkg.archive_sha256 === archiveReceipt(pkg, version);
+}
+
+// Source-only bootstraps and local diff audits have no market to inspect.
+// Once there is any publication evidence, even a single opaque retained
+// release must be resolved or proven unrelated before applying changes.
+function hasPublishedHistory(baseline, items) {
+  return baseline?.live_index_sha256 || baseline?.source_format?.startsWith('dsh_')
+    || items.some(i => i.payload_comparison)
+    || Object.values(baseline?.packages ?? {}).some(p => p.release_tag || p.archive_sha256 || p.version_digests);
+}
+
 export function pinPublishedEdges(inventory, versions, baseline, items, inspectPublished) {
   const view = shippingView(inventory, versions, items, baseline);
-  if (!view.published.size) return;
+  if (!view.published.size || !hasPublishedHistory(baseline, items)) return;
   const changed = new Set();
   const byId = new Map(items.map(item => [item.plugin_id, item]));
   const packages = { ...baseline.packages };
@@ -100,8 +124,8 @@ export function pinPublishedEdges(inventory, versions, baseline, items, inspectP
     const pkg = packages[id];
     const version = previousVersion(pkg, id, view.shipping.get(id), view.policy);
     let prior = pkg?.dependency_metadata?.[version];
-    if (version && !prior && archiveReceipt(pkg, version)) {
-      const receipt = inspectPublished(id, version, pkg);
+    if (version && !prior) {
+      const receipt = archiveReceipt(pkg, version) ? inspectPublished(id, version, pkg) ?? null : null;
       byId.get(id).previous_archive = receipt;
       prior = receipt?.dependency_metadata;
     }
@@ -111,13 +135,20 @@ export function pinPublishedEdges(inventory, versions, baseline, items, inspectP
   // Reconstruct old edges before following them. In particular, a retained
   // provider's capability can have disappeared from this checkout already.
   const bundled = view.published.has(AUTOMATIONS) ? COMPONENTS : [];
-  const receipts = new Map();
+  const unchanged = new Set();
   for (const id of view.retained) {
     const version = view.shipping.get(id);
     const pkg = packages[id];
+    const item = byId.get(id);
     if (!version || (pkg?.dependency_metadata?.[version] && !bundled.includes(id))) continue;
-    const archive = inspectPublished(id, version, pkg);
-    receipts.set(id, archive);
+    if (!bundled.includes(id) && unchangedSource(inventory, item, pkg, version)) {
+      unchanged.add(id);
+      continue;
+    }
+    // Without parity an apparently unrelated checkout can be hiding an
+    // old required edge. Keep even the negative evidence in the plan.
+    const archive = inspectPublished(id, version, pkg) ?? null;
+    item.retained_archive = archive;
     if (archive) packages[id] = { ...pkg, dependency_metadata: { ...pkg.dependency_metadata,
       [version]: archive.dependency_metadata } };
   }
@@ -129,7 +160,11 @@ export function pinPublishedEdges(inventory, versions, baseline, items, inspectP
         || inventory.byId.get(id)?.dependencies?.some(affected)) relevant.add(id);
   }
   for (const id of relevant) {
-    if (receipts.has(id)) byId.get(id).retained_archive = receipts.get(id);
+    // Parity only exempts unrelated packages. For a real caller or provider
+    // require the archive or a matching signed dependency snapshot.
+    if (unchanged.has(id)) {
+      byId.get(id).retained_archive = inspectPublished(id, view.shipping.get(id), packages[id]) ?? null;
+    }
     const deps = providers.plugins.get(id)?.dependencies ?? [];
     for (const dep of deps) {
       for (const provider of providers.ids.get(dep.target) ?? []) {
@@ -141,15 +176,20 @@ export function pinPublishedEdges(inventory, versions, baseline, items, inspectP
 
 // Recheck a retained archive against the currently visible version and digest
 // during apply and dispatch. Never follow an unpublished checkout edge instead.
-function withPinnedEdges(view, baseline, items, unverified) {
+function withPinnedEdges(view, baseline, items, unverified, inventory, requireHistory) {
   const packages = { ...baseline?.packages };
+  const enforce = requireHistory && view.published.size && hasPublishedHistory(baseline, items);
   for (const item of items) {
     const { plugin_id: id } = item;
     const retained = view.retained.has(id);
     const receipt = retained ? item.retained_archive : item.previous_archive;
-    if (receipt === undefined) continue;
     const pkg = (baseline?.visiblePackages ?? packages)[id];
     const version = retained ? view.shipping.get(id) : previousVersion(pkg, id, view.shipping.get(id), view.policy);
+    if (receipt === undefined) {
+      if (enforce && version && !pkg?.dependency_metadata?.[version]
+          && (!retained || !unchangedSource(inventory, item, pkg, version))) unverified.add(id);
+      continue;
+    }
     const metadata = receipt?.dependency_metadata;
     if (!pkg || !version || version !== receipt?.version || pkg.corrupted || !pkg.trusted
         || !/^[a-f0-9]{64}$/.test(receipt.archive_sha256 ?? '')
@@ -164,12 +204,12 @@ function withPinnedEdges(view, baseline, items, unverified) {
   return { packages };
 }
 
-export function checkReleaseDependencies(inventory, versions, deferredIds, baseline = null, items = null) {
+export function checkReleaseDependencies(inventory, versions, deferredIds, baseline = null, items = null, requireHistory = false) {
   const view = items && shippingView(inventory, versions, items, baseline);
   const version = id => (view?.shipping ?? versions).get(id);
   const retained = view?.retained ?? deferredIds;
   const unverified = new Set();
-  const source = view ? withPinnedEdges(view, baseline, items, unverified) : baseline;
+  const source = view ? withPinnedEdges(view, baseline, items, unverified, inventory, requireHistory) : baseline;
   const providers = indexProviders(inventory, version, retained, source);
   // A legacy archive's fallback edges must participate in the same closure
   // as signed edges. Only the changed releases and their reverse constraints
@@ -180,7 +220,7 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
   const issues = view && inventory.byId.has(AUTOMATIONS)
     ? checkAutomationRelease(items, baseline, view, inventory.trustedPublisherKeyIds, unavailable)
     : [];
-  for (const { id } of inventory.officialPlugins) {
+  for (const id of inventory.byId.keys()) {
     const plugin = providers.plugins.get(id);
     if (retained.has(id) && !version(id)) continue;
     if (unverified.has(id)) {

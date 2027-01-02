@@ -224,7 +224,10 @@ function stageTransaction({ repoRoot, plan, inventory, planPath }) {
   );
   const statePath = path.join(repoRoot, 'market/release-state.json');
   const retained = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
-  const [dependencyError] = checkReleaseDependencies(activeInventory, plannedVersions, deferredIds, retained, plan.items);
+  // Recheck the prior evidence before consuming changesets from an older
+  // scoped plan. Legacy --only plans carry separate retained_dependencies.
+  const requireHistory = Boolean(plan.scope) || plan.items.some(item => item.payload_comparison);
+  const [dependencyError] = checkReleaseDependencies(activeInventory, plannedVersions, deferredIds, retained, plan.items, requireHistory);
   if (dependencyError) throw new Error(`Transaction rejected: ${dependencyError.message}`);
 
   const lockRel = 'Cargo.lock';

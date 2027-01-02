@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -86,8 +86,10 @@ function fixture(t) {
   }
   const execute = (...options) => execFileSync(process.execPath,
     [cli, 'release-pr', '--root', ws.root, ...args, ...options], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  const write = (override = {}, fetchCatalog = signed) => runReleasePr(ws.root,
+  const write = (override = {}, fetchCatalog = signed,
+    downloadHistorical = tag => assert.fail('unnecessary historical download ' + tag)) => runReleasePr(ws.root,
     { ...opts, write: true, plugin: bot, ...override }, {
+      downloadHistorical,
       fetchCatalog, fetchClients: () => assert.fail('unexpected Desktop feed fetch'), createClient: () => createGithubPrClient(ws.root, { api, checkOrigin: () => {} }),
     });
   return { ws, git, rows, execute, write, packages, signed };
@@ -237,4 +239,45 @@ test('real PR planning restores unknown legacy inputs from verified releases or 
     writeFileSync(join(dir, name), 'invalid');
   } });
   assert.throws(() => broken.published(bot, '0.3.6', state.packages[bot]), /Could not verify historical release/);
+});
+
+test('a scoped write skips unchanged unrelated archives and borrows only digest-bound signed snapshots', async t => {
+  const { ws, packages, write } = fixture(t);
+  // LSP is unchanged and independent. Agent has changed locally but its
+  // dependency snapshot is present in the verified live index.
+  for (const id of ['agistack.lsp', agent]) {
+    const pkg = packages.find(p => p.id === id);
+    unlinkSync(join(ws.root, 'target/published/' + id + '-' + pkg.version + '.agipkg'));
+    if (id === agent) Object.assign(pkg.versions[0], { dependencies: [], provides: [] });
+  }
+  const result = await write();
+  assert.equal(result.action, 'CREATED_PR', JSON.stringify(result.plan.blockers));
+  assert.equal(result.plan.items.find(i => i.plugin_id === 'agistack.lsp').retained_archive, undefined);
+  assert.equal(result.plan.items.find(i => i.plugin_id === agent).retained_archive.archive_sha256, 'a'.repeat(64));
+});
+
+test('a signed snapshot for another archive cannot replace a missing pinned caller', () => {
+  const id = agent;
+  const version = '1.0.0';
+  const pkg = { archive_sha256: 'a'.repeat(64), latest_stable_version: version };
+  const probe = { published: () => null };
+  const verifiedCatalog = { packages: { [id]: { trusted: true, version_digests: { [version]: 'b'.repeat(64) },
+    dependency_metadata: { [version]: { dependencies: [], provides: [] } } } } };
+  withPublishedFallback(probe, { root: '.', verifiedCatalog, download() { throw new Error('missing archive'); } });
+  assert.throws(() => probe.published(id, version, pkg), /missing archive/);
+});
+
+test('a missing retained manifest aborts a scoped write before creating branches or consuming changesets', async t => {
+  const { ws, git, rows, write, packages } = fixture(t);
+  const { version } = packages.find(p => p.id === agent);
+  unlinkSync(join(ws.root, 'target/published/' + agent + '-' + version + '.agipkg'));
+  const snapshot = () => [git('show-ref'), git('ls-remote', 'origin'), git('status', '--porcelain'),
+    readFileSync(join(ws.root, '.changesets/mixed.json'), 'utf8')];
+  const before = snapshot();
+  await assert.rejects(write({}, undefined, tag => {
+    assert.equal(tag, agent + '@' + version);
+    throw new Error('offline archive');
+  }), /offline archive/);
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual(rows, []);
 });
