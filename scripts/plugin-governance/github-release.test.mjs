@@ -55,6 +55,12 @@ function fakeGithub(t) {
     dispatch: { status: 'READY', publish_targets: targets },
     scratch: path.join(fx.root, 'readback'), dist: path.join(fx.root, 'dist'),
     inventory, execute, githubSha: sha, repo: 'test/fixture',
+    preflight({ pending }) {
+      if (faults.catalog) {
+        assert.deepEqual(pending.map(item => item.tag), targets.map(item => item.tag));
+        throw new Error('prospective catalog rejected');
+      }
+    },
   }) };
 }
 
@@ -100,4 +106,11 @@ test('publisher requires exactly the Linux pair for restricted MCP and still che
   service.faults.targets = ['linux-x86_64', 'linux-aarch64'];
   service.run();
   assert.deepEqual(service.creates, service.targets.map((item) => item.tag));
+});
+
+test('the complete prospective catalog must pass before any remote create', t => {
+  const service = fakeGithub(t);
+  service.faults.catalog = true;
+  assert.throws(service.run, /prospective catalog rejected/);
+  assert.deepEqual(service.creates, []);
 });

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { AUTOMATIONS, AUTOMATIONS_CAPABILITY } from './plugin-governance/automation-bundle.mjs';
 import { compareSemver, isPrerelease, trySatisfiesRange } from './plugin-governance/semver.mjs';
 import { EMPTY_POLICY, fullyRetired, hiddenRelease, indexMarketPolicy, readMarketPolicy } from './plugin-governance/market-policy.mjs';
+import { verifyPreviewGraph } from './plugin-governance/candidate-index.mjs';
 import { checkCatalogReleases } from './plugin-governance/release-dependencies.mjs';
 import { parseToml } from './plugin-governance/toml.mjs';
 import {
@@ -759,7 +760,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         releasePlan: existsSync('market/release-plan.json') ? 'market/release-plan.json' : null,
       });
       break;
-    case 'verify-preview':
+    case 'verify-preview': {
       verifyPreviewPublication({
         host: './target/debug/agistack-plugin',
         index: 'site/index.json',
@@ -769,7 +770,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         policy: 'market/host-compatibility.json',
         plugins: 'plugins',
       });
+      if (process.argv[3]) {
+        verifyPreviewGraph({
+          dispatch: process.argv[3], dist: process.argv[4], cli: './target/debug/agistack-plugin',
+          index: 'site/v3/index.json', state: 'market/release-state.json',
+        });
+      }
       break;
+    }
     default:
       throw new Error('Expected keys, verify, or verify-preview');
   }

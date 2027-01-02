@@ -1,5 +1,7 @@
 // Production adapter. The workflow prepares every archive before calling this
 // file, and generates the signed Pages indexes only after it exits successfully.
+import { verifyDualIndexPublication } from '../check-market-publication.mjs';
+import { generateStagedCatalog } from './candidate-index.mjs';
 import { LINUX_TARGETS, restrictedMcp } from './restricted-mcp.mjs';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -16,6 +18,7 @@ function run(command, args) {
 
 export function publishGithubBatch({
   dispatch, dist, scratch, githubSha, repo, inventory,
+  preflight = options => verifyDualIndexPublication(generateStagedCatalog(options)),
   execute = run, cli = './target/debug/agistack-plugin',
 }) {
   if (dispatch.status !== 'READY' || !Array.isArray(dispatch.publish_targets)
@@ -104,6 +107,9 @@ export function publishGithubBatch({
   for (const built of staged.values()) {
     if (!verified(built)) pending.push(built);
   }
+  // A late directory rejection must not leave an immutable but unpublished
+  // release on GitHub. Include verified retries in the remote source.
+  preflight({ pending, scratch, cli });
   for (const built of pending) commitRelease(adapter, built, trustedKeys);
   if (pending.length) {
     refresh();

@@ -126,11 +126,11 @@ jobs:
             --github-output "$GITHUB_OUTPUT" \
             --step-summary "$GITHUB_STEP_SUMMARY"
 
-  # CI builds the PR's native programs once, alongside its other unsigned packages.
-  # A publisher must always select and rebuild its own trusted inputs.
+  # Ordinary PRs use the CI native builds. A release PR also needs its exact
+  # selected variants for the read-only prospective catalog.
   programs:
     needs: schedule-preflight
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'schedule' || needs.schedule-preflight.result != 'success' || needs.schedule-preflight.outputs.needs_publish != 'false') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/plugins/')) && (github.event_name != 'schedule' || needs.schedule-preflight.result != 'success' || needs.schedule-preflight.outputs.needs_publish != 'false') }}
     uses: ./.github/workflows/plugin-programs.yml
     permissions:
       contents: read
@@ -151,7 +151,7 @@ jobs:
     needs: [schedule-preflight, programs]
     if: >-
       ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.programs.result == 'skipped')
-        || (github.event_name != 'pull_request' && needs.programs.result == 'success')) }}
+        || needs.programs.result == 'success') }}
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
@@ -203,7 +203,7 @@ jobs:
         run: cargo build --locked -p agistack-plugin-cli -p agistack-plugin-host
 
       - name: Build curated exporter
-        if: env.PUBLISH == 'true'
+        if: env.PUBLISH == 'true' || hashFiles('market/release-plan.json') != ''
         run: cargo build --locked -p agistack-plugins --example export_curated
 
       - name: Test publication checks and Client-First governance gates
@@ -251,13 +251,19 @@ jobs:
               '([.publish_targets[] | select(.is_mcp) | .plugin_id] - $selected) == []' \
               "$RUNNER_TEMP/dispatch.json" > /dev/null
           elif [ -f market/release-state.json ]; then
-            rm -f "$RUNNER_TEMP/preview-dispatch.json"
+            # A release preview must catch deleted GitHub siblings before merge.
+            args=()
+            if [ -f market/release-plan.json ]; then
+              GH_RELEASES="$RUNNER_TEMP/gh-releases.json"
+              gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq 'add // []' > "$GH_RELEASES"
+              args=(--github-releases "$GH_RELEASES")
+            fi
             node scripts/plugin-governance/cli.mjs publish-dispatch \
               --v2-index "$RUNNER_TEMP/live-v2/index.json" \
               --v2-sig "$RUNNER_TEMP/live-v2/index.json.sig" \
               --require-v2-sig \
               --policy market/host-compatibility.json \
-              --out "$RUNNER_TEMP/preview-dispatch.json"
+              "${args[@]}" --out "$RUNNER_TEMP/dispatch.json"
           fi
 
       - uses: actions/download-artifact@v8
@@ -278,7 +284,7 @@ jobs:
           done
 
       - name: Pack official archives before loading any signing key
-        if: env.PUBLISH == 'true'
+        if: env.PUBLISH == 'true' || hashFiles('market/release-plan.json') != ''
         env:
           PROGRAM_SOURCE: ${{ needs.programs.outputs.source }}
         run: |
@@ -436,7 +442,11 @@ jobs:
             rm -f "$RUNNER_TEMP/market.key"
             node scripts/check-market-publication.mjs verify
           else
-            node scripts/check-market-publication.mjs verify-preview
+            args=()
+            if [ -f market/release-plan.json ]; then
+              args=("$RUNNER_TEMP/dispatch.json" "$RUNNER_TEMP/curated-dist")
+            fi
+            node scripts/check-market-publication.mjs verify-preview "${args[@]}"
           fi
 
       - name: Stage signed modules for product downloads
