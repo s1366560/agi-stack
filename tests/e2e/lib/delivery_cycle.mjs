@@ -14,6 +14,12 @@ import { startHost } from './host_process.mjs';
 import { installLocalPluginAndWait } from './scenario_helpers.mjs';
 import { packTimeout, signedPackages } from './signed_packages.mjs';
 import { publish } from './delivery_declarative.mjs';
+import { transitions, verifyDesktopTransition } from './delivery_transitions.mjs';
+
+for (const name of transitions) {
+  test('signed market and Desktop reject ' + name, t => verifyDesktopTransition(t, name, false));
+  test('signed market and Desktop allow ' + name + ' control and rollback', t => verifyDesktopTransition(t, name, true));
+}
 
 for (const scenario of ['mandatory cycle', 'optional cycle', 'removed alias', 'alternative alias']) {
   test('signed market and fixed Desktop both reject an update with ' + scenario, t => verifyTransition(t, scenario));

@@ -2,7 +2,9 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export function publish(kit, id, version, { dependencies = [], provides = [] } = {}) {
+export function publish(kit, id, version, {
+  dependencies = [], provides = [], platforms = ['*'], multi_instance = false,
+} = {}) {
   const dir = join(kit.stage, id + version);
   const market = join(kit.stage, 'published');
   const key = join(kit.stage, 'publisher.key');
@@ -19,7 +21,7 @@ export function publish(kit, id, version, { dependencies = [], provides = [] } =
     }));
   }
   writeFileSync(join(dir, 'agistack-plugin.json'), JSON.stringify({
-    schema_version: '2.1', id, name: id, version, compatibility: { host_api: '^0.2.0' },
+    schema_version: '2.1', id, name: id, version, multi_instance, compatibility: { host_api: '^0.2.0', platforms },
     runtime: { kind: 'declarative', parallel: true },
     ui: { slots: [{ slot: 'settings.section', id: 'welcome', title: 'Welcome',
       description: 'This plugin is active.', renderer: 'declarative' }] },
