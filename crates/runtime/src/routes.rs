@@ -343,6 +343,19 @@ pub struct RegisteredRouteInfo {
     pub description: String,
 }
 
+impl RegisteredRouteInfo {
+    // A retained execution may reuse its original handler only while the same
+    // registration and access contract remain live. Descriptions may change.
+    pub(crate) fn same_registration(&self, live: &Self) -> bool {
+        self.plugin_id == live.plugin_id
+            && self.method == live.method
+            && self.relative_path == live.relative_path
+            && self.auth == live.auth
+            && self.permission == live.permission
+            && self.response_mode == live.response_mode
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Segment {
     Static(String),
@@ -476,18 +489,10 @@ impl HostRouteRegistry {
                 continue;
             }
             if let Some(params) = match_segments(&entry.segments, &req_parts) {
-                // A turn may still use the old handler for an unchanged route.
-                // A removed registration cannot be rediscovered through that turn.
                 if previous.is_some()
-                    && !guard.iter().any(|active| {
-                        let live = &active.info;
-                        live.plugin_id == plugin_id
-                            && live.method == method_upper
-                            && live.relative_path == entry.info.relative_path
-                            && live.auth == entry.info.auth
-                            && live.permission == entry.info.permission
-                            && live.response_mode == entry.info.response_mode
-                    })
+                    && !guard
+                        .iter()
+                        .any(|active| entry.info.same_registration(&active.info))
                 {
                     return None;
                 }

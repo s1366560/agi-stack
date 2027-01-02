@@ -571,6 +571,8 @@ fn a_b_a_reactivation_keeps_each_execution_on_its_original_instance() {
                 .unwrap()
         };
         let first = bind();
+        let http_a = k.routes().match_route(ID, "GET", "/a").unwrap().handler;
+        let ws_a = k.ws_port().match_ws(ID, "/a").unwrap().handler;
         let snapshot = first
             .run(async { k.events().request_snapshot(&principal) })
             .await;
@@ -578,20 +580,29 @@ fn a_b_a_reactivation_keeps_each_execution_on_its_original_instance() {
         let second = bind();
         assert!(k.has_retired_executions(ID));
         assert_eq!(a.cleanup.load(Ordering::SeqCst), 0);
-        assert!(
-            first
-                .run(async { k.routes().match_route(ID, "GET", "/a").is_some() })
-                .await
-        );
-        assert!(
-            first
-                .run(async { k.ws_port().match_ws(ID, "/b").is_none() })
-                .await
-        );
+        // A retired execution may neither rediscover a removed route nor
+        // acquire a new registration from B, even with route:* still granted.
+        first
+            .run(async {
+                for path in ["/a", "/b"] {
+                    assert!(k.routes().match_route(ID, "GET", path).is_none());
+                    assert!(k.ws_port().match_ws(ID, path).is_none());
+                }
+            })
+            .await;
         let read = || EventEnvelope::new("probe.read", "test", &principal, json!({}));
         // B did not request extra:a. An older execution cannot retain withdrawn grants.
         assert!(first.run(k.events().request(read())).await.is_err());
         replace_parallel(&k, Arc::new(Probe::new("a"))).await;
+        first
+            .run(async {
+                let http = k.routes().match_route(ID, "GET", "/a").unwrap();
+                let ws = k.ws_port().match_ws(ID, "/a").unwrap();
+                assert!(Arc::ptr_eq(&http.handler, &http_a));
+                assert!(Arc::ptr_eq(&ws.handler, &ws_a));
+            })
+            .await;
+        drop((http_a, ws_a));
         assert_eq!(snapshot.request_to(ID, read()).await.unwrap()["tag"], "a");
         assert_eq!(b.cleanup.load(Ordering::SeqCst), 0);
         assert!(second.run(k.events().request(read())).await.is_err());
