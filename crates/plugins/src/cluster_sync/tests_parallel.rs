@@ -93,6 +93,11 @@ async fn cluster_release_checks_consumers_of_an_alias_with_disabled_primary() {
             "assets":{"ui_dir":"ui"}
         }))
         .unwrap();
+        if name == id {
+            // Only the alias is enabled. The disabled primary must not be
+            // counted as a second provider when computing optional metadata.
+            manifest.provides.push("capability:notes".into());
+        }
         if let Some(range) = range {
             manifest
                 .dependencies

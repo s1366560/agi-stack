@@ -185,12 +185,24 @@ impl PluginManager {
             .map_err(|e| format!("{}: {e}", active.id))?;
         }
 
-        // Record the full missing optional closure per package. This also
-        // checks the dependencies of inactive rollback slots before commit.
+        // Record the optional closure once per package. Use a real enabled
+        // row when available so an inactive primary never conflicts with its
+        // own exclusive provider. Still check fully dormant rollback slots.
         for &candidate in candidates {
+            let representative = all
+                .iter()
+                .find(|active| {
+                    active.id == candidate.id
+                        || patch
+                            .plugins
+                            .get(&active.id)
+                            .and_then(|row| row.plugin_id.as_ref())
+                            == Some(&candidate.id)
+                })
+                .unwrap_or(candidate);
             let mut missing = BTreeSet::new();
             check_dependencies(
-                candidate,
+                representative,
                 &all,
                 &mut BTreeSet::new(),
                 &mut BTreeSet::new(),
