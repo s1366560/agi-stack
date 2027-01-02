@@ -1,14 +1,14 @@
 //! Exercises the same migrate() call used by the Cloud preflight.
 use agistack_core::agent::session::{SessionPersistencePort, SessionVisibility};
-use agistack_runtime::journal::{JournalBatch, JournalEntry, JournalQuery, ScopedJournal};
+use agistack_runtime::journal::{
+    JournalBatch, JournalEntry, JournalQuery, JournalScope, ScopedJournal, ScopedJournalPort,
+};
 use agistack_storage_pg::{PgStore, INITIAL_SCHEMA_SQL};
-use sqlx::{postgres::PgPoolOptions, Executor};
+use sqlx::{postgres::PgPoolOptions, Executor, PgPool};
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[tokio::test]
-#[ignore = "requires TEST_DATABASE_URL"]
-async fn legacy_journal_and_session_ownership_are_migrated_once() {
+async fn isolated_store() -> (PgStore, PgPool, String) {
     let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
     let schema = format!("journal_{}", Uuid::new_v4().simple());
     let admin = PgPoolOptions::new()
@@ -34,7 +34,21 @@ async fn legacy_journal_and_session_ownership_are_migrated_once() {
         .connect(&url)
         .await
         .unwrap();
-    let db = PgStore::from_pool(pool);
+    (PgStore::from_pool(pool), admin, schema)
+}
+
+async fn close_store(db: PgStore, admin: PgPool, schema: String) {
+    db.pool().close().await;
+    admin
+        .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn legacy_journal_and_session_ownership_are_migrated_once() {
+    let (db, admin, schema) = isolated_store().await;
     db.pool().execute(INITIAL_SCHEMA_SQL).await.unwrap();
     db.pool().execute(r#"
       CREATE TABLE bot_accounts_v1(tenant TEXT,owner TEXT,rev BIGINT,due BIGINT,body TEXT);
@@ -217,9 +231,127 @@ async fn legacy_journal_and_session_ownership_are_migrated_once() {
         global.search_sessions("needle", 1).await.unwrap()[0].session_id,
         "delegated-v1-public"
     );
-    db.pool().close().await;
-    admin
-        .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+    close_store(db, admin, schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn channel_appends_serialize_competing_writers() {
+    const WRITERS: i64 = 32;
+    const BODY: &str = r#"{"cursor":7}"#;
+    let (db, admin, schema) = isolated_store().await;
+    db.migrate().await.unwrap();
+    let journal = db.journal();
+    let scope = JournalScope {
+        plugin: "demo.flow".into(),
+        tenant: "org".into(),
+        user: "alice".into(),
+        check: Arc::new(|| true),
+    };
+    assert!(journal
+        .compare_and_append(
+            scope.clone(),
+            JournalBatch {
+                body: BODY.into(),
+                ..Default::default()
+            },
+        )
         .await
-        .unwrap();
+        .unwrap());
+
+    let batch = |revision: i64, channel: i64, value: &str| JournalBatch {
+        expected_revision: revision,
+        body: BODY.into(),
+        append: ["run", "decision"]
+            .into_iter()
+            .map(|category| JournalEntry {
+                category: category.into(),
+                channel: format!("run-{channel}"),
+                item: format!("{category}-{channel}"),
+                seq: revision + 1,
+                body: value.into(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    // Every writer proposes sequence 2 from the same owner snapshot. All
+    // channels are empty, so each must commit without a caller-side retry.
+    let writes = (0..WRITERS).map(|channel| {
+        journal.compare_channel_and_append(scope.clone(), batch(1, channel, "open"), 0)
+    });
+    let mut expected: Vec<_> = futures::future::join_all(writes)
+        .await
+        .into_iter()
+        .zip(0..WRITERS)
+        .map(|(result, channel)| (result.unwrap().unwrap(), channel, "open"))
+        .collect();
+    let head = WRITERS + 1;
+    expected.sort_unstable();
+    assert!(expected.iter().map(|row| row.0).eq(2..=head));
+
+    // Use the oldest successful snapshot so unchanged claims would require a
+    // rebase. Neither the original deadline nor owner state may be replaced.
+    let (first_claim, channel, _) = expected[0];
+    let mut wrong_body = batch(first_claim, channel, "wrong body");
+    wrong_body.body = "changed".into();
+    let mut expired = batch(first_claim, channel, "expired");
+    expired.expires_at = Some(1);
+    for (proposal, claim) in [
+        (batch(head, channel, "stale"), 0),
+        (wrong_body, first_claim),
+        (expired, first_claim),
+    ] {
+        assert_eq!(
+            journal
+                .compare_channel_and_append(scope.clone(), proposal, claim)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            journal.load(scope.clone()).await.unwrap(),
+            Some((head, BODY.into()))
+        );
+    }
+
+    // Only one continuation may consume the prior claim. The loser must
+    // observe the winner's entry after waiting for the same owner lock.
+    let update = |value: &str| {
+        journal.compare_channel_and_append(scope.clone(), batch(head, channel, value), first_claim)
+    };
+    let (left, right) = tokio::join!(update("left"), update("right"));
+    let winner = match (left.unwrap(), right.unwrap()) {
+        (Some(seq), None) => (seq, channel, "left"),
+        (None, Some(seq)) => (seq, channel, "right"),
+        other => panic!("expected one winner, got {other:?}"),
+    };
+    assert_eq!(winner.0, head + 1);
+    expected.push(winner);
+    assert_eq!(
+        journal.load(scope.clone()).await.unwrap(),
+        Some((head + 1, BODY.into()))
+    );
+    for category in ["run", "decision"] {
+        let rows = journal
+            .page(
+                scope.clone(),
+                JournalQuery {
+                    category: category.into(),
+                    through: i64::MAX,
+                    limit: 128,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), expected.len());
+        for (row, &(seq, channel, value)) in rows.iter().zip(&expected) {
+            assert_eq!(row.seq, seq);
+            assert_eq!(row.channel, format!("run-{channel}"));
+            assert_eq!(row.item, format!("{category}-{channel}"));
+            assert_eq!(row.body, value);
+        }
+    }
+    close_store(db, admin, schema).await;
 }
