@@ -3,6 +3,7 @@
 mod access;
 mod desktop;
 mod folders;
+pub mod mounts;
 #[cfg(feature = "in-host")]
 pub mod sync;
 #[cfg(feature = "in-host")]

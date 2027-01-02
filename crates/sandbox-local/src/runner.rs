@@ -21,6 +21,8 @@ use crate::confinement::{
 };
 use crate::env::build_scrubbed_env;
 
+mod launcher;
+
 #[derive(Debug, Error)]
 pub enum SandboxError {
     #[error("required OS confinement is unavailable on this host")]
@@ -96,19 +98,20 @@ impl LocalSandboxRunner {
         cwd: Option<&Path>,
         cancel: Option<&LoopCancellation>,
     ) -> Result<SandboxExecOutput, SandboxError> {
+        let interrupted = |timed_out: bool, duration_ms| SandboxExecOutput {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out,
+            cancelled: !timed_out,
+            duration_ms,
+            backend: self.backend,
+            denial: None,
+        };
         if cancel.is_some_and(LoopCancellation::is_cancelled) {
-            return Ok(SandboxExecOutput {
-                exit_code: -1,
-                stdout: String::new(),
-                stderr: String::new(),
-                stdout_truncated: false,
-                stderr_truncated: false,
-                timed_out: false,
-                cancelled: true,
-                duration_ms: 0,
-                backend: self.backend,
-                denial: None,
-            });
+            return Ok(interrupted(false, 0));
         }
 
         let ws_root = self.policy.workspace_root.clone();
@@ -239,11 +242,18 @@ impl LocalSandboxRunner {
         }
 
         let started = Instant::now();
-        let mut child = cmd.spawn()?;
-        let child_pid = child.id();
-        // Declared AFTER `child` so LIFO drop kills the process group BEFORE `child`
-        // is reaped, eliminating PID-reuse races on mid-flight future drops.
-        let mut pg_guard = ProcessGroupGuard::new(child_pid);
+        // Include the bounded launcher queue in the same deadline. Dropping
+        // a pending launch closes its reply before any late handoff.
+        let deadline = tokio::time::sleep(Duration::from_millis(self.policy.timeout_ms.max(100)));
+        tokio::pin!(deadline);
+        let mut running = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel) => return Ok(interrupted(false, started.elapsed().as_millis() as u64)),
+            _ = &mut deadline => return Ok(interrupted(true, started.elapsed().as_millis() as u64)),
+            running = launcher::launch(cmd, self.backend) => running?,
+        };
+        let child = &mut running.child;
+        let pg_guard = &mut running.guard;
         let max_bytes = self.policy.max_output_bytes.max(1024);
 
         let stdout_pipe = child.stdout.take();
@@ -252,7 +262,6 @@ impl LocalSandboxRunner {
         let stdout_task = tokio::spawn(async move { read_bounded(stdout_pipe, max_bytes).await });
         let stderr_task = tokio::spawn(async move { read_bounded(stderr_pipe, max_bytes).await });
 
-        let timeout = Duration::from_millis(self.policy.timeout_ms.max(100));
         let (exit_code, timed_out, cancelled) = tokio::select! {
             wait_res = child.wait() => match wait_res {
                 Ok(status) => {
@@ -264,7 +273,7 @@ impl LocalSandboxRunner {
                     return Err(SandboxError::Io(err));
                 }
             },
-            _ = tokio::time::sleep(timeout) => {
+            _ = &mut deadline => {
                 pg_guard.terminate_now();
                 let _ = child.kill().await;
                 let _ = child.wait().await;

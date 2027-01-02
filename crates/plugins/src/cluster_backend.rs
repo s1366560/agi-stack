@@ -322,6 +322,11 @@ pub struct ClusterDesiredMutation {
     pub activate_artifacts: Vec<(String, i64)>,
     pub upsert_packages: Vec<ClusterDesiredPackageRecord>,
     pub delete_packages: Vec<String>,
+    /// Bootstrap and batch "install missing" cannot reclaim a retained namespace.
+    pub prevent_retained_reclaim: bool,
+    /// Set only for an uninstall. The CAS transaction revokes profile-scoped
+    /// config secrets and retires the shared namespace when its last owner leaves.
+    pub retire_scoped_keys: Option<Vec<String>>,
     pub upsert_rows: Vec<ClusterDesiredRowRecord>,
     pub delete_rows: Vec<String>,
     pub upsert_publishers: Vec<ClusterTrustedPublisherRecord>,
@@ -484,6 +489,26 @@ pub struct ClusterS3GcQueueEntry {
 /// Authoritative cluster metadata & FIFO queue contract (backed by PostgreSQL in Cloud mode).
 #[async_trait]
 pub trait PluginClusterStateStore: Send + Sync {
+    /// A shared storage backend must revoke credentials and retire the
+    /// namespace inside the same transaction as the desired-state CAS.
+    fn atomic_retirement(&self) -> bool {
+        false
+    }
+
+    async fn list_retired_data(&self) -> Result<Vec<crate::PluginRetirementView>, String> {
+        Err("plugin_manager/shared_storage_retirement_requires_coordination".into())
+    }
+
+    async fn delete_retired_data(
+        &self,
+        _id: &str,
+        _generation: &str,
+        _tenants: u64,
+        _keys: u64,
+    ) -> Result<bool, String> {
+        Err("plugin_manager/shared_storage_retirement_requires_coordination".into())
+    }
+
     async fn server_now_ms(&self) -> Result<i64, String>;
     async fn ensure_head(&self) -> Result<ClusterHeadRecord, String>;
     async fn get_head(&self) -> Result<Option<ClusterHeadRecord>, String>;

@@ -333,7 +333,7 @@ async fn cluster_install_upgrade_rollback_revoked_publisher_and_engineering_call
         Some("keep-secret".into())
     );
 
-    // Re-install and uninstall again with ZERO other profile references -> shared KV & secrets purged!
+    // After the last uninstall credentials are revoked and business data is retained.
     pod_a
         .enqueue_install_cluster(
             install_req(pkg_v1.display().to_string()),
@@ -353,8 +353,8 @@ async fn cluster_install_upgrade_rollback_revoked_publisher_and_engineering_call
             .get_value("default", "test.demo", "shared_key")
             .await
             .unwrap(),
-        None,
-        "shared KV must be purged when zero other profiles reference the plugin"
+        Some(json!("keep-me")),
+        "shared KV may only be deleted by an explicit operation"
     );
     assert_eq!(
         shared_kv

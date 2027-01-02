@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(super) use super::projection::build_patch_from_snapshot;
 use agistack_runtime::PluginManifestV2;
-use serde_json::Value;
 
 use super::{now_millis, sanitize_cluster_error};
 use crate::agipkg::{TrustedPublisherEntry, TrustedPublisherStore};
@@ -16,62 +16,80 @@ use crate::cluster_backend::{
     ClusterMarketIndexRecord, ClusterReplicaReadiness, ClusterSyncHintKind, ClusterSyncPhase,
     SyncBrokerEvent,
 };
-use crate::config::patch::{PluginPatchOverride, ProfilePatchFile};
+use crate::config::patch::ProfilePatchFile;
 use crate::fiber_bridge::InstalledPackageState;
 use crate::log_store::InstalledVersionsLedger;
 use crate::manager::PluginManager;
 use crate::manifest::CompatibilityExemption;
 use crate::market::{MarketIndexConfig, MarketIndexKind};
 
+mod revocations;
+
 impl PluginManager {
     /// Reconcile this replica's local `emptyDir`, `trusted_publishers.json`, `profile.patch.yaml`,
     /// `installed-versions.json`, `ClientAssetIndex`, and `HostKernel` to authoritative PG state.
     pub async fn reconcile_from_cluster_once(&self) -> Result<ClusterReplicaReadiness, String> {
+        self.reconcile_with_drain_timeout(Duration::from_secs(30))
+            .await
+    }
+
+    pub(super) async fn reconcile_with_drain_timeout(
+        &self,
+        drain_timeout: Duration,
+    ) -> Result<ClusterReplicaReadiness, String> {
         let rt = self
             .cluster_runtime()
             .ok_or_else(|| "cluster backend is not attached".to_string())?;
         let _reconcile_guard = rt.reconcile_lock.lock().await;
 
-        let snap = match rt.backend.state.get_desired_snapshot().await? {
-            Some(s) => s,
-            None => {
-                rt.backend.state.ensure_head().await?;
-                rt.backend
-                    .state
-                    .get_desired_snapshot()
-                    .await?
-                    .ok_or_else(|| "cluster desired snapshot unavailable".to_string())?
+        let mut attempts = 0;
+        let (snap, next_patch, revocations) = loop {
+            let snap = self.cluster_load_snapshot().await?;
+            let cur_readiness = rt.readiness_snapshot();
+            rt.update_readiness(|r| {
+                r.desired_revision = snap.head.desired_revision;
+                if r.phase != ClusterSyncPhase::Bootstrapping
+                    && r.phase != ClusterSyncPhase::Draining
+                    && (r.applied_revision < snap.head.desired_revision
+                        || r.applied_trust_generation < snap.head.trust_generation)
+                {
+                    r.phase = ClusterSyncPhase::Syncing;
+                }
+            });
+
+            // Apply trust and authorization changes before fetching artifacts from S3.
+            self.sync_local_trusted_publishers(&snap)?;
+            self.sync_local_compat_exemptions(&snap.compat_exemptions);
+            self.sync_local_market_indexes(&snap.market_indexes, snap.head.desired_revision);
+
+            if cur_readiness.applied_trust_generation != snap.head.trust_generation {
+                self.artifact_cache.bump_trust_store_generation();
+            }
+            let next_patch = build_patch_from_snapshot(&snap);
+            let revocations = self
+                .enforce_security_first_revocations(&snap, &next_patch)
+                .await;
+
+            let prepared = match revocations {
+                Ok(()) => self.expand_legacy_envelope(&snap, &rt).await,
+                Err(error) => Err(error),
+            };
+            match prepared {
+                Ok(true) if attempts < super::task_worker::MAX_COMMIT_RETRIES => {
+                    attempts += 1;
+                    continue;
+                }
+                Ok(true) => {
+                    break (
+                        snap,
+                        next_patch,
+                        Err("legacy envelope migration retries exhausted".into()),
+                    )
+                }
+                Ok(false) => break (snap, next_patch, Ok(())),
+                Err(error) => break (snap, next_patch, Err(error)),
             }
         };
-
-        let cur_readiness = rt.readiness_snapshot();
-        rt.update_readiness(|r| {
-            r.desired_revision = snap.head.desired_revision;
-            if r.phase != ClusterSyncPhase::Bootstrapping
-                && r.phase != ClusterSyncPhase::Draining
-                && (r.applied_revision < snap.head.desired_revision
-                    || r.applied_trust_generation < snap.head.trust_generation)
-            {
-                r.phase = ClusterSyncPhase::Syncing;
-            }
-        });
-
-        // Apply trust and authorization changes before fetching artifacts from S3.
-        let trusted_keys_set: BTreeSet<String> = snap
-            .trusted_publishers
-            .iter()
-            .map(|p| p.key_id.clone())
-            .collect();
-        self.sync_local_trusted_publishers(&snap)?;
-        self.sync_local_compat_exemptions(&snap.compat_exemptions);
-        self.sync_local_market_indexes(&snap.market_indexes, snap.head.desired_revision);
-
-        if cur_readiness.applied_trust_generation != snap.head.trust_generation {
-            self.artifact_cache.bump_trust_store_generation();
-        }
-        let next_patch = build_patch_from_snapshot(&snap);
-        self.enforce_security_first_revocations(&snap, &trusted_keys_set, &next_patch)
-            .await;
 
         // If first-boot bootstrap is Pending/Running/Failed and no desired revision exists yet,
         // never falsely transition `boot_synced = true` with 0 plugins.
@@ -113,10 +131,14 @@ impl PluginManager {
 
         // Step 2: Materialize & zero-trust locally re-verify every desired package from
         // --seed-plugins-dir (if SHA-256 matches) or untrusted S3 transport.
-        match self
-            .apply_desired_snapshot_locked(&snap, &rt, next_patch)
-            .await
-        {
+        let applied = match revocations {
+            Ok(()) => {
+                self.apply_desired_snapshot_locked(&snap, &rt, next_patch, drain_timeout)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match applied {
             Ok(()) => {
                 let now = now_millis();
                 rt.update_readiness(|r| {
@@ -226,133 +248,29 @@ impl PluginManager {
         let _ = self.market.replace_indexes(converted);
     }
 
-    /// Prioritizes local deactivation, execution revocation, and UI lease revocation before any
-    /// network or S3 download so publisher revocation, removed multi-instance rows, and disabled
-    /// native/instance rows never stall on S3 outages.
-    async fn enforce_security_first_revocations(
-        &self,
-        snap: &ClusterDesiredSnapshot,
-        trusted_keys: &BTreeSet<String>,
-        next_patch: &ProfilePatchFile,
-    ) {
-        let desired_pkgs: BTreeSet<&str> =
-            snap.packages.iter().map(|p| p.plugin_id.as_str()).collect();
-        let desired_rows: BTreeMap<&str, &crate::cluster_backend::ClusterDesiredRowRecord> =
-            snap.rows.iter().map(|r| (r.row_id.as_str(), r)).collect();
-        let native_ids: BTreeSet<String> = self
-            .native_factories
-            .read()
-            .ok()
-            .map(|f| f.keys().cloned().collect())
-            .unwrap_or_default();
-        let external_disabled = self.external_plugins_disabled();
-
-        let mounted_pkg_signers: BTreeMap<String, Option<String>> = {
-            let ledger = self.ledger.read().ok();
-            self.packages
-                .read()
-                .ok()
-                .map(|pkgs| {
-                    pkgs.keys()
-                        .map(|pid| {
-                            let signer = ledger
-                                .as_ref()
-                                .and_then(|l| l.packages.get(pid))
-                                .and_then(|r| r.package_trust.as_ref())
-                                .and_then(|t| t.signer_key_id.clone());
-                            (pid.clone(), signer)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
-        let mut revoked_any = false;
-        let active_fibers: Vec<String> = self
-            .kernel
-            .context()
-            .plugin_registry()
-            .active_component_ids();
-
-        for fid in active_fibers {
-            let backing_pkg = self
-                .instance_package(&fid)
-                .or_else(|| desired_rows.get(fid.as_str()).map(|r| r.plugin_id.clone()))
-                .unwrap_or_else(|| fid.clone());
-            let is_native = native_ids.contains(&backing_pkg)
-                && !mounted_pkg_signers.contains_key(&backing_pkg);
-            let pkg_removed = !is_native && !desired_pkgs.contains(backing_pkg.as_str());
-            let pkg_untrusted = !is_native
-                && mounted_pkg_signers
-                    .get(&backing_pkg)
-                    .and_then(|s| s.as_deref())
-                    .is_none_or(|kid| !trusted_keys.contains(kid));
-            let pkg_safe_mode_blocked = !is_native && external_disabled;
-            let row_entry = desired_rows.get(fid.as_str());
-            let row_disabled = row_entry.is_some_and(|r| !r.enabled);
-            let multi_instance_removed = fid != backing_pkg && row_entry.is_none();
-
-            if self.cluster_grants_narrowed(next_patch, &fid)
-                || pkg_removed
-                || pkg_untrusted
-                || pkg_safe_mode_blocked
-                || row_disabled
-                || multi_instance_removed
-            {
-                let retired = self
-                    .kernel
-                    .unload_plugin(&fid, true)
-                    .await
-                    .unwrap_or_else(|_| vec![fid]);
-                for id in retired {
-                    self.kernel.events().revoke_executions(&id);
-                    let _ = self.revoke_ui_leases(&id);
-                    self.kernel.permissions().revoke_plugin_grants(&id);
-                }
-                revoked_any = true;
-            }
-        }
-
-        for (pid, signer_opt) in mounted_pkg_signers {
-            let removed = !desired_pkgs.contains(pid.as_str());
-            let untrusted_signer = match signer_opt.as_deref() {
-                Some(kid) => !trusted_keys.contains(kid),
-                None => true,
-            };
-            if removed || untrusted_signer || external_disabled {
-                if self.runtime().plugin_registry().is_active(&pid) {
-                    let _ = self.kernel.unload_plugin(&pid, false).await;
-                }
-                self.kernel.events().revoke_executions(&pid);
-                let _ = self.revoke_ui_leases(&pid);
-                self.kernel.permissions().revoke_plugin_grants(&pid);
-                if let Ok(mut pkgs) = self.packages.write() {
-                    pkgs.remove(&pid);
-                }
-                self.artifact_cache.invalidate_plugin(&pid);
-                revoked_any = true;
-            }
-        }
-        if revoked_any {
-            self.kernel.notify_ui_changed().await;
-        }
-    }
-
     async fn apply_desired_snapshot_locked(
         &self,
         snap: &ClusterDesiredSnapshot,
         rt: &super::ClusterPluginRuntime,
         next_patch: ProfilePatchFile,
+        drain_timeout: Duration,
     ) -> Result<(), String> {
         let mut next_packages: BTreeMap<String, InstalledPackageState> = BTreeMap::new();
         let mut next_ledger = InstalledVersionsLedger::default();
-        let mut next_archive_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut next_mounted = BTreeMap::new();
         let mut prev_dir_shas: BTreeMap<String, String> = BTreeMap::new();
         let mut pending_swaps = Vec::new();
 
-        if let Ok(ledger) = self.ledger.read() {
-            for (pid, rec) in &ledger.packages {
-                prev_dir_shas.insert(pid.clone(), rec.sha256.clone());
+        // A lagging pod can miss an entire uninstall and reinstall. Equal
+        // bytes do not permit reusing the old activation, grants or settings.
+        // The projected ledger may already reflect a failed mount attempt.
+        if let Ok(mounted) = rt.mounted_packages.read() {
+            for pkg in &snap.packages {
+                if let Some(old) = mounted.get(&pkg.plugin_id) {
+                    if old.installation == pkg.installation_id {
+                        prev_dir_shas.insert(pkg.plugin_id.clone(), old.dir_sha256.clone());
+                    }
+                }
             }
         }
 
@@ -370,13 +288,39 @@ impl PluginManager {
                 if let Some(swap) = staged.pending_swap {
                     pending_swaps.push(swap);
                 }
-                next_archive_map.insert(pkg.plugin_id.clone(), pkg.current_archive_sha256.clone());
+                next_mounted.insert(
+                    pkg.plugin_id.clone(),
+                    super::MountedPackage {
+                        installation: pkg.installation_id.clone(),
+                        dir_sha256: pkg.current_dir_sha256.clone(),
+                        archive_sha256: pkg.current_archive_sha256.clone(),
+                    },
+                );
             }
+            super::components::verify_component_selection(snap, &next_packages)?;
         }
 
         // Acquire profile lock first, then commit deferred non-parallel directory swaps and
         // atomically swap local patch + ledger + packages projection.
-        let serial = self.lock_profile().await?;
+        let serial = self.lock_cluster_profile().await?;
+        let Some(drains) = self
+            .drain_cluster_migrations(
+                &next_packages,
+                &next_ledger,
+                &prev_dir_shas,
+                &next_patch,
+                &snap.head,
+                drain_timeout,
+            )
+            .await?
+        else {
+            drop(serial);
+            rt.trigger_reconcile();
+            let latest = self.cluster_load_snapshot().await?;
+            self.enforce_security_first_revocations(&latest, &build_patch_from_snapshot(&latest))
+                .await?;
+            return Err("adapter migration superseded by newer cluster state".into());
+        };
         for swap in pending_swaps {
             self.commit_non_parallel_swap(swap)?;
         }
@@ -404,11 +348,11 @@ impl PluginManager {
             .unwrap_or_default();
         let staged = self
             .stage_cluster_parallel(
-                &old_patch,
                 &next_patch,
                 &next_ledger,
                 &next_packages,
                 &mut prev_dir_shas,
+                &drains,
             )
             .await?;
         if let Err(err) =
@@ -420,8 +364,23 @@ impl PluginManager {
             return Err(err);
         }
         let published = staged.map(|batch| (self.post_commit.reserve(), batch.commit()));
-        if let Ok(mut cache) = rt.local_archive_cache.write() {
-            *cache = next_archive_map;
+        // The old rows are now permanently retired. A later error mounting an
+        // unrelated package must never reopen their admission gates.
+        for drain in drains.into_values() {
+            drain.commit();
+        }
+
+        // The draft committed even if a later, unrelated row fails to mount.
+        // Retrying against the old digest would tear down the new activation
+        // and its consumers a second time. Do not advance replica readiness yet.
+        if published.is_some() {
+            if let Ok(mut mounted) = rt.mounted_packages.write() {
+                for (id, release) in &next_mounted {
+                    if prev_dir_shas.get(id) == Some(&release.dir_sha256) {
+                        mounted.insert(id.clone(), release.clone());
+                    }
+                }
+            }
         }
 
         let result = self
@@ -434,6 +393,11 @@ impl PluginManager {
                 &prev_dir_shas,
             )
             .await;
+        if result.is_ok() {
+            if let Ok(mut mounted) = rt.mounted_packages.write() {
+                *mounted = next_mounted;
+            }
+        }
         drop(serial);
         let replaced = published.is_some();
         if let Some((ticket, notify)) = published {
@@ -522,9 +486,16 @@ impl PluginManager {
                         .unload_plugin(&id, true)
                         .await
                         .map_err(|e| e.to_string())?;
+                    let replaced = dir_changed && !prev_dir_shas.contains_key(&pkg_id);
+                    if replaced {
+                        // Other pods may already be serving the new installation.
+                        let _ = self.revoke_prior_ui_installations(&pkg_id);
+                    }
                     for retired in unloaded {
                         self.kernel.events().revoke_executions(&retired);
-                        let _ = self.revoke_ui_leases(&retired);
+                        if !replaced {
+                            let _ = self.revoke_ui_leases(&retired);
+                        }
                     }
                 }
             }
@@ -589,58 +560,6 @@ impl PluginManager {
         }
 
         Ok(ui_changed)
-    }
-}
-
-pub(super) fn build_patch_from_snapshot(snap: &ClusterDesiredSnapshot) -> ProfilePatchFile {
-    let bundles: Vec<Value> = snap
-        .head
-        .bundles_json
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let cascade_disabled_dependents: BTreeMap<String, Vec<String>> =
-        serde_json::from_value(snap.head.cascade_disabled_json.clone()).unwrap_or_default();
-    let mut plugins = BTreeMap::new();
-    for row in &snap.rows {
-        let is_inserted = row.row_id != row.plugin_id;
-        let grants: Option<Vec<String>> = row
-            .granted_permissions_json
-            .as_ref()
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
-        let config = match &row.config_json {
-            Value::Object(map) if map.is_empty() => None,
-            Value::Null => None,
-            other => Some(other.clone()),
-        };
-        plugins.insert(
-            row.row_id.clone(),
-            PluginPatchOverride {
-                enabled: Some(row.enabled),
-                config,
-                config_revision: Some(row.config_revision.max(1) as u64),
-                granted_permissions: grants,
-                source: if is_inserted
-                    && row.source == crate::cluster_backend::ClusterRowSource::Installed
-                {
-                    Some("installed".into())
-                } else {
-                    None
-                },
-                plugin_id: is_inserted.then(|| row.plugin_id.clone()),
-                op: is_inserted.then(|| "insert".into()),
-                instance_key: row.instance_key.clone(),
-                extensions: BTreeMap::new(),
-            },
-        );
-    }
-    ProfilePatchFile {
-        version: 2,
-        revision: snap.head.desired_revision.max(0) as u64,
-        bundles,
-        plugins,
-        cascade_disabled_dependents,
-        extensions: BTreeMap::new(),
     }
 }
 

@@ -49,10 +49,10 @@ export function useRouteSession(chat:Chat | undefined, active:string, scope:stri
 }
 
 export function useShellRoutes({
-  chat, activeViewId, grants, activeScopeKey, workflowSlot, chatUnavailable, showNotice,
+  chat, chatView = chat?.view, activeViewId, grants, activeScopeKey, workflowSlot, chatUnavailable, showNotice,
   showSettingsRoute, canvasViews, setPluginTab, setActiveViewId, closePalette,
 }:{
-  chat?:Chat; activeViewId:string; grants:string; activeScopeKey:string|null;
+  chat?:Chat; chatView?:string|null; activeViewId:string; grants:string; activeScopeKey:string|null;
   workflowSlot:boolean; chatUnavailable:boolean; showNotice:(text:string)=>void;
   showSettingsRoute:ReturnType<typeof useSettingsNavigation>['show'];
   canvasViews:readonly UiAssemblyViewDto[];
@@ -61,9 +61,9 @@ export function useShellRoutes({
 }) {
   const { t } = useI18n();
   const routeUnavailable = useCallback(()=>{
-    if (activeViewId === changesView) setActiveViewId('agistack.agent-runtime:chat');
+    if (activeViewId === changesView && chatView) setActiveViewId(chatView);
     showNotice(t('shell.sessionUnavailable'));
-  },[activeViewId, setActiveViewId, showNotice, t]);
+  },[activeViewId, chatView, setActiveViewId, showNotice, t]);
   const {select:selectRouteSession, waiting:waitingSession} =
     useRouteSession(chat, activeViewId, grants, activeScopeKey, routeUnavailable, chatUnavailable);
   // A delivery route can wait for the existing session selection, but it
@@ -97,12 +97,12 @@ export function useShellRoutes({
         setActiveViewId('host:plugins');
         return;
       }
-      const targetView = resolveRouteToViewId(route, canvasViews, workflowSlot);
+      const targetView = resolveRouteToViewId(route, canvasViews, workflowSlot,chatView ?? null);
       if (!targetView) {
         showNotice(t('shell.destinationUnavailable'));
         return;
       }
-      if (route.sessionId && !canvasViews.some(v=>v.full_view_id==='agistack.agent-runtime:chat')) {
+      if (route.sessionId && !canvasViews.some(v=>v.full_view_id===chatView)) {
         showNotice(t('shell.sessionUnavailable'));
         return;
       }
@@ -113,7 +113,7 @@ export function useShellRoutes({
         if (route.resultId) setResult({...request,id:route.resultId});
       }
     },
-    [canvasViews, showSettingsRoute, setActiveViewId, showNotice, t, grants, selectRouteSession, workflowSlot, closePalette],
+    [canvasViews, chatView, showSettingsRoute, setActiveViewId, showNotice, t, grants, selectRouteSession, workflowSlot, closePalette],
   );
 
   return {waitingSession, applyHostRoute, preview, routeResult,

@@ -79,6 +79,7 @@ impl Job {
 // A suspended worker can outlive its PostgreSQL ownership. Only the
 // originating process has the pipe. Release it after a confirmed takeover,
 // without committing a result or sending another start to the new owner.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct Channel {
     caller: Caller,
     instance: String,
@@ -88,6 +89,7 @@ pub(super) struct Channel {
     topic: &'static str,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Channel {
     pub(super) fn launched(key: &Owner, job: &Job) -> Option<Self> {
         let (instance, generation) = job.bridge_epoch()?;

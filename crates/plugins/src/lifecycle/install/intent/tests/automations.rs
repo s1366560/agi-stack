@@ -499,3 +499,135 @@ async fn signed_distribution_keeps_the_automation_envelope_and_rejects_divergent
         .contains("different signed bytes"));
     assert!(!conflict.exists());
 }
+
+#[tokio::test]
+async fn managed_workflow_update_preserves_sibling_activation_and_rollback_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pm = manager(root);
+    let key = publisher(root, &pm);
+    let [schedules, workflow] = COMPONENTS;
+    let a = build(root, &key, schedules, "1.0.0");
+    let later = build(root, &key, schedules, "1.1.0");
+    let b = build(root, &key, workflow, "1.0.0");
+    let b2 = build(root, &key, workflow, "1.2.0");
+
+    // Adopt a standalone component that has already rolled back once.
+    for file in [&a, &later] {
+        finish(
+            &pm,
+            pm.enqueue_install(request(file)).unwrap(),
+            PluginTaskStatus::Done,
+        )
+        .await;
+    }
+    let revision = pm.parallel_release(schedules).await.unwrap().revision;
+    let rollback = pm.enqueue_rollback(schedules, revision).unwrap();
+    finish(&pm, rollback, PluginTaskStatus::Done).await;
+    let saved = pm.parallel_release(schedules).await.unwrap();
+    assert_eq!(saved.previous_version.as_deref(), Some("1.1.0"));
+    let owner = pm.parallel_installation(schedules);
+    let first = release(root, &key, "2.0.0", [&a, &b]);
+    finish(
+        &pm,
+        pm.enqueue_install(first).unwrap(),
+        PluginTaskStatus::Done,
+    )
+    .await;
+    pm.toggle_plugin(workflow, true, false).await.unwrap();
+    let before = pm.parallel_release(schedules).await.unwrap();
+    assert_eq!(before.artifact, saved.artifact);
+    assert_eq!(before.previous_artifact, saved.previous_artifact);
+    let activation = pm.kernel().execution_activation(schedules).unwrap();
+
+    let second = release(root, &key, "2.0.1", [&a, &b2]);
+    finish(
+        &pm,
+        pm.enqueue_install(second).unwrap(),
+        PluginTaskStatus::Done,
+    )
+    .await;
+    assert_eq!(
+        pm.kernel().active_manifest(workflow).unwrap().version,
+        "1.2.0"
+    );
+    assert_eq!(
+        pm.kernel().execution_activation(schedules),
+        Some(activation)
+    );
+    assert_eq!(pm.parallel_release(schedules).await.unwrap(), before);
+    drop(pm);
+
+    // A sibling's earlier release revision must remain valid at boot.
+    let pm = manager(root);
+    pm.bootstrap_all(&[]).await;
+    assert_eq!(pm.parallel_release(schedules).await.unwrap(), before);
+    assert_eq!(
+        pm.kernel().active_manifest(workflow).unwrap().version,
+        "1.2.0"
+    );
+    let activation = pm.kernel().execution_activation(schedules).unwrap();
+    let revision = pm.parallel_release(automations::ID).await.unwrap().revision;
+    let rollback = pm.enqueue_rollback(automations::ID, revision).unwrap();
+    finish(&pm, rollback, PluginTaskStatus::Done).await;
+    assert_eq!(
+        pm.kernel().active_manifest(workflow).unwrap().version,
+        "1.0.0"
+    );
+    assert_eq!(
+        pm.kernel().execution_activation(schedules),
+        Some(activation)
+    );
+    assert_eq!(pm.parallel_release(schedules).await.unwrap(), before);
+    assert_eq!(pm.parallel_installation(schedules), owner);
+}
+
+#[test]
+fn automation_envelope_authenticates_presentation_without_widening_authority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let key = root.join("publisher.key");
+    agipkg::keygen(&key).unwrap();
+    let [a, b] = COMPONENTS.map(|id| build(root, &key, id, "1.0.0"));
+    let original = release(root, &key, "1.0.0", [&a, &b]);
+    let envelope = agipkg::verify(&fs::read(original.spec).unwrap(), None).unwrap();
+    let mut template = envelope.manifest;
+    template.name = "Daily planning".into();
+    template.description = "Organize recurring work.".into();
+    template.category = "productivity".into();
+    let stage = tempfile::tempdir().unwrap();
+    let write = |source, claims| {
+        automations::stage_with_source(stage.path(), "1.0.1", &a, &b, Some((source, claims)))
+    };
+    let mut privileged = template.clone();
+    privileged.permissions.required.push("ui:notify".into());
+    assert!(write(privileged, envelope.contracts.clone()).is_err());
+    assert!(write(template.clone(), Default::default()).is_err());
+    write(template.clone(), envelope.contracts).unwrap();
+    let output = root.join("renamed.agipkg");
+    agipkg::pack(stage.path(), &output).unwrap();
+    agipkg::sign(&output, &key).unwrap();
+    let signed = agipkg::verify(&fs::read(&output).unwrap(), None).unwrap();
+    template.version = "1.0.1".into();
+    assert_eq!(signed.manifest, template);
+    assert!(signed.signer_key_id.is_some());
+
+    // Bypass the source checker and check the host independently.
+    let file = stage.path().join("agistack-plugin.json");
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for (index, field) in ["/runtime/parallel", "/compatibility/required_capabilities"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut changed = raw.clone();
+        *changed.pointer_mut(field).unwrap() = if index == 0 {
+            serde_json::json!(false)
+        } else {
+            serde_json::json!([])
+        };
+        fs::write(&file, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let forged = root.join(format!("forged-{index}.agipkg"));
+        agipkg::pack(stage.path(), &forged).unwrap();
+        assert!(agipkg::verify(&fs::read(&forged).unwrap(), None).is_err());
+    }
+}

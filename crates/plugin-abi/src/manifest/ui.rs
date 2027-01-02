@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod binding;
+pub use binding::PluginUiBindingSpec;
 mod sidebar;
 pub use sidebar::*;
 
@@ -235,6 +237,13 @@ pub struct PluginUiSpec {
         deserialize_with = "super::notifications::present",
         skip_serializing_if = "Option::is_none"
     )]
+    #[cfg_attr(test, ts(optional))]
+    pub binding: Option<PluginUiBindingSpec>,
+    #[serde(
+        default,
+        deserialize_with = "super::notifications::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[cfg_attr(test, ts(optional, type = "'sandbox'"))]
     pub isolation: Option<String>,
     #[serde(
@@ -349,10 +358,21 @@ impl super::PluginManifestV2 {
             || self.runtime.execution.is_some()
             || !self.runtime.mcp_servers.is_empty()
             || self.ui.native_companion.is_some()
-            || services
-                .next()
-                .is_none_or(|s| s.is_empty() || s.contains('*'))
-            || services.next().is_some()
+            || if self.delivery.is_some() {
+                self.id != "agistack.cua"
+                    || helper.program != "agistack-cua-helper"
+                    || !self
+                        .permissions
+                        .required
+                        .iter()
+                        .any(|g| g == "event:request:host.desktop_control")
+                    || services.next().is_some()
+            } else {
+                services
+                    .next()
+                    .is_none_or(|s| s.is_empty() || s.contains('*'))
+                    || services.next().is_some()
+            }
         {
             return Err("runtime.desktop_helper requires one parallel Wasm service without other native programs".into());
         }
@@ -394,8 +414,8 @@ impl PluginUiSpec {
         self.isolation.as_deref() == Some("sandbox")
     }
 
-    /// Only host presentation policy and signed companion binary digests may differ
-    /// between pinned UI revisions.
+    /// Selection metadata is pinned separately in each lease. A publication
+    /// can change the selected surface without changing its authorized entries.
     pub fn same_entries(&self, other: &Self) -> bool {
         self.slots == other.slots
             && self.views == other.views
@@ -407,6 +427,7 @@ impl PluginUiSpec {
     }
 
     pub(super) fn validate_slots(&self, owner: &str, extended: bool) -> Result<(), String> {
+        self.validate_binding(extended)?;
         let mut imports = std::collections::BTreeSet::new();
         for dep in &self.external_imports {
             if !extended

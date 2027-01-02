@@ -44,6 +44,7 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
     const inlineHeight = role==='mode' ? composerHeight.mode : slot==='composer.toolbar' ? composerHeight.toolbar : 26;
     const extension = child.channel as FrameChannel | undefined;
     const kind = extension?.kind;
+    const agentKey = extension?.agentKey;
     const preferences = kind === 'agent-preferences';
     const fit = role === 'review' || role === 'todos' || preferences;
     const [height,setHeight] = useState(preferences ? 260 : 0);
@@ -58,7 +59,7 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
     const update = useRef<()=>void>(()=>{});
     const updateFields = useRef<()=>void>(()=>{});
     const revision = surface === 'settings' ? JSON.stringify([child.section,child.initialTarget]) : '';
-    const instance = useMemo(() => crypto.randomUUID(), [sdk,attempt,onReconnect,kind]);
+    const instance = useMemo(() => crypto.randomUUID(), [sdk,attempt,onReconnect,kind,agentKey]);
     useLayoutEffect(() => {
       const element = frame.current;
       if (!element) return;
@@ -96,7 +97,7 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
         planController?.connect(send,signal);
         const read = () => props.current.channel as FrameChannel | undefined;
         connectFrame({
-          channel:kind, endpoint:endpoint(kind,read),
+          channel:kind,agentKey, endpoint:endpoint(kind,read),
           ready:()=>{
             window.clearTimeout(timeout);
             if (role==='review'||role==='todos') {
@@ -126,7 +127,7 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
         update.current = () => send({type:'scope',scope:sdk.scope.getSnapshot(),theme:currentTheme.current,commands:commands()});
         const boot:FrameBoot = {
           hydrationPort:typeof props.current.hydrationPort === 'string' ? props.current.hydrationPort : undefined,
-          channel:kind,channelState:read()?.state,
+          channel:kind,agentKey,channelState:read()?.state,
           ...descriptor, inline, type:'agistack:frame', plugin:sdk.pluginId, theme:currentTheme.current,
           props:publicFields(props.current), scope:sdk.scope.getSnapshot(), execution:sdk.execution,
           principal:sdk.auth.getPrincipal(),

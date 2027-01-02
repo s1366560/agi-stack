@@ -21,6 +21,17 @@ impl ScopedHostApi {
                 else {
                     return PluginHttpResponse::error(403, "forbidden");
                 };
+                let Ok(invocation) = api.effects.admissions.enter() else {
+                    // A retained route loses its grant after uninstall. Only
+                    // callers of a temporarily paused activation should retry.
+                    if api
+                        .require_capability(&req.principal.tenant_id, &cap)
+                        .is_err()
+                    {
+                        return PluginHttpResponse::error(403, "forbidden");
+                    }
+                    return PluginHttpResponse::error(503, "plugin replacement pending");
+                };
                 let tenant = req.principal.tenant_id.clone();
                 let mut response = binding
                     .run(async {
@@ -37,10 +48,10 @@ impl ScopedHostApi {
                     })
                     .await;
                 if let PluginHttpBody::Stream(mut stream) = response.body {
-                    let mut active = Some(binding);
+                    let mut active = Some((binding, invocation));
                     response.body =
                         PluginHttpBody::Stream(Box::pin(futures::stream::poll_fn(move |cx| {
-                            let Some(lease) = &active else {
+                            let Some((lease, _)) = &active else {
                                 return Poll::Ready(None);
                             };
                             let next = lease.select(|| {
@@ -80,6 +91,9 @@ impl ScopedHostApi {
                 };
                 binding
                     .run(async {
+                        let Ok(_invocation) = api.effects.admissions.enter() else {
+                            return;
+                        };
                         if api.check_operation(&session.principal, &cap).await.is_err() {
                             return;
                         }

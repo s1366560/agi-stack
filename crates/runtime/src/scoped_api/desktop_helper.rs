@@ -56,6 +56,22 @@ impl ScopedHostApi {
 
     /// Local development and pre-helper service contracts have no sealed program.
     /// A declared, packaged helper must never fall back to local configuration.
+    pub async fn mount_desktop_resources(&mut self) -> RuntimeResult<()> {
+        if self.desktop_helper.is_none()
+            || self.runtime_profile() != "desktop"
+            || self.resources.port.is_some()
+        {
+            return Err(RuntimeError::Other("desktop helper not bound".into()));
+        }
+        let pending = self.kernel.clone().mount_resources(self).await?;
+        if !pending.is_empty() {
+            return Err(RuntimeError::Other(
+                "helper resource requires an unavailable guest".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn desktop_helper(&self) -> RuntimeResult<Option<DesktopHelper>> {
         if self.runtime_profile() != "desktop"
             || self
@@ -66,6 +82,15 @@ impl ScopedHostApi {
                 .is_none_or(|spec| spec.program_variants.is_empty())
         {
             return Ok(None);
+        }
+        if self.resources.port == Some("host.desktop_control")
+            && self.package_id() == "agistack.cua"
+        {
+            return self
+                .desktop_helper
+                .clone()
+                .map(Some)
+                .ok_or_else(|| RuntimeError::Other("verified desktop helper unavailable".into()));
         }
         if !self.has_stream_policy() {
             return Err(RuntimeError::Other(

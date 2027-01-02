@@ -1,4 +1,4 @@
-schema_version = "2.2"
+schema_version = "3.0"
 id = "agistack.ptc-wasm"
 name = "QuickJS-NG WASM PTC Runtime"
 version = "0.4.1"
@@ -12,6 +12,13 @@ provides = [
     "tool:run_code",
 ]
 projections = []
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:ptc-wasm" = 1 }
 
 [compatibility]
 host_api = "^0.2.0"

@@ -300,8 +300,25 @@ test('real workspace: all 24 wasm_module plugins resolve complete=true with exac
   assert.equal(byId.get('agistack.rightbar').excludedRsFiles.size, 0);
   assert.equal(byId.get('agistack.observability').excludedRsFiles.size, 0);
 
-  // Real-repo #[path] inside disabled in-host module (cua desktop.rs, skills-rules legacy.rs)
-  assert.equal(byId.get('agistack.cua').excludedRsFiles.has('plugins/agistack.cua/backend/src/desktop.rs'), true);
+  // CUA's native desktop driver moved to a host resource crate. Its signed
+  // package now includes the skill and decisions, but no native handler.
+  const cua = byId.get('agistack.cua');
+  assert.deepEqual([...cua.reachableRsFiles].sort(), [
+    'plugins/agistack.cua/backend/src/guest.rs',
+    'plugins/agistack.cua/backend/src/lib.rs',
+    'plugins/agistack.cua/backend/src/policy.rs',
+    'plugins/agistack.cua/backend/src/skill.rs',
+  ]);
+  assert.equal(cua.excludedRsFiles.size, 0);
+  const sessions = byId.get('agistack.agent-runtime');
+  assert.deepEqual([...sessions.reachableRsFiles].sort(), [
+    'plugins/agistack.agent-runtime/backend/src/guest.rs',
+    'plugins/agistack.agent-runtime/backend/src/lib.rs',
+    'plugins/agistack.agent-runtime/backend/src/policy.rs',
+  ]);
+  assert.equal(sessions.excludedRsFiles.has('plugins/agistack.agent-runtime/backend/src/plugin.rs'), true);
+  // Real-repo #[path] inside a disabled in-host module.
+
   assert.equal(byId.get('agistack.skills-rules').excludedRsFiles.has('plugins/agistack.skills-rules/backend/src/legacy.rs'), true);
 });
 

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "20270105-opensky-lessons",
+  "summary": "Render sanitized desktop learning observations in the signed OpenSky policy.",
+  "changes": [
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "patch",
+      "reason": "Preserve recorded gesture kinds through review and reject unsupported replay gestures at save."
+    }
+  ]
+}

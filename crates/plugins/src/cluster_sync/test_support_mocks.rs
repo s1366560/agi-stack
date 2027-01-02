@@ -344,6 +344,17 @@ pub(super) fn make_cluster_manager(
     kernel.attach_storage_port(shared_kv.clone());
     kernel.attach_secret_port(shared_kv);
     let pm = PluginManager::new("cloud", data_dir, kernel, Arc::new(DummyPtc));
+    attach_backend(&pm, replica_id, state, blobs, broker);
+    pm
+}
+
+pub(super) fn attach_backend(
+    pm: &Arc<PluginManager>,
+    replica_id: &str,
+    state: Arc<MockStateStore>,
+    blobs: Arc<MockBlobStore>,
+    broker: Arc<MockSyncBroker>,
+) {
     pm.attach_cluster_backend(ClusterPluginBackend {
         state,
         blobs,
@@ -363,5 +374,4 @@ pub(super) fn make_cluster_manager(
         },
         on_network_policy_hint: None,
     });
-    pm
 }

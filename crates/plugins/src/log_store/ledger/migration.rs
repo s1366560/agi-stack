@@ -92,7 +92,7 @@ impl InstalledVersionsLedger {
         })
     }
 
-    fn try_load(path: &Path) -> Result<Self, String> {
+    pub(crate) fn try_load(path: &Path) -> Result<Self, String> {
         if !exists(path)? {
             return Ok(Self::default());
         }
@@ -143,6 +143,7 @@ impl InstalledVersionsLedger {
         if flat != rollback
             || check.packages != self.packages
             || check.parallel != self.parallel
+            || check.retired != self.retired
             || check.pending_seed_retirement != self.pending_seed_retirement
         {
             return Err("installation migration did not preserve all records".into());

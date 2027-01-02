@@ -403,3 +403,6 @@ async fn task_ids_are_tenant_isolated_and_cancel_respawn_prevents_aba_cleanup() 
         .unwrap();
     assert_eq!(cancel_b["cancelled"], true);
 }
+
+#[path = "task_port/request_tests.rs"]
+mod request_tests;

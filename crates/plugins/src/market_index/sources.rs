@@ -102,7 +102,9 @@ async fn git_releases(
     repo_api: Option<&str>,
 ) -> Result<Vec<Candidate>, String> {
     const PAGE_SIZE: usize = 100;
-    const MAX_PAGES: usize = 10;
+    // A monorepo publishes one release per plugin. Bound the catalog by
+    // work and memory, not by the first thousand tags (including drafts).
+    const MAX_PAGES: usize = 100;
 
     // Only expand the canonical GitHub list. Explicit pages, release details
     // and other providers retain their configured single-request semantics.
@@ -131,6 +133,9 @@ async fn git_releases(
             })
             .ok_or_else(|| format!("invalid GitHub releases page {page}"))?;
         candidates.extend(releases(&body)?);
+        if candidates.len() > 10_000 {
+            return Err("GitHub package candidate limit reached".into());
+        }
         if items.len() < PAGE_SIZE {
             return Ok(candidates);
         }

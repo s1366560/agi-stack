@@ -1,7 +1,9 @@
 //! Renewal is a fenced owner write. It never checks the new-work ticket:
 //! a retired release must finish the RPC that it already admitted.
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 pub(super) const LEASE_MS: i64 = 6_000;
 
@@ -76,6 +78,7 @@ impl Runtime {
     /// while the other holds a queued FIFO permit on the stack.
     ///
     /// Returns `None` when the job lease or authorization is lost.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn dispatch_with_lease_watch(
         &self,
         c: &Caller,
@@ -168,4 +171,38 @@ impl Runtime {
             Outcome::Watch(WatchStop::Revoked) => Some(Err("Grant revoked".into())),
         }
     }
+}
+
+// A standalone invocation polls a host-owned provider request. Retain the
+// same lease and re-run the same owner transaction between polls.
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static LIVE:std::cell::RefCell<Option<(Runtime,Caller,Job)>>=const{std::cell::RefCell::new(None)};
+}
+#[cfg(target_arch = "wasm32")]
+pub(super) fn watch(rt: Runtime, c: Caller, j: Job) -> impl Drop {
+    struct Binding;
+    impl Drop for Binding {
+        fn drop(&mut self) {
+            LIVE.with(|v| v.replace(None));
+        }
+    }
+    LIVE.with(|v| v.replace(Some((rt, c, j))));
+    Binding
+}
+#[cfg(target_arch = "wasm32")]
+pub async fn check_worker_lease() -> Result<()> {
+    let (rt, c, j) = LIVE
+        .with(|v| v.borrow().clone())
+        .ok_or("missing worker lease")?;
+    let _guard = j.lock_lease().await;
+    let a = rt.store.read(&c.owner).await?;
+    if !rt.ports.authorized(&c, j.provider())
+        || a.jobs.get(&j.task.task_id).is_none_or(|v| !v.holds(&j))
+        || !a.valid(&j)
+        || !j.archived_authorized(rt.ports.as_ref(), &c)
+    {
+        return Err("stale lease".into());
+    }
+    rt.renew_if_due_locked(&c, &j).await
 }

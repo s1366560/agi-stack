@@ -55,6 +55,41 @@ pub fn guest_principal(host: &ScopedHostApi, env: &EventEnvelope) -> PrincipalCo
 }
 
 impl ScopedHostApi {
+    pub(crate) fn authorize_delegated_event(&self, env: &EventEnvelope) -> RuntimeResult<()> {
+        let Some(grant) = self
+            .manifest()
+            .delivery
+            .as_ref()
+            .and_then(|d| d.delegations.get(&env.topic))
+        else {
+            return Ok(());
+        };
+        let denied = || crate::RuntimeError::PermissionDenied {
+            plugin: self.plugin_id().to_owned(),
+            capability: grant.permission.clone(),
+            reason: "delegated event authorization failed".into(),
+        };
+        let p = env.to_principal();
+        if env.source_plugin != grant.source
+            || env.payload.get("principal").is_some()
+            || !self.source_can_request(&grant.source, &p.tenant_id, &env.topic)
+        {
+            return Err(denied());
+        }
+        let origin = self
+            .execution_principal()
+            .filter(|caller| {
+                caller.tenant_id == p.tenant_id
+                    && caller.user_id == p.user_id
+                    && caller.role == p.role
+                    && caller.is_platform_superadmin() == p.is_platform_superadmin()
+            })
+            .ok_or_else(denied)?;
+        self.verify_execution_identity(&origin)?;
+        self.require_capability(&p.tenant_id, "storage:journal:self")?;
+        self.check_provider_permission(&p, &grant.provider, &grant.permission, &grant.topic)
+    }
+
     /// Mint a `ToolRejected` error for a standalone Wasm/process guest ONLY
     /// when the host executor has proven zero host calls (and therefore zero
     /// external side effects) occurred during this invocation.
@@ -133,6 +168,12 @@ fn bind_catalog(host: &ScopedHostApi) -> RuntimeResult<()> {
 
 pub fn bind_guest(host: &ScopedHostApi, guest: Arc<dyn GuestCallbacks>) -> RuntimeResult<()> {
     let manifest = host.manifest();
+    if manifest.requires_resource_rpc() {
+        host.resources
+            .policy
+            .set(Arc::downgrade(&guest))
+            .map_err(|_| crate::RuntimeError::Other("resource guest already bound".into()))?;
+    }
     let on_tool = manifest.runtime.is_on_tool();
     if !manifest.runtime.tools.is_empty() {
         bind_catalog(host)?;
@@ -193,11 +234,39 @@ pub fn bind_guest(host: &ScopedHostApi, guest: Arc<dyn GuestCallbacks>) -> Runti
             continue;
         }
         let handler = guest.clone();
+        let caller = host.clone();
+        // These platform hooks form a chain. A local target must fall through
+        // to the next provider instead of consuming the event with JSON null.
+        if manifest.delivery.is_some()
+            && matches!(
+                spec.topic.as_str(),
+                "agent.execution.dispatch" | "agent.execution.control"
+            )
+        {
+            host.events_handle_bail(
+                &spec.topic,
+                50,
+                Arc::new(move |env| {
+                    let handler = handler.clone();
+                    let check = caller.authorize_delegated_event(&env);
+                    Box::pin(async move {
+                        check?;
+                        let value = handler.event(GuestEventKind::Request, env).await?;
+                        Ok((!value.is_null()).then_some(value))
+                    })
+                }),
+            )?;
+            continue;
+        }
         host.events_handle(
             &spec.topic,
             Arc::new(move |env| {
                 let handler = handler.clone();
-                Box::pin(async move { handler.event(GuestEventKind::Request, env).await })
+                let check = caller.authorize_delegated_event(&env);
+                Box::pin(async move {
+                    check?;
+                    handler.event(GuestEventKind::Request, env).await
+                })
             }),
         )?;
     }

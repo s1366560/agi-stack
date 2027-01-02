@@ -146,6 +146,7 @@ auto_enter_plan_mode = false
 ui_dir = "ui"
 
 [ui]
+binding = { version = 1, role = "plan", target = "slot", key = "plan", slot = "rightbar.tab.body", provider = "PlanSurface" }
 isolation = "sandbox"
 
 [[ui.slots]]

@@ -556,3 +556,6 @@ mod tests {
         assert_eq!(parsed_action, action);
     }
 }
+
+pub mod driver_policy;
+pub mod resource;

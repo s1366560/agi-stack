@@ -21,7 +21,6 @@ use super::{
 };
 use crate::log_store::ParallelRelease;
 use crate::manifest::CompatibilityState;
-use crate::market_packs::provides;
 use crate::task_queue::PreparedTask;
 use crate::{PluginUpdateReviewDto, ResolvedRemotePackage};
 
@@ -213,6 +212,7 @@ impl PluginManager {
             intent: super::intent::InstallIntent,
             was_active: bool,
             retain: bool,
+            cutover: bool,
             retiring: Vec<String>,
             sha256: String,
             companion_dir: Option<std::path::PathBuf>,
@@ -273,6 +273,14 @@ impl PluginManager {
                 self.validate_parallel_imports(&item.manifest)?;
             }
             let current = next.packages.get(id).cloned();
+            let predecessor = self.disk_package_for(id);
+            let cutover = self.requires_cutover(
+                &item.manifest,
+                current.as_ref(),
+                predecessor.as_ref().map(|p| &p.manifest),
+                &item.trust,
+            )?;
+            self.check_retained_owner(&item.manifest, &item.trust, &item.sha256)?;
             let prior = next.parallel.get(id).cloned();
             let record = InstalledVersionRecord {
                 plugin_id: id.clone(),
@@ -344,8 +352,8 @@ impl PluginManager {
                 self.collect_unselected(id, Some(&item.sha256));
                 return Err(GROUP_BUSY.into());
             }
-            if prior.is_some() {
-                if let Some(old) = self.disk_package_for(id) {
+            if prior.is_some() || cutover {
+                if let Some(old) = &predecessor {
                     let mode =
                         classify_replacement(&old.manifest, &item.manifest, &approved, false)?;
                     if matches!(mode, ReplacementMode::StreamToStandalone)
@@ -376,7 +384,7 @@ impl PluginManager {
                 },
                 unavailable_optional: Vec::new(),
             };
-            let retain = release.previous.is_some() || prior.is_some();
+            let retain = cutover || release.previous.is_some() || prior.is_some();
             let mut retiring: Vec<String> = evicted.map(|r| r.sha256.clone()).into_iter().collect();
             if let Some(old) = release.previous.as_ref() {
                 let retained = self
@@ -410,6 +418,7 @@ impl PluginManager {
                 .is_some()
                 .then(|| package.dir.clone());
             next.parallel.insert(id.clone(), release);
+            next.retired.remove(id);
             next.packages.insert(id.clone(), record);
             prepared.push(PreparedMember {
                 id: id.clone(),
@@ -418,6 +427,7 @@ impl PluginManager {
                 intent,
                 was_active,
                 retain,
+                cutover,
                 retiring,
                 sha256: item.sha256.clone(),
                 companion_dir,
@@ -451,14 +461,6 @@ impl PluginManager {
         }
         for member in &prepared {
             if member.intent.enabled {
-                for provided in &member.manifest.provides {
-                    if combined_active
-                        .iter()
-                        .any(|other| other.id != member.id && provides(other, provided))
-                    {
-                        return Err(format!("conflicting provider for {provided}"));
-                    }
-                }
                 let mut visiting = BTreeSet::new();
                 let mut done = BTreeSet::new();
                 let mut missing = BTreeSet::new();
@@ -483,9 +485,15 @@ impl PluginManager {
             "committing",
             Some("Committing atomic dependency group".into()),
         );
+        let drains = self
+            .drain_cutovers(
+                &ctx,
+                prepared.iter().filter(|r| r.cutover).map(|r| r.id.as_str()),
+            )
+            .await?;
         let change = self.stage_lifecycle(prepared.iter().map(|m| m.id.as_str()))?;
         for member in &prepared {
-            if member.retain && member.was_active && member.intent.enabled {
+            if !member.cutover && member.retain && member.was_active && member.intent.enabled {
                 change.preserve_executions(&member.id)?;
             }
         }
@@ -530,7 +538,7 @@ impl PluginManager {
                         .direct_dependents(&member.id)
                         .is_empty();
                     if member.retain && member.intent.enabled && has_remaining_dependents {
-                        change.retire_provider(&member.manifest)?;
+                        change.retire_provider(&member.manifest, &drains)?;
                     } else {
                         self.kernel
                             .unload_plugin(&member.id, false)
@@ -572,7 +580,7 @@ impl PluginManager {
         let mut staged_change = Some(change);
         let committed = mount_result.and_then(|()| {
             let mut publication = self.lock_install_publication()?;
-            ctx.check_cancelled()?;
+            ctx.begin_commit()?;
             publication.publish(tx, next)?;
             for member in &prepared {
                 publication
@@ -604,6 +612,9 @@ impl PluginManager {
             }
         };
 
+        for drain in drains {
+            drain.commit();
+        }
         // Advance shared batch expected revision ONCE for the single atomic publish.
         if let Some(first) = staged.first() {
             first.spec.approval.committed();

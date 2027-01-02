@@ -8,6 +8,7 @@ mod desired_types;
 pub mod pins;
 pub mod pins_gc;
 pub mod replicas;
+pub mod retirement;
 pub mod sync_broker;
 pub mod tasks;
 

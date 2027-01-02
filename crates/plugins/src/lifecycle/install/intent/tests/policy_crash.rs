@@ -132,7 +132,7 @@ async fn exercise(db: &PgStore, peer_db: &PgStore, action: &str, point: &str) {
             let restored = boot(root, db).await;
             assert_eq!(
                 restored.patch_revision().unwrap(),
-                revision + u64::from(committed)
+                revision + u64::from(committed) + u64::from(committed && action == "uninstall")
             );
             let expected = if committed {
                 candidate.as_ref()

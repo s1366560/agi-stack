@@ -2,7 +2,7 @@
 //! Uses exclusive answer-only tool `bot_side_answer` and never mutates main
 //! conversation history, memory, or running tasks.
 use super::*;
-use agistack_runtime::journal::JournalQuery;
+use crate::journal::JournalQuery;
 use std::collections::BTreeSet;
 
 const SIDE_CHAT_CATEGORY: &str = "side_chat";
@@ -594,6 +594,7 @@ impl Runtime {
                             break;
                         }
                         Err(err) if err == SIDE_CHAT_CONFLICT => {
+                            #[cfg(not(target_arch = "wasm32"))]
                             tokio::task::yield_now().await;
                         }
                         Err(err) => return Err(err),

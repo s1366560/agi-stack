@@ -2,7 +2,7 @@
 //! Summaries are disposable indexes over completed private answers. Open work,
 //! pending approvals and review evidence are never reconstructed from them.
 use super::*;
-use agistack_runtime::journal::{JournalEntry, JournalQuery};
+use crate::journal::{JournalEntry, JournalQuery};
 use sha2::{Digest, Sha256};
 
 mod lookup;

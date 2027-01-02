@@ -24,3 +24,6 @@ mod guest;
 
 #[cfg(any(test, all(target_arch = "wasm32", not(feature = "in-host"))))]
 mod policy;
+
+#[cfg(any(test, target_arch = "wasm32", feature = "in-host"))]
+mod contention;

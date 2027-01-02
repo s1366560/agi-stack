@@ -73,6 +73,7 @@ pub struct AutoBroker {
     router_header: Option<EpochHeader>,
     router_timeout: Duration,
     audit_hook: Option<RoutingAuditHook>,
+    prompt: Option<crate::wire::routing::RoutingPrompt>,
 }
 
 impl AutoBroker {
@@ -93,6 +94,7 @@ impl AutoBroker {
             router_header: None,
             router_timeout: DEFAULT_ROUTER_TIMEOUT,
             audit_hook: None,
+            prompt: None,
         })
     }
 
@@ -103,6 +105,11 @@ impl AutoBroker {
     ) -> Self {
         self.router_agent = Some(router);
         self.router_header = Some(header);
+        self
+    }
+
+    pub fn with_routing_prompt(mut self, prompt: crate::wire::routing::RoutingPrompt) -> Self {
+        self.prompt = Some(prompt);
         self
     }
 
@@ -120,10 +127,12 @@ impl AutoBroker {
         self.targets.iter().map(|t| &t.meta).collect()
     }
 
-    fn route_tool_definition(eligible_ids: &[&str]) -> ToolDefinition {
+    fn route_tool_definition(&self, eligible_ids: &[&str]) -> ToolDefinition {
         ToolDefinition::new(
             "route_request",
-            "Select the most appropriate model target from the eligible set and explain why.",
+            self.prompt
+                .as_ref()
+                .map_or("route_request", |p| p.tool_description.as_str()),
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -262,7 +271,7 @@ impl AutoBroker {
                     .collect::<Vec<_>>()
                     .join(" ")
                     .chars()
-                    .take(500)
+                    .take(self.prompt.as_ref().map_or(0, |p| p.snippet_chars))
                     .collect::<String>()
             })
             .unwrap_or_default();
@@ -272,7 +281,11 @@ impl AutoBroker {
                 seq: 0,
                 role: DerivedRole::System,
                 content: vec![ContentBlock::Text {
-                    text: "You are a model routing agent. Call `route_request` once with the best target_id and a brief rationale.".into(),
+                    text: self
+                        .prompt
+                        .as_ref()
+                        .map(|p| p.system.clone())
+                        .unwrap_or_default(),
                 }],
                 tool_calls: vec![],
                 call_id: None,
@@ -282,9 +295,14 @@ impl AutoBroker {
                 seq: 1,
                 role: DerivedRole::User,
                 content: vec![ContentBlock::Text {
-                    text: format!(
-                        "Eligible targets:\n{catalog_json}\n\nLatest user message:\n{last_user_snippet}"
-                    ),
+                    text: if let Some(p) = &self.prompt {
+                        format!(
+                            "{}\n{catalog_json}\n\n{}\n{last_user_snippet}",
+                            p.targets_label, p.message_label
+                        )
+                    } else {
+                        catalog_json
+                    },
                 }],
                 tool_calls: vec![],
                 call_id: None,
@@ -292,7 +310,7 @@ impl AutoBroker {
             },
         ];
 
-        let route_tool = [Self::route_tool_definition(&eligible_ids)];
+        let route_tool = [self.route_tool_definition(&eligible_ids)];
         let route_req = ModelStepRequest {
             header: router_header,
             messages: &routing_messages,

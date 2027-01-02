@@ -52,10 +52,11 @@ node scripts/ci-plugin-plan.mjs --event=push --before="$(git rev-parse HEAD^1)"
 在同一全量 PR 上做对照实验时，将仓库变量 `CI_REUSE_EXPORT_BINARIES` 设为 `true` 后重跑同一提交，比较两次的 Rust 作业总耗时、缓存命中和生成文件，实验后恢复原设置。`export-ts.mjs --check --cargo-artifacts` 按清单定位本次编译的库测试程序，每个目标仍在两个隔离目录中生成并对比，缺少程序或匹配到不同程序会失败。随后正常运行 nextest、文档测试和生成文件检查。不要从其他运行下载构建消息或复用外部程序。
 
 - 同一次运行由 `plugin-host` 编译 Host、独立插件宿主 `agistack-plugin-host`、Browser、CUA、LSP 三个 MCP 和 OpenSky UI。只对传输副本移除调试信息，归档保留可执行权限。签名测试恢复到同一目录并检查六个文件的执行权限，成功后才用 `make -o plugin-test-host`。默认共享构建失败时必须报错。
-- 对照实验可将仓库变量 `CI_SHARE_PLUGIN_HOST` 设为 `false`，让每组在自己的 Runner 上构建。比较时计入共享构建、上传、下载、缓存写回与等待 Runner 的时间。实验后恢复原设置。共享与独立构建使用不同的 Cargo 缓存，签名套件中只由 Catalog 写回官方 Guest 缓存（`signed-guests` -> `target/plugin-wasm`），并由 Sessions 在主分支写回离线升级夹具共享的默认 release profile 缓存（`signed-guests-staged` -> `target/plugin-wasm-staged`）。
+- 对照实验可将仓库变量 `CI_SHARE_PLUGIN_HOST` 设为 `false`，让每组在自己的 Runner 上构建。比较时计入共享构建、上传、下载、缓存写回与等待 Runner 的时间。实验后恢复原设置。共享与独立构建使用不同的 Cargo 缓存，签名套件中只由 Catalog 写回官方 Guest 缓存（`signed-guests` -> `target/plugin-wasm`），并由 Sessions 在主分支写回离线升级夹具共享的 Wasm 构建缓存（`signed-guests-staged` -> `target/plugin-wasm-staged`）。
 - 四组签名测试默认每组并发运行两个测试文件。在至少有四个可用 CPU 的 CI Runner 上，Catalog 和 Tools E2E 各使用三个测试进程。[三进程试跑](https://github.com/s1366560/agi-stack/actions/runs/52458604261)中 Sessions 和 Automation 的测试步骤耗时增加，这两组保留两个进程。Catalog 的 OpenSky 升级测试也会创建独立的临时工作区，因此启用共享 Host 时，四组均恢复 `signed-guests-staged` 编译缓存。只有主分支的 Sessions 作业写入该缓存。
-- [工具链构建器](../apps/host/src/plugin_cli/project/toolchain.rs)在非工作区插件显式设置 `AGISTACK_PLUGIN_WASM_TARGET_DIR` 时复用共享 wasm32 target 目录，并通过 `cargo rustc -- --remap-path-prefix=<dir>=/plugin` 仅重映射最终 `cdylib` 路径，使跨临时目录编译的升级夹具共享完全一致的依赖 `CARGO_ENCODED_RUSTFLAGS` 且保持产物字节级可复现；工作区官方插件与未显式设置的外部用户构建保持原有行为不变。
+- [工具链构建器](../apps/plugin-cli/src/project/toolchain.rs)在非工作区插件显式设置 `AGISTACK_PLUGIN_WASM_TARGET_DIR` 时复用共享 wasm32 target 目录，并通过 `cargo rustc -- --remap-path-prefix=<dir>=/plugin` 仅重映射最终 `cdylib` 路径，使跨临时目录编译的升级夹具共享完全一致的依赖 `CARGO_ENCODED_RUSTFLAGS` 且保持产物字节级可复现；工作区官方插件与未显式设置的外部用户构建保持原有行为不变。临时升级夹具沿用仓库根目录的 `[profile.release]`，避免同一插件在演练中使用 Cargo 默认优化选项产生尺寸偏差。
 - [签名助手](../tests/e2e/lib/signed_packages.mjs)只在单个作业的新临时目录 `AGISTACK_E2E_UNSIGNED_CACHE` 里共享官方源码 `pack(id)` 的未签名归档，并用按插件粒度的跨进程锁避免并发 worker 重复冷编译同一官方插件，同时提供有界并发 `packAll` 加速全目录打包。每个发布者复制后独立签名和验签。自定义目录、修改后的测试包和预构建输入各自打包。不要在发布者之间共享私钥、信任配置、已签名副本或可变 Profile。
+- 共享 Cargo 目录排队较久时，可设置 `AGISTACK_E2E_PACK_TIMEOUT_MS=900000`。签名助手默认给每次打包和缓存锁等待各 300000 毫秒。提高上限时，使用 `releaseTimeout` 的升级演练会按构建数量增加总时限。密钥生成、签名、验签和宿主启动仍沿用各自时限。
 - 普通源码 `plugin pack` 已执行严格检查。保留 [CLI 负例](../apps/host/tests/plugin_cli.rs)，避免每次打包前再执行一遍 `plugin check --strict`。单独测试检查命令以及 `--prebuilt` 输入时，分别遵循各自的校验流程。
 - 多文件 Rust 集成测试优先按 crate 收拢为单一 `tests/integration/main.rs` 入口（显式通过 `--test <name>` 调用的契约/CLI/Wasm/PG 入口除外），在不减少用例数与 `cargo-nextest` 进程级隔离的前提下减少重复链接开销。
 
@@ -180,3 +181,9 @@ gh api "repos/{owner}/{repo}/actions/runs/$run/attempts/$attempt/jobs?per_page=1
 这三次的中位数为 13 分 43 秒和 54.17 Runner 分钟，分别下降 7.2% 和 12.3%。其中 #223 的四组签名测试在共享构建完成后 6 到 14 秒内开始，PR 上的最长等待接近 6 分钟。#225 的 Rust 作业精确命中缓存，#224 改动了依赖锁文件，仍可能部分恢复缓存。待验证的改动、排队和缓存状态均不同，PR 提效仍需用后续同类 PR 判断。
 
 同时检查独立的发布结果。[#223 的市场发布](https://github.com/s1366560/agi-demos/actions/runs/50776725723)完成了索引验证和 Pages 部署。[#224 的市场发布](https://github.com/s1366560/agi-demos/actions/runs/50779392453)在 `agistack.agent-runtime@0.3.6` 的同版本比较处失败。主 CI 通过只能说明表中对应的检查完成。
+
+## 独立交付验证
+
+`standalone-delivery` 与签名套件并行。默认构建关闭旧服务特性，另一项以 Linux 发行特性和 release 配置构建，在隔离目录执行同一矩阵。两项各自构建宿主和插件，发布工具与运行目录分离。历史迁移测试使用的宿主保留旧服务，不能覆盖这一检查。作业内单次构建 Desktop 和两个 Cloud 进程共享的可执行文件，两个发布者分别生成密钥、签名、发布和验证索引。只有本作业同次构建的未签名制品可共享。Cloud 额外使用独立 PostgreSQL 16 服务和临时 MinIO，缺少服务时作业失败。
+
+本地运行 `make test-plugin-matrix` 需要一次性空数据库的 `TEST_DATABASE_URL`、Docker、psql 和 clangd。脚本在指定测试库执行迁移并写入测试数据，使用回环地址和随机凭据启动临时对象存储。只执行桌面检查可用 `make test-plugin-roundtrip`。

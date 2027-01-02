@@ -1,6 +1,6 @@
 //! Projection of trusted protocol outcomes. Never infer effects from model prose.
 use super::*;
-use agistack_contracts::recovery::{EffectStatus, FailureDomain, FailureInfo, RecoveryAction};
+use agistack_contracts::recovery::{EffectStatus, FailureDomain, RecoveryAction};
 
 impl Account {
     /// Only the native pre-execution guard can attest that dispatch never
@@ -17,8 +17,8 @@ impl Account {
         let code = response["code"]
             .as_str()
             .unwrap_or("BOT_POLICY_UNAVAILABLE");
-        let mut failure =
-            FailureInfo::new(FailureDomain::Permission, code).operation(j.task.request_id.clone());
+        let mut failure = crate::failure_info(FailureDomain::Permission, code)
+            .operation(j.task.request_id.clone());
         failure.effect = EffectStatus::None;
         let mut saved = call.clone();
         // A policy change, denial or timeout consumes any previous approval.
@@ -137,7 +137,7 @@ impl Job {
             _ if self.external() => (Coordination, "DELEGATION_FAILED"),
             _ => (Model, "DECISION_FAILED"),
         };
-        let mut failure = FailureInfo::new(domain, code).operation(self.task.request_id.clone());
+        let mut failure = crate::failure_info(domain, code).operation(self.task.request_id.clone());
         if domain == Model {
             let code = match detail {
                 "CONTEXT_WINDOW_EXCEEDED"
@@ -178,7 +178,7 @@ impl Job {
                 _ if detail.starts_with("SSRF_DENIED: ") => "SSRF_DENIED",
                 _ => code,
             };
-            failure = FailureInfo::new(Model, code).operation(self.task.request_id.clone());
+            failure = crate::failure_info(Model, code).operation(self.task.request_id.clone());
             if code == "SSRF_DENIED" {
                 failure.effect = EffectStatus::None;
                 if let Some(id) = detail

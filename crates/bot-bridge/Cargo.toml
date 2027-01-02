@@ -5,13 +5,17 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["in-host"]
+in-host = ["dep:agistack-plugin-sdk", "dep:async-trait", "dep:serde", "dep:sha2", "dep:tokio", "dep:uuid"]
+
 [dependencies]
 agistack-bot-protocol = { path = "../bot-protocol" }
 agistack-i18n = { path = "../i18n" }
-agistack-plugin-sdk = { path = "../plugin-sdk", features = ["in-host"] }
-async-trait.workspace = true
-serde.workspace = true
+agistack-plugin-sdk = { path = "../plugin-sdk", features = ["in-host"], optional = true }
+async-trait = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
-sha2.workspace = true
-tokio.workspace = true
-uuid.workspace = true
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }

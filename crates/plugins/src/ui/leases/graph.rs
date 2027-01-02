@@ -267,6 +267,13 @@ impl PluginManager {
             active_plugins: vec![id.clone()],
             ..Default::default()
         };
+        // A held page must resolve its binding from the release it acquired.
+        // The binding cannot supply a module URL or override the lease's scope.
+        if let Some(binding) = &manifest.ui.binding {
+            assembly
+                .surface_bindings
+                .insert(id.clone(), binding.clone());
+        }
         // Leases pin code for continuity, never notification rights. Only the
         // active signed artifact may publish through the current host.
         if self

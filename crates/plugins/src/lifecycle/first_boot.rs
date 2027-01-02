@@ -78,16 +78,20 @@ impl BootstrapState {
     }
 }
 
-pub(crate) fn find_seed_archive(seed_dir: &Path, plugin_id: &str) -> Option<PathBuf> {
+fn find_seed_archive(seed_dir: &Path, plugin_id: &str) -> Option<PathBuf> {
+    seed_archives(seed_dir, plugin_id)?.into_iter().next()
+}
+
+fn seed_archives(seed_dir: &Path, plugin_id: &str) -> Option<Vec<PathBuf>> {
     if !agistack_runtime::is_valid_plugin_id(plugin_id) {
         return None;
     }
     let exact = seed_dir.join(format!("{plugin_id}.agipkg"));
     if exact.is_file() {
-        return Some(exact);
+        return Some(vec![exact]);
     }
     let prefix = format!("{plugin_id}-");
-    std::fs::read_dir(seed_dir)
+    let mut versions = std::fs::read_dir(seed_dir)
         .ok()?
         .filter_map(|e| {
             let entry = e.ok()?;
@@ -103,8 +107,48 @@ pub(crate) fn find_seed_archive(seed_dir: &Path, plugin_id: &str) -> Option<Path
             .ok()?;
             version.pre.is_empty().then(|| (version, entry.path()))
         })
-        .max()
-        .map(|(_, path)| path)
+        .collect::<Vec<_>>();
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    Some(versions.into_iter().map(|(_, path)| path).collect())
+}
+
+/// A seed without a version suffix is an explicit operator selection.
+/// For side-by-side seeds only fall back across valid, incompatible releases.
+/// A broken signature or identity must still reach the normal rejection path.
+pub(crate) fn compatible_seed(
+    seed_dir: &Path,
+    id: &str,
+    host: &agistack_runtime::HostCapabilitiesSnapshot,
+) -> Option<PathBuf> {
+    let paths = seed_archives(seed_dir, id)?;
+    let first = paths.first()?.clone();
+    if paths.len() == 1 {
+        return Some(first);
+    }
+    for path in paths {
+        match crate::market_index::local::compatible_seed(seed_dir, &path, id, host) {
+            Ok(false) => continue,
+            Ok(true) | Err(_) => return Some(path),
+        }
+    }
+    Some(first)
+}
+
+impl PluginManager {
+    pub(crate) async fn select_seed(
+        &self,
+        directory: Option<&Path>,
+        id: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(dir) = directory.map(Path::to_owned) else {
+            return Ok(None);
+        };
+        let host = self.host_capabilities_snapshot();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || compatible_seed(&dir, &id, &host))
+            .await
+            .map_err(|_| "seed selection failed".into())
+    }
 }
 
 impl PluginManager {

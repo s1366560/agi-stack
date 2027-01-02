@@ -1,10 +1,10 @@
 //! Each principal owns a revisioned queue and a separately paged journal. A conditional write commits the
 //! inbox, event log, work queue, lease fence and receipts together, without an
 //! open database transaction during inference or external calls.
+#[cfg(not(target_arch = "wasm32"))]
+use crate::journal::DueCursor;
+use crate::journal::{JournalBatch, JournalEntry, JournalPublication, JournalQuery, ScopedJournal};
 use crate::{Account, Owner, Result};
-use agistack_runtime::journal::{
-    DueCursor, JournalBatch, JournalEntry, JournalPublication, JournalQuery, ScopedJournal,
-};
 
 #[path = "unread.rs"]
 mod unread;
@@ -25,7 +25,7 @@ impl Account {
     // jobs in the original document before the first CAS archives them.
     fn close_interrupted_jobs(&mut self, body: &str) -> Result<bool> {
         use crate::BotState;
-        use agistack_contracts::recovery::{FailureDomain, FailureInfo, RecoveryAction};
+        use agistack_contracts::recovery::{FailureDomain, RecoveryAction};
         // This check only skips the extra JSON projection for current
         // journals. Unknown effects and file statuses remain valid data.
         if !body.split(r#""state""#).skip(1).any(|rest| {
@@ -60,7 +60,8 @@ impl Account {
                     "Tool execution interrupted.",
                 )
             };
-            let mut failure = FailureInfo::new(domain, code).operation(job.task.request_id.clone());
+            let mut failure =
+                crate::failure_info(domain, code).operation(job.task.request_id.clone());
             if let Some(previous) = job.task.failure.take() {
                 failure.diagnostic_id = previous.diagnostic_id;
             }
@@ -230,6 +231,7 @@ impl Store {
         Self(store.0, self.1.clone(), None)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn due(
         &self,
         now: i64,
@@ -455,7 +457,9 @@ impl Store {
             a.unread = Some(unread);
             let batch = JournalBatch {
                 expected_revision: rev,
+                #[cfg(not(target_arch = "wasm32"))]
                 publication: None,
+                #[cfg(not(target_arch = "wasm32"))]
                 policy_admission: None,
                 expires_at,
                 trim: seen
@@ -502,6 +506,7 @@ impl Store {
             if expires_at.is_some_and(|expiry| expiry <= crate::now()) {
                 return Err("stale lease".into());
             }
+            #[cfg(not(target_arch = "wasm32"))]
             tokio::task::yield_now().await;
         }
         Err("concurrent update, retry".into())

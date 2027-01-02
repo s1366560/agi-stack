@@ -21,7 +21,24 @@ mod onboarding;
 mod permissions;
 pub mod privacy;
 mod publication;
+#[cfg(not(target_arch = "wasm32"))]
 pub use agistack_runtime::ExecutionBinding;
+#[cfg(not(target_arch = "wasm32"))]
+use agistack_runtime::{journal, validate_json_schema};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::task::spawn_blocking as blocking;
+#[cfg(target_arch = "wasm32")]
+mod guest;
+#[cfg(target_arch = "wasm32")]
+pub use guest::Invocation;
+#[cfg(target_arch = "wasm32")]
+use guest::{self as journal, id, now, validate_json_schema};
+#[cfg(target_arch = "wasm32")]
+async fn blocking<T>(work: impl FnOnce() -> T) -> Result<T> {
+    Ok(work())
+}
 pub use publication::Publication;
 mod questions;
 mod reasoning;
@@ -39,16 +56,15 @@ mod store;
 mod templates;
 mod usage;
 mod worker;
+#[cfg(target_arch = "wasm32")]
+pub use worker::check_worker_lease;
 mod workspace;
+mod workspace_path;
 use agistack_bot_protocol::*;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, sync::Arc};
 pub use store::Store;
 use tokio::sync::Notify;
 
@@ -83,6 +99,7 @@ pub trait Ports: Send + Sync {
     fn is_current(&self) -> bool {
         true
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn bind_work(&self, _caller: &Caller, _task_id: &str) -> Result<Option<ExecutionBinding>> {
         Ok(None)
     }
@@ -366,14 +383,23 @@ impl Phase {
         }
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+pub fn failure_info(
+    domain: agistack_contracts::recovery::FailureDomain,
+    code: &str,
+) -> agistack_contracts::recovery::FailureInfo {
+    let diagnostic_id = uuid::Uuid::parse_str(&id()).expect("generated diagnostic UUID");
+    agistack_contracts::recovery::FailureInfo::with_diagnostic_id(domain, code, diagnostic_id)
 }
 fn bot(id: &str) -> String {
     format!("bot:{id}")

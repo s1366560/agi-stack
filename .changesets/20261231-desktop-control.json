@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261231-desktop-control",
+  "summary": "Deliver computer-use discovery, skill activation and desktop operation choices in the signed Wasm package.",
+  "changes": [
+    {
+      "plugin_id": "agistack.cua",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Deliver computer-use discovery, skill activation and desktop operation choices in the signed Wasm package."
+    }
+  ]
+}

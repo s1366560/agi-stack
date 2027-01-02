@@ -43,6 +43,11 @@ pub(super) fn append_implicit_capabilities(
         if manifest.runtime.policy_retention.is_some() {
             push_cap(agistack_runtime::CAP_WASM_ABI_POLICY_RETENTION_V1);
         }
+        for grant in &manifest.permissions.required {
+            if let Some(cap) = agistack_plugin_abi::manifest::resource_ports::capability(grant) {
+                push_cap(cap);
+            }
+        }
         if has_req("event:request:host.ptc.eval") {
             push_cap(agistack_runtime::CAP_HOST_PORT_PTC_EVAL);
         }

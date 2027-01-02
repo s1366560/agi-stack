@@ -338,6 +338,15 @@ fn build_export_payload(req: ExportPayloadRequest<'_>) -> Result<HostContractsEx
             .collect();
         kernel.set_host_capabilities(filtered);
     }
+    // Client attestations describe the target binary. The runtime still
+    // verifies local isolation support before accepting a restricted program.
+    let restricted = agistack_runtime::manifest::CAP_RESTRICTED_STDIO;
+    let mut compiled = kernel.host_capabilities();
+    compiled.retain(|c| c != restricted);
+    if req.profile == HostProfile::Desktop && req.os_arch.starts_with("linux-") {
+        compiled.push(restricted.to_owned());
+    }
+    kernel.set_host_capabilities(compiled);
     let snapshot = kernel.capabilities_snapshot(
         req.host_version,
         AGISTACK_PLUGIN_API_VERSION,
@@ -483,7 +492,7 @@ mod tests {
         assert_eq!(exported.host_version, "0.3.0-beta.1");
         assert_eq!(exported.cargo_pkg_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(exported.host_api, "0.2.0");
-        assert_eq!(exported.max_schema_version, "2.2");
+        assert_eq!(exported.max_schema_version, "3.0");
         assert_eq!(exported.profile, "desktop");
         assert_eq!(exported.os_arch, "macos-aarch64");
         assert!(exported
@@ -495,6 +504,7 @@ mod tests {
         assert!(exported
             .capabilities
             .contains(&"activation:on_tool".to_owned()));
+        assert!(exported.capabilities.contains(&"ui:binding:v1".to_owned()));
         assert!(exported
             .capabilities
             .contains(&"wasm_abi:journal:v1".to_owned()));
@@ -512,6 +522,20 @@ mod tests {
             agistack_runtime::CAP_HOST_PORT_TASK,
             agistack_runtime::CAP_HOST_PORT_WORKSPACE_FS,
             agistack_runtime::CAP_HOST_PORT_PLUGIN_ASSETS,
+            agistack_runtime::manifest::resource_ports::CAP_SANDBOX,
+            agistack_runtime::manifest::resource_ports::CAP_SANDBOX_DUPLEX,
+            agistack_runtime::manifest::resource_ports::CAP_MOUNTS,
+            agistack_runtime::manifest::resource_ports::CAP_MODEL_PROVIDER,
+            agistack_runtime::manifest::resource_ports::CAP_HARNESS,
+            agistack_runtime::manifest::resource_ports::CAP_TOOL_RUNTIME,
+            agistack_runtime::manifest::resource_ports::CAP_EVAL_TRANSPORT,
+            agistack_runtime::manifest::resource_ports::CAP_MCP_CONNECTIONS,
+            agistack_runtime::manifest::CAP_DESKTOP_STDIO,
+            agistack_runtime::manifest::resource_ports::CAP_DEVICE_TRANSPORT,
+            agistack_runtime::manifest::resource_ports::CAP_JOURNAL_WORKER,
+            agistack_runtime::manifest::resource_ports::CAP_TOOL_ACCESS,
+            agistack_runtime::manifest::resource_ports::CAP_DESKTOP_CONTROL,
+            agistack_runtime::manifest::resource_ports::CAP_DESKTOP_ASSISTANT,
         ] {
             assert!(
                 exported.capabilities.contains(&cap.to_owned()),
@@ -526,7 +550,8 @@ mod tests {
         );
         assert_eq!(exported.plugin_host_binary_size, Some(24));
 
-        #[cfg(feature = "native-ports")]
+        // This unit test links the migration features through dev-dependencies.
+        // The signed package suite checks the lean binary separately.
         {
             let bot = exported
                 .service_contracts
@@ -538,6 +563,14 @@ mod tests {
                 assert!(summary.fingerprint.starts_with("sha256:"));
                 assert_eq!(summary.fingerprint.len(), 7 + 64);
             }
+            // The original Evals adapter used its package version.
+            assert_eq!(
+                exported.service_contracts["evals"]
+                    .iter()
+                    .map(|spec| spec.contract_version.as_str())
+                    .collect::<Vec<_>>(),
+                ["0.1.0"]
+            );
             for service in [
                 "cloud-edge",
                 "opensky",

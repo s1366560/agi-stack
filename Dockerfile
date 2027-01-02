@@ -20,6 +20,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY apps/host apps/host
 COPY apps/plugin-host apps/plugin-host
+COPY apps/plugin-cli apps/plugin-cli
 COPY apps/execd apps/execd
 COPY apps/browser-mcp apps/browser-mcp
 COPY apps/cua-mcp apps/cua-mcp

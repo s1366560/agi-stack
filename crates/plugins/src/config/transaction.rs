@@ -45,6 +45,30 @@ pub(crate) fn lock_file(path: &Path) -> Result<ProfileLock, String> {
     Ok(ProfileLock(file))
 }
 
+// A session document may be committing against one of the published slots.
+// In Cloud, even an unchanged snapshot takes an exclusive lock to reconcile.
+// Wait only on OS contention, never on a stale snapshot or a recovery error.
+async fn lock_cluster_file(path: &Path) -> Result<ProfileLock, String> {
+    use std::time::Duration;
+
+    let file = open_lock(path)?;
+    let contended = fs2::lock_contended_error().raw_os_error();
+    let acquire = async {
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(ProfileLock(file)),
+                Err(err) if err.raw_os_error() == contended => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(_) => return Err(REVISION_CONFLICT.into()),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), acquire)
+        .await
+        .map_err(|_| REVISION_CONFLICT)?
+}
+
 // A plain undo file still contains the exact previous patch bytes. An
 // install must also distinguish a committed ledger from a failed write.
 // The NUL prefix cannot be part of a valid legacy YAML document.
@@ -192,8 +216,16 @@ impl PluginManager {
         scan: bool,
     ) -> Result<(ProfileLock, tokio::sync::MutexGuard<'_, ()>), String> {
         let local = self.config_serial.lock().await;
-        let file = self.exclusive_profile(scan).await?;
-        Ok((file, local))
+        let file = lock_file(&self.patch_path)?;
+        Ok((self.prepare_locked_profile(file, scan).await?, local))
+    }
+
+    pub(crate) async fn lock_cluster_profile(
+        &self,
+    ) -> Result<(ProfileLock, tokio::sync::MutexGuard<'_, ()>), String> {
+        let local = self.config_serial.lock().await;
+        let file = lock_cluster_file(&self.patch_path).await?;
+        Ok((self.prepare_locked_profile(file, false).await?, local))
     }
 
     /// Reading the published pair can overlap a document commit. If recovery
@@ -212,12 +244,15 @@ impl PluginManager {
                 return Ok((profile, local));
             }
         }
-        let file = self.exclusive_profile(false).await?;
-        Ok((file, local))
+        let file = lock_file(&self.patch_path)?;
+        Ok((self.prepare_locked_profile(file, false).await?, local))
     }
 
-    async fn exclusive_profile(&self, scan: bool) -> Result<ProfileLock, String> {
-        let file = lock_file(&self.patch_path)?;
+    async fn prepare_locked_profile(
+        &self,
+        file: ProfileLock,
+        scan: bool,
+    ) -> Result<ProfileLock, String> {
         // Resolve installed templates before validating a profile with extra rows.
         if scan {
             self.scan_installed_disk_packages();

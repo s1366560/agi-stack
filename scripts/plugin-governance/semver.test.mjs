@@ -122,3 +122,11 @@ test('bumpVersion computes patch, minor, major, prerelease, graduate, and enforc
     /Unsupported prerelease tag/,
   );
 });
+
+test('ordinary bumps stay on a prerelease channel until explicit graduation', () => {
+  for (const level of ['patch', 'minor', 'major']) {
+    assert.equal(bumpVersion({ current: '9.0.0-alpha.1', level }), '9.0.0-alpha.2');
+  }
+  assert.equal(bumpVersion({ current: '1.4.2-beta.3', level: 'minor' }), '1.5.0-beta.1');
+  assert.equal(bumpVersion({ current: '1.4.2-beta.3', level: 'graduate' }), '1.4.2');
+});

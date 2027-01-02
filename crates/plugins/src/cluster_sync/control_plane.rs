@@ -27,7 +27,6 @@ use crate::fiber_bridge::{
 };
 use crate::lifecycle::permissions::{declares_notifications, invalid_grant};
 use crate::manager::{PluginManager, PluginRowChange, PluginRowOp};
-use crate::manifest::CompatibilityState;
 
 // The local replica may still serve a previous version. Only the package
 // pinned by the desired revision can authorize a persistent notification grant.
@@ -161,35 +160,9 @@ impl PluginManager {
         let snap = self.cluster_load_snapshot().await?;
         check_expected_rev(&snap, expected_patch_revision)?;
 
-        let manifest = self
-            .manifest_for(plugin_id)
-            .ok_or_else(|| format!("plugin '{plugin_id}' not found"))?;
-        if enabled {
-            let compat = self.evaluate_manifest_compat(&manifest);
-            if compat.state == CompatibilityState::Incompatible {
-                return Err(format!(
-                    "plugin '{plugin_id}' is incompatible: {}",
-                    compat
-                        .reason
-                        .as_deref()
-                        .unwrap_or("engine constraint mismatch")
-                ));
-            }
-        }
-
-        let mut affected = vec![plugin_id.to_string()];
-        if cascade && !enabled {
-            affected = self.runtime().plugin_registry().teardown_order(plugin_id);
-            if !affected.iter().any(|id| id == plugin_id) {
-                affected.push(plugin_id.to_string());
-            }
-        } else if cascade && enabled {
-            for dep in self.tracked_dependents(plugin_id) {
-                if !affected.contains(&dep) {
-                    affected.push(dep);
-                }
-            }
-        }
+        let affected = self
+            .cluster_toggle_scope(&snap, plugin_id, enabled, cascade)
+            .await?;
 
         let mut upsert_rows = Vec::new();
         for id in &affected {
@@ -272,6 +245,9 @@ impl PluginManager {
         let snap = self.cluster_load_snapshot().await?;
         check_expected_rev(&snap, Some(expected_patch_revision))?;
 
+        let membership_change = changes
+            .iter()
+            .any(|ch| ch.enabled.is_some() || ch.op != PluginRowOp::Patch);
         // Check every grant before starting any Vault writes for this batch.
         for ch in &changes {
             let Some(grants) = &ch.granted_permissions else {
@@ -464,12 +440,21 @@ impl PluginManager {
             }
         }
 
-        let mutation = ClusterDesiredMutation {
+        let mut mutation = ClusterDesiredMutation {
             expected_desired_revision: snap.head.desired_revision,
             upsert_rows,
             delete_rows,
             ..Default::default()
         };
+        if membership_change {
+            if let Err(err) = self
+                .validate_desired_releases(&snap, &mut mutation, &[])
+                .await
+            {
+                self.restore_secret_snapshots(&vault_snapshots).await;
+                return Err(err);
+            }
+        }
         let rev = match self
             .cluster_commit_and_sync(&mutation, ClusterSyncHintKind::DesiredRevision)
             .await

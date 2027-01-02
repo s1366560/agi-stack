@@ -4,7 +4,7 @@ import { chat, sessionList } from './plugin_frames.mjs';
 import assert from 'node:assert/strict';
 import {writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {fixtureSource,stageCuaFixture} from './packaged_fixture.mjs';
+import {fixtureSource,legacyServiceManifest,stageCuaFixture,writeFixtureManifest} from './packaged_fixture.mjs';
 
 // Reproduce two real, independent history reads straddling the first turn.
 // The snapshot is already back when we send. Let the page request reach the
@@ -63,12 +63,16 @@ export function release(kit,id,edits,legacy,{desktopHelper,firstManifest}={}) {
     }
     return kit.pack(id,dir,{cacheKey:id+'-'+version});
   };
-  if (firstManifest) writeFileSync(join(dir,manifest),firstManifest(read(manifest)));
-  const one=pack(1);
+  if (firstManifest) writeFixtureManifest(dir,firstManifest(read(manifest)));
+  // A fixture with unmodified sources is the immutable checkout. Reuse only
+  // its unsigned build, then sign it with this test's isolated publisher key.
+  const checkout=!firstManifest && !desktopHelper &&
+    !(id==='cua' && kit.options.env.AGISTACK_CUA_HELPER_BIN);
+  const one=checkout ? kit.pack(id) : pack(1);
   const version=read(manifest).replace(/^(version = "\d+\.\d+\.)(\d+)"/m,
     (_,base,n)=>base+(Number(n)+1)+'"');
   assert.notEqual(version,read(manifest));
-  writeFileSync(join(dir,manifest),version);
+  writeFixtureManifest(dir,version);
   for (const [file,before,after] of edits) {
     const updated=read(file).replace(before,after);
     assert.notEqual(updated,read(file),'Missing test variant in '+file);
@@ -86,13 +90,57 @@ export function release(kit,id,edits,legacy,{desktopHelper,firstManifest}={}) {
     'bot-acp':['AcpBridgeGuest','0.2.2'],
   }[id];
   let previous=read(manifest).replace('parallel = true\n','').replace(/^version = ".+"$/m,'version = "'+old+'"');
+  if (id==='bot' || id==='bot-acp') previous=previous.replace(/^max_(memory_bytes|fuel|wall_ms) = .+\n/gm,'');
+  if (id==='bot') {
+    previous=previous.replace('schema_version = "3.0"','schema_version = "2.1"')
+      .replace(/\[delivery\][\s\S]*?\[compatibility\]/,'[compatibility]')
+      .replace(/^required_capabilities = .+$/m,'[compatibility.service_contracts]\nbot = "^2.1.0"')
+      .replace(/^version_range = .+\n/gm,'')
+      .replace(/^    "event:request:host.journal_worker",[\s\S]*?^    "event:handle:bot.worker.tick.v1",/m,
+        '    "event:request:host.service.bot",')
+      .replace(/^\[\[events.handles\]\]\ntopic = "bot.worker.tick.v1"\ndescription = .+\n\n/m,'')
+      .replace('[events]\n','[events]\nhandles = []\n');
+    for (const [provider,capability] of [
+      ['llm-router','llm'],['tools-workspace','workspace-tools'],['mcp','mcp'],
+      ['bot-agent-bridge','bot.agent.v1'],['bot-acp','bot.acp.v1'],
+    ]) previous=previous.replace('target = "agistack.'+provider+'"','target = "capability:'+capability+'"');
+  }
+  if (id==='bot-acp') {
+    // The old ACP service owned its own sessions. It did not expose a
+    // continuation or request a scoped duplex channel.
+    previous=previous.replace('schema_version = "3.0"','schema_version = "2.1"')
+      .replace(/\[delivery\][\s\S]*?\[compatibility\]/,'[compatibility]')
+      .replace(/^required_capabilities = .+$/m,'[compatibility.service_contracts]\nbot-acp = "^1.0.0"')
+      .replace(/^(execution|activation|subscribes) = .+\n/gm,'')
+      .replace('"event:request:host.sandbox_duplex",','"event:request:host.service.bot-acp",')
+      .replace('    "event:request:bot.acp.channel.v1",\n    "event:handle:bot.acp.channel.v1",',
+        '    "event:subscribe:host.plugin.deactivated",')
+      .replace(/\[\[events.handles\]\]\ntopic = "bot.acp.channel.v1"\ndescription = .+/,
+        '[[events.subscribes]]\ntopic = "host.plugin.deactivated"\ndescription = "Stop live delegations when the requester or provider unloads"');
+  }
+  if (id==='bot-agent-bridge') {
+    // The historical adapter delegated to the compiled service and used
+    // the optional Agent capability before asynchronous Host tasks existed.
+    previous=previous.replace('schema_version = "3.0"','schema_version = "2.1"')
+      .replace(/\[delivery\][\s\S]*?\[compatibility\]/,'[compatibility]')
+      .replace(/^required_capabilities = .+$/m,'[compatibility.service_contracts]\nbot-agent-bridge = "^1.0.0"')
+      .replace(/^(execution|activation|version_range) = .+\n/gm,'')
+      .replace('target = "agistack.agent-runtime"','target = "capability:agent-runtime"')
+      .replace('"event:request:host.task",','"event:request:host.service.bot-agent-bridge",')
+      .replace('    "event:request:agent.command.targets",','    "event:subscribe:host.plugin.deactivated",\n    "event:request:agent.command.targets",')
+      .replace(/^subscribes = \[\]\n/m,'')
+      .replace('[[events.handles]]','[[events.subscribes]]\ntopic = "host.plugin.deactivated"\ndescription = "Stop live delegations when the requester or provider unloads"\n\n[[events.handles]]');
+  }
+  if (id==='agent-runtime' || id==='llm-router') {
+    previous=legacyServiceManifest(previous,id);
+  }
   if (id==='agent-runtime') {
     previous = previous.replace('agent-runtime = "^1.2.0"', 'agent-runtime = "^1.0.0"')
       .replace(/^    "event:request:(?:cua\.permission\.(?:check|review)|opensky\.sharing\.check)",\n/gm, '');
     // The 0.2.6 signer never granted a dedicated continuation route.
     assert.doesNotMatch(previous, /\/operations\/\{id\}\/resume/);
   }
-  writeFileSync(join(dir,manifest),previous);
+  writeFixtureManifest(dir,previous);
   writeFileSync(join(backend,'src/guest.rs'),
     'agistack_plugin_sdk::delegate_service!('+name+', '+name+'Factory, "'+id+'");\n');
   return [one,two,pack('legacy')];
@@ -110,4 +158,17 @@ export async function streamPackages(kit,{legacy=false}={}) {
       '<div className="chat-topbar-right" style={{flexDirection:"row-reverse"}}>'],
   ],legacy);
   return {model1,model2,agent1,agent2,oldModel,oldAgent};
+}
+
+// A successful operation alone does not establish that the v2 adapter was
+// retired. Verify the authority actually mounted after promotion and rollback.
+export async function assertResourceGrants(host, expected) {
+  const {plugins} = await host.json('GET', '/api/v1/plugins');
+  for (const [id, port] of Object.entries(expected)) {
+    const plugin = plugins.find(item => item.id === id);
+    assert.ok(plugin, 'missing plugin ' + id);
+    const grants = plugin.permissions_granted;
+    assert.ok(grants.includes('event:request:host.' + port), 'missing resource authority for ' + id);
+    assert.deepEqual(grants.filter(cap => cap.startsWith('event:request:host.service.')), [], id);
+  }
 }

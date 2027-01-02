@@ -79,7 +79,7 @@ jobs:
             args=(--plugin-dir "$PLUGIN_DIR")
           elif [[ "$REUSE" == true ]]; then
             # Reuse verified published MCP/companion releases strictly via the signed Stage 4B dispatcher
-            # (cryptographically verifying v2/index.json + v2/index.json.sig against
+            # (verifying the signed v3 index (v2 during bootstrap) against
             # market/trusted-publishers.json and checking GitHub Releases). Any fetch, signature,
             # or dispatch failure fails closed to source=build.
             LIVE_V2_DIR="$RUNNER_TEMP/programs-live-v2"
@@ -87,8 +87,7 @@ jobs:
             DISPATCH="$RUNNER_TEMP/programs-dispatch.json"
             rm -rf "$LIVE_V2_DIR" "$GH_RELEASES" "$DISPATCH"
             mkdir -p "$LIVE_V2_DIR"
-            if curl -fsSL --retry 3 "https://s1366560.github.io/agi-stack/v2/index.json" -o "$LIVE_V2_DIR/index.json" \
-              && curl -fsSL --retry 3 "https://s1366560.github.io/agi-stack/v2/index.json.sig" -o "$LIVE_V2_DIR/index.json.sig" \
+            if node scripts/plugin-governance/fetch-live-index.mjs "$LIVE_V2_DIR" \
               && gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq 'add // []' > "$GH_RELEASES" \
               && node scripts/plugin-governance/cli.mjs publish-dispatch \
                 --v2-index "$LIVE_V2_DIR/index.json" \

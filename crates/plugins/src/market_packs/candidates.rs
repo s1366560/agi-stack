@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use agistack_runtime::PluginManifestV2;
 
 use super::{official_key_id, official_remote, BTreeMap, MarketPluginSummary, PluginManager};
-use crate::lifecycle::first_boot::find_seed_archive;
+use crate::lifecycle::first_boot::compatible_seed;
 use crate::lifecycle::install::{read_local_archive_bounded, TempDirCleanup};
 use crate::{agipkg, CompatibilityState, ResolvedRemotePackage};
 
@@ -50,6 +50,7 @@ impl<'a> Sources<'a> {
     pub async fn seed_contracts(&mut self) -> &[PluginManifestV2] {
         if self.seed_manifests.is_none() {
             let dir = self.seed.clone();
+            let host = self.manager.host_capabilities_snapshot();
             let trust = self
                 .manager
                 .profile_dir
@@ -75,7 +76,7 @@ impl<'a> Sources<'a> {
                         continue;
                     };
                     if pkg.trusted
-                        && find_seed_archive(&dir, &pkg.manifest.id).as_ref() == Some(&path)
+                        && compatible_seed(&dir, &pkg.manifest.id, &host).as_ref() == Some(&path)
                     {
                         manifests.insert(pkg.manifest.id.clone(), pkg.manifest);
                     }
@@ -93,7 +94,7 @@ impl<'a> Sources<'a> {
                         continue;
                     }
                     for (id, bytes) in bundle.members {
-                        if find_seed_archive(&dir, &id).is_none() {
+                        if compatible_seed(&dir, &id, &host).is_none() {
                             if let Ok(pkg) = agipkg::verify(&bytes, trusted_keys) {
                                 manifests.insert(id, pkg.manifest);
                             }
@@ -112,7 +113,12 @@ impl<'a> Sources<'a> {
     async fn remote(&mut self, id: &str) -> Result<ResolvedRemotePackage, String> {
         // Cache failures as well: one unreachable index must cost one request per plan.
         if self.catalog.is_none() {
-            self.catalog = Some(self.manager.market.default_catalog().await);
+            self.catalog = Some(
+                self.manager
+                    .market
+                    .default_catalog(&self.manager.host_capabilities_snapshot())
+                    .await,
+            );
         }
         let items = self
             .catalog
@@ -146,10 +152,7 @@ impl<'a> Sources<'a> {
         {
             return Err("unavailable or disabled plugin".into());
         }
-        let path = self
-            .seed
-            .as_deref()
-            .and_then(|dir| find_seed_archive(dir, id));
+        let path = manager.select_seed(self.seed.as_deref(), id).await?;
         let mut bundle_member = None;
         let (spec, remote, bytes) = if let Some(path) = path {
             let spec = path.to_str().ok_or("invalid seed path")?.to_owned();

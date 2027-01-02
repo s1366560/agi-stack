@@ -186,6 +186,9 @@ pub struct AbiJournalEntry {
 /// Snapshot head returned by `journal_load`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbiJournalLoad {
+    /// Opt in only when the host advertises channel-conditional appends.
+    #[serde(default)]
+    pub channel_compare: bool,
     pub revision: i64,
     pub body: String,
 }
@@ -218,6 +221,11 @@ pub struct AbiJournalPageQuery {
 #[serde(deny_unknown_fields)]
 pub struct AbiJournalAppendBatch {
     pub expected_revision: i64,
+    /// Compare the latest sequence of the first entry's category and channel.
+    /// Allows advancing the revision across unrelated writes to the same
+    /// journal. The body must be unchanged and every entry on that channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_channel_seq: Option<i64>,
     #[serde(default)]
     pub body: String,
     #[serde(default)]
@@ -234,6 +242,9 @@ pub struct AbiJournalAppendBatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbiJournalAppendResult {
     pub committed: bool,
+    /// The actual allocated sequence for a channel-conditional append.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_revision: Option<i64>,
 }
 
 /// Read-only Host runtime identity returned by `host_runtime_info`.

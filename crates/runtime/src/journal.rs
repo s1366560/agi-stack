@@ -6,6 +6,8 @@ use crate::{
 use async_trait::async_trait;
 use std::sync::{Arc, RwLock};
 
+#[cfg(test)]
+mod channel_tests;
 mod guest_abi;
 mod publication;
 #[cfg(test)]
@@ -38,6 +40,7 @@ pub trait ScopedIdentityPort: Send + Sync {
 
 #[derive(Clone, Default)]
 pub(crate) struct JournalPorts {
+    handoffs: publication::handoff::Handoffs,
     storage: Arc<RwLock<Option<Arc<dyn ScopedJournalPort>>>>,
     identity: Arc<RwLock<Option<Arc<dyn ScopedIdentityPort>>>>,
     project_id: Arc<RwLock<Option<String>>>,
@@ -54,7 +57,7 @@ pub struct JournalEntry {
     pub body: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct JournalBatch {
     /// For background admission only. An existing lease is its own commit authority.
     pub publication: Option<JournalPublication>,
@@ -405,45 +408,6 @@ impl ScopedHostApi {
         )?;
         Ok(())
     }
-
-    pub fn journal(&self, permission: &str) -> RuntimeResult<ScopedJournal> {
-        if !self
-            .manifest
-            .permissions
-            .declares
-            .iter()
-            .any(|d| d.id == permission)
-        {
-            return Err(denied());
-        }
-        // Constructing a handle does not access any data. Operations on it
-        // still go through check_scope and cannot run before publication.
-        if self.private_candidate() && self.has_stream_policy() {
-            self.kernel
-                .permissions()
-                .check_plugin_capability(self.plugin_id(), self.mount_tenant(), JOURNAL_CAPABILITY)
-                .map_err(|_| denied())?;
-        } else {
-            self.require_capability(self.mount_tenant(), JOURNAL_CAPABILITY)?;
-        }
-        let storage = self
-            .kernel
-            .journal
-            .storage
-            .read()
-            .ok()
-            .and_then(|v| v.clone())
-            .ok_or_else(denied)?;
-        Ok(ScopedJournal {
-            port: storage,
-            plugin: self.resource_id.clone(),
-            policy: Policy::Host {
-                host: Arc::new(self.clone()),
-                permission: permission.to_string(),
-                principal: None,
-            },
-        })
-    }
 }
 
 #[derive(Clone)]
@@ -468,6 +432,7 @@ enum Policy {
 
 #[derive(Clone)]
 pub struct ScopedJournal {
+    delegated_handler: Option<String>,
     port: Arc<dyn ScopedJournalPort>,
     plugin: String,
     policy: Policy,
@@ -485,6 +450,7 @@ impl ScopedJournal {
             port,
             plugin: plugin.into(),
             policy: Policy::Owned,
+            delegated_handler: None,
         }
     }
 
@@ -608,7 +574,11 @@ impl ScopedJournal {
             p.permissions.clear();
             host.verify_identity(&p)?;
             host.require_capability(&p.tenant_id, JOURNAL_CAPABILITY)?;
-            host.check_principal_permission(&p, permission)?;
+            if let Some(handler) = &bound.delegated_handler {
+                host.check_delegated_journal(&p, handler, permission)?;
+            } else {
+                host.check_principal_permission(&p, permission)?;
+            }
             *principal = Some(p);
         }
         Ok(bound)
@@ -662,7 +632,11 @@ impl ScopedJournal {
                 .ok_or_else(denied)?;
             host.require_capability(tenant, JOURNAL_CAPABILITY)?;
             host.verify_identity(p)?;
-            host.check_principal_permission(p, permission)?;
+            if let Some(handler) = &self.delegated_handler {
+                host.check_delegated_journal(p, handler, permission)?;
+            } else {
+                host.check_principal_permission(p, permission)?;
+            }
         }
         Ok(())
     }

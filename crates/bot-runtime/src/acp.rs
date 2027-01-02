@@ -1,7 +1,7 @@
 //! Task-scoped reductions of existing Docker grants. Never infer a selection
 //! from a tool call, a model response or a previous conversation.
 use super::*;
-use agistack_contracts::recovery::{EffectStatus, FailureDomain, FailureInfo, RecoveryAction};
+use agistack_contracts::recovery::{EffectStatus, FailureDomain, RecoveryAction};
 
 const DENIED: &str = "workspace or grant changed";
 
@@ -172,7 +172,7 @@ impl Account {
             "ACP_SELECTION_CHANGED" => "ACP agent not started. Review the selected files and permissions again.",
             _ => return false,
         };
-        let mut failure = FailureInfo::new(FailureDomain::Coordination, code)
+        let mut failure = crate::failure_info(FailureDomain::Coordination, code)
             .operation(j.task.request_id.clone());
         failure.effect = EffectStatus::None;
         failure.actions = vec![RecoveryAction::CopyDiagnostic];

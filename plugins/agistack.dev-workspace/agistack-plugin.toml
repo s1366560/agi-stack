@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.dev-workspace"
 name = "Developer Workspace & Terminals"
 version = "0.4.1"
@@ -9,10 +9,16 @@ provides = ["capability:dev-workspace", "capability:terminals"]
 
 [compatibility]
 host_api = "^0.2.0"
-platforms = ["*"]
+platforms = ["desktop"]
 
-[compatibility.service_contracts]
-dev-workspace = "^1.0.0"
+required_capabilities = ["host_port:mounts:v1"]
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:dev-workspace" = 1, "capability:terminals" = 1 }
 
 [runtime]
 kind = "wasm_module"
@@ -28,7 +34,8 @@ required = [
   "event:publish:workspace.reload",
   "event:request:agent.command.authorize",
   "event:subscribe:agent.session.deleted",
-  "event:request:host.service.dev-workspace",
+  "event:request:host.mounts",
+  "workspace:mounts",
   "route:register:/workspace",
   "route:register:/workspace/switch",
   "route:register:/workspace/folders",
@@ -219,6 +226,7 @@ permission = "agistack.dev-workspace:exec"
 description = "Stream interactive PTY terminal over WebSocket"
 
 [ui]
+binding = { version = 1, role = "workspace", target = "view", key = "terminal", provider = "WorkspaceSurface" }
 isolation = "sandbox"
 
 [[ui.views]]

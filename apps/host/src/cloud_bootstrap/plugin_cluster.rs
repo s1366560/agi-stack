@@ -56,6 +56,43 @@ impl PgPluginClusterStateAdapter {
 
 #[async_trait]
 impl PluginClusterStateStore for PgPluginClusterStateAdapter {
+    fn atomic_retirement(&self) -> bool {
+        true
+    }
+
+    async fn list_retired_data(
+        &self,
+    ) -> Result<Vec<agistack_plugins::PluginRetirementView>, String> {
+        let rows = self
+            .store
+            .list_retired_data()
+            .await
+            .map_err(|_| "plugin_manager/shared_storage_retirement_requires_coordination")?;
+        Ok(rows
+            .into_iter()
+            .map(|row| agistack_plugins::PluginRetirementView {
+                plugin_id: row.plugin_id,
+                version: row.version,
+                generation: Some(row.generation),
+                state: "retained",
+                counts: row.counts,
+            })
+            .collect())
+    }
+
+    async fn delete_retired_data(
+        &self,
+        id: &str,
+        generation: &str,
+        tenants: u64,
+        keys: u64,
+    ) -> Result<bool, String> {
+        self.store
+            .delete_retired_data(id, generation, tenants, keys)
+            .await
+            .map_err(|_| "plugin_manager/shared_storage_retirement_requires_coordination".into())
+    }
+
     async fn server_now_ms(&self) -> Result<i64, String> {
         self.store.server_now_ms().await.map_err(|e| e.to_string())
     }

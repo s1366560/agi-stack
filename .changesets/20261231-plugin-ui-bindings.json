@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "id": "20261231-plugin-ui-bindings",
+  "summary": "Publish signed package bindings for authorized Web views, settings and slots.",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned chat UI binding for existing sandbox exports and retained leases."
+    },
+    {
+      "plugin_id": "agistack.dev-workspace",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned workspace UI binding for existing sandbox exports and retained leases."
+    },
+    {
+      "plugin_id": "agistack.llm-router",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned model-selector UI binding for existing sandbox exports and retained leases."
+    },
+    {
+      "plugin_id": "agistack.deliverables",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned changes UI binding for existing sandbox exports and retained leases."
+    },
+    {
+      "plugin_id": "agistack.mcp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned connections UI binding for existing sandbox exports and retained leases."
+    },
+    {
+      "plugin_id": "agistack.skills-rules",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned resources UI binding for existing sandbox exports and retained leases."
+    },
+    {
+      "plugin_id": "agistack.workflows",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned workflows UI binding for existing sandbox exports and retained leases."
+    },
+    {
+      "plugin_id": "agistack.orchestration",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned schedules UI binding for existing sandbox exports and retained leases."
+    },
+    {
+      "plugin_id": "agistack.subagent-team",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned team UI binding for existing sandbox exports and retained leases."
+    },
+    {
+      "plugin_id": "agistack.bot",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned standalone UI binding for existing sandbox exports and retained leases."
+    },
+    {
+      "plugin_id": "agistack.plan-todo",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Declare the package-owned plan UI binding for existing sandbox exports and retained leases."
+    }
+  ]
+}

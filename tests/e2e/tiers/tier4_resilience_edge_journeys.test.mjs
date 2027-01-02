@@ -248,7 +248,7 @@ test('T4-PJOURNEY-01: Multi-tenant Cloud security, lease reclaim, CubeSandbox to
   assert.equal((await host.pollPluginTask((await host.json('DELETE', `/api/v1/plugins/${purgePkg.id}`, { auth: adminAuth })).id, { auth: adminAuth })).status, 'done');
   assert.equal((await sharedKit.installCustom(host, purgePkg.id, purgePkg.dir, adminAuth)).status, 'done');
   assert.equal((await host.json('POST', `/api/v1/p/${purgePkg.id}/echo`, { auth: adminAuth, json: { probe: 1 } })).has_secret, false);
-  assert.equal((await host.json('POST', `/api/v1/p/${purgePkg.id}/echo`, { auth: adminAuth, json: { op: 'storage_get', key: 'j01_k' } })).value ?? null, null);
+  assert.equal((await host.json('POST', `/api/v1/p/${purgePkg.id}/echo`, { auth: adminAuth, json: { op: 'storage_get', key: 'j01_k' } })).value, 'j01_v');
   assert.match(readRustNonTestFile(path.join(REPO_ROOT, 'crates/runtime/src/event_bus/execution.rs')), /cached_view|view_cache|execution_view_cache|Arc<EventBusInner>/i);
   assert.match(readRustNonTestFile(path.join(REPO_ROOT, 'crates/plugin-sdk/src/native.rs')), /\bstorage_delete_many\b/);
 

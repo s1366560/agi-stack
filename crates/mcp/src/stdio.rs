@@ -1,6 +1,16 @@
 //! Concurrent multiplexed stdio MCP client with background reader dispatch and
 //! live `notifications/tools/list_changed` change counter.
 
+mod desktop;
+mod restricted;
+pub use desktop::DesktopProfile;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Launch {
+    Standard,
+    Isolated,
+    Desktop(DesktopProfile),
+}
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,7 +18,7 @@ use std::time::Duration;
 
 use crate::pending::Pending;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch, Mutex};
 
@@ -36,6 +46,10 @@ pub struct StdioMcpClient {
     #[cfg(unix)]
     child_pgid: Option<i32>,
     _child: Mutex<Child>,
+    #[cfg(windows)]
+    _desktop_job: Option<std::os::windows::io::OwnedHandle>,
+    // Keep the private directory for the lifetime of the process group.
+    _scratch: Option<tempfile::TempDir>,
 }
 
 #[cfg(unix)]
@@ -61,7 +75,16 @@ impl StdioMcpClient {
         cwd: Option<&str>,
         call_timeout_ms: u64,
     ) -> Result<Self, McpError> {
-        Self::connect_verified(command, args, env, cwd, call_timeout_ms, None).await
+        Self::connect_verified(
+            command,
+            args,
+            env,
+            cwd,
+            call_timeout_ms,
+            None,
+            Launch::Standard,
+        )
+        .await
     }
 
     pub(crate) async fn connect_verified(
@@ -71,27 +94,62 @@ impl StdioMcpClient {
         cwd: Option<&str>,
         call_timeout_ms: u64,
         expected: Option<&str>,
+        launch: Launch,
     ) -> Result<Self, McpError> {
-        let mut cmd = Command::new(command);
-        // Do not inherit the host vault bootstrap, desktop IPC secret or API keys.
-        // Explicit per-server settings are applied after the system allowlist.
-        cmd.env_clear();
-        for key in [
-            "PATH",
-            "HOME",
-            "TMPDIR",
-            "LANG",
-            "LC_ALL",
-            "SystemRoot",
-            "PATHEXT",
-            "TEMP",
-            "TMP",
-            "USERPROFILE",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
+        let restricted = !matches!(launch, Launch::Standard);
+        let mut scratch = None;
+        let mut cmd = if let Launch::Desktop(profile) = launch {
+            let digest = expected
+                .ok_or_else(|| McpError::Disconnected("missing desktop program digest".into()))?;
+            let (cmd, dir) = desktop::command(profile, command, digest, args, env, cwd)?;
+            scratch = dir;
+            cmd
+        } else if matches!(launch, Launch::Isolated) {
+            if !args.is_empty() || !env.is_empty() || cwd.is_some() {
+                return Err(McpError::Disconnected(
+                    "restricted stdio forbids overrides".into(),
+                ));
             }
-        }
+            let digest = expected.ok_or_else(|| {
+                McpError::Disconnected("missing restricted program digest".into())
+            })?;
+            restricted::command(command, digest)?
+        } else {
+            let mut cmd = Command::new(command);
+            // Do not inherit the host vault bootstrap, desktop IPC secret or API keys.
+            // Explicit per-server settings are applied after the system allowlist.
+            cmd.env_clear();
+            for key in [
+                "PATH",
+                "HOME",
+                "TMPDIR",
+                "LANG",
+                "LC_ALL",
+                "SystemRoot",
+                "PATHEXT",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            if let Some(dir) = cwd {
+                cmd.current_dir(dir);
+            }
+            if !env.is_empty() {
+                cmd.envs(env);
+            }
+
+            // Repeat at every spawn, including a reconnect in a new MCP instance.
+            if let Some(expected) = expected {
+                if program_sha256(std::path::Path::new(command))? != expected {
+                    return Err(McpError::Disconnected("sidecar executable changed".into()));
+                }
+            }
+            cmd
+        };
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -99,20 +157,13 @@ impl StdioMcpClient {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
-        if !env.is_empty() {
-            cmd.envs(env);
-        }
-
-        // Repeat at every spawn, including a reconnect in a new MCP instance.
-        if let Some(expected) = expected {
-            if program_sha256(std::path::Path::new(command))? != expected {
-                return Err(McpError::Disconnected("sidecar executable changed".into()));
-            }
-        }
         let mut child = cmd.spawn()?;
+        #[cfg(windows)]
+        let desktop_job = if let Launch::Desktop(profile) = launch {
+            Some(desktop::windows::assign(&child, profile)?)
+        } else {
+            None
+        };
         #[cfg(unix)]
         let child_pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
         let stdin = child
@@ -146,8 +197,25 @@ impl StdioMcpClient {
         let reader_pending = pending.clone();
         let reader_counter = Arc::clone(&change_counter);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            // Bound each frame before parsing. A restricted peer must not
+            // be able to make its parent allocate an unbounded line.
+            let max_frame = if restricted {
+                4 * 1024 * 1024
+            } else {
+                u64::MAX
+            };
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match (&mut reader)
+                    .take(max_frame.saturating_add(1))
+                    .read_line(&mut line)
+                    .await
+                {
+                    Ok(len) if len > 0 && (len as u64) <= max_frame => {}
+                    _ => break,
+                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -177,6 +245,9 @@ impl StdioMcpClient {
             #[cfg(unix)]
             child_pgid,
             _child: Mutex::new(child),
+            #[cfg(windows)]
+            _desktop_job: desktop_job,
+            _scratch: scratch,
         };
         client.initialize().await?;
         Ok(client)
@@ -287,6 +358,7 @@ mod tests {
             base.to_str(),
             1000,
             Some(&approved),
+            Launch::Standard,
         )
         .await;
         assert!(matches!(result, Err(McpError::Disconnected(_))));

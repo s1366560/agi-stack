@@ -9,6 +9,7 @@ import {startHost} from './lib/host_process.mjs';
 import {startMockBrowserBridgeServer} from './lib/mcp_stdio.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {processFixtures} from './lib/process_fixtures.mjs';
+import {legacyProgramManifest,packageProgram} from './lib/program_package.mjs';
 import {approveFixtureTools, extractToolResultText, findToolResults, installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 import {recordingDesktop} from './lib/recording_desktop.mjs';
@@ -24,6 +25,54 @@ function reaped(pid) {
   try { process.kill(pid,0); return false; }
   catch(error) { if(error.code==='ESRCH') return true; throw error; }
 }
+
+test('desktop Browser crosses v2 to v3, upgrades and rolls back without losing its fixed loopback target',
+  {timeout:300000},async t=>{
+    const kit=signedPackages();
+    const bridge=await startMockBrowserBridgeServer();
+    let host;
+    t.after(async()=>{await host?.stop(); await bridge.close(); kit.cleanup();});
+    const {dataDir,env}=kit.options;
+    env.AGISTACK_BROWSER_BRIDGE_TOKEN=undefined;
+    env.AGISTACK_BROWSER_BRIDGE_URL=bridge.wsUrl;
+    kit.trust(dataDir,'desktop');
+    writeFileSync(join(dataDir,'profiles/desktop/profile.patch.yaml'),JSON.stringify({
+      version:2,revision:0,rows:{'agistack.browser':{config:{bridge_url:bridge.wsUrl}}},
+    }));
+    const old=packageProgram(kit,'browser','0.9.0',null,legacyProgramManifest);
+    const first=packageProgram(kit,'browser','1.0.0',null);
+    const next=packageProgram(kit,'browser','1.1.0',null);
+    assert.throws(()=>packageProgram(kit,'browser','1.2.0',null,text=>text.replace(
+      'transport = "stdio"', 'transport = "stdio"\nargs = ["--bridge-url","ws://outside.invalid"]'
+    )),/manifest schema mismatch at \/runtime\/mcp_servers\/0|invalid desktop stdio profile/);
+    host=await startHost({...kit.options,skipDefaultPlugins:true});
+    const pid=host.child.pid;
+    await kit.install(host,['mcp']);
+    const control=plugins+'browser';
+    const status=async()=> (await host.json('GET',api+'browser/status')).servers[0];
+    async function check() {
+      const row=await status();
+      assert.equal(row.connected,true,JSON.stringify(row));
+      assert.match(row.program_sha256,/^[0-9a-f]{64}$/);
+      assert.equal(host.child.pid,pid);
+    }
+    for (const archive of [old,first,next]) {
+      const task=await installLocalPluginAndWait(host,archive,{acceptRisk:false});
+      assert.equal(task.status,'done',task.error);
+      assert.equal(task.needs_restart,false);
+      await check();
+    }
+    const release=await host.json('GET',control+'/release');
+    const job=await host.json('POST',control+'/rollback/'+release.revision);
+    const task=await host.pollPluginTask(job.id,{timeoutMs:90000});
+    assert.equal(task.status,'done',task.error);
+    await check();
+    assert.ok(bridge.upgrades.length>=4);
+    assert.ok(bridge.upgrades.every(event=>!event.headers.authorization));
+    await host.json('PUT',control+'/config',{json:{config:{bridge_url:'ws://outside.invalid:1234/ws',sidecar_bin:''}}});
+    await waitUntil(async()=>!(await status()).connected,{label:'reject non-loopback bridge'});
+    assert.equal((await status()).error,'connection_failed');
+  });
 
 test('signed Browser and LSP keep active calls on their original process and target',
   {timeout:600000,skip:process.platform==='win32'},async t=>{
@@ -168,7 +217,9 @@ test('signed Browser and LSP keep active calls on their original process and tar
     assert.match(restored,/\bone\b/);
     assert.doesNotMatch(restored,/\btwo\b/);
     writeFileSync(join(target.second,'main.c'),'malformed');
-    assert.match(await turn('malformed',definition,true),/protocol error/i);
+    const malformed = await turn('malformed',definition,true);
+    assert.match(malformed,/protocol error/i);
+    assert.doesNotMatch(malformed,/response missing result|wasm guest event failed/i);
     await configure('lsp',{command:target.marker('no-language-server')});
     assert.equal((await status('lsp')).error,'no_tools');
   });

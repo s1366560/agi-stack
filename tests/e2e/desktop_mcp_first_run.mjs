@@ -5,51 +5,20 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, realpathSync, readdirSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { launch } from './lib/packaged_desktop.mjs';
 import { basename, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { profileDefaults } from '../../scripts/lib/profile-defaults.mjs';
-import { desktopHostPid, transport } from './lib/desktop_dual_electron.mjs';
+import { desktopHostPid } from './lib/desktop_dual_electron.mjs';
 import { REPO_ROOT, waitUntil } from './lib/env.mjs';
 import { startMockLlm } from './lib/mock_llm.mjs';
 import { extractToolResultText, findToolResults, findEventsByType, getEventData } from './lib/scenario_helpers.mjs';
-import { signedPackages } from './lib/signed_packages.mjs';
+import { packTimeout, signedPackages } from './lib/signed_packages.mjs';
 
-const { _electron } = createRequire(join(REPO_ROOT, 'apps/desktop/package.json'))('playwright-core');
 const prefix = '/api/v1/p/agistack.';
 const browser = 'mcp__agistack_browser__browser_list_tabs';
 const lsp = 'mcp__agistack_lsp__lsp';
-
-async function launch(kit, seeds) {
-  const { PATH, TMPDIR, LANG, DISPLAY, XAUTHORITY } = process.env;
-  const { workspaceDir, dataDir } = kit.options;
-  const app = await _electron.launch({
-    executablePath: process.env.AGISTACK_PACKAGED_DESKTOP,
-    args: ['--user-data-dir=' + join(kit.stage, 'user-data')],
-    cwd: workspaceDir, timeout: 90000,
-    env: {
-      PATH, TMPDIR, LANG, DISPLAY, XAUTHORITY, HOME: kit.stage, ZDOTDIR: kit.stage,
-      AGISTACK_WORKSPACE: workspaceDir, AGISTACK_DATA_DIR: dataDir,
-      AGISTACK_SEED_PLUGINS_DIR: seeds, AGISTACK_MODELS_DEV_OFFLINE: '1',
-    },
-  });
-  try {
-    assert.equal(await app.evaluate(({ app }) => app.isPackaged), true);
-    const page = await app.firstWindow({ timeout: 90000 });
-    await page.waitForURL(/^http:\/\/127\.0\.0\.1:\d+\//, { timeout: 90000 });
-    const host = { ...transport(page, app), dataDir };
-    await waitUntil(async () => {
-      const state = await host.json('GET', '/api/v1/plugins/bootstrap');
-      if (state.status === 'failed') throw Error('Desktop seed installation failed');
-      return state.completed;
-    }, { label: 'signed Desktop defaults', timeoutMs: 120000 });
-    return { app, host, page };
-  } catch (error) {
-    await app.close();
-    throw error;
-  }
-}
 
 async function verifyConnections(host) {
   for (const id of ['browser', 'lsp']) {
@@ -73,17 +42,26 @@ async function recoverPeer({ host, page, app }) {
     .filter(([, parent, ...args]) => Number(parent) === pid && /\/agistack-lsp-mcp$/.test(args.join(' ')));
   assert.equal(peer.length, 1, 'one auto-discovered language peer');
   process.kill(Number(peer[0][0]), 'SIGTERM');
-  await waitUntil(async () => !(await host.json('GET', prefix + 'lsp/status')).connected,
-    { label: 'LSP process stopped' });
+  await waitUntil(async () => {
+    const {connected, servers} = await host.json('GET', prefix + 'lsp/status');
+    const peer = servers[0];
+    return !connected && !peer.connected && peer.retryable && peer.error !== 'reconnecting';
+  }, { label: 'stopped LSP process is available for manual reconnect' });
   await page.getByTestId('nav-host:plugins').click();
   await page.getByRole('tab', { name: /Installed|已安装/ }).click();
   const status = id => page.getByTestId('installed-plugin-agistack.' + id)
     .getByTestId('sidecar-status-agistack.' + id);
   const ready = id => status(id).and(page.locator('[data-state=ready]')).waitFor();
   await ready('browser');
-  const response = page.waitForResponse(r => new URL(r.url()).pathname === prefix + 'lsp/reconnect');
-  await status('lsp').getByRole('button', { name: /Reconnect|重新连接/ }).click();
-  assert.equal((await response).status(), 200);
+  const retry = status('lsp').getByRole('button', { name: /Reconnect|重新连接/ });
+  // Finish rendering and scrolling the Installed list before timing the POST.
+  await retry.click({trial:true});
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.request().method() === 'POST' &&
+      new URL(r.url()).pathname === prefix + 'lsp/reconnect'),
+    retry.click(),
+  ]);
+  assert.equal(response.status(), 200);
   await ready('lsp');
   host.alive();
 }
@@ -129,7 +107,10 @@ async function runTools(host, mock, workspace) {
 test('packaged Desktop discovers and runs signed Browser and LSP without plugin configuration',
   { timeout: 600000 }, async t => {
     assert.ok(process.env.AGISTACK_PACKAGED_DESKTOP, 'Set AGISTACK_PACKAGED_DESKTOP to the packaged executable');
-    const kit = signedPackages();
+    const publisher = process.env.AGISTACK_E2E_PUBLISHER_BIN;
+    const kit = signedPackages(publisher ? {
+      cli: (...args) => execFileSync(publisher, args, {stdio:'pipe',timeout:packTimeout(args[0])}),
+    } : {});
     const mock = await startMockLlm();
     let running;
     t.after(async () => {

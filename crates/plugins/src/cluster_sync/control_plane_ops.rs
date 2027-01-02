@@ -418,12 +418,31 @@ impl PluginManager {
         idempotency_key: Option<String>,
         expected_patch_revision: Option<i64>,
         batch_id: Option<String>,
-        request_json: Value,
+        mut request_json: Value,
     ) -> Result<PluginTaskSnapshot, String> {
+        use ClusterTaskOperation::{Rollback, Uninstall, Update};
         self.ensure_writes_allowed()?;
         let rt = self
             .cluster_runtime()
             .ok_or_else(|| "cluster backend unavailable".to_string())?;
+        if matches!(operation, Update | Rollback | Uninstall) {
+            let snap = self.cluster_load_snapshot().await?;
+            let Some(pkg) = snap.packages.iter().find(|p| p.plugin_id == plugin_id) else {
+                return Err(format!("plugin '{plugin_id}' is not installed"));
+            };
+            if operation == Uninstall
+                && snap
+                    .rows
+                    .iter()
+                    .any(|r| r.plugin_id == plugin_id && r.row_id != plugin_id)
+            {
+                return Err("plugin_manager/row_conflict".into());
+            }
+            request_json["expected_installation"] = json!(pkg.installation_id);
+            if operation != Rollback {
+                request_json["expected_release"] = json!(pkg.parallel_revision);
+            }
+        }
         let task_id = format!("ptask-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let outcome = rt
             .backend
@@ -565,6 +584,8 @@ impl PluginManager {
                 "spec": spec,
                 "target_version": req.target_version,
                 "expected_sha256": req.expected_sha256,
+                "review": opts.review,
+                "review_revision": revision,
                 "sha256_kind": PACKAGE_BINDING,
                 "allow_notifications": choice,
                 "allow_incompatible": req.allow_incompatible,
@@ -669,6 +690,8 @@ impl PluginManager {
                         "spec": spec,
                         "target_version": review.target_version,
                         "expected_sha256": review.expected_sha256,
+                        "review": review,
+                        "review_revision": revision,
                         "allow_notifications": review.allow_notifications,
                         "review_basis":basis,
                         "sha256_kind": PACKAGE_BINDING,
@@ -695,6 +718,9 @@ impl PluginManager {
                 self.enqueue_rollback(plugin_id, revision)
             };
         }
+        if revision == 0 || i64::try_from(revision).is_err() {
+            return Err("invalid rollback revision".into());
+        }
         self.enqueue_cluster_task_record(
             plugin_id,
             ClusterTaskOperation::Rollback,
@@ -703,6 +729,8 @@ impl PluginManager {
             None,
             json!({
                 "expected_release": revision,
+                "review": review,
+                "review_revision": self.patch_revision()?,
             }),
         )
         .await
@@ -716,17 +744,6 @@ impl PluginManager {
         self.ensure_writes_allowed()?;
         if !self.is_cluster_mode() {
             return self.enqueue_uninstall(plugin_id);
-        }
-        let snap = self.cluster_load_snapshot().await?;
-        if !snap.packages.iter().any(|p| p.plugin_id == plugin_id) {
-            return Err(format!("plugin '{plugin_id}' is not installed"));
-        }
-        if snap
-            .rows
-            .iter()
-            .any(|r| r.plugin_id == plugin_id && r.row_id != plugin_id)
-        {
-            return Err("plugin_manager/row_conflict".into());
         }
         self.enqueue_cluster_task_record(
             plugin_id,

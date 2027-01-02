@@ -58,6 +58,15 @@ it('does not advertise the workflow page without an authorized page slot', () =>
   const full = {slots:[slot],active_plugins:[id],parallel_plugins:[id]} as unknown as UiAssemblyDto;
   const viewer={tenant_id:'t',user_id:'u',email:'',role:'viewer',permissions:['agistack.workflows:read'],auth_method:'jwt'};
   expect(hasWorkflowSlot(full,viewer)).toBe(true);
+  const signed: UiAssemblyDto = {
+    ...full, sandbox_plugins:[id],
+    surface_bindings:{[id]:{version:1,role:'workflows',target:'slot',slot:slot.slot,key:'editor',provider:'WorkflowProvider'}},
+    slots:[{...full.slots[0],id:'editor',entry:'ui/client.mjs',module_url:'/api/v1/plugins/'+id+'/assets/ui/client.mjs'}],
+  };
+  expect(hasWorkflowSlot(signed,viewer)).toBe(true);
+  expect(hasWorkflowSlot({...signed,slots:full.slots},viewer)).toBe(false);
+  expect(hasWorkflowSlot({...signed,sandbox_plugins:[]},viewer)).toBe(false);
+  expect(hasWorkflowSlot(signed,null)).toBe(false);
   expect(hasWorkflowSlot(full,null)).toBe(false);
   expect(hasWorkflowSlot(full,{...viewer,permissions:['agistack.workflows:write']})).toBe(false);
   expect(hasWorkflowSlot(full,{...viewer,permissions:[],auth_method:'local_ipc'})).toBe(true);

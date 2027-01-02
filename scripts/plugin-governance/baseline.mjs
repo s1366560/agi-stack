@@ -1,6 +1,7 @@
 // Read-only baseline loader supporting both market/release-state.json and
 // DSH v1 static market index.json outputs from `agistack-host plugin index-gen`.
 import { readFileSync } from 'node:fs';
+import { platforms } from './release-transitions.mjs';
 import { isPrerelease, maxSemver } from './semver.mjs';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
@@ -101,12 +102,21 @@ function normalizeDshV1Index(doc, trustedKeyIds) {
       ? entryContracts.verified_baselines.filter((b) => typeof b === 'string' && b.trim().length > 0)
       : null;
 
+    // A policy change can make an older visible release active again. Keep
+    // the dependencies of each signed version, including both channels.
+    const edges = Object.fromEntries(versions.filter(v =>
+      v?.version && Array.isArray(v.dependencies) && Array.isArray(v.provides))
+      .map(v => [v.version, { dependencies: v.dependencies, provides: v.provides, platforms: platforms(v, pkg.platforms),
+        ...(v.delivery ? { delivery: v.delivery } : {}) }]));
     packages[pkg.id] = {
+      ...(Object.keys(edges).length ? { dependency_metadata: edges } : {}),
       kind: pkg.id.startsWith('agistack.') ? 'official' : 'curated',
       validated_version: activeEntry?.version ?? null,
+      ...(activeEntry?.delivery ? { delivery: activeEntry.delivery, release_tag: `${pkg.id}@${activeEntry.version}` } : {}),
       latest_stable_version: latestStable,
       latest_prerelease_version: latestPre,
       exported_versions: versions.map((v) => v.version).filter(Boolean),
+      version_digests: Object.fromEntries(versions.filter(v => v?.version && v?.sha256).map(v => [v.version, v.sha256])),
       input_digest: null,
       content_digest: null,
       checksums_sha256: null,
@@ -128,7 +138,7 @@ function normalizeDshV1Index(doc, trustedKeyIds) {
 
   return {
     schema_version: 1,
-    source_format: doc.version === 2 ? 'dsh_v2_index' : 'dsh_v1_index',
+    source_format: `dsh_v${doc.version}_index`,
     trusted_publisher_key_id: trustedKeyIds?.[0] ?? null,
     packages,
   };
@@ -138,7 +148,9 @@ export function normalizeBaselineDocument(doc, { trustedKeyIds = [], sourceLabel
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new Error(`Invalid baseline JSON at ${sourceLabel}`);
   }
-  if ((doc.version === 1 || doc.version === 2) && Array.isArray(doc.packages)) {
+  if (doc.version === 3 && (doc.schema_version !== 3 || doc.release_policy?.schema_version !== 1
+    || !Array.isArray(doc.release_policy.releases))) throw new Error(`Malformed v3 market index at ${sourceLabel}`);
+  if ([1, 2, 3].includes(doc.version) && Array.isArray(doc.packages)) {
     return normalizeDshV1Index(doc, trustedKeyIds);
   }
   if (doc.schema_version === 1 && doc.packages && typeof doc.packages === 'object' && !Array.isArray(doc.packages)) {
@@ -147,7 +159,7 @@ export function normalizeBaselineDocument(doc, { trustedKeyIds = [], sourceLabel
       ...doc,
     };
   }
-  throw new Error(`Unsupported baseline format at ${sourceLabel} (expected release-state schema_version=1 or DSH v1/v2 index.json)`);
+  throw new Error(`Unsupported baseline format at ${sourceLabel} (expected release-state schema_version=1 or DSH v1/v2/v3 index.json)`);
 }
 
 export function loadBaseline(filePath, { trustedKeyIds = [] } = {}) {

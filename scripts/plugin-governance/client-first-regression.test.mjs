@@ -249,6 +249,7 @@ test('C6/C7 regression: shared multi-plugin changesets defer atomically and defe
     schema_version: 1,
     id: 'cs-shared',
     summary: 'Coordinated bot + lsp release',
+    release_group: 'bot-lsp',
     changes: [
       { plugin_id: 'agistack.bot', bump: 'minor' },
       { plugin_id: 'agistack.lsp', bump: 'patch' },
@@ -308,7 +309,7 @@ test('C6/C7 regression: shared multi-plugin changesets defer atomically and defe
   assert.equal(plan1.items.find((i) => i.plugin_id === 'agistack.bot').action, 'deferred_waiting_for_client');
   const lspItem = plan1.items.find((i) => i.plugin_id === 'agistack.lsp');
   assert.equal(lspItem.action, 'deferred_waiting_for_client');
-  assert.equal(lspItem.blocked_by_shared_changeset, 'cs-shared');
+  assert.equal(lspItem.blocked_by_release_group, 'bot-lsp');
   const gpuItem = plan1.items.find((i) => i.plugin_id === 'agistack.gpu-demo');
   assert.equal(gpuItem.action, 'deferred_waiting_for_client');
   assert.equal(gpuItem.from_version, null);
@@ -727,7 +728,7 @@ test('implicit execution:process capability adoption triggers client-first gatin
   assert.equal(lspReady.satisfied_by_client_version, '0.3.0');
 });
 
-test('constrained optional dependency on a deferred plugin defers dependent without blocking independent siblings', (t) => {
+test('optional dependencies do not defer a consumer or independent siblings', (t) => {
   const ws = createSyntheticWorkspace(t, { includeCurated: false });
   const inv0 = loadWorkspaceInventory(ws.root);
   const base0 = buildSnapshotBaseline(inv0, resolvePluginGraph(ws.root, inv0));
@@ -791,7 +792,7 @@ test('constrained optional dependency on a deferred plugin defers dependent with
   assert.deepEqual(plan.blockers, []);
   assert.equal(plan.items.find((i) => i.plugin_id === 'agistack.agent-runtime').action, 'deferred_waiting_for_client');
   const botItem = plan.items.find((i) => i.plugin_id === 'agistack.bot');
-  assert.equal(botItem.action, 'deferred_waiting_for_client');
-  assert.equal(botItem.blocked_by_dependency, 'agistack.agent-runtime');
+  assert.equal(botItem.action, 'publish');
+  assert.equal(botItem.blocked_by_dependency, undefined);
   assert.equal(plan.items.find((i) => i.plugin_id === 'agistack.lsp').action, 'publish');
 });

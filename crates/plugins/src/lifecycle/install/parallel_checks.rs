@@ -100,6 +100,43 @@ fn requests_generic_host_port(manifest: &PluginManifestV2) -> bool {
     })
 }
 
+// Pre-parallel service releases do not have a rollback slot but must
+// still relinquish their authority before the first standalone mount.
+fn serial_service_cutover(before: &PluginManifestV2, next: &PluginManifestV2) -> bool {
+    !before.runtime.parallel
+        && next.delivery.is_some()
+        && next.runtime.parallel
+        && matches!(service_name(before), Ok(Some(_)))
+        && matches!(service_name(next), Ok(None))
+}
+
+pub(crate) fn adapter_cutover(before: &PluginManifestV2, next: &PluginManifestV2) -> bool {
+    stream_service(before) != stream_service(next) || serial_service_cutover(before, next)
+}
+
+// Keep the signed UI contract pinned on forward and reverse cutover.
+// Only accept an alias already present in the published service lineage.
+fn compatible_cutover_contract(
+    adapter: &PluginManifestV2,
+    standalone: &PluginManifestV2,
+    approved: &[&str],
+) -> bool {
+    if adapter.settings != standalone.settings
+        || adapter.projections != standalone.projections
+        || !adapter
+            .provides
+            .iter()
+            .all(|target| standalone.provides.contains(target))
+    {
+        return false;
+    }
+    compatible_ui_upgrade(&adapter.ui, &standalone.ui, approved)
+        || (standalone.delivery.is_some()
+            && standalone.ui.sandboxed()
+            && super::parallel_ui::named_selector(adapter)
+                .is_some_and(|named| compatible_ui_upgrade(&named.ui, &standalone.ui, approved)))
+}
+
 /// Allow upgrading a `stream_service` Wasm plugin into a standalone `WasmModule`
 /// backed by generic Host ports when routes/UI/events are preserved (or additively
 /// extended) and all newly required permissions were explicitly approved.
@@ -111,11 +148,11 @@ pub(super) fn stream_to_standalone_transition(
     before.id == next.id
         && before.runtime.kind == PluginRuntimeKind::WasmModule
         && next.runtime.kind == PluginRuntimeKind::WasmModule
-        && stream_service(before)
+        && (stream_service(before) || serial_service_cutover(before, next))
         && !stream_service(next)
         && !agistack_runtime::session_module(before)
         && !agistack_runtime::session_module(next)
-        && compatible_ui_upgrade(&before.ui, &next.ui, approved)
+        && compatible_cutover_contract(before, next, approved)
         && additive_routes(&before.routes, &next.routes)
         && additive_events(&before.events, &next.events)
         && requests_generic_host_port(next)
@@ -135,18 +172,18 @@ pub(super) fn standalone_to_stream_rollback(
         && before.id == next.id
         && before.runtime.kind == PluginRuntimeKind::WasmModule
         && next.runtime.kind == PluginRuntimeKind::WasmModule
-        && !stream_service(before)
+        && matches!(service_name(before), Ok(None))
         && stream_service(next)
         && service_name(next).is_ok()
         && !agistack_runtime::session_module(before)
         && !agistack_runtime::session_module(next)
-        && compatible_ui_upgrade(&next.ui, &before.ui, &["ui:view"])
+        && compatible_cutover_contract(next, before, &["ui:view"])
         && additive_routes(&next.routes, &before.routes)
         && additive_events(&next.events, &before.events)
         && all_new_required_approved(before, next, approved)
 }
 
-pub(super) fn is_shrinking_surface(before: &PluginManifestV2, next: &PluginManifestV2) -> bool {
+fn surface_changed(before: &PluginManifestV2, next: &PluginManifestV2) -> bool {
     !same_ui_contract(&before.ui, &next.ui)
         || before.routes != next.routes
         || before.events != next.events
@@ -177,7 +214,7 @@ pub(crate) fn classify_replacement(
     if agistack_runtime::session_module(before) != agistack_runtime::session_module(next) {
         return Err(CONTRACT_CHANGED);
     }
-    if stream_service(before) && !stream_service(next) {
+    if adapter_cutover(before, next) && !stream_service(next) {
         return if stream_to_standalone_transition(before, next, approved) {
             Ok(ReplacementMode::StreamToStandalone)
         } else {
@@ -185,6 +222,21 @@ pub(crate) fn classify_replacement(
         };
     }
     if !stream_service(before) && stream_service(next) {
+        // A serial guest may already own this service. Opting into parallel
+        // execution keeps its adapter, unlike restoring one after migration.
+        if matches!(service_name(before), Ok(Some(_))) {
+            return if before.id == next.id
+                && before.runtime.kind == PluginRuntimeKind::WasmModule
+                && next.runtime.kind == PluginRuntimeKind::WasmModule
+                && compatible_cutover_contract(before, next, approved)
+                && all_added_permissions_approved(before, next, approved)
+                && can_drain_legacy(before, next, approved)
+            {
+                Ok(ReplacementMode::Normal)
+            } else {
+                Err(CONTRACT_CHANGED)
+            };
+        }
         return if standalone_to_stream_rollback(before, next, approved, restoring) {
             Ok(ReplacementMode::StandaloneToStreamRollback)
         } else {
@@ -224,12 +276,12 @@ pub(crate) fn classify_replacement(
     {
         return Ok(ReplacementMode::Normal);
     }
-    if restoring && is_shrinking_surface(before, next) {
-        return if is_valid_shrinking_rollback(before, next, approved) {
-            Ok(ReplacementMode::ShrinkingRollback)
-        } else {
-            Err(CONTRACT_CHANGED)
-        };
+    // After rollback the retained slot can point to the newer version.
+    // Its digest proves provenance, but does not tell us the direction of
+    // the interface change. Reapply the normal additive checks below.
+    let changed_slot = restoring && surface_changed(before, next);
+    if changed_slot && is_valid_shrinking_rollback(before, next, approved) {
+        return Ok(ReplacementMode::ShrinkingRollback);
     }
     if before.runtime.kind == PluginRuntimeKind::WasmModule
         && !agistack_runtime::session_module(before)
@@ -245,7 +297,22 @@ pub(crate) fn classify_replacement(
             Err(CONTRACT_CHANGED)
         };
     }
+    if changed_slot {
+        return Err(CONTRACT_CHANGED);
+    }
     Ok(ReplacementMode::Normal)
+}
+
+pub(crate) fn accepts_dependency(
+    consumer: &PluginManifestV2,
+    dep: &agistack_runtime::PluginDependencySpec,
+    provider: &PluginManifestV2,
+) -> bool {
+    consumer.accepts_protocol(&dep.target, provider)
+        && dep
+            .version_range
+            .as_ref()
+            .is_none_or(|v| crate::semver_matches_range(&provider.version, v).unwrap_or(false))
 }
 
 // A provider may keep its callers running only when every existing
@@ -261,11 +328,7 @@ pub(crate) fn validate_consumers(
             .iter()
             .filter(|dep| !dep.optional && provides(old, &dep.target))
         {
-            if !provides(next, &dep.target)
-                || dep.version_range.as_ref().is_some_and(|range| {
-                    !crate::semver_matches_range(&next.version, range).unwrap_or(false)
-                })
-            {
+            if !provides(next, &dep.target) || !accepts_dependency(consumer, dep, next) {
                 return Err(format!(
                     "{} requires compatible provider for {}",
                     consumer.id, dep.target
@@ -289,17 +352,32 @@ pub(crate) fn check_dependencies<'a>(
     if !visiting.insert(&m.id) {
         return Err(format!("circular dependency on {}", m.id));
     }
+    // A provider conflict is invalid even before any consumer is installed.
+    // Apply this to the prospective graph on install, batch change, activation
+    // and rollback, independent of the current replica's active registry.
+    let exclusive = |target: &str| {
+        if all
+            .iter()
+            .any(|other| other.id != m.id && provides(other, target))
+        {
+            return Err(format!("conflicting provider for {target}"));
+        }
+        Ok(())
+    };
+    for target in &m.provides {
+        exclusive(target)?;
+    }
+    // A request topic has one handler in this scope. Subscribers may fan out.
+    for spec in &m.events.handles {
+        exclusive(&format!("event:{}", spec.topic))?;
+    }
     for dep in &m.dependencies {
         let mut found = all.iter().filter(|p| provides(p, &dep.target));
         let first = found.next();
         if found.next().is_some() {
             return Err(format!("conflicting providers for {}", dep.target));
         }
-        let selected = first.filter(|p| {
-            dep.version_range
-                .as_ref()
-                .is_none_or(|v| crate::semver_matches_range(&p.version, v).unwrap_or(false))
-        });
+        let selected = first.filter(|p| accepts_dependency(m, dep, p));
         if let Some(provider) = selected {
             check_dependencies(provider, all, visiting, done, missing)?;
         } else if dep.optional {
@@ -377,7 +455,11 @@ pub(super) fn can_drain_legacy(
         return true;
     }
     let mut before = next.permissions.clone();
-    before.required.retain(|p| !approved.contains(&p.as_str()));
+    // Replicas receive the final grants. Remove only approved additions
+    // when comparing against the signed predecessor's authority.
+    before
+        .required
+        .retain(|p| old.permissions.required.contains(p) || !approved.contains(&p.as_str()));
     !approved.is_empty()
         && !old.runtime.parallel
         && before.same_backend_permissions(&old.permissions)

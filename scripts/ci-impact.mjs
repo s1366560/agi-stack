@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadChangesets } from './plugin-governance/changesets.mjs';
 import {
+  PACKAGED_MCP_INPUTS,
   PLUGIN_E2E_SUITES,
   E2E_TEST_OWNER,
   MARKET_PROGRAM_CRATE_DIRS,
@@ -40,6 +41,7 @@ const GLOBAL_FULL_FILES = new Set([
   'scripts/ci-impact.mjs',
   'scripts/lib/ci-graph.mjs',
   'scripts/plugin-governance/changesets.mjs',
+  'scripts/plugin-governance/automation-bundle.mjs',
   'scripts/plugin-governance/semver.mjs',
   'scripts/plugin-governance/toml.mjs',
   'scripts/ci-run-wasm.mjs',
@@ -60,10 +62,11 @@ const RUST_METADATA_SCRIPT_PATTERNS = [
   /^scripts\/lib\/cargo-metadata\.mjs$/,
   /^scripts\/check-market-publication\.mjs$/,
   /^scripts\/plugin-workspace(?:\.test)?\.mjs$/,
+  /^scripts\/(?:build-restricted-mcp\.mjs|examples\/restricted-mcp\/)/,
   /^scripts\/export-ts(?:\.test)?\.mjs$/,
   /^scripts\/plugin-governance\.test\.mjs$/,
   /^scripts\/plugin-governance\/(?!policy-parity\.test\.mjs$|client-first(?:-regression)?\.test\.mjs$|companion-graph\.test\.mjs$|contract-continuity\.test\.mjs$|publisher-gate(?:-releases)?\.test\.mjs$).+\.mjs$/,
-  /^scripts\/desktop-update-manifest\.mjs$/,
+  /^scripts\/desktop-(?:update-manifest|target-capabilities)\.mjs$/,
   /^tests\/e2e\/lib\/(?:static_audit|source_parsers)\.mjs$/,
 ];
 
@@ -74,25 +77,6 @@ const SHARED_E2E_INFRA_PATTERNS = [
   /^market\//,
   /^apps\/guest-adapters\/(?:src\/|Cargo\.toml$)/,
 ];
-
-// This case needs a real packaged Linux shell and runs beside the CUA fixtures
-// in Tools E2E. It imports the desktop transport and its public-market helpers.
-const PACKAGED_MCP_INPUTS = new Set([
-  'tests/e2e/desktop_mcp_first_run.mjs',
-  'scripts/desktop-stage-resources.mjs',
-  'scripts/lib/profile-defaults.mjs',
-  'scripts/check-market-publication.mjs',
-  'scripts/plugin-governance/automation-bundle.mjs',
-  'scripts/plugin-governance/contract-continuity.mjs',
-  'apps/desktop/electron-builder.yml',
-  'apps/desktop/tsconfig.json',
-  'apps/desktop/electron/main.ts',
-  'apps/desktop/electron/desktopBridge.ts',
-  'apps/desktop/electron/chromeBridge.ts',
-  'apps/desktop/electron/hostProcess.ts',
-  'apps/desktop/electron/loginShellEnv.ts',
-  'apps/desktop/electron/updaterConfig.ts',
-]);
 
 function toPosix(rel) {
   return rel.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -255,7 +239,7 @@ export function planCiImpact({
   const directPlugins = new Set();
   const signedSuites = new Set();
 
-  let runScriptTests = false;
+  let runScriptTests = changesetsAreMetadata;
   let runScriptRustTests = false;
   let runWebFrontend = false;
   let runDesktopFrontend = false;
@@ -407,7 +391,6 @@ export function planCiImpact({
       runContainers = true;
       classified = true;
     }
-
     if (/^scripts\//.test(file)) {
       runScriptTests = true;
       classified = true;
@@ -425,9 +408,11 @@ export function planCiImpact({
       }
       if (
         file === 'scripts/check-market-publication.mjs'
+        || file === 'scripts/test-delivery-matrix.sh'
         || file === 'scripts/plugin-local.mjs'
         || file === 'scripts/lib/profile-defaults.mjs'
         || file === 'scripts/desktop-update-manifest.mjs'
+        || file === 'scripts/desktop-target-capabilities.mjs'
         || file === 'scripts/plugin-governance/policy-parity.test.mjs'
         || (/^scripts\/plugin-governance\/[^/]+\.mjs$/.test(file) && !file.endsWith('.test.mjs'))
       ) {
@@ -437,6 +422,7 @@ export function planCiImpact({
         file === 'scripts/plugin-programs.mjs'
         || file === 'scripts/plugin-programs.test.mjs'
         || file === 'scripts/lib/plugin-programs.test.mjs'
+        || file === 'scripts/plugin-governance/restricted-mcp.mjs'
       ) {
         runMarketPrograms = true;
       }
@@ -457,7 +443,8 @@ export function planCiImpact({
     }
 
     if (
-      file === 'apps/host/src/plugin_cli.rs'
+      file.startsWith('apps/plugin-cli/')
+      || file === 'apps/host/src/plugin_cli.rs'
       || file.startsWith('apps/host/src/plugin_cli/')
       || file === 'crates/plugins/src/program.rs'
     ) {
@@ -692,6 +679,16 @@ export function planCiImpact({
   if (runScriptTests) reasons.push('scripts changed');
   if (reasons.length === 0) reasons.push('docs/metadata-only change');
 
+  const deliveryProduct = files.some(file => [
+    'apps/web/package.json', 'apps/desktop/package.json', '.dockerignore',
+    'crates/storage-pg/tests/delivery_migration.rs',
+    'tests/e2e/plugin_bound_views_ui.mjs', 'tests/e2e/lib/packaged_desktop.mjs',
+    'Dockerfile', '.github/workflows/desktop-release.yml', '.github/workflows/plugin-market-index.yml',
+    'scripts/desktop-linux-host.sh', 'scripts/package-delivery-products.sh',
+    'scripts/build-delivery-history.sh',
+    'scripts/desktop-delivery-language-server.sh', '.github/workflows/signed-delivery.yml',
+  ].includes(file) || file.startsWith('crates/storage-pg/migrations/') ||
+    file.startsWith('apps/web/src/host/') || file.startsWith('apps/web/src/plugins/packages/'));
   const runSignedCatalog = signedSuites.has('catalog');
   const runSignedSessions = signedSuites.has('sessions');
   const runSignedAutomation = signedSuites.has('automation');
@@ -720,7 +717,7 @@ export function planCiImpact({
     run_signed_sessions: runSignedSessions,
     run_signed_automation: runSignedAutomation,
     run_tools_e2e: runToolsE2e,
-    run_plugin_host: runSignedCatalog || runSignedSessions || runSignedAutomation || runToolsE2e,
+    run_plugin_host: deliveryProduct || runSignedCatalog || runSignedSessions || runSignedAutomation || runToolsE2e,
     run_frontend: runFrontend,
     frontend_scope: frontendScope,
     run_script_tests: runScriptTests,

@@ -1,5 +1,6 @@
 // Feature-aware Cargo, UI, curated, toolchain, and lockfile dependency graph
 // computing canonical reproducible Layer-1 input digests per plugin.
+import { LINUX_TARGETS, restrictedMcp } from './restricted-mcp.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -53,10 +54,10 @@ const PACKAGER_FILES = [
   'crates/plugins/src/manifest.rs',
   'crates/plugin-abi/src/manifest.rs',
   'crates/plugin-abi/src/scope.rs',
-  'apps/host/src/plugin_cli.rs',
-  'apps/host/src/plugin_cli/project.rs',
-  'apps/host/src/plugin_cli/project/check.rs',
-  'apps/host/src/plugin_cli/project/toolchain.rs',
+  'apps/plugin-cli/src/lib.rs',
+  'apps/plugin-cli/src/project.rs',
+  'apps/plugin-cli/src/project/check.rs',
+  'apps/plugin-cli/src/project/toolchain.rs',
 ];
 const PACKAGER_DIRS = [
   'crates/plugin-abi/src/manifest',
@@ -426,7 +427,9 @@ function collectOwnPackagedFiles(repoRoot, plugin, wasmBackendReachability = nul
     walkFiles(repoRoot, `${plugin.dir}/backend`, files, (p) => !isTestOnlyFile(p));
   }
   if (plugin.kind === 'mcp' || plugin.uiCompanionProgram || plugin.desktopHelperProgram) {
-    walkFiles(repoRoot, `${plugin.dir}/programs`, files, () => true, ASSET_EXCLUDED_DIRS);
+    // Generated binaries are build outputs. Hash source and its own lockfile.
+    const dir = restrictedMcp(plugin.manifest) ? 'program' : 'programs';
+    walkFiles(repoRoot, `${plugin.dir}/${dir}`, files, () => true, ASSET_EXCLUDED_DIRS);
   }
   if (plugin.hasUi) {
     walkFiles(repoRoot, `${plugin.dir}/ui`, files, (p) => !isTestOnlyFile(p));
@@ -513,7 +516,11 @@ export function resolvePluginGraph(repoRoot, inventory) {
         ...(plugin.desktopHelperProgram ? [plugin.desktopHelperProgram] : []),
       ]
       : [];
-    if (nativePrograms.length > 0 || (plugin.origin === 'official' && plugin.kind === 'mcp')) {
+    const restricted = restrictedMcp(plugin.manifest);
+    if (restricted) {
+      watchedExactFiles.push('rust-toolchain.toml', 'scripts/build-restricted-mcp.mjs',
+        'scripts/plugin-governance/restricted-mcp.mjs');
+    } else if (nativePrograms.length > 0 || (plugin.origin === 'official' && plugin.kind === 'mcp')) {
       // The Rust package covers Linux. Swift and C# inputs live outside Cargo.
       if (plugin.desktopHelperProgram === 'agistack-cua-helper') {
         extraDirs.push('apps/cua-helper/macos', 'apps/cua-helper/windows');
@@ -544,7 +551,7 @@ export function resolvePluginGraph(repoRoot, inventory) {
     const usesUiBundler = plugin.origin === 'official' && plugin.hasUi;
     const uiContractDirs = usesUiBundler ? resolveUiContractDirs(root, plugin, inventory.officialPlugins) : [];
     const uiBundlerDirs = usesUiBundler
-      ? ['packages/plugin-bundler', 'apps/host/src/plugin_cli/project/build.mjs']
+      ? ['packages/plugin-bundler', 'apps/plugin-cli/src/project/build.mjs']
       : [];
     if (usesUiBundler) watchedExactFiles.push('.node-version');
     // The SDK root is supplied by the host. Only the pure formatter subpath
@@ -639,9 +646,8 @@ export function resolvePluginGraph(repoRoot, inventory) {
       toolchain: components.toolchain,
     }));
 
-    const targetVariants = nativePrograms.length > 0
-      ? [...MULTI_PLATFORM_TARGETS]
-      : ['portable'];
+    const native = plugin.kind === 'native_module' || nativePrograms.length > 0;
+    const targetVariants = restricted ? [...LINUX_TARGETS] : native ? [...MULTI_PLATFORM_TARGETS] : ['portable'];
 
     nodes.set(plugin.id, {
       id: plugin.id,
@@ -650,6 +656,7 @@ export function resolvePluginGraph(repoRoot, inventory) {
       dir: plugin.dir,
       uiCompanionProgram: plugin.uiCompanionProgram ?? null,
       desktopHelperProgram: plugin.desktopHelperProgram ?? null,
+      restricted,
       targetVariants,
       workspaceCrateDirs,
       usesCargoLock,
@@ -702,7 +709,7 @@ export function affectedPluginsForFiles(graph, changedFiles, options = {}) {
         const sub = file.slice(node.dir.length + 1);
         if (
           (PACKAGED_ASSET_DIRS.some((d) => matchesPrefixOrFile(sub, d))
-            || ((node.kind === 'mcp' || Boolean(node.uiCompanionProgram || node.desktopHelperProgram)) && matchesPrefixOrFile(sub, 'programs')))
+            || ((node.kind === 'mcp' || Boolean(node.uiCompanionProgram || node.desktopHelperProgram)) && matchesPrefixOrFile(sub, node.restricted ? 'program' : 'programs')))
           && !hasExcludedAssetSegment(sub)
         ) {
           add(node.id, `direct:${file}`);

@@ -3,8 +3,12 @@ use super::*;
 #[test]
 fn legacy_guest_contract_handles_0_2_and_0_3_releases_and_validates() {
     let factory = BotFactory::default();
-    let current = PluginFactory::manifest(&factory);
+    let adapter = PluginFactory::manifest(&factory);
+    assert_eq!(adapter.version, "0.6.0");
+    adapter.validate().expect("frozen service manifest");
+    let current = crate::manifest();
     assert_eq!(current.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(adapter.routes, current.routes);
     current
         .validate()
         .expect("current manifest must validate cleanly");

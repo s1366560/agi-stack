@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261231-desktop-mounts",
+  "summary": "Publish desktop workspace behavior and terminal defaults with the Wasm package.",
+  "changes": [
+    {
+      "plugin_id": "agistack.dev-workspace",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Declare the desktop-only mount requirement explicitly, bind authorized workspace operations to the original caller and preserve active PTYs across compatible releases."
+    }
+  ]
+}

@@ -1,0 +1,315 @@
+{
+  "schema_version": "2.1",
+  "id": "agistack.llm-router",
+  "name": "LLM Providers & Models.dev Catalog",
+  "version": "0.4.3",
+  "description": "Configure any models.dev provider with just an API key, plus Ollama, custom gateways, and Agent-First AutoBroker.",
+  "category": "models",
+  "keywords": [
+    "llm",
+    "models",
+    "providers",
+    "openai",
+    "anthropic",
+    "gemini"
+  ],
+  "listed_by_default": true,
+  "dependencies": [],
+  "provides": [
+    "capability:llm"
+  ],
+  "projections": [],
+  "compatibility": {
+    "host_api": "^0.2.0",
+    "platforms": [
+      "*"
+    ],
+    "service_contracts": {
+      "llm-router": "^0.3.8"
+    }
+  },
+  "runtime": {
+    "kind": "wasm_module",
+    "parallel": true,
+    "entry": "backend/plugin.wasm",
+    "tools": [],
+    "allowed_host_tools": [],
+    "mcp_servers": [],
+    "limits": {}
+  },
+  "permissions": {
+    "required": [
+      "event:publish:llm.model.rebound",
+      "event:publish:llm.realtime.rebound",
+      "event:request:host.service.llm-router",
+      "llm:bind",
+      "llm:use",
+      "route:register:/status",
+      "route:register:/test",
+      "route:register:/catalog",
+      "route:register:/catalog/providers/{provider_id}",
+      "route:register:/catalog/models",
+      "route:register:/catalog/refresh",
+      "route:register:/configure",
+      "route:register:/realtime",
+      "route:register:/providers/{provider_id}/key",
+      "secret:self",
+      "storage:kv:self",
+      "event:handle:llm.bot.generate",
+      "event:handle:llm.bot.models",
+      "ui:view",
+      "ui:client_module"
+    ],
+    "optional": [],
+    "declares": [
+      {
+        "id": "agistack.llm-router:read",
+        "description": "Inspect active LLM configuration and models.dev catalog",
+        "default_roles": [
+          "owner",
+          "admin",
+          "member",
+          "viewer"
+        ]
+      },
+      {
+        "id": "agistack.llm-router:configure",
+        "description": "Test LLM connectivity, refresh catalog, and update provider API keys",
+        "default_roles": [
+          "owner",
+          "admin"
+        ]
+      },
+      {
+        "id": "agistack.llm-router:generate",
+        "description": "Use configured models for Bot decisions",
+        "default_roles": [
+          "owner",
+          "admin",
+          "member"
+        ]
+      }
+    ]
+  },
+  "events": {
+    "metadata_only_topics": [
+      "llm.*",
+      "tools.*"
+    ],
+    "subscribes": [],
+    "intercepts": [],
+    "publishes": [
+      {
+        "client_visible": false,
+        "mode": "serial",
+        "topic": "llm.model.rebound",
+        "description": "Published whenever active LLM provider/model is hot-reloaded"
+      },
+      {
+        "client_visible": false,
+        "mode": "serial",
+        "topic": "llm.realtime.rebound",
+        "description": "Published whenever the optional Realtime multimodal model slot is configured, rebound, or cleared"
+      }
+    ],
+    "handles": [
+      {
+        "topic": "llm.bot.generate",
+        "description": "Handle authorized Bot requests"
+      },
+      {
+        "topic": "llm.bot.models",
+        "description": "Handle authorized Bot requests"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/status",
+      "auth": "required",
+      "permission": "agistack.llm-router:read",
+      "description": "Inspect active LLM provider, model capabilities, and configured keys"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/test",
+      "auth": "required",
+      "permission": "agistack.llm-router:configure",
+      "description": "Test LLM provider connectivity, auth, and latency"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/catalog",
+      "auth": "required",
+      "permission": "agistack.llm-router:read",
+      "description": "List models.dev providers with logos, env vars, and key status"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/catalog/providers/{provider_id}",
+      "auth": "required",
+      "permission": "agistack.llm-router:read",
+      "description": "List models, pricing, limits, and modalities for a provider"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/catalog/models",
+      "auth": "required",
+      "permission": "agistack.llm-router:read",
+      "description": "Search provider-agnostic canonical models across all providers"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/catalog/refresh",
+      "auth": "required",
+      "permission": "agistack.llm-router:configure",
+      "description": "Fetch and cache latest provider/model metadata from models.dev"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/configure",
+      "auth": "required",
+      "permission": "agistack.llm-router:configure",
+      "description": "Configure and activate any models.dev provider with just an API key"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/realtime",
+      "auth": "required",
+      "permission": "agistack.llm-router:read",
+      "description": "Inspect optional Realtime multimodal model slot status and vault key availability"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/realtime",
+      "auth": "required",
+      "permission": "agistack.llm-router:configure",
+      "description": "Configure, rebind, or clear the optional Realtime multimodal model slot"
+    },
+    {
+      "response_mode": "unary",
+      "method": "DELETE",
+      "path": "/providers/{provider_id}/key",
+      "auth": "required",
+      "permission": "agistack.llm-router:configure",
+      "description": "Remove a provider API key from the encrypted credential vault"
+    }
+  ],
+  "settings": {
+    "placement": "settings",
+    "patch_fields": [
+      "catalog_url",
+      "auto_sync_catalog"
+    ],
+    "scope": "tenant",
+    "category": "models",
+    "secret_fields": [
+      "api_key"
+    ],
+    "schema": {
+      "type": "object",
+      "properties": {
+        "api_key": {
+          "x-secret-scope": [
+            "provider",
+            "base_url"
+          ],
+          "title": "API Key",
+          "type": "string"
+        },
+        "auto_sync_catalog": {
+          "title": "Auto-sync models.dev Catalog",
+          "type": "boolean"
+        },
+        "base_url": {
+          "title": "Base URL (Optional)",
+          "type": "string"
+        },
+        "catalog_url": {
+          "title": "Models.dev Catalog URL",
+          "type": "string"
+        },
+        "model": {
+          "title": "Model Name (Optional)",
+          "type": "string"
+        },
+        "provider": {
+          "minLength": 1,
+          "title": "Provider",
+          "type": "string"
+        }
+      }
+    },
+    "defaults": {
+      "api_key": "",
+      "auto_sync_catalog": true,
+      "base_url": "",
+      "catalog_url": "https://models.dev",
+      "model": "echo",
+      "provider": "local"
+    },
+    "ui_schema": {
+      "api_key": {
+        "label": "API Key",
+        "widget": "password"
+      },
+      "auto_sync_catalog": {
+        "tab": "runtime",
+        "search_keywords": "启动时自动同步",
+        "label": "Auto-sync models.dev Metadata"
+      },
+      "base_url": {
+        "label": "Custom Base URL (Optional)"
+      },
+      "catalog_url": {
+        "tab": "runtime",
+        "search_keywords": "模型目录源地址",
+        "label": "Models.dev Data Source URL"
+      },
+      "model": {
+        "label": "Model (Auto-selected from models.dev if empty)"
+      },
+      "provider": {
+        "label": "Provider"
+      }
+    }
+  },
+  "ui": {
+    "binding": {
+      "version": 1,
+      "role": "model-selector",
+      "target": "settings",
+      "key": "models-config",
+      "provider": "LlmProvider"
+    },
+    "isolation": "sandbox",
+    "views": [],
+    "slots": [],
+    "commands": [],
+    "external_imports": [],
+    "settings_view": {
+      "id": "models-config",
+      "title": "Models & Providers",
+      "description": "Browse models.dev providers and models, and connect with just an API key.",
+      "icon": "cpu",
+      "nav_group": "settings",
+      "order": 10,
+      "chrome": "standard",
+      "renderer": "client_module",
+      "entry": "ui/client.mjs"
+    }
+  },
+  "assets": {
+    "ui_dir": "ui"
+  }
+}

@@ -71,6 +71,10 @@ test('signed evals uses scoped Cloud credentials and a trusted principal', async
     },
   });
   await kit.install(host, ['evals'], adminAuth);
+  const {plugins} = await host.json('GET', '/api/v1/plugins', {auth: adminAuth});
+  const installed = plugins.find(p => p.id === 'agistack.evals');
+  assert.ok(installed.permissions_granted.includes('event:request:host.eval_transport'));
+  assert.ok(!installed.permissions_granted.some(grant => grant.includes('host.service.')));
   const {owner, member, viewer} = await provisionTenantActors(host, adminAuth, {
     tenantId: 'evals', tenantName: 'Evaluations',
   });
@@ -94,6 +98,9 @@ test('signed evals uses scoped Cloud credentials and a trusted principal', async
   const retry = root + '/runs/example/retry';
   const json = {request_id:'retry-one'};
   assert.equal((await host.request('POST', retry, {auth: viewer.auth, json})).status, 403);
+  assert.equal((await host.request('POST', retry, {auth: member.auth,
+    json: {...json, tenant_id:'another'}})).status, 400);
+  assert.equal(seen.length, 2);
   await host.json('POST', retry, {auth: member.auth, json});
   assert.equal(seen[2].submitted, true);
   assert.equal(seen[2].payload.path, '/runs/example/retry');

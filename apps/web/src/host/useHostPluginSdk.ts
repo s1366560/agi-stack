@@ -1,4 +1,5 @@
 import { FileReview } from '@/plugins/packages/fileReview';
+import { surfaceViewId } from '@/plugins/packages/surfacePolicy';
 import { AutomationNavigation } from '@/plugins/packages/automationNavigation';
 import { MemoryReview } from '@/plugins/packages/memoryReview';
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
@@ -25,7 +26,8 @@ export function useHostPluginSdk(
   const authority = JSON.stringify([principal?.tenant_id, principal?.project_id, principal?.user_id,
     principal?.role, principal?.permissions.slice().sort()]);
   const automation = useMemo(() => new AutomationNavigation(), [authority]);
-  useLayoutEffect(() => automation.update(recordViews ?? []), [automation, recordViews]);
+  const chatView = surfaceViewId(pages?.get('agistack.agent-runtime')?.assembly,'chat');
+  useLayoutEffect(() => automation.update(recordViews ?? [],chatView ?? null), [automation, recordViews,chatView]);
   const fileReviews = useMemo(() => new Map<string,FileReview>(), [authority,sources,notices]);
   useLayoutEffect(() => {
     if (!active.includes('agistack.deliverables') || !active.includes('agistack.dev-workspace')) {

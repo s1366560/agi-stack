@@ -131,6 +131,7 @@ secret_fields = []
 [settings.ui_schema]
 
 [ui]
+binding = { version = 1, role = "team", target = "view", key = "team", provider = "TeamProvider" }
 isolation = "sandbox"
 slots = []
 external_imports = []

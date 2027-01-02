@@ -7,36 +7,14 @@ pub fn manifest() -> agistack_plugin_sdk::PluginManifestV2 {
 pub mod policy;
 
 #[cfg(feature = "in-host")]
-mod agent_turn;
-#[cfg(feature = "in-host")]
-mod browser;
-#[cfg(feature = "in-host")]
-mod commands;
-#[cfg(feature = "in-host")]
-pub mod guard;
-#[cfg(feature = "in-host")]
-mod hud;
-#[cfg(feature = "in-host")]
-mod learning;
-#[cfg(feature = "in-host")]
-mod permission_wait;
-#[cfg(feature = "in-host")]
-mod plugin;
-#[cfg(feature = "in-host")]
-mod recordings;
-#[cfg(feature = "in-host")]
-mod routes;
-#[cfg(feature = "in-host")]
-mod sharing;
-#[cfg(feature = "in-host")]
-mod voice;
-#[cfg(feature = "in-host")]
-mod voice_loop;
-#[cfg(feature = "in-host")]
-mod workflows;
+pub use agistack_desktop_assistant_resources::{
+    guard, manifest as legacy_manifest, OpenskyImageStore, OpenskyState, PLUGIN_ID,
+};
 
 #[cfg(feature = "in-host")]
-pub use plugin::{OpenskyFactory, OpenskyImageStore, OpenskyPlugin, OpenskyState, PLUGIN_ID};
+mod legacy;
+#[cfg(feature = "in-host")]
+pub use legacy::{OpenskyFactory, OpenskyPlugin};
 
-#[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod guest;

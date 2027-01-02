@@ -14,6 +14,7 @@ const toml = readFileSync(join(root, 'agistack-plugin.toml'), 'utf8');
 it('supports Schema 2.2 QuickJS sources without accepting Wasm process options', () => {
   const manifest = { ...parse(toml), schema_version: '2.2' };
   expect(() => checkSignatures(source, manifest)).not.toThrow();
+  expect(() => checkSignatures(source, { ...manifest, schema_version: '3.0' })).toThrow('parallel delivery');
   for (const field of ['execution = "process"', 'activation = "on_request"']) {
     const unsupported = parse(toml.replace('[runtime]', `[runtime]\n${field}`));
     expect(() => checkSignatures(source, unsupported)).toThrow('wasm_module');

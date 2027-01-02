@@ -105,6 +105,13 @@ pub struct UiNotificationPolicyDto {
 )]
 pub struct UiAssemblyDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(
+        optional,
+        type = "Record<string, import('./PluginUiBindingSpec').PluginUiBindingSpec>"
+    )]
+    pub surface_bindings:
+        Option<std::collections::BTreeMap<String, agistack_runtime::manifest::PluginUiBindingSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sandbox_plugins: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +145,7 @@ pub struct UiAssemblyDto {
 impl From<UiAssemblySnapshot> for UiAssemblyDto {
     fn from(s: UiAssemblySnapshot) -> Self {
         Self {
+            surface_bindings: (!s.surface_bindings.is_empty()).then_some(s.surface_bindings),
             sandbox_plugins: Some(s.sandbox_plugins),
             notification_policies: Some(
                 s.notification_policies
@@ -320,10 +328,19 @@ mod tests {
         assert!(old.get("on_demand_views").is_none());
         let restored: UiAssemblyDto = serde_json::from_value(old).unwrap();
         assert!(restored.on_demand_views.is_none());
+        assert!(restored.surface_bindings.is_none());
+        snapshot.surface_bindings.insert(
+            "example.audit".into(),
+            serde_json::from_value(serde_json::json!({
+                "version": 1, "role": "audit", "target": "view", "key": "records"
+            }))
+            .unwrap(),
+        );
         snapshot
             .on_demand_views
             .push("example.audit:records".into());
         let wire = serde_json::to_value(UiAssemblyDto::from(snapshot)).unwrap();
+        assert_eq!(wire["surface_bindings"]["example.audit"]["key"], "records");
         assert_eq!(
             wire["on_demand_views"],
             serde_json::json!(["example.audit:records"])

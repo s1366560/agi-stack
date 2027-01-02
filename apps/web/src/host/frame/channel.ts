@@ -5,6 +5,7 @@ import type { FrameBoot } from './types';
 /** Supplied by a host component, never selected by a message or manifest. */
 export type FrameChannel = {
   kind: string;
+  agentKey?: string;
   state?: unknown;
   connect?:(send:(data:unknown)=>void,signal:AbortSignal,frame:HTMLIFrameElement)=>void;
   request?:(method:string,args:unknown[],gesture:boolean)=>unknown;

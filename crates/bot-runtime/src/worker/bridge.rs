@@ -87,7 +87,7 @@ impl Account {
                 let next = if j.prepare_steer() { "steer" } else { "poll" };
                 j.set(BotState::Running, Phase::Bridge(next.into()));
                 j.due += if next == "poll" && j.has_recent_heartbeat(now()) {
-                    5_000
+                    crate::event_inbox::ACTIVE_RECEIPT_POLL_MS
                 } else {
                     500
                 };

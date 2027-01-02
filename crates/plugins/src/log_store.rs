@@ -343,6 +343,35 @@ pub struct ParallelRelease {
     pub unavailable_optional: Vec<String>,
 }
 
+/// The retirement and the removal of the active release share a single commit.
+/// The generation fences delayed confirmations and cleanup after a reinstall.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetiredInstallation {
+    pub generation: String,
+    pub version: String,
+    pub signer_key_id: Option<String>,
+    pub dir_sha256: String,
+    #[serde(default = "legacy_data_version")]
+    pub data_write: u32,
+    pub requires_vault: bool,
+    pub phase: RetirementPhase,
+    pub installed_dir_digest: Option<String>,
+    pub artifacts: Vec<String>,
+}
+
+fn legacy_data_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetirementPhase {
+    CleanupPending,
+    Retained,
+    DeletionPending,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingSeedRetirement {

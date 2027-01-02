@@ -36,6 +36,7 @@ struct Prepared {
     package: InstalledPackageState,
     intent: InstallIntent,
     retain: bool,
+    cutover: bool,
     retiring: Vec<String>,
     sha256: String,
     missing: Vec<String>,
@@ -221,6 +222,14 @@ impl PluginManager {
         let missing = self.validate_release_dependencies(&manifest, intent.enabled, repair)?;
         let current = next.packages.get(id);
         let prior = next.parallel.get(id);
+        let predecessor = self.disk_package_for(id);
+        let cutover = self.requires_cutover(
+            &manifest,
+            current,
+            predecessor.as_ref().map(|p| &p.manifest).or(repair),
+            &trust,
+        )?;
+        self.check_retained_owner(&manifest, &trust, &sha256)?;
         let now = Utc::now().timestamp_millis();
         let record = InstalledVersionRecord {
             plugin_id: id.clone(),
@@ -325,9 +334,10 @@ impl PluginManager {
             unavailable_optional: missing.clone(),
         };
         let legacy = prior.is_none() && current.is_some();
-        if prior.is_some() {
-            if let Some(old) = self.disk_package_for(id) {
-                let before = &old.manifest;
+        // A serial adapter has no parallel ledger row. Its first migration
+        // must still pass the same contract checks before publication.
+        if prior.is_some() || cutover {
+            if let Some(before) = predecessor.as_ref().map(|p| &p.manifest).or(repair) {
                 let restoring = rollback && previous.is_some_and(|saved| saved.sha256 == sha256);
                 let mode = classify_replacement(before, &manifest, approved, restoring)?;
                 match mode {
@@ -442,7 +452,8 @@ impl PluginManager {
                 .kernel
                 .active_manifest(id)
                 .is_some_and(|old| can_drain_legacy(&old, &manifest, approved));
-        let retain = release.previous.is_some() || prior.is_some() || drain_legacy;
+        let retain = cutover || release.previous.is_some() || prior.is_some() || drain_legacy;
+        next.retired.remove(id);
         next.parallel.insert(id.clone(), release);
         next.packages.insert(id.clone(), record);
         ctx.check_cancelled()?;
@@ -450,6 +461,7 @@ impl PluginManager {
             package,
             intent,
             retain,
+            cutover,
             retiring,
             sha256,
             missing,
@@ -473,11 +485,24 @@ impl PluginManager {
         ),
         String,
     > {
+        let drains = self
+            .drain_cutovers(
+                ctx,
+                releases
+                    .iter()
+                    .filter(|r| r.cutover)
+                    .map(|r| r.package.manifest.id.as_str()),
+            )
+            .await?;
         let change =
             self.stage_lifecycle(releases.iter().map(|r| r.package.manifest.id.as_str()))?;
         for row in &releases {
             let id = &row.package.manifest.id;
-            if row.retain && self.runtime().plugin_registry().is_active(id) && row.intent.enabled {
+            if !row.cutover
+                && row.retain
+                && self.runtime().plugin_registry().is_active(id)
+                && row.intent.enabled
+            {
                 change.preserve_executions(id)?;
             }
         }
@@ -509,7 +534,7 @@ impl PluginManager {
                         && row.intent.enabled
                         && !registry.direct_dependents(id).is_empty()
                     {
-                        change.retire_provider(manifest)?;
+                        change.retire_provider(manifest, &drains)?;
                     } else if was_active {
                         self.kernel
                             .unload_plugin(id, false)
@@ -545,7 +570,7 @@ impl PluginManager {
         let mut staged = Some(change);
         let committed = result.and_then(|()| {
             let mut publication = self.lock_install_publication()?;
-            ctx.check_cancelled()?;
+            ctx.begin_commit()?;
             publication.publish(tx, next)?;
             for row in &releases {
                 publication
@@ -563,6 +588,9 @@ impl PluginManager {
                 return Err(format!("parallel mount failed (rolled back): {error}"));
             }
         };
+        for drain in drains {
+            drain.commit();
+        }
         let mut summary = String::new();
         for row in &releases {
             let manifest = &row.package.manifest;
@@ -638,11 +666,6 @@ impl PluginManager {
             validate_consumers(old, manifest, &all)?;
         }
         all.retain(|m| m.id != manifest.id);
-        for provided in &manifest.provides {
-            if all.iter().any(|other| provides(other, provided)) {
-                return Err(format!("conflicting provider for {provided}"));
-            }
-        }
         all.push(manifest.clone());
         let mut missing = BTreeSet::new();
         check_dependencies(
@@ -735,3 +758,7 @@ mod parallel_ui;
 #[cfg(test)]
 #[path = "parallel_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "parallel/tests.rs"]
+mod delivery_tests;

@@ -10,6 +10,7 @@ import {startMockBrowserBridgeServer, writeMockAnnotatedMcpServer} from './lib/m
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {approveFixtureTools, extractToolResultText, findToolResults, installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
+import {legacyProgramManifest,packageProgram} from './lib/program_package.mjs';
 import {connectRawWs} from './lib/ws_client.mjs';
 
 const api = '/api/v1/p/agistack.';
@@ -19,7 +20,7 @@ const memories = api + 'memory-graph/memories';
 const graph = api + 'memory-graph/graph';
 const distill = api + 'memory-graph/distill/';
 
-test('signed LSP replacements preserve disable, active connections and rollback', async t => {
+for (const legacy of [false,true]) test('signed LSP replacements preserve disable, active connections and rollback '+(legacy?'v2':'v3'), async t => {
   const kit = signedPackages();
   const options = {...kit.options, skipDefaultPlugins:true};
   const clangd = process.env.AGISTACK_TEST_CLANGD || '/usr/bin/clangd';
@@ -38,13 +39,17 @@ test('signed LSP replacements preserve disable, active connections and rollback'
     cpSync(join('plugins', id), source, {recursive:true});
     const path = join(source, 'agistack-plugin.toml');
     const text = readFileSync(path,'utf8').replace(/^version = ".*"$/m, 'version = "'+version+'"');
-    writeFileSync(path,text.replace('transport = "stdio"', 'transport = "stdio"\n'+extra));
+    writeFileSync(path,(legacy ? legacyProgramManifest(text) : text).replace('transport = "stdio"', 'transport = "stdio"\n'+extra));
     return kit.pack('lsp',source);
   }
   const first = publish('1.0.0');
   const next = publish('1.1.0');
   // Changing language is legal. Attempt to bypass the leased root instead.
-  const incompatible = publish('1.2.0','args = ["--workspace", "/"]');
+  const override = () => publish('1.2.0','args = ["--workspace", "/"]');
+  // The v3 compiler rejects this earlier. Also verify that a broken but signed
+  // replacement leaves the existing live connection and release untouched.
+  if (!legacy) assert.throws(override, /manifest schema mismatch at \/runtime\/mcp_servers\/0|invalid desktop stdio profile/);
+  const incompatible = legacy ? override() : packageProgram(kit,'lsp','1.3.0','invalid program');
   host = await startHost(options);
   await kit.install(host,['dev-workspace','mcp']);
   copyFileSync(first,feed);

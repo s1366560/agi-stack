@@ -1,6 +1,7 @@
 //! A publication is shared across workers in one plugin namespace. Its
 //! revision fences new claims, never completions of already admitted work.
 use super::*;
+pub(super) mod handoff;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct JournalPublication {
@@ -74,7 +75,7 @@ impl ScopedJournal {
         if artifact != code {
             return Err(denied());
         }
-        if self.shared_scheduling() || !host.has_stream_policy() {
+        if self.shared_scheduling() || !(host.has_stream_policy() || host.owns_journal_worker()) {
             return Ok(None);
         }
         Ok(match host.runtime_profile() {
@@ -124,13 +125,16 @@ impl ScopedJournal {
                 active.code == stored
                     || local.is_some() && tagged.is_some_and(|(_, digest)| digest == code)
             }) {
-                return Ok(active.clone());
+                return Ok(self.remember_publication(code, active.clone()));
             }
             // Earlier single-node rows contained only the digest. The first
             // verified mount adopts one with the same conditional write.
             let recover = previous.is_none()
                 && local.is_some_and(|profile| tagged.is_none_or(|(owner, _)| owner == profile));
-            if published.as_ref() != previous && !recover {
+            if published.as_ref() != previous
+                && !recover
+                && !self.witnessed_handoff(code, published.as_ref())
+            {
                 return Err(denied());
             }
             let expected_revision = published.as_ref().map_or(0, |p| p.revision);
@@ -140,11 +144,14 @@ impl ScopedJournal {
                 ..Default::default()
             };
             if self.port.compare_and_append(scope.clone(), batch).await? {
-                return Ok(JournalPublication {
-                    namespace: scope.plugin,
-                    revision: expected_revision + 1,
-                    code: stored,
-                });
+                return Ok(self.remember_publication(
+                    code,
+                    JournalPublication {
+                        namespace: scope.plugin,
+                        revision: expected_revision + 1,
+                        code: stored,
+                    },
+                ));
             }
         }
         Err(denied())

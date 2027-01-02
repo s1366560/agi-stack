@@ -3,6 +3,9 @@
 // manifests + Ed25519 signatures, SHA256SUMS.txt, and signed host-contracts.json).
 // Never treats PR CI green, draft releases, partial platform sets, or beta
 // releases (for stable plugins) as release readiness.
+import { DESKTOP_REQUIRED_PLATFORMS, verifiedTargetCapabilities } from '../desktop-target-capabilities.mjs';
+import { restrictedMcp } from './restricted-mcp.mjs';
+import { compatibleProviders, indexProviders, shippingView } from './release-dependencies.mjs';
 import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import {
   UNIFIED_MANIFEST_NAMES,
@@ -17,14 +20,7 @@ import {
   validateSemverRange,
 } from './semver.mjs';
 
-export const DESKTOP_REQUIRED_PLATFORMS = Object.freeze([
-  'macos-x86_64',
-  'macos-aarch64',
-  'windows-x86_64',
-  'windows-aarch64',
-  'linux-x86_64',
-  'linux-aarch64',
-]);
+export { DESKTOP_REQUIRED_PLATFORMS };
 
 /**
  * Parse canonical Desktop GitHub Release tags published in the dedicated
@@ -86,6 +82,7 @@ function parseSha256Sums(rawText) {
     if (!trimmed) continue;
     const match = SHA256SUM_LINE_RE.exec(trimmed);
     if (!match) return { ok: false, error: `Malformed SHA256SUMS.txt line: '${trimmed}'` };
+    if (entries.has(match[2])) return { ok: false, error: 'Duplicate SHA256SUMS.txt entry: ' + match[2] };
     entries.set(match[2], match[1].toLowerCase());
   }
   if (entries.size === 0) return { ok: false, error: 'SHA256SUMS.txt contains no checksum entries' };
@@ -124,6 +121,7 @@ export function verifyClientReleaseReadiness({
   requiredHostApi = null,
   requiredSchemaVersion = null,
   requiredCapabilities = [],
+  targetManifest = null,
   minHostVersion = null,
   minClientVersion = null,
 } = {}) {
@@ -231,6 +229,7 @@ export function verifyClientReleaseReadiness({
   // 6) Cryptographic Ed25519 signature verification over every manifest and host-contracts.json,
   //    plus actual installer presence & SHA256SUMS.txt binding for all 6 platforms.
   const verifiedPlatforms = new Set();
+  const installerProofs = new Map();
   const missingInstallers = [];
   let verifiedVersion = tagVersion
     ?? (typeof release.version === 'string' && release.version.trim() ? release.version.trim() : null);
@@ -265,6 +264,9 @@ export function verifyClientReleaseReadiness({
         if (!presentInRelease || !presentInSums) {
           missingInstallers.push(`${file.url}(asset=${presentInRelease},sha256=${presentInSums})`);
           continue;
+        }
+        for (const target of classifyManifestPlatforms(name, [file])) {
+          installerProofs.set(target, { file, manifest: name, sha256: parsedSums.entries.get(file.url) });
         }
         presentFiles.push(file);
       }
@@ -407,6 +409,14 @@ export function verifyClientReleaseReadiness({
   }
 
   const hostCaps = new Set(Array.isArray(hostContracts?.capabilities) ? hostContracts.capabilities : []);
+  try {
+    const scoped = verifiedTargetCapabilities(hostContracts, installerProofs);
+    // Only the restricted MCP build matrix is Linux-only. A normal Wasm
+    // release still has to work on every supported Desktop target.
+    if (restrictedMcp(targetManifest)) for (const cap of scoped) hostCaps.add(cap);
+  } catch (error) {
+    return { ready: false, code: 'BLOCK_CLIENT_CONTRACT_UNSATISFIED', message: error.message };
+  }
   for (const cap of requiredCapabilities ?? []) {
     if (!hostCaps.has(cap)) {
       return {
@@ -488,6 +498,7 @@ export function findReadyClientRelease({
   requiredHostApi = null,
   requiredSchemaVersion = null,
   requiredCapabilities = [],
+  targetManifest = null,
   minHostVersion = null,
   minClientVersion = null,
 } = {}) {
@@ -503,6 +514,7 @@ export function findReadyClientRelease({
       requiredHostApi,
       requiredSchemaVersion,
       requiredCapabilities,
+      targetManifest,
       minHostVersion,
       minClientVersion,
     });
@@ -534,6 +546,7 @@ export function evaluatePluginsClientReadiness({
   inventory,
   changesets = null,
   reusableVersionByPlugin = null,
+  baseline = null,
   clientReleases = [],
   trustedKeys = {},
 }) {
@@ -565,6 +578,7 @@ export function evaluatePluginsClientReadiness({
       requiredServiceFingerprints: plugin?.serviceFingerprints ?? {},
       requiredHostApi: item.host_api_range ?? plugin?.hostApiRange ?? null,
       requiredSchemaVersion: item.schema_version ?? plugin?.schemaVersion ?? null,
+      targetManifest: plugin?.manifest,
       requiredCapabilities: item.required_capabilities ?? plugin?.requiredCapabilities ?? [],
       minHostVersion: item.min_host_version ?? null,
       minClientVersion: item.min_client_version ?? null,
@@ -580,63 +594,49 @@ export function evaluatePluginsClientReadiness({
     );
   }
 
-  // Pass 2: fixed-point propagation for (a) plugins depending on a deferred plugin's
-  // new version and (b) sibling plugins co-declared in the same multi-plugin changeset
-  // file so every changeset is consumed atomically without leaving stale bump entries.
-  const csFiles = Array.isArray(changesets?.files) ? changesets.files : [];
+  // Group membership is explicit and can span files. A consumer waits only
+  // when no shipping provider can satisfy its required dependency.
+  const groups = new Map();
+  for (const file of changesets?.files ?? []) {
+    for (const change of file.changes) {
+      if (!change.release_group || change.bump === 'none') continue;
+      if (!groups.has(change.release_group)) groups.set(change.release_group, new Set());
+      groups.get(change.release_group).add(change.plugin_id);
+    }
+  }
   let changed = true;
   while (changed) {
     changed = false;
+    const view = baseline?.packages && shippingView(inventory,
+      new Map(items.map(item => [item.plugin_id, item.to_version])), items, baseline);
+    const version = id => view ? view.shipping.get(id) : byId.get(id)?.to_version;
+    const providers = indexProviders(inventory, version, view?.retained ?? deferredPluginIds, baseline);
     for (const item of items) {
-      if (item.action !== 'publish') continue;
+      // Retain a no-op entry as well when its atomic group cannot ship yet.
+      const noOp = item.action === 'reuse' && item.verdict === 'REUSE_NOOP_DIFF';
+      if (item.action !== 'publish' && !noOp) continue;
       const plugin = inventory.byId.get(item.plugin_id);
       if (!plugin) continue;
-      // Release contents must follow the exact two selected components.
-      // An older reusable archive cannot satisfy the new envelope.
-      let deferredByDep = item.plugin_id === AUTOMATIONS
-        ? COMPONENTS.find((id) => deferredPluginIds.has(id))
-        : null;
-      for (const dep of plugin.dependencies ?? []) {
-        if (!deferredPluginIds.has(dep.target)) continue;
-        const depItem = byId.get(dep.target);
-        const currentDepVer = depItem?.to_version ?? null;
-        if (dep.optional) {
-          if (!dep.version_range || !currentDepVer || trySatisfiesRange(currentDepVer, dep.version_range).matched) {
-            continue;
-          }
-          deferredByDep = dep.target;
-          break;
-        }
-        const satisfiedByCurrent = currentDepVer
-          && (!dep.version_range || trySatisfiesRange(currentDepVer, dep.version_range).matched);
-        if (!satisfiedByCurrent) {
-          deferredByDep = dep.target;
-          break;
-        }
-      }
+      const dep = !noOp && plugin.dependencies?.find((d) => !d.optional
+        && [...(providers.ids.get(d.target) ?? [])].some((id) => deferredPluginIds.has(id))
+        && !compatibleProviders(providers, d, version, plugin.id).length);
+      // A component version and its generated envelope must ship together.
+      // An unselected sibling is supplied by the signed archive as before.
+      const deferredByDep = (item.plugin_id === AUTOMATIONS && COMPONENTS.find(id => deferredPluginIds.has(id)))
+        || (COMPONENTS.includes(item.plugin_id) && deferredPluginIds.has(AUTOMATIONS) && AUTOMATIONS)
+        || dep?.target;
       if (deferredByDep) {
-        deferItem(
-          item,
-          { blocked_by_dependency: deferredByDep },
-          `waiting_for_deferred_dependency:${deferredByDep}`,
-        );
+        deferItem(item, { blocked_by_dependency: deferredByDep }, `waiting_for_deferred_dependency:${deferredByDep}`);
         changed = true;
         continue;
       }
-
-      const sharedCs = csFiles.find((cs) => Array.isArray(cs.changes)
-        && cs.changes.some((c) => c.plugin_id === item.plugin_id && c.bump !== 'none')
-        && cs.changes.some((c) => deferredPluginIds.has(c.plugin_id)));
-      if (sharedCs) {
-        deferItem(
-          item,
-          { blocked_by_shared_changeset: sharedCs.id },
-          `waiting_for_shared_changeset:${sharedCs.id}`,
-        );
+      for (const [name, members] of groups) {
+        if (!members.has(plugin.id) || ![...members].some((id) => deferredPluginIds.has(id))) continue;
+        deferItem(item, { blocked_by_release_group: name }, `waiting_for_release_group:${name}`);
         changed = true;
+        break;
       }
     }
   }
-
   return { deferredPluginIds };
 }

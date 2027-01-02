@@ -5,23 +5,11 @@ pub fn manifest() -> agistack_plugin_sdk::PluginManifestV2 {
 }
 
 #[cfg(feature = "in-host")]
-mod plugin;
-#[cfg(feature = "in-host")]
-pub use plugin::*;
-
-#[cfg(feature = "in-host")]
-mod bot;
-
-#[cfg(feature = "in-host")]
-mod execd_transport;
-#[cfg(feature = "in-host")]
-pub use agistack_mcp::{
-    decode_config_store_value, encode_config_store_value, DiskMcpServerConfig, McpConfigStore,
-    McpError, PersistedMcpServerConfig,
-};
-#[cfg(feature = "in-host")]
-pub use execd_transport::{
-    build_execd_mcp_config, resolve_local_execd_binary, ExecdMountSpec, ExecdTransportMode,
+pub use agistack_mcp_connections::{
+    build_execd_mcp_config, decode_config_store_value, encode_config_store_value,
+    legacy_service_manifest, manifest as legacy_manifest, resolve_local_execd_binary,
+    DiskMcpServerConfig, ExecdMountSpec, ExecdTransportMode, McpClientFactory, McpClientPlugin,
+    McpConfigStore, McpError, PersistedMcpServerConfig, MCP_PLUGIN_ID,
 };
 
 #[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]

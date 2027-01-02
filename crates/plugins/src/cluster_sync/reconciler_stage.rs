@@ -66,7 +66,7 @@ impl PluginManager {
         // digest (e.g. after missing an upgrade and its rollback).
         if staged.state.manifest.runtime.parallel {
             let previous = self
-                .verified_previous_slot(pkg, &staged.ledger_rec, rt)
+                .verified_previous_slot(pkg, &staged.ledger_rec, &staged.state.manifest, rt)
                 .await
                 // A failed reconcile leaves the old ledger live. Its fast path
                 // must never serve stale metadata for a newly rejected directory.
@@ -148,6 +148,7 @@ impl PluginManager {
         &self,
         pkg: &ClusterDesiredPackageRecord,
         current: &InstalledVersionRecord,
+        selected: &PluginManifestV2,
         rt: &super::ClusterPluginRuntime,
     ) -> Result<Option<InstalledVersionRecord>, String> {
         let (archive, digest, version) = match (
@@ -217,6 +218,21 @@ impl PluginManager {
                 "previous plugin identity or trust mismatch for '{}'",
                 pkg.plugin_id
             ));
+        }
+        // Older writers could publish a pair with differing dependencies.
+        // Never serve the incompatible predecessor under the current contract.
+        // Keep PG's immutable recovery archive, refuse to strand durable pins,
+        // and do not waive any other contract, byte or publisher checks.
+        if manifest.dependencies != selected.dependencies && self.uses_session_pair(selected)? {
+            let mut same_dependencies = manifest.clone();
+            same_dependencies
+                .dependencies
+                .clone_from(&selected.dependencies);
+            self.pair_can_share_mount(&same_dependencies, selected)?;
+            if self.cluster_artifact_in_use(&manifest, digest).await? {
+                return Err("plugin_manager/parallel_slots_busy".into());
+            }
+            return Ok(None);
         }
         Ok(Some(InstalledVersionRecord {
             plugin_id: pkg.plugin_id.clone(),

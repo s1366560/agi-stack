@@ -709,7 +709,10 @@ test('Stage 4B S5: signed trust-chain alignment, clean-checkout ordering, and Cl
   assert.match(programsWf, /REUSE: \$\{\{ inputs\.reuse_published \}\}/);
   assert.match(programsWf, /NATIVE_IDS: \$\{\{ inputs\.native_ids \}\}/);
   assert.match(programsWf, /value: \$\{\{ jobs\.select\.outputs\.native_ids \}\}/);
-  assert.match(programsWf, /v2\/index\.json\.sig/);
+  assert.match(programsWf, /fetch-live-index\.mjs/);
+  assert.match(marketWf, /fetch-live-index\.mjs/);
+  assert.match(marketWf, /--v3-output site\/v3\/index\.json/);
+  assert.match(marketWf, /--policy plugins\/market-policy\.json/);
   assert.match(programsWf, /node scripts\/plugin-governance\/cli\.mjs publish-dispatch/);
   assert.match(programsWf, /--require-v2-sig[\s\S]*--github-releases "\$GH_RELEASES"[\s\S]*--out "\$DISPATCH"; then\s+args=\(--dispatch "\$DISPATCH"\)/);
   assert.match(programsWf, /node scripts\/plugin-programs\.mjs --select "\${args\[@\]}" >> "\$GITHUB_OUTPUT"/);
@@ -718,6 +721,17 @@ test('Stage 4B S5: signed trust-chain alignment, clean-checkout ordering, and Cl
   const releaseWf = readFileSync(path.join(REPO_ROOT, '.github/workflows/plugin-release.yml'), 'utf8');
   const guardIdx = releaseWf.indexOf('Enforce single-owner official release governance');
   assert.ok(guardIdx > 0 && releaseWf.indexOf('PLUGIN_SIGNING_KEY_B64') > guardIdx);
+  const digestIdx = releaseWf.indexOf('plugin payload-digest');
+  assert.ok(guardIdx < digestIdx && digestIdx < releaseWf.indexOf('PLUGIN_SIGNING_KEY_B64'));
+  assert.match(releaseWf, /plugin pack "\$PLUGIN_DIR" --locked/);
+  for (const wf of [marketWf, releaseWf]) {
+    assert.match(wf, /cargo build --locked -p agistack-plugin-cli -p agistack-plugin-host/);
+    assert.doesNotMatch(wf, /agistack-host/);
+    assert.match(wf, /needs\.programs\.outputs\.native_ids/);
+  }
+  assert.match(programsWf, /plugin-programs\.mjs --select/);
+  assert.match(marketWf, /plugin-governance\/github-release\.mjs/);
+  assert.match(marketWf, /preserve_component "\$tag" "\$pkg_file"/);
   const ciWf = readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
   assert.match(ciWf, /node scripts\/plugin-governance\/cli\.mjs pr-gate --pr-merge/);
   assert.doesNotMatch(ciWf, /PLUGIN_SIGNING_KEY_B64|MARKET_SIGNING_KEY_B64/);

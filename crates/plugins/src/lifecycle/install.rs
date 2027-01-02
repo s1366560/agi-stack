@@ -3,9 +3,11 @@
 
 mod approval;
 mod batch_group;
-mod intent;
+pub(crate) mod delivery;
+mod enqueue;
+pub(crate) mod intent;
 mod missing;
-pub(super) mod parallel;
+pub(crate) mod parallel;
 pub(super) mod product;
 mod session_approval;
 mod skipped;
@@ -42,6 +44,7 @@ struct UpdateExecutionOptions {
     session_document_migration: Option<String>,
     ui_module_migration: Option<String>,
     only_missing: bool,
+    expected_id: Option<String>,
     bootstrap: bool,
     pinned_remote: Option<crate::ResolvedRemotePackage>,
     bundle_member: Option<String>,
@@ -59,110 +62,6 @@ struct StagedInstallMeta<'a> {
 }
 
 impl PluginManager {
-    pub fn enqueue_install(
-        self: &Arc<Self>,
-        req: PluginInstallRequest,
-    ) -> Result<PluginTaskSnapshot, String> {
-        self.enqueue_install_at_digest(req, None)
-    }
-
-    pub fn enqueue_install_at_digest(
-        self: &Arc<Self>,
-        req: PluginInstallRequest,
-        expected_sha256: Option<String>,
-    ) -> Result<PluginTaskSnapshot, String> {
-        self.enqueue_install_with_options(req, expected_sha256, UpdateExecutionOptions::default())
-    }
-
-    fn enqueue_install_with_options(
-        self: &Arc<Self>,
-        req: PluginInstallRequest,
-        expected_sha256: Option<String>,
-        options: UpdateExecutionOptions,
-    ) -> Result<PluginTaskSnapshot, String> {
-        self.ensure_writes_allowed()?;
-        if self.external_plugins_disabled() {
-            return Err("external plugins disabled".into());
-        }
-        let spec = req.spec.trim().to_string();
-        if spec.is_empty() {
-            return Err("install spec must not be empty".into());
-        }
-        let local_id = if spec.starts_with(LOCAL_SPEC_PREFIX) {
-            let (id, _) = self
-                .market()
-                .local_selection(&spec, expected_sha256.as_deref())?;
-            Some(id.to_owned())
-        } else {
-            None
-        };
-        let target_label = local_id
-            .clone()
-            .or_else(|| options.bundle_member.clone())
-            .unwrap_or_else(|| guess_plugin_id_from_spec(&spec));
-        let mgr = Arc::clone(self);
-        let spec_for_task = spec.clone();
-
-        self.tasks.enqueue(
-            PluginTaskKind::Install,
-            target_label,
-            spec,
-            move |ctx| async move {
-                mgr.execute_install_task(
-                    ctx,
-                    req,
-                    &spec_for_task,
-                    agipkg::InstallBinding {
-                        expected_sha256: expected_sha256.as_deref(),
-                        // Enforce identity and downgrade checks even if a local
-                        // install races another task for the same plugin.
-                        update_id: local_id.as_deref(),
-                    },
-                    options,
-                )
-                .await
-            },
-        )
-    }
-
-    pub fn enqueue_uninstall(
-        self: &Arc<Self>,
-        plugin_id: &str,
-    ) -> Result<PluginTaskSnapshot, String> {
-        self.ensure_writes_allowed()?;
-        let pid = plugin_id.trim().to_string();
-        self.check_component_owner(&pid)?;
-        if self.has_instances(&pid) {
-            return Err("plugin_manager/row_conflict".into());
-        }
-        let is_installed = self
-            .packages
-            .read()
-            .ok()
-            .is_some_and(|g| g.contains_key(&pid));
-        if !is_installed {
-            if self
-                .native_factories
-                .read()
-                .ok()
-                .is_some_and(|g| g.contains_key(&pid))
-            {
-                return Err(format!(
-                    "plugin '{pid}' is statically packaged in the binary; disable it via toggle instead of deleting disk files"
-                ));
-            }
-            return Err(format!("plugin '{pid}' is not installed"));
-        }
-        let mgr = Arc::clone(self);
-        let pid_clone = pid.clone();
-        self.tasks.enqueue(
-            PluginTaskKind::Uninstall,
-            pid.clone(),
-            pid,
-            move |ctx| async move { mgr.execute_uninstall_task(ctx, &pid_clone).await },
-        )
-    }
-
     async fn execute_install_task(
         &self,
         ctx: TaskContext,
@@ -325,7 +224,7 @@ impl PluginManager {
         ctx.report(
             30,
             "validating",
-            Some("Validating Schema v2 manifest & declared package entries".into()),
+            Some("Validating manifest and declared package entries".into()),
         );
 
         let curated = download.is_none() && source_label == "market:agistack-official";
@@ -353,7 +252,8 @@ impl PluginManager {
             return Err(format!("invalid plugin id '{}'", manifest.id));
         }
         if options.allow_notifications.is_some()
-            && (binding.expected_sha256.is_none() || manifest.ui.notifications.is_none())
+            && (binding.expected_sha256.is_none()
+                || !super::permissions::declares_notifications(&manifest))
         {
             return Err(
                 "notification selection requires a reviewed notification declaration".into(),
@@ -400,6 +300,7 @@ impl PluginManager {
             return Err("automations requires a signed parallel release".into());
         }
         if options.only_missing {
+            self.ensure_not_retired(&manifest.id)?;
             if !self
                 .patch
                 .read()
@@ -427,6 +328,7 @@ impl PluginManager {
             }
         }
         self.prevent_downgrade(&manifest.id, &trust)?;
+        self.check_retained_owner(&manifest, &trust, &sha256)?;
 
         if let Some(revision) = options.notification_revision {
             if self.patch_revision()? != revision {
@@ -448,7 +350,9 @@ impl PluginManager {
         if compute_dir_sha256(staging_dir)? != sha256 {
             return Err("package changed while awaiting checkpoint".into());
         }
-        if binding.update_id.is_some() {
+        // A plain install of an existing identity is a replacement too.
+        // Check the record under the profile lock, irrespective of the source.
+        {
             let current_record = self
                 .ledger
                 .read()
@@ -668,6 +572,7 @@ impl PluginManager {
                     }
                     let mut publication = self.lock_install_publication()?;
                     let mut next = publication.ledger.clone();
+                    next.retired.remove(&manifest.id);
                     let now = Utc::now().timestamp_millis();
                     let previous_entry = next.packages.get(&manifest.id);
                     let installed_at_ms = previous_entry.map(|r| r.installed_at_ms).unwrap_or(now);
@@ -699,6 +604,7 @@ impl PluginManager {
                             seed_installation,
                         },
                     );
+                    ctx.begin_commit()?;
                     if let Err(error) = publication.publish(tx, next) {
                         if error == crate::config::commit::RECOVERY_PENDING {
                             publication.ledger.save(&self.ledger_path)?;

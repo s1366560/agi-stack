@@ -2,7 +2,7 @@
 //! remain the authority for versions, parallel releases, grants and data.
 //! Patch rows and per-plugin storage never move, even during rollback.
 
-use super::{InstalledVersionRecord, ParallelRelease, PendingSeedRetirement};
+use super::{InstalledVersionRecord, ParallelRelease, PendingSeedRetirement, RetiredInstallation};
 use crate::agipkg::PackageTrust;
 use agistack_runtime::{plugin_owner, PLUGIN_FAMILIES};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
@@ -26,6 +26,7 @@ pub struct InstalledVersionsLedger {
     /// sibling becomes installed just because the group exists on disk.
     pub packages: BTreeMap<String, InstalledVersionRecord>,
     pub parallel: BTreeMap<String, ParallelRelease>,
+    pub retired: BTreeMap<String, RetiredInstallation>,
     /// Retry a Cloud seed retirement before claiming another installation.
     pub pending_seed_retirement: Option<PendingSeedRetirement>,
     snapshot: Snapshot,
@@ -44,6 +45,12 @@ struct Disk {
     parallel: BTreeMap<String, ParallelRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_seed_retirement: Option<PendingSeedRetirement>,
+    #[serde(
+        default,
+        deserialize_with = "unique",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    retired: BTreeMap<String, RetiredInstallation>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,6 +122,13 @@ impl InstalledVersionsLedger {
         {
             return Err("installed package ID mismatch");
         }
+        if self
+            .retired
+            .keys()
+            .any(|id| !agistack_runtime::is_valid_plugin_id(id) || self.packages.contains_key(id))
+        {
+            return Err("invalid or conflicting retired installation");
+        }
         for (id, release) in &self.parallel {
             if !self.packages.contains_key(id)
                 || release
@@ -160,6 +174,7 @@ impl InstalledVersionsLedger {
             packages,
             parallel,
             pending_seed_retirement: self.pending_seed_retirement.clone(),
+            retired: self.retired.clone(),
         })
     }
 }
@@ -171,6 +186,7 @@ impl Disk {
         let mut ledger = InstalledVersionsLedger {
             parallel: self.parallel,
             pending_seed_retirement: self.pending_seed_retirement,
+            retired: self.retired,
             ..Default::default()
         };
         let mut nested = false;

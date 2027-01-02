@@ -7,8 +7,8 @@ import test from 'node:test';
 import {randomSecret, waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
-import {packageProgram} from './lib/program_package.mjs';
+import {releaseTimeout,signedPackages} from './lib/signed_packages.mjs';
+import {legacyProgramManifest, packageProgram} from './lib/program_package.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 import {extractToolResultText, findToolResults, installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 
@@ -71,7 +71,7 @@ const gone=pid=>{
 };
 
 test('MCP upgrade keeps the downstream package fixed and drains only retired transports',
-  {timeout:600000, skip:process.platform==='win32'},async t=>{
+  {timeout:releaseTimeout(600000,4), skip:process.platform==='win32'},async t=>{
     const kit=signedPackages();
     const mock=await startMockLlm();
     let host;
@@ -80,7 +80,7 @@ test('MCP upgrade keeps the downstream package fixed and drains only retired tra
       ['backend/src/policy.rs','const PREFIX: &str = "";','const PREFIX: &str = "mcp-v2: ";'],
     ],false);
     const program='#!'+process.execPath+'\n('+sidecar.toString()+')('+JSON.stringify(kit.stage)+');\n';
-    const downstream=packageProgram(kit,'browser','1.0.0',program);
+    const downstream=packageProgram(kit,'browser','1.0.0',program,legacyProgramManifest);
     kit.options.env.AGISTACK_BROWSER_BRIDGE_TOKEN=randomSecret(12);
     host=await startHost({...kit.options,skipDefaultPlugins:true});
     const pid=host.child.pid;

@@ -92,6 +92,10 @@ impl PgScopedSecretAdapter {
 
 #[async_trait]
 impl ScopedSecretPort for PgScopedSecretAdapter {
+    fn requires_cluster_retirement(&self) -> bool {
+        true
+    }
+
     async fn get_secret(
         &self,
         tenant_id: &str,

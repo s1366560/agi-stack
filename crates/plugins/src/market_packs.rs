@@ -14,7 +14,7 @@ mod plan;
 use crate::task_queue::PluginTaskSnapshot;
 pub(crate) use plan::provides;
 
-fn official_key_id() -> Result<String, String> {
+pub(crate) fn official_key_id() -> Result<String, String> {
     let key = option_env!("AGISTACK_OFFICIAL_PUBLISHER_KEY")
         .unwrap_or(crate::agipkg::DEFAULT_OFFICIAL_PUBLISHER_KEY);
     crate::agipkg::parse_public_key_b64(key).map(|bytes| crate::agipkg::key_id_from_public(&bytes))
@@ -27,11 +27,13 @@ pub(crate) fn official_remote(
     if item.install_spec != item.id || !agistack_runtime::is_valid_plugin_id(&item.id) {
         return Err("invalid or preview-only market entry".into());
     }
-    let target_version = item
-        .resolution
-        .as_ref()
-        .and_then(|r| r.latest_installable_version.as_deref())
-        .unwrap_or(&item.version);
+    let target_version = match &item.resolution {
+        Some(resolution) => resolution
+            .latest_installable_version
+            .as_deref()
+            .ok_or("no compatible official release for this host")?,
+        None => &item.version,
+    };
     let version = item
         .versions
         .iter()
@@ -315,17 +317,18 @@ impl PluginManager {
                 notification_grants,
             )
             .await?;
+        let mut tasks = Vec::with_capacity(installs.len());
         for install in installs {
-            result
-                .enqueued_tasks
-                .push(self.enqueue_missing_with_notifications(
-                    install.request,
-                    install.remote,
-                    install.bundle_member,
-                    Some(install.binding),
-                    install.allow_notifications,
-                )?);
+            tasks.push(self.prepare_missing_with_notifications(
+                install.request,
+                install.remote,
+                install.bundle_member,
+                Some(install.binding),
+                install.allow_notifications,
+                Some(install.plugin_id),
+            )?);
         }
+        result.enqueued_tasks = self.tasks.enqueue_batch(tasks)?;
         Ok(result)
     }
 

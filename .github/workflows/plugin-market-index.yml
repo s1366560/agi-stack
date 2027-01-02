@@ -7,12 +7,15 @@ on:
       - market/sources.yaml
       - market/trusted-publishers.json
       - market/host-compatibility.json
+      - plugins/market-policy.json
+      - apps/plugin-cli/**
       - market/release-state.json
       - market/release-plan.json
       - apps/cua-helper/**
-      - apps/host/src/plugin_cli/**
       - crates/plugins/src/program.rs
       - crates/plugins/src/market_index/**
+      - scripts/build-restricted-mcp.mjs
+      - scripts/examples/restricted-mcp/**
       - crates/plugins/src/agipkg/bundle.rs
       - crates/runtime/src/families.rs
       - scripts/plugin-programs.mjs
@@ -31,7 +34,6 @@ on:
       - apps/*-mcp/**
       - apps/opensky-ui/**
       - apps/cua-helper/**
-      - apps/host/src/plugin_cli/**
       - crates/adapters-browser/**
       - crates/adapters-cua/**
       - crates/desktop-surface-protocol/**
@@ -44,6 +46,8 @@ on:
       - plugins/agistack.cua/**
       - plugins/agistack.lsp/**
       - plugins/agistack.opensky/**
+      - scripts/build-restricted-mcp.mjs
+      - scripts/examples/restricted-mcp/**
       - scripts/plugin-programs.mjs
       - scripts/plugin-programs.test.mjs
       - scripts/lib/plugin-programs.test.mjs
@@ -52,6 +56,8 @@ on:
       - market/sources.yaml
       - market/trusted-publishers.json
       - market/host-compatibility.json
+      - plugins/market-policy.json
+      - apps/plugin-cli/**
       - market/release-state.json
       - market/release-plan.json
       - .changesets/**
@@ -120,11 +126,11 @@ jobs:
             --github-output "$GITHUB_OUTPUT" \
             --step-summary "$GITHUB_STEP_SUMMARY"
 
-  # CI builds the PR's native programs once, alongside its other unsigned packages.
-  # A publisher must always select and rebuild its own trusted inputs.
+  # Ordinary PRs use the CI native builds. A release PR also needs its exact
+  # selected variants for the read-only prospective catalog.
   programs:
     needs: schedule-preflight
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'schedule' || needs.schedule-preflight.result != 'success' || needs.schedule-preflight.outputs.needs_publish != 'false') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/plugins/')) && (github.event_name != 'schedule' || needs.schedule-preflight.result != 'success' || needs.schedule-preflight.outputs.needs_publish != 'false') }}
     uses: ./.github/workflows/plugin-programs.yml
     permissions:
       contents: read
@@ -145,7 +151,7 @@ jobs:
     needs: [schedule-preflight, programs]
     if: >-
       ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.programs.result == 'skipped')
-        || (github.event_name != 'pull_request' && needs.programs.result == 'success')) }}
+        || needs.programs.result == 'success') }}
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
@@ -193,11 +199,11 @@ jobs:
         if: steps.cargo-cache.outputs.cache-hit == 'true'
         run: echo 'Restored an exact Cargo cache match.' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Build agistack-host CLI
-        run: cargo build --locked -p agistack-host -p agistack-plugin-host
+      - name: Build standalone plugin CLI
+        run: cargo build --locked -p agistack-plugin-cli -p agistack-plugin-host
 
       - name: Build curated exporter
-        if: env.PUBLISH == 'true'
+        if: env.PUBLISH == 'true' || hashFiles('market/release-plan.json') != ''
         run: cargo build --locked -p agistack-plugins --example export_curated
 
       - name: Test publication checks and Client-First governance gates
@@ -212,9 +218,8 @@ jobs:
           LIVE_V2_DIR="$RUNNER_TEMP/live-v2"
           rm -rf "$LIVE_V2_DIR"
           mkdir -p "$LIVE_V2_DIR"
-          curl -fsSL --retry 3 "https://s1366560.github.io/agi-stack/v2/index.json" -o "$LIVE_V2_DIR/index.json"
-          curl -fsSL --retry 3 "https://s1366560.github.io/agi-stack/v2/index.json.sig" -o "$LIVE_V2_DIR/index.json.sig"
-          ./target/debug/agistack-host plugin index-verify "$LIVE_V2_DIR/index.json" --trusted-keys market/trusted-publishers.json
+          node scripts/plugin-governance/fetch-live-index.mjs "$LIVE_V2_DIR"
+          ./target/debug/agistack-plugin plugin index-verify "$LIVE_V2_DIR/index.json" --trusted-keys market/trusted-publishers.json
           node scripts/plugin-governance/cli.mjs publisher-gate \
             --v2-index "$LIVE_V2_DIR/index.json" \
             --policy market/host-compatibility.json \
@@ -246,13 +251,19 @@ jobs:
               '([.publish_targets[] | select(.is_mcp) | .plugin_id] - $selected) == []' \
               "$RUNNER_TEMP/dispatch.json" > /dev/null
           elif [ -f market/release-state.json ]; then
-            rm -f "$RUNNER_TEMP/preview-dispatch.json"
+            # A release preview must catch deleted GitHub siblings before merge.
+            args=()
+            if [ -f market/release-plan.json ]; then
+              GH_RELEASES="$RUNNER_TEMP/gh-releases.json"
+              gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq 'add // []' > "$GH_RELEASES"
+              args=(--github-releases "$GH_RELEASES")
+            fi
             node scripts/plugin-governance/cli.mjs publish-dispatch \
               --v2-index "$RUNNER_TEMP/live-v2/index.json" \
               --v2-sig "$RUNNER_TEMP/live-v2/index.json.sig" \
               --require-v2-sig \
               --policy market/host-compatibility.json \
-              --out "$RUNNER_TEMP/preview-dispatch.json"
+              "${args[@]}" --out "$RUNNER_TEMP/dispatch.json"
           fi
 
       - uses: actions/download-artifact@v8
@@ -269,27 +280,60 @@ jobs:
           node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts" --plugins "$NATIVE_IDS"
           # pack performs a strict source build. Sign these exact archives when publishing.
           jq -r '.[]' <<< "$NATIVE_IDS" | while IFS= read -r plugin_id; do
-            ./target/debug/agistack-host plugin pack "plugins/$plugin_id" --out-dir "$RUNNER_TEMP/program-check"
+            ./target/debug/agistack-plugin plugin pack "plugins/$plugin_id" --locked --out-dir "$RUNNER_TEMP/program-check"
           done
 
-      - name: Publish official public plugins to GitHub Releases
-        if: env.PUBLISH == 'true'
+      - name: Pack official archives before loading any signing key
+        if: env.PUBLISH == 'true' || hashFiles('market/release-plan.json') != ''
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PLUGIN_SIGNING_KEY_B64: ${{ secrets.PLUGIN_SIGNING_KEY_B64 }}
           PROGRAM_SOURCE: ${{ needs.programs.outputs.source }}
         run: |
           set -euo pipefail
-          : "${PLUGIN_SIGNING_KEY_B64:?Official releases require PLUGIN_SIGNING_KEY_B64}"
-
-          HOST=./target/debug/agistack-host
-          KEY="$RUNNER_TEMP/publisher.key"
+          HOST=./target/debug/agistack-plugin
           SRC="$RUNNER_TEMP/curated-src"
           DIST="$RUNNER_TEMP/curated-dist"
           DISPATCH="$RUNNER_TEMP/dispatch.json"
           rm -rf "$SRC" "$DIST"
           mkdir -p "$DIST"
 
+          CURATED_COUNT="$(jq -r '[.publish_targets[] | select(.origin == "curated")] | length' "$DISPATCH")"
+          if [ "$CURATED_COUNT" -gt 0 ]; then
+            ./target/debug/examples/export_curated "$SRC"
+          fi
+
+          while IFS=$'\t' read -r pkg_id origin tag pkg_file is_mcp dir; do
+            if [ "$origin" = "curated" ]; then
+              test -d "$SRC/$tag" || { echo "Missing exported curated directory $SRC/$tag" >&2; exit 1; }
+              "$HOST" plugin pack "$SRC/$tag" --prebuilt --out-dir "$DIST"
+            elif [ "$is_mcp" = "true" ]; then
+              if [ "$PROGRAM_SOURCE" != "build" ]; then
+                echo "Planned native release $tag requires 6-platform program artifacts (got source=$PROGRAM_SOURCE)" >&2
+                exit 1
+              fi
+              mv "$RUNNER_TEMP/program-check/$pkg_file" "$DIST/"
+            else
+              node scripts/build-restricted-mcp.mjs "$dir" --install
+              "$HOST" plugin pack "$dir" --locked --out-dir "$DIST"
+            fi
+
+          done < <(jq -r '.publish_targets[] | select(.plugin_id != "agistack.automations") | [.plugin_id, .origin, .tag, .pkg_file, (.is_mcp | tostring), (.dir // "")] | @tsv' "$DISPATCH")
+
+      - name: Publish official public plugins to GitHub Releases
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The CLI's GitHub source reader uses GITHUB_TOKEN for pagination.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INCLUDE_PRERELEASE: ${{ inputs.include_prerelease }}
+          PLUGIN_SIGNING_KEY_B64: ${{ secrets.PLUGIN_SIGNING_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          : "${PLUGIN_SIGNING_KEY_B64:?Official releases require PLUGIN_SIGNING_KEY_B64}"
+
+          HOST=./target/debug/agistack-plugin
+          KEY="$RUNNER_TEMP/publisher.key"
+          DIST="$RUNNER_TEMP/curated-dist"
+          DISPATCH="$RUNNER_TEMP/dispatch.json"
           trap 'rm -f "$KEY"' EXIT
 
           # Consume the Stage 4B dispatch verified on the clean checkout prior to MCP assembly.
@@ -309,73 +353,25 @@ jobs:
           unset PLUGIN_SIGNING_KEY_B64
           chmod 600 "$KEY"
 
-          PENDING_TAGS=()
-          PENDING_FILES=()
-          PENDING_VERS=()
-          PENDING_ACTIONS=()
-
-          # Phase 1: verify every planned package against trusted keys and immutable published
-          # releases before creating or uploading any GitHub Release (zero partial writes).
-          stage_release() {
-            local tag="$1"
-            local pkg_file="$2"
-            local pkg_ver="$3"
-
-            if gh release view "$tag" >/dev/null 2>&1; then
-              local previous="$RUNNER_TEMP/published"
+          # Re-use the exact published signature when reassembling an interrupted
+          # automation bundle. The batch below also checks every immutable tag
+          # before performing any remote write.
+          preserve_component() {
+            local tag="$1" pkg_file="$2" previous="$RUNNER_TEMP/published"
+            if jq -e --arg tag "$tag" --arg name "$pkg_file" \
+              'any(.[]; .tag_name == $tag and any(.assets[]; .name == $name and .state == "uploaded"))' \
+              "$RUNNER_TEMP/gh-releases.json" >/dev/null; then
               mkdir -p "$previous"
-              if gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq "$pkg_file"; then
-                gh release download "$tag" --pattern "$pkg_file" --dir "$previous" --clobber
-                "$HOST" plugin verify "$DIST/$pkg_file" --trusted-keys market/trusted-publishers.json \
-                  --same-payload-as "$previous/$pkg_file"
-                # Keep the original signature bytes when retrying an already staged component.
-                cp "$previous/$pkg_file" "$DIST/$pkg_file"
-                return
-              fi
-              PENDING_TAGS+=("$tag")
-              PENDING_FILES+=("$pkg_file")
-              PENDING_VERS+=("$pkg_ver")
-              PENDING_ACTIONS+=("upload")
-            else
-              PENDING_TAGS+=("$tag")
-              PENDING_FILES+=("$pkg_file")
-              PENDING_VERS+=("$pkg_ver")
-              PENDING_ACTIONS+=("create")
+              gh release download "$tag" --pattern "$pkg_file" --dir "$previous" --clobber
+              "$HOST" plugin verify "$DIST/$pkg_file" --trusted-keys market/trusted-publishers.json \
+                --same-payload-as "$previous/$pkg_file"
+              cp "$previous/$pkg_file" "$DIST/$pkg_file"
             fi
           }
 
-          flush_staged_releases() {
-            local idx
-            for idx in "${!PENDING_TAGS[@]}"; do
-              local tag="${PENDING_TAGS[$idx]}"
-              local pkg_file="${PENDING_FILES[$idx]}"
-              local pkg_ver="${PENDING_VERS[$idx]}"
-              local action="${PENDING_ACTIONS[$idx]}"
-              if [ "$action" = "upload" ]; then
-                gh release upload "$tag" "$DIST/$pkg_file"
-              else
-                local PRE_FLAG=""
-                if [[ "$pkg_ver" == *-* ]]; then
-                  PRE_FLAG="--prerelease"
-                fi
-                gh release create "$tag" "$DIST/$pkg_file" \
-                  --title "$tag" \
-                  --notes "Official signed AGI Stack plugin package ($tag)." \
-                  $PRE_FLAG
-              fi
-            done
-          }
-
-          CURATED_COUNT="$(jq -r '[.publish_targets[] | select(.origin == "curated")] | length' "$DISPATCH")"
-          if [ "$CURATED_COUNT" -gt 0 ]; then
-            ./target/debug/examples/export_curated "$SRC"
-          fi
-
-          while IFS=$'\t' read -r pkg_id origin pkg_ver tag pkg_file dir is_mcp; do
-            if [ "$origin" = "curated" ]; then
-              test -d "$SRC/$tag" || { echo "Missing exported curated directory $SRC/$tag" >&2; exit 1; }
-              "$HOST" plugin pack "$SRC/$tag" --prebuilt --out-dir "$DIST"
-            elif [ "$pkg_id" = "agistack.automations" ]; then
+          # The envelope embeds signed component bytes. Assemble it last.
+          while IFS=$'\t' read -r pkg_id pkg_ver tag pkg_file; do
+            if [ "$pkg_id" = "agistack.automations" ]; then
               node --input-type=module - "$DISPATCH" "$RUNNER_TEMP/live-v2/index.json" > "$RUNNER_TEMP/automation-inputs.tsv" <<'NODE'
           import { readFileSync } from 'node:fs';
           import { resolveAutomationInputs } from './scripts/plugin-governance/automation-bundle.mjs';
@@ -394,27 +390,22 @@ jobs:
                 [[ "$proof" == "Verified $component_tag trusted "* ]] || exit 1
                 components+=("$DIST/$component_file")
               done < "$RUNNER_TEMP/automation-inputs.tsv"
-              "$HOST" plugin bundle-automations --version "$pkg_ver" --out-dir "$DIST" \
+              "$HOST" plugin bundle-automations --source plugins/agistack.automations --version "$pkg_ver" --out-dir "$DIST" \
                 --orchestration "${components[0]}" --workflows "${components[1]}"
-            elif [ "$is_mcp" = "true" ]; then
-              if [ "$PROGRAM_SOURCE" != "build" ]; then
-                echo "Planned MCP release $tag requires 6-platform program artifacts (got source=$PROGRAM_SOURCE)" >&2
-                exit 1
-              fi
-              mv "$RUNNER_TEMP/program-check/$pkg_file" "$DIST/"
-            else
-              "$HOST" plugin pack "$dir" --out-dir "$DIST"
             fi
 
             "$HOST" plugin sign "$DIST/$pkg_file" --key "$KEY"
             "$HOST" plugin verify "$DIST/$pkg_file" --trusted-keys market/trusted-publishers.json
-            stage_release "$tag" "$pkg_file" "$pkg_ver"
-          done < <(jq -r '.publish_targets | sort_by(.plugin_id == "agistack.automations") | .[] | [.plugin_id, .origin, .version, .tag, .pkg_file, (.dir // ""), (.is_mcp | tostring)] | @tsv' "$DISPATCH")
+            if [[ "$pkg_id" == agistack.orchestration || "$pkg_id" == agistack.workflows ]]; then
+              preserve_component "$tag" "$pkg_file"
+            fi
+          done < <(jq -r '.publish_targets | sort_by(.plugin_id == "agistack.automations") | .[] | [.plugin_id, .version, .tag, .pkg_file] | @tsv' "$DISPATCH")
 
           rm -f "$KEY"
 
           # Phase 2: publish only after all planned packages passed Phase 1 checks.
-          flush_staged_releases
+          node scripts/plugin-governance/github-release.mjs \
+            "$DISPATCH" "$DIST" "$RUNNER_TEMP/verified-releases"
 
       - name: Generate and verify static market index
         env:
@@ -422,7 +413,7 @@ jobs:
           MARKET_SIGNING_KEY_B64: ${{ env.PUBLISH == 'true' && secrets.MARKET_SIGNING_KEY_B64 || '' }}
         run: |
           set -euo pipefail
-          HOST=./target/debug/agistack-host
+          HOST=./target/debug/agistack-plugin
           mkdir -p site
 
           trap 'rm -f "$RUNNER_TEMP/market.key"' EXIT
@@ -443,6 +434,8 @@ jobs:
             --input market/sources.yaml \
             --output site/index.json \
             --v2-output site/v2/index.json \
+            --v3-output site/v3/index.json \
+            --policy plugins/market-policy.json \
             --compat-policy market/host-compatibility.json \
             --title "AGI Stack Official Market" \
             "${SIGN_ARGS[@]}" \
@@ -452,7 +445,11 @@ jobs:
             rm -f "$RUNNER_TEMP/market.key"
             node scripts/check-market-publication.mjs verify
           else
-            node scripts/check-market-publication.mjs verify-preview
+            args=()
+            if [ -f market/release-plan.json ]; then
+              args=("$RUNNER_TEMP/dispatch.json" "$RUNNER_TEMP/curated-dist")
+            fi
+            node scripts/check-market-publication.mjs verify-preview "${args[@]}"
           fi
 
       - name: Stage signed modules for product downloads

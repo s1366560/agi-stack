@@ -6,7 +6,9 @@ import { PluginSurface } from './PluginSurface';
 import { activePackageProviders, activePackageWidgets } from '@/plugins/packages';
 import { RetainedViews } from '@/plugins/packages/retainedViews';
 import { hasWorkflowSlot, ScheduleSurfaces } from '@/plugins/packages/ScheduleSurfaces';
-import { PackageBindings, usePackageComposition } from '@/plugins/packages/composition';
+import { PackageBindings } from '@/plugins/packages/composition';
+import { botOwner } from '@/plugins/packages/surfacePolicy';
+import { useShellViews } from './layout/shellViews';
 import { SessionPackage } from './SessionPackage';
 import { useAssemblyRecovery } from './useAssemblyRecovery';
 import { NavSidebar } from './NavSidebar';
@@ -73,24 +75,20 @@ export function HostAppShell(): React.JSX.Element {
 function MountedShell({ health, principal, initialAssembly }: HostSession): React.JSX.Element {
   const { t } = useI18n();
   const slotRegistry = useSlotRegistry();
-  const [assembly, setAssembly] = useState(initialAssembly);
+  const [published, setAssembly] = useState(initialAssembly);
   const [runtimeConnected, setRuntimeConnected] = useState<boolean | null>(null);
   const onReconnect = useReconnect(runtimeConnected);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [activeScopeKey, setActiveScopeKey] = useState<string | null>(null);
   // Upgrades remove a view before mounting its replacement. Only render live
   // contributions, but keep the selection until the user navigates elsewhere.
-  const [destination, setCanvas] = useState(() => initialAssembly.views.find(v => !isStandalone(v))?.full_view_id);
+  const [destination, setCanvas] = useState<string>();
   const {canvas, scheduleTab} = splitScheduleTarget(destination);
-  const canvasViews = useMemo(() => assembly.views.filter(v => !isStandalone(v)), [assembly.views]);
-  const workflowSlot = hasWorkflowSlot(assembly, principal);
+  const workflowSlot = hasWorkflowSlot(published, principal);
   const availableBot = principalPermission(principal, 'agistack.bot:use');
-  const activeViewId = canvas && (canvas === 'host:workflows' && workflowSlot || canvas === 'host:plugins' && canOpen(canvas, assembly.host_access)
-    || canvasViews.some(v => v.full_view_id === canvas))
-    ? canvas : canvasViews[0]?.full_view_id ?? (workflowSlot ? 'host:workflows' : 'host:plugins');
   const [pluginTab, setPluginTab] = useState<PluginNavigation['tab']>('installed');
   const [overlayId, setOverlayId] = useState<string>();
-  const assemblyRef = useRef(assembly);
+  const assemblyRef = useRef(published);
   const openSidebarBtnRef = useRef<HTMLButtonElement>(null);
   const closeOverlay = useCallback(() => setOverlayId(undefined), []);
   const { viewportWidth, sidebarOpen, setSidebarOpen } = useSidebarLayout();
@@ -100,6 +98,11 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
   const settingsOpen = !!selection;
   const [origin, setOrigin] = useState<HTMLElement | null>(null);
   const grants = JSON.stringify([principal?.tenant_id, principal?.project_id, principal?.user_id, principal?.role, principal?.permissions.slice().sort()]);
+  const principalKey = JSON.stringify([principal?.tenant_id, principal?.project_id, principal?.user_id, grants]);
+  const { assembly, activeViewId, canvasViews, chatView, overlay, composition } =
+    useShellViews(published, activeScopeKey, principalKey, availableBot, workflowSlot, canvas, overlayId);
+  const navigation = useRef(assembly);
+  navigation.current = assembly;
   const notices = useMemo(() => new NotificationStore(), [grants]);
   const preferences = useNotificationPreferences(principal, health?.profile, assembly);
   const [notice, showNotice] = useFeedback(grants);
@@ -126,10 +129,10 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
       return;
     }
     if (id === 'host:workflows' && !hasWorkflowSlot(assemblyRef.current, principal)) return;
-    if (id === 'agistack.bot:workspace' && !availableBot) return;
+    if (id.startsWith(botOwner + ':') && !availableBot) return;
     if (!canOpen(id, assemblyRef.current.host_access)) return;
-    const view = assemblyRef.current.views.find((v) => v.full_view_id === id);
-    const standalone = view && isStandalone(view);
+    const view = navigation.current.views.find((v) => v.full_view_id === id);
+    const standalone = view && isStandalone(view, navigation.current);
     setOverlayId(standalone ? id : undefined);
     if (!standalone) {
       closeSettings();
@@ -137,8 +140,8 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     }
   }, [openSettings, closeSettings, availableBot, principal]);
   useLayoutEffect(() => {
-    if (overlayId === 'agistack.bot:workspace' && !availableBot) closeOverlay();
-  }, [availableBot, overlayId, closeOverlay]);
+    if (overlayId && !overlay) closeOverlay();
+  }, [overlay, overlayId, closeOverlay]);
   const selectPluginTab = useCallback((tab: PluginNavigation['tab']) => {
     setPluginTab(tab);
     setActiveViewId('host:plugins');
@@ -156,9 +159,6 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
       }
       setAssembly(next);
       assemblyRef.current = next;
-      setOverlayId((id) =>
-        next.views.some((v) => v.full_view_id === id && isStandalone(v)) ? id : undefined,
-      );
     },
     [],
   );
@@ -201,16 +201,11 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     permission => permission === '*' || permission === 'host:events:inspect',
   ) ?? false;
   useAssemblyRecovery(canInspectHostEvents, refreshAssembly, notices);
-  const principalKey = JSON.stringify([principal?.tenant_id, principal?.project_id, principal?.user_id, grants]);
-  // A header action can be ready before its page module. Keep the selection
-  // pending until the view and its SDK can share the authorized page lease.
-  const overlay = assembly.views.find(v => v.full_view_id === overlayId && isStandalone(v));
-  const composition = usePackageComposition(assembly, activeScopeKey, principalKey, activeViewId, overlay?.full_view_id, workflowSlot);
   const availableWorkflows = !!composition.scheduleViews.flow && workflowSlot;
   const combinedSchedules = availableWorkflows && !!composition.scheduleViews.schedule;
   const statusEvents = useWorkspaceStatusEvents(canInspectHostEvents ? notices : undefined, setActiveViewId, {
     workflows: availableWorkflows,
-    chat: canvasViews.some(view => view.full_view_id === 'agistack.agent-runtime:chat'),
+    chat: chatView,
   });
   const handleStatusFrame = statusEvents.handleStatusFrame;
   const handleClientSlotsFrame = useClientSlotsBridge(canInspectHostEvents, activeScopeKey, slotRegistry, true);
@@ -379,7 +374,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
 
   const { bindings, embedded, retained } = composition;
   const {waitingSession, applyHostRoute, preview, routeResult, resultId, closePreview} = useShellRoutes({
-    chat:bindings.chat, activeViewId, grants, activeScopeKey, workflowSlot,
+    chat:bindings.chat, chatView:chatView ?? null, activeViewId, grants, activeScopeKey, workflowSlot,
     chatUnavailable:composition.unavailable.some(row =>
       row.id === 'agistack.agent-runtime' && (row.denied || !!row.loaded?.error)),
     showNotice, showSettingsRoute:settings.show, canvasViews, setPluginTab, setActiveViewId,
@@ -432,7 +427,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
   );
 
   useHostUrlRouter({
-    activeViewId, scheduleTab,
+    activeViewId, scheduleTab, chatView:chatView ?? null,
     activePluginView,
     activeSessionId: waitingSession ?? activeScopeKey, resultId:routeResult,
     canvasViews,
@@ -525,7 +520,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
   );
 
   const isFullscreenPluginView = activePluginView?.view.chrome === 'fullscreen' &&
-    ((bindings.chat && activeViewId === 'agistack.agent-runtime:chat') || !activePluginView.view.entry);
+    ((bindings.chat && activeViewId === chatView) || !activePluginView.view.entry);
 
   const rightIsFullscreen =
     rightbarDock.expanded && (rightbarDock.fullscreen || columns.rightAutoFullscreen);
@@ -675,12 +670,12 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
           {bindings.chat && <ChatSurface key={makeSdk('agistack.agent-runtime').execution?.id}
             modelSettingsView={modelSettings && targetOf(modelSettings)} preview={resultId} onPreview={sources.preview}
             chat={bindings.chat} session={activeScopeKey} sdk={makeSdk('agistack.agent-runtime')} host={hostContext}
-            active={activeViewId === 'agistack.agent-runtime:chat'} covered={!!overlay || settingsOpen}/>}
+            active={activeViewId === chatView} covered={!!overlay || settingsOpen}/>}
           {waitingSession && activeViewId === changesView && <div role="status">{t('common.loading')}</div>}
           <RetainedViews views={retained} changesParams={changesParams} active={waitingSession ? '' : activeViewId} makeSdk={makeSdk} onReconnect={onReconnect} />
           <ScheduleSurfaces views={composition.scheduleViews} scheduleTab={scheduleTab} active={activeViewId} makeSdk={makeSdk}
             onReconnect={onReconnect} navigate={setActiveViewId} />
-          {(bindings.chat && activeViewId === 'agistack.agent-runtime:chat') || retained.some(view=>view.view === activeViewId) || composition.scheduleViews.schedule?.view === activeViewId
+          {(bindings.chat && activeViewId === chatView) || retained.some(view=>view.view === activeViewId) || composition.scheduleViews.schedule?.view === activeViewId
             || (activeViewId === 'host:workflows' && composition.scheduleViews.flow)
             ? null : pending ? pausedUi(pending) ?? <UnavailableView retry={retry(pending)} /> : <HostCanvasRenderer
             profile={health?.profile}

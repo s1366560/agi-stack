@@ -1,5 +1,6 @@
 //! Operator-owned endpoint registry. Requests only select an endpoint by name.
 //! Command lines, images, limits, directories and secret keys come from this registry.
+mod guest;
 mod local;
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
@@ -207,6 +208,7 @@ fn endpoints(config: &str) -> Vec<Endpoint> {
 }
 
 pub(super) struct Catalog {
+    channels: Arc<guest::Channels>,
     configured: BTreeMap<String, Vec<Endpoint>>,
     network: bool,
     // Dropping the catalog ends the periodic sweep.
@@ -235,6 +237,7 @@ impl Catalog {
             None
         };
         Self {
+            channels: Default::default(),
             configured,
             network,
             _reaper: reaper,
@@ -265,6 +268,7 @@ impl Catalog {
     #[cfg(test)]
     pub(super) fn fixture(plugin: &str, raw: &str) -> Self {
         Self {
+            channels: Default::default(),
             configured: BTreeMap::from([(plugin.to_string(), endpoints(raw))]),
             network: false,
             _reaper: None,

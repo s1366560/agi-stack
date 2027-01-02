@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,14 @@ pub trait ScopedSecretPort: Send + Sync {
 
     /// Purge all persisted secrets across all tenants owned by `plugin_id` (called on uninstall).
     async fn purge_plugin(&self, _plugin_id: &str) -> RuntimeResult<u64> {
-        Ok(0)
+        Err(RuntimeError::Other(
+            "plugin credential cleanup unavailable".into(),
+        ))
+    }
+
+    /// A single local profile must not revoke credentials used by another replica.
+    fn requires_cluster_retirement(&self) -> bool {
+        false
     }
 }
 
@@ -104,9 +111,29 @@ pub trait ScopedStoragePort: Send + Sync {
         prefix: &str,
     ) -> RuntimeResult<Vec<String>>;
 
-    /// Purge all persisted KV entries across all tenants owned by `plugin_id` (called on uninstall).
+    /// A single local profile cannot authorize deleting a cluster-wide namespace.
+    fn requires_cluster_retirement(&self) -> bool {
+        false
+    }
+
+    /// An absent vault on a persistent host may mean startup could not open
+    /// existing credentials. Keep retirement pending until it is available.
+    fn requires_persistent_vault(&self) -> bool {
+        false
+    }
+
+    /// Number of (tenants, keys) in the namespace. Never expose keys or values.
+    async fn plugin_data_counts(&self, _plugin_id: &str) -> RuntimeResult<(u64, u64)> {
+        Err(RuntimeError::Other(
+            "plugin data preview unavailable".into(),
+        ))
+    }
+
+    /// Explicit administrator-confirmed deletion of the plugin's KV namespace.
     async fn purge_plugin(&self, _plugin_id: &str) -> RuntimeResult<u64> {
-        Ok(0)
+        Err(RuntimeError::Other(
+            "plugin data deletion unavailable".into(),
+        ))
     }
 }
 
@@ -265,6 +292,8 @@ pub struct HostSandboxProviderMetadata {
 /// `Arc<dyn Any + Send + Sync>` so `agistack-runtime` stays 100% `wasm32-unknown-unknown` clean.
 #[derive(Clone)]
 pub struct HostSandboxProviderBinding {
+    pub(crate) admissions: crate::upgrade::Admissions,
+    pub(crate) generation: u64,
     pub metadata: HostSandboxProviderMetadata,
     handle: Arc<dyn Any + Send + Sync>,
 }
@@ -286,6 +315,8 @@ impl HostSandboxProviderBinding {
         handle: Arc<T>,
     ) -> Self {
         Self {
+            generation: 0,
+            admissions: Default::default(),
             metadata: HostSandboxProviderMetadata {
                 owner_plugin: owner_plugin.into(),
                 provider_id: provider_id.into(),
@@ -296,8 +327,17 @@ impl HostSandboxProviderBinding {
         }
     }
 
-    pub fn downcast<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        Arc::clone(&self.handle).downcast::<T>().ok()
+    pub(crate) fn admit<T: Send + Sync + 'static>(&self) -> RuntimeResult<AdmittedSandbox<T>> {
+        let handle = Arc::clone(&self.handle).downcast::<T>().map_err(|_| {
+            RuntimeError::Other(format!(
+                "bound sandbox provider owned by '{}' does not match requested type",
+                self.metadata.owner_plugin
+            ))
+        })?;
+        Ok((
+            self.metadata.clone(),
+            AdmittedProvider::new(handle, &self.admissions)?,
+        ))
     }
 }
 
@@ -333,6 +373,16 @@ pub struct SandboxSkillDiscoveryResult {
 /// Host-owned execution confinement port (OS bwrap/Landlock/Seatbelt, Docker, or pluggable cloud sandbox).
 #[async_trait]
 pub trait ScopedSandboxPort: Send + Sync {
+    /// A guest selects a provisioned endpoint and uses an opaque, scoped handle.
+    async fn duplex_call(
+        &self,
+        _host: &crate::ScopedHostApi,
+        _principal: &PrincipalContext,
+        _operation: Value,
+    ) -> RuntimeResult<Value> {
+        Err(RuntimeError::Other("duplex channels unavailable".into()))
+    }
+
     /// Readiness only. Never pull an image or start a container for discovery.
     async fn docker_image_available(&self, _image: &str) -> RuntimeResult<bool> {
         Ok(false)
@@ -416,7 +466,43 @@ pub struct HostModelMetadata {
 #[derive(Clone)]
 pub struct HostModelBinding {
     pub metadata: HostModelMetadata,
+    pub(crate) admissions: crate::upgrade::Admissions,
     handle: Arc<dyn Any + Send + Sync>,
+}
+
+pub type AdmittedModel<T> = AdmittedProvider<T>;
+pub type AdmittedSandbox<T> = (HostSandboxProviderMetadata, AdmittedProvider<T>);
+
+/// Hold the provider's activation open for an entire turn or sandbox operation,
+/// even when a different plugin is handling the transport or executing tools.
+pub struct AdmittedProvider<T> {
+    handle: Arc<T>,
+    _invocation: crate::upgrade::Invocation,
+}
+
+impl<T> AdmittedProvider<T> {
+    pub(crate) fn new(
+        handle: Arc<T>,
+        admissions: &crate::upgrade::Admissions,
+    ) -> RuntimeResult<Self> {
+        Ok(Self {
+            handle,
+            _invocation: admissions.enter()?,
+        })
+    }
+}
+
+impl<T> std::fmt::Debug for AdmittedProvider<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmittedProvider").finish_non_exhaustive()
+    }
+}
+
+impl<T> std::ops::Deref for AdmittedProvider<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.handle
+    }
 }
 
 impl std::fmt::Debug for HostModelBinding {
@@ -437,6 +523,7 @@ impl HostModelBinding {
         handle: Arc<T>,
     ) -> Self {
         Self {
+            admissions: Default::default(),
             metadata: HostModelMetadata {
                 owner_plugin: owner_plugin.into(),
                 provider: provider.into(),
@@ -453,180 +540,8 @@ impl HostModelBinding {
     }
 }
 
-type ScopedKvMap = BTreeMap<(String, String, String), Value>;
-
-/// Pure in-memory default [`ScopedStoragePort`] (wasm32-clean).
-#[derive(Clone, Default)]
-pub struct InMemoryScopedStorage {
-    data: Arc<RwLock<ScopedKvMap>>,
-}
-
-impl InMemoryScopedStorage {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-#[async_trait]
-impl ScopedStoragePort for InMemoryScopedStorage {
-    async fn append_once(
-        &self,
-        tenant: &str,
-        plugin: &str,
-        prefix: &str,
-        item: &str,
-        value: Value,
-        check: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> RuntimeResult<Value> {
-        let mut data = self
-            .data
-            .write()
-            .map_err(|_| RuntimeError::Other("kv store lock poisoned".into()))?;
-        if !check() {
-            return Err(RuntimeError::Other("storage authority expired".into()));
-        }
-        let mut next = 0;
-        for ((t, p, key), stored) in data.iter() {
-            if t != tenant || p != plugin {
-                continue;
-            }
-            let Some(suffix) = key.strip_prefix(prefix) else {
-                continue;
-            };
-            let (index, id) = suffix
-                .split_once(':')
-                .filter(|(i, _)| i.len() == 16)
-                .ok_or_else(|| RuntimeError::Other("invalid sequence".into()))?;
-            if id == item {
-                return Ok(stored.clone());
-            }
-            let seq = index
-                .parse::<u64>()
-                .ok()
-                .filter(|n| *n < 9_999_999_999_999_999)
-                .ok_or_else(|| RuntimeError::Other("invalid sequence".into()))?;
-            next = next.max(seq + 1);
-        }
-        data.insert(
-            (
-                tenant.into(),
-                plugin.into(),
-                format!("{prefix}{next:016}:{item}"),
-            ),
-            value.clone(),
-        );
-        Ok(value)
-    }
-    async fn get_value(
-        &self,
-        tenant_id: &str,
-        plugin_id: &str,
-        key: &str,
-    ) -> RuntimeResult<Option<Value>> {
-        let guard = self
-            .data
-            .read()
-            .map_err(|_| RuntimeError::Other("kv store lock poisoned".into()))?;
-        Ok(guard
-            .get(&(
-                tenant_id.to_string(),
-                plugin_id.to_string(),
-                key.to_string(),
-            ))
-            .cloned())
-    }
-
-    async fn set_value(
-        &self,
-        tenant_id: &str,
-        plugin_id: &str,
-        key: &str,
-        value: Value,
-    ) -> RuntimeResult<()> {
-        let mut guard = self
-            .data
-            .write()
-            .map_err(|_| RuntimeError::Other("kv store lock poisoned".into()))?;
-        guard.insert(
-            (
-                tenant_id.to_string(),
-                plugin_id.to_string(),
-                key.to_string(),
-            ),
-            value,
-        );
-        Ok(())
-    }
-
-    async fn create_if_absent(
-        &self,
-        tenant_id: &str,
-        plugin_id: &str,
-        key: &str,
-        value: Value,
-    ) -> RuntimeResult<bool> {
-        let mut guard = self
-            .data
-            .write()
-            .map_err(|_| RuntimeError::Other("kv store lock poisoned".into()))?;
-        let full = (
-            tenant_id.to_string(),
-            plugin_id.to_string(),
-            key.to_string(),
-        );
-        if guard.contains_key(&full) {
-            return Ok(false);
-        }
-        guard.insert(full, value);
-        Ok(true)
-    }
-
-    async fn delete_value(
-        &self,
-        tenant_id: &str,
-        plugin_id: &str,
-        key: &str,
-    ) -> RuntimeResult<bool> {
-        let mut guard = self
-            .data
-            .write()
-            .map_err(|_| RuntimeError::Other("kv store lock poisoned".into()))?;
-        Ok(guard
-            .remove(&(
-                tenant_id.to_string(),
-                plugin_id.to_string(),
-                key.to_string(),
-            ))
-            .is_some())
-    }
-
-    async fn list_keys(
-        &self,
-        tenant_id: &str,
-        plugin_id: &str,
-        prefix: &str,
-    ) -> RuntimeResult<Vec<String>> {
-        let guard = self
-            .data
-            .read()
-            .map_err(|_| RuntimeError::Other("kv store lock poisoned".into()))?;
-        Ok(guard
-            .keys()
-            .filter(|(t, p, k)| t == tenant_id && p == plugin_id && k.starts_with(prefix))
-            .map(|(_, _, k)| k.clone())
-            .collect())
-    }
-
-    async fn purge_plugin(&self, plugin_id: &str) -> RuntimeResult<u64> {
-        let mut guard = self
-            .data
-            .write()
-            .map_err(|_| RuntimeError::Other("kv store lock poisoned".into()))?;
-        let before = guard.len();
-        guard.retain(|(_, p, _), _| p != plugin_id);
-        Ok(before.saturating_sub(guard.len()) as u64)
-    }
-}
+mod memory;
+pub use memory::InMemoryScopedStorage;
 
 const fn default_js_max_wall_ms() -> u64 {
     15_000

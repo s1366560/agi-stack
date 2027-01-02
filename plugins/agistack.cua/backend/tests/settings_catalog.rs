@@ -1,6 +1,6 @@
 //! Exercise the production desktop service and HelperCuaProvider against a private stdio fixture.
 #![cfg(all(unix, feature = "in-host"))]
-use agistack_cua_plugin::{manifest, CuaFactory, PLUGIN_ID};
+use agistack_cua_plugin::{legacy_manifest as manifest, CuaFactory, PLUGIN_ID};
 use agistack_ptc_wasm::WasmtimePtcRuntime;
 use agistack_runtime::{
     scoped_api::service::GuestServiceGate, HostKernel, PluginHttpRequest, PluginManifestV2,

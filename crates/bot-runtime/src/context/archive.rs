@@ -1,7 +1,7 @@
 //! Large outputs are immutable entries in the calling owner's journal. The
 //! scheduling document contains scoped locators, never a second copy of them.
 use super::*;
-use agistack_runtime::journal::JournalQuery;
+use crate::journal::JournalQuery;
 
 const CATEGORY: &str = "tool_result";
 

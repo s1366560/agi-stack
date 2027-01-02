@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Build unsigned previews in one checkout, with a separate result for each plugin.
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { inventoryForBuild, MAX_BATCH_SIZE } from './ci-plugin-plan.mjs';
+import { buildRestrictedMcp } from './build-restricted-mcp.mjs';
+import { restrictedMcp } from './plugin-governance/restricted-mcp.mjs';
 import { PROGRAM_SPECS } from './plugin-programs.mjs';
 
 // Only the batch runner should write step outputs and the summary.
@@ -22,7 +24,7 @@ function batch() {
     const plugin = officialPlugins.find(p => p.id === id);
     if (!plugin) throw new Error('Unknown official plugin');
     const specs = PROGRAM_SPECS.filter(spec => 'agistack.' + spec.plugin === id);
-    const programs = new Set(plugin.mcpPrograms.map(name => 'mcp/' + name));
+    const programs = new Set(restrictedMcp(plugin.manifest) ? [] : plugin.mcpPrograms.map(name => 'mcp/' + name));
     if (plugin.uiCompanionProgram) programs.add('companion/' + plugin.uiCompanionProgram);
     if (plugin.desktopHelperProgram) programs.add('helper/' + plugin.desktopHelperProgram);
     if ((specs.length > 0) !== (NATIVE === 'true') || specs.length !== programs.size
@@ -34,12 +36,14 @@ function batch() {
 }
 
 function tools(plugins) {
+  if (plugins.some(p => restrictedMcp(p.manifest))) appendFileSync(GITHUB_OUTPUT, 'restricted=true\n');
   const wasm = plugins.some(p => p.kind === 'wasm_module');
   const js = plugins.some(p => p.hasUi || p.kind === 'wasm_js');
   appendFileSync(GITHUB_OUTPUT, `wasm=${wasm}\njs=${js}\n`);
 }
 
-function packOne({ id, dir, version }, out) {
+function packOne({ id, dir, version, manifest }, out) {
+  if (restrictedMcp(manifest)) buildRestrictedMcp(dir, { install: true, env: buildEnv });
   const options = { stdio: 'inherit', env: buildEnv };
   if (NATIVE === 'true') {
     execFileSync(process.execPath, [
@@ -49,7 +53,8 @@ function packOne({ id, dir, version }, out) {
   }
   mkdirSync(out);
   // Source pack runs the Host's strict project checks and validates archive identity.
-  execFileSync('./target/debug/agistack-host', ['plugin', 'pack', dir, '--out-dir', out], options);
+  const cli = existsSync('./target/debug/agistack-plugin') ? './target/debug/agistack-plugin' : './target/debug/agistack-host';
+  execFileSync(cli, ['plugin', 'pack', dir, '--locked', '--out-dir', out], options);
   const files = readdirSync(out);
   if (files.length !== 1 || files[0] !== `${id}-${version}.agipkg`) {
     throw new Error('Expected exactly one archive matching the plugin ID and version');

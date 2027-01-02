@@ -1,18 +1,20 @@
 #!/usr/bin/env node
-// Read-only CLI entrypoint for AGI Stack plugin version governance:
-//   inventory | deps | snapshot-baseline | precheck | plan
-// Requires zero signing keys and performs zero repository or market mutations.
+// AGI Stack plugin version governance. Publishing credentials are never required.
+// Only release-pr --write pushes a branch and opens a GitHub PR.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDigestlessBaseline, buildSnapshotBaseline, loadBaseline } from './baseline.mjs';
-import { loadChangesets } from './changesets.mjs';
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
+import { loadChangesets, selectOnlyScope, selectReleaseScope } from './changesets.mjs';
 import { detectChanges } from './change-detector.mjs';
 import { auditPluginContractChange } from './contract-audit.mjs';
 import { affectedPluginsForFiles, resolvePluginGraph } from './dependency-graph.mjs';
+import { fetchComponentReleases, runReleasePr } from './github-release-pr.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { createMockMarketAdapter } from './mock-market.mjs';
+import { createPayloadProbe } from './payload-probe.mjs';
 import { verifyReleasePlan } from './plan-validator.mjs';
 import { evaluatePrGovernanceGate } from './pr-gate.mjs';
 import { evaluatePublishDispatch } from './publish-dispatch.mjs';
@@ -37,29 +39,31 @@ const USAGE = `Usage: node scripts/plugin-governance/cli.mjs <command> [options]
   pr-gate            [--root <dir>] [--base-ref <ref>] [--pr-merge] [--changed-files <a,b>] [--mode strict|warn] [--policy <file>]
   snapshot-baseline  [--root <dir>]
   precheck           [--root <dir>] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--format json|markdown] [--strict-no-manual-bump]
-  plan               [--only <id,id,...> --published-dir <dir>] [--root <dir>] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--source-sha <sha>] [--format json|markdown]
+  plan               [--root <dir>] [--github-releases <file>] [--only <id,id,...> | --plugin <id> | --release-group <name>] [--published-dir <dir> --candidate-dir <dir> [--plugin-cli <path>]] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--source-sha <sha>] [--format json|markdown]
   apply-plan         [--root <dir>] --plan <file> [--dry-run] [--write]
   verify-plan        [--root <dir>] [--plan <file>] [--baseline <file>] [--allow-resume]
+  release-pr         (--plugin <id> | --release-group <name>) --published-dir <dir> --candidate-dir <dir> [--plugin-cli <path>] [--client-releases <file>] [--dry-run | --write]
   publish-dry-run    [--root <dir>] [--plan <file>] [--baseline <file>] [--client-releases <file>] [--trusted-client-keys <file>]
   (precheck/plan/verify-plan/publish-dry-run/pr-gate/publisher-gate auto-load market/release-state.json if present; never touch live credentials or GitHub)`;
 
-function parseFlags(args) {
+function parseFlags(args, rejectDuplicates = false) {
   const opts = {};
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i];
     if (!tok.startsWith('--')) throw new Error(`Unexpected positional argument: ${tok}`);
     const eq = tok.indexOf('=');
+    const name = tok.slice(2, eq < 0 ? undefined : eq);
+    if (rejectDuplicates && Object.hasOwn(opts, name)) throw new Error('Duplicate option --' + name);
     if (eq > 0) {
-      opts[tok.slice(2, eq)] = tok.slice(eq + 1);
+      opts[name] = tok.slice(eq + 1);
       continue;
     }
-    const key = tok.slice(2);
     const next = args[i + 1];
     if (next !== undefined && !next.startsWith('--')) {
-      opts[key] = next;
+      opts[name] = next;
       i += 1;
     } else {
-      opts[key] = true;
+      opts[name] = true;
     }
   }
   return opts;
@@ -221,11 +225,33 @@ function runPlanMode(root, opts, mode) {
   }
 
   const changesets = loadChangesets(root, { knownPluginIds: new Set(inv.byId.keys()) });
+  if (opts.only !== undefined && (mode !== 'plan' || typeof opts.only !== 'string')) {
+    throw new Error('plan --only requires a comma-separated list of plugin IDs');
+  }
+  const only = opts.only?.split(',').map(id => id.trim());
+  let scope = selectReleaseScope(inv, changesets, opts.plugin, opts['release-group']);
+  if (scope && only) throw new Error('--only cannot be combined with --plugin or --release-group');
+  if (only && (opts['candidate-dir'] !== undefined || [AUTOMATIONS, ...COMPONENTS].some(id => only.includes(id)))) {
+    scope = selectOnlyScope(inv, changesets, only);
+  }
   const diffBaseRef = typeof opts['base-ref'] === 'string' ? opts['base-ref'] : null;
   const changedFilesImpact = changedFilesList !== null
     ? affectedPluginsForFiles(graph, changedFilesList, { baseRef: diffBaseRef })
     : null;
+  let payloadProbe = null;
+  if (opts['candidate-dir'] !== undefined || (opts['published-dir'] !== undefined && (!only || scope))) {
+    if (typeof opts['candidate-dir'] !== 'string' || typeof opts['published-dir'] !== 'string') {
+      throw new Error('Payload comparison requires --published-dir and --candidate-dir');
+    }
+    payloadProbe = createPayloadProbe({
+      root, publishedDir: opts['published-dir'], candidateDir: opts['candidate-dir'], cli: opts['plugin-cli'],
+    });
+  }
+  const requirePayload = mode === 'plan' && (!only || scope !== null);
   const detections = detectChanges({
+    scope,
+    payloadProbe,
+    requirePayload,
     inventory: inv,
     graph,
     baseline,
@@ -241,11 +267,14 @@ function runPlanMode(root, opts, mode) {
   const hostCompatibilityPolicy = existsSync(policyPath)
     ? JSON.parse(readFileSync(policyPath, 'utf8'))
     : null;
-  if (opts.only !== undefined && (mode !== 'plan' || typeof opts.only !== 'string')) {
-    throw new Error('plan --only requires a comma-separated list of plugin IDs');
-  }
   const plan = buildReleasePlan({
-    only: opts.only?.split(',').map(id => id.trim()),
+    // Initial releases have no old payload of their own. Their retained
+    // providers still need signed dependency metadata or a verified archive.
+    githubReleases: typeof opts['github-releases'] === 'string'
+      ? JSON.parse(readFileSync(path.resolve(root, opts['github-releases']), 'utf8')) : null,
+    inspectPublished: payloadProbe?.published ?? (requirePayload ? () => null : null),
+    scope,
+    only: scope ? null : only,
     publishedDir: typeof opts['published-dir'] === 'string' ? path.resolve(root, opts['published-dir']) : null,
     inventory: inv,
     graph,
@@ -257,7 +286,7 @@ function runPlanMode(root, opts, mode) {
     strictNoManualVersionBump: opts['strict-no-manual-bump'] === true,
     enforceContractAudit: opts['enforce-contract-audit'] === true || Array.isArray(clientReleases),
     hostCompatibilityPolicy,
-    clientReleases,
+    clientReleases: clientReleases ?? (mode === 'plan' && hostCompatibilityPolicy ? [] : null),
     trustedClientKeys,
   });
   const format = opts.format === 'markdown' ? 'markdown' : 'json';
@@ -294,6 +323,7 @@ function runApplyPlan(root, opts) {
   const result = applyReleasePlanTransaction({
     repoRoot: root,
     plan: planDoc,
+    githubReleases: fetchComponentReleases,
     inventory: inv,
     dryRun,
   });
@@ -369,6 +399,7 @@ function runPublishDispatch(root, opts) {
     v2Bytes,
     v2SigBytes,
     requireV2Signature,
+    requirePayload: true,
     releaseStatePath: typeof opts['release-state'] === 'string' ? opts['release-state'] : 'market/release-state.json',
     planPath: typeof opts.plan === 'string' ? opts.plan : 'market/release-plan.json',
     policyPath: typeof opts.policy === 'string' ? opts.policy : 'market/host-compatibility.json',
@@ -595,7 +626,7 @@ export function runCli(argv) {
     process.stdout.write(`${USAGE}\n`);
     return 0;
   }
-  const opts = parseFlags(rest);
+  const opts = parseFlags(rest, command === 'release-pr');
   const root = opts.root ? path.resolve(String(opts.root)) : process.cwd();
   switch (command) {
     case 'inventory':
@@ -622,6 +653,11 @@ export function runCli(argv) {
       return runPlanMode(root, opts, 'pr-precheck');
     case 'plan':
       return runPlanMode(root, opts, 'plan');
+    case 'release-pr':
+      return runReleasePr(root, opts).then(result => {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        return ['BLOCKED', 'DEFERRED_WAITING_FOR_CLIENT'].includes(result.action) ? 1 : 0;
+      });
     case 'apply-plan':
       return runApplyPlan(root, opts);
     case 'verify-plan':

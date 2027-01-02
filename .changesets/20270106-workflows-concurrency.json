@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "20270106-workflows-concurrency",
+  "summary": "Keep independent workflows running when concurrent checkpoints advance the same journal.",
+  "changes": [
+    {
+      "plugin_id": "agistack.workflows",
+      "bump": "patch",
+      "reason": "Revalidate each run after a write collision, bound contention and preserve stale-claim and lease checks."
+    }
+  ]
+}

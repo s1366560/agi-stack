@@ -315,3 +315,29 @@ fn migration_preserves_cloud_claims_pending_retirements_and_legacy_automation_ow
     migrate(root, true).unwrap();
     assert_eq!(read(&path), flat);
 }
+
+#[test]
+fn retirement_stays_with_exact_member_through_migration_and_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE);
+    let mut original = legacy(&[OWNER]);
+    original["retired"][CHILD] = json!({
+        "generation": "retirement-one", "version": "1.0.0",
+        "signer_key_id": "publisher", "dir_sha256": "aa".repeat(32),
+        "data_write": 3, "requires_vault": true, "phase": "cleanup_pending",
+        "installed_dir_digest": null, "artifacts": ["bb".repeat(32)]
+    });
+    fs::write(&path, original.to_string()).unwrap();
+    for rollback in [false, true] {
+        assert!(migrate(dir.path(), rollback).is_some());
+        let ledger = InstalledVersionsLedger::try_load(&path).unwrap();
+        assert!(ledger.packages.contains_key(OWNER));
+        assert!(!ledger.packages.contains_key(CHILD));
+        assert_eq!(read(&path)["retired"], original["retired"]);
+    }
+    let mut conflict = legacy(&[OWNER, CHILD]);
+    conflict["retired"] = original["retired"].clone();
+    fs::write(&path, conflict.to_string()).unwrap();
+    assert!(InstalledVersionsLedger::migrate_offline(dir.path(), false).is_err());
+    assert_eq!(read(&path), conflict);
+}

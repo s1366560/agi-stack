@@ -1,5 +1,5 @@
 //! Executable architectural boundary snapshot suite for `agistack.opensky`
-//! and Host desktop primitives. Covers all 6 pinned Review Focus scenarios:
+//! and Host desktop primitives. Covers the pinned Review Focus scenarios:
 //!
 //! 1. `cloud_profile_rejects_opensky_and_has_no_desktop_port`
 //! 2. `parallel_v1_to_v2_upgrade_drains_open_approval_and_hands_off_singletons`
@@ -34,9 +34,7 @@ use opensky_boundary_support::{
     DesktopPortFixture,
 };
 
-// ---------------------------------------------------------------------------
 // Scenario 1: Cloud profile rejects agistack.opensky and has no DesktopPort
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn cloud_profile_rejects_opensky_and_has_no_desktop_port() {
@@ -112,11 +110,9 @@ async fn cloud_profile_rejects_opensky_and_has_no_desktop_port() {
     assert!(matches!(input_err, RuntimeError::Other(_)));
 }
 
-// ---------------------------------------------------------------------------
 // Scenario 2: Parallel V1 -> V2 upgrade drains open Approval Window & hands
 //             off singleton hotkeys/Tray cleanly without touching them during
 //             candidate preparation
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_v1_to_v2_upgrade_drains_open_approval_and_hands_off_singletons() {
@@ -369,10 +365,8 @@ async fn parallel_v1_to_v2_upgrade_drains_open_approval_and_hands_off_singletons
     );
 }
 
-// ---------------------------------------------------------------------------
 // Scenario 3: Failed V2 candidate leaves V1 hotkeys, Tray, bar, and live
 //             commands completely intact
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn failed_v2_candidate_leaves_v1_hotkeys_and_surfaces_intact() {
@@ -479,11 +473,9 @@ async fn failed_v2_candidate_leaves_v1_hotkeys_and_surfaces_intact() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Scenario 4: Disabling agistack.opensky OR revoking a desktop capability
 //             bumps DesktopEpoch, tears down all surfaces/leases, and
 //             releases held inputs
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disable_or_revoke_capability_bumps_epoch_and_destroys_all_surfaces() {
@@ -765,30 +757,34 @@ async fn disable_or_revoke_capability_bumps_epoch_and_destroys_all_surfaces() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Scenario 5: CuaClient and DesktopControlPort coexist under shared arbiter
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cua_and_opensky_coexist_under_shared_arbiter_without_interleaving() {
     run_cua_and_opensky_coexistence_scenario().await;
 }
 
-// ---------------------------------------------------------------------------
 // Scenario 6: Floating Bar AI turn through agistack.agent-runtime blocks shell
 //             tools, avoids double approval under WorkspaceWrite, and denies
 //             mutating desktop calls fail-closed under ReadOnly
-// ---------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn floating_bar_turn_through_agent_runtime_blocks_shell_tools_and_avoids_double_approval() {
-    run_floating_bar_agent_runtime_scenario().await;
+#[test]
+fn floating_bar_turn_through_agent_runtime_blocks_shell_tools_and_avoids_double_approval() {
+    // Exercise the nested desktop -> Agent -> desktop dispatch on a worker
+    // with the same stack as apps/host. libtest's small caller stack cannot
+    // accommodate the unoptimized approval and tool pipeline.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(if cfg!(debug_assertions) { 8 } else { 4 } * 1024 * 1024)
+        .enable_all()
+        .build()
+        .unwrap();
+    let turn = runtime.spawn(run_floating_bar_agent_runtime_scenario());
+    runtime.block_on(turn).unwrap();
 }
 
-// ---------------------------------------------------------------------------
 // Scenario 7: Native companion Drain-Then-Swap on V1 -> V2 open approval and
 //             Standby / scoped TogglePlugin CAS through PluginManager
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_companion_drain_then_swap_and_standby_lifecycle() {

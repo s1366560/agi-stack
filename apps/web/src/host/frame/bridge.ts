@@ -9,6 +9,7 @@ import { validateEventTopicPattern } from '@/services/hostEventStream';
 import { skillsFrame } from './skillsPage';
 import { invalidateSelectors, watchChatBindings, invalidateChatBinding } from './editorChannel';
 import { frameError, frameRoutes } from './frameRoutes';
+import { legacyChatKey } from '@/plugins/packages/surfacePolicy';
 import { agentTransport } from './agentTransport';
 import { frameGestures } from './gesture';
 import type { FrameBoot } from './types';
@@ -22,6 +23,7 @@ type Channel = {
   fail: () => void;
   slot?: string;
   channel?:string;
+  agentKey?:string;
   endpoint?:(method:unknown,args:unknown,gesture:boolean)=>unknown;
   planEvent?:(event:unknown,value:unknown,ok?:unknown)=>void;
   fit?:(height:number)=>void;
@@ -47,10 +49,10 @@ function record(input:unknown): input is Record<string,unknown> {
   return !!input && typeof input === 'object' && !Array.isArray(input);
 }
 
-export function connectFrame({sdk, surface, name, channel, endpoint, props, fail, width, send, planEvent, fit, ready, slot, gesture, incompatible, popup, guard}: Channel, port:MessagePort, signal:AbortSignal) {
+export function connectFrame({sdk, surface, name, channel, agentKey=legacyChatKey, endpoint, props, fail, width, send, planEvent, fit, ready, slot, gesture, incompatible, popup, guard}: Channel, port:MessagePort, signal:AbortSignal) {
   const subscriptions = new Map<number,()=>void>();
   const skills = skillsFrame(sdk,surface,name,signal);
-  const transport = channel === 'agent' && surface === 'views' && name === 'chat' &&
+  const transport = channel === 'agent' && surface === 'views' && name === agentKey &&
     sdk.pluginId === 'agistack.agent-runtime' ? agentTransport(sdk,signal,send,gesture) : undefined;
   if (transport) watchChatBindings(signal, method => send({type:'channel', data:{method, args:[]}}));
   const permissionEditor = surface==='settings' && sdk.pluginId==='agistack.agent-runtime';

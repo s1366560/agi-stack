@@ -156,7 +156,7 @@ export async function startHost(opts = {}) {
 
     spec = buildHostSpawnSpec({ ...opts, dataDir, workspaceDir });
 
-    child = spawn(spec.binPath, spec.args, {
+    child = opts.spawnHost ? opts.spawnHost(spec,{dataDir,workspaceDir}) : spawn(spec.binPath, spec.args, {
       cwd: workspaceDir,
       env: spec.env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -237,6 +237,7 @@ export async function startHost(opts = {}) {
   } catch (err) {
     if (child) {
       await terminateChildProcess(child);
+      opts.stopped?.(child);
     }
     if (ownedDirs && !opts.keepDirsOnFailure) {
       await ownedDirs.cleanup();
@@ -262,7 +263,7 @@ export async function startHost(opts = {}) {
 
     let body = reqOpts.body;
     if (reqOpts.json !== undefined) {
-      body = JSON.stringify(reqOpts.json);
+      body = JSON.stringify(opts.prepareBody ? opts.prepareBody(reqOpts.json) : reqOpts.json);
       if (!headers['Content-Type'] && !headers['content-type']) {
         headers['Content-Type'] = 'application/json';
       }
@@ -321,6 +322,7 @@ export async function startHost(opts = {}) {
     if (stopped) return;
     stopped = true;
     await terminateChildProcess(child);
+    opts.stopped?.(child);
     if (ownedDirs && !keepDirs) {
       await ownedDirs.cleanup();
     }
@@ -393,8 +395,11 @@ export async function startHost(opts = {}) {
       );
       if (result.status === 'done' && result.cluster_sync?.status === 'degraded') {
         const sync = result.cluster_sync;
+        const failures = (sync.replicas ?? []).filter(row => row.sync_phase === 'degraded')
+          .map(({replica_id, applied_revision, last_error}) => ({replica_id, applied_revision, last_error}));
         throw new Error(`Plugin task ${taskId} committed but cluster sync degraded: ` +
-          `${sync.degraded_replicas}/${sync.active_replicas} replicas at revision ${sync.desired_revision}`);
+          `${sync.degraded_replicas}/${sync.active_replicas} replicas at revision ${sync.desired_revision} ` +
+          JSON.stringify(failures));
       }
       return result;
     },

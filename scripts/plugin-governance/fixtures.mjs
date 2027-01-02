@@ -1,6 +1,7 @@
 // Reusable synthetic workspace fixtures for offline governance TDD & acceptance tests.
+import { LINUX_TARGETS, restrictedMcp } from './restricted-mcp.mjs';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
@@ -261,3 +262,83 @@ export function createSyntheticWorkspace(t, opts = {}) {
 
   return { root, write, buildBaseline, writeChangeset, MULTI_PLATFORM_TARGETS };
 }
+
+// Offline subprocess double for the Rust payload-digest command. The caller
+// chooses the archive receipts, including missing and malformed payload cases.
+export function archiveFixtureArgs(fx, state, { unchanged = [], missing = [] } = {}) {
+  const published = 'target/published';
+  const candidates = 'target/candidates';
+  const cli = 'target/mock-plugin';
+  fx.write(cli, `#!/usr/bin/env node
+const fs = require('node:fs');
+const [command, subcommand, archive, flag, keys] = process.argv.slice(2);
+if (command !== 'plugin' || subcommand !== 'payload-digest') process.exit(1);
+if (archive.includes('published') && (flag !== '--trusted-keys' || !fs.existsSync(keys))) process.exit(1);
+process.stdout.write(fs.readFileSync(archive));
+`);
+  chmodSync(path.join(fx.root, cli), 0o755);
+  const inventory = loadWorkspaceInventory(fx.root);
+  for (const [id, entry] of Object.entries(state.packages)) {
+    const version = entry.release_tag?.split('@').at(-1) ?? entry.latest_stable_version;
+    const name = `${id}-${version}.agipkg`;
+    const program_variants = Object.fromEntries(
+      inventory.byId.get(id).mcpPrograms.map((program) => [
+        program, restrictedMcp(inventory.byId.get(id).manifest) ? LINUX_TARGETS : MULTI_PLATFORM_TARGETS,
+      ]),
+    );
+    const plugin = inventory.byId.get(id);
+    const prior = {
+      dependency_metadata: { dependencies: plugin.dependencies, provides: plugin.manifest?.provides ?? [],
+        events: plugin.manifest?.events, delivery: plugin.manifest?.delivery },
+      plugin_id: id, version, checksums_sha256: 'a'.repeat(64),
+      archive_sha256: entry.archive_sha256, signer_key_id: entry.signer_key_id,
+      trusted: true, program_variants,
+    };
+    fx.write(`${published}/${name}`, JSON.stringify(prior));
+    if (missing.includes(id)) continue;
+    fx.write(`${candidates}/${name}`, JSON.stringify({
+      ...prior,
+      trusted: false,
+      signer_key_id: null,
+      archive_sha256: 'b'.repeat(64),
+      checksums_sha256: (unchanged.includes(id) ? 'a' : 'b').repeat(64),
+    }));
+  }
+  return ['--published-dir', published, '--candidate-dir', candidates, '--plugin-cli', cli];
+}
+
+export const DESKTOP_020_POLICY = {
+  schema_version: 1,
+  host_releases: [
+    {
+      id: 'desktop-0.2.0',
+      host_version: '0.2.0',
+      client_version: '0.2.0',
+      host_api: '0.2.0',
+      max_schema_version: '2.2',
+      channel: 'stable',
+      capabilities: ['execution:process'],
+      service_contracts: { bot: ['2.0.0'] },
+    },
+  ],
+  legacy_v1_caps: { 'agistack.bot': '0.3.7' },
+  legacy_v1_allowed_versions: { 'agistack.bot': ['0.3.7', '0.3.6'] },
+  legacy_v1_upgrade_notes: {},
+  package_overrides: {
+    'agistack.bot@0.3.6': {
+      expected_sha256: 'be20cdb893be31779befeb4d0e853ea1cee8e7395c8e7218e013be6df5c5efd5',
+      service_contracts: { bot: '^2.0.0' },
+      verified_baselines: ['desktop-0.2.0'],
+    },
+    'agistack.bot@0.3.7': {
+      expected_sha256: '2a4eabf7e134401f3ff80898c4f19be7d660079aef7596554a48268c31c0676d',
+      service_contracts: { bot: '^2.0.0' },
+      verified_baselines: ['desktop-0.2.0'],
+    },
+    'agistack.bot@0.4.0': {
+      service_contracts: { bot: '^2.1.0' },
+      min_host_version: '0.3.0',
+      min_client_version: '0.3.0',
+    },
+  },
+};

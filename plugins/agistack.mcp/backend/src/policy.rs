@@ -1,4 +1,5 @@
 //! Stateless MCP tool policy, evaluated by the selected signed guest.
+use agistack_plugin_sdk::PluginError;
 use serde_json::Value;
 
 const PREFIX: &str = "";
@@ -15,6 +16,30 @@ fn qualified_name(name: &Value) -> Result<(&str, &str)> {
         return Err("invalid MCP tool");
     }
     Ok((server, tool))
+}
+
+// MCP transport failures and LSP isError responses use different wire
+// formats. Preserve the error class without forwarding peer-supplied detail.
+pub fn invocation_error(topic: &str, err: PluginError) -> PluginError {
+    // The host authorizes a workspace-bound tool for one root. If the
+    // sidecar has moved, the old approval cannot authorize the new root.
+    const STALE_WORKSPACE: &str = "MCP workspace changed after authorization";
+    if err.code == "event_request" && err.message == STALE_WORKSPACE {
+        return PluginError::new("permission_denied", STALE_WORKSPACE);
+    }
+    let message = err
+        .message
+        .trim_start_matches("runtime error: ")
+        .trim_start_matches("tool error: ");
+    if err.code == "event_request"
+        && (message.starts_with("MCP protocol error (")
+            || (topic == "tools.invoke.mcp__agistack_lsp__lsp"
+                && message.starts_with("LSP protocol error: ")))
+    {
+        PluginError::new("protocol_error", "protocol error")
+    } else {
+        err
+    }
 }
 
 pub fn process(operation: &str, mut input: Value) -> Result<Value> {
@@ -60,6 +85,42 @@ pub fn process(operation: &str, mut input: Value) -> Result<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn protocol_failures_expose_only_their_class_and_preserve_authorization_errors() {
+        let lsp = "tools.invoke.mcp__agistack_lsp__lsp";
+        let other = "tools.invoke.mcp__example__lookup";
+        let stale = "MCP workspace changed after authorization";
+        let denied = invocation_error(lsp, PluginError::new("event_request", stale));
+        assert_eq!(denied.code, "permission_denied");
+        assert_eq!(denied.message, stale);
+        let spoof = PluginError::new("event_request", format!("{stale} private directory"));
+        assert_eq!(invocation_error(lsp, spoof).code, "event_request");
+        let detail = "tool error: tool error: LSP protocol error: private workspace";
+        for (topic, message) in [
+            (lsp, detail),
+            (
+                other,
+                "tool error: MCP protocol error (-32603): private peer data",
+            ),
+        ] {
+            let err = invocation_error(topic, PluginError::new("event_request", message));
+            assert_eq!(err.code, "protocol_error");
+            assert_eq!(err.message, "protocol error");
+        }
+        for (topic, code, message) in [
+            (other, "event_request", detail),
+            (lsp, "permission_denied", detail),
+            (
+                lsp,
+                "event_request",
+                "unrelated message: LSP protocol error: failed",
+            ),
+        ] {
+            let err = invocation_error(topic, PluginError::new(code, message));
+            assert_eq!(err.code, code);
+        }
+    }
+
     #[test]
     fn unnamed_descriptions_fall_back_to_the_tool_and_server() {
         let item = json!({"name":"mcp__node__lookup","description":"   "});

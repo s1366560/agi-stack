@@ -8,6 +8,13 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 pub fn process(operation: &str, input: Value) -> Result<Value> {
     match operation {
+        "model.probe" | "model.realtime" | "model.defaults" | "model.auto" | "model.router"
+        | "model.order" => super::routing::decide(operation, input),
+        "model.catalog" => {
+            let page = serde_json::from_value(input).map_err(|_| "invalid catalog page")?;
+            serde_json::to_value(super::catalog::select(page))
+                .map_err(|_| "invalid catalog selection")
+        }
         "model.request" => request(serde_json::from_value(input).map_err(|_| "invalid request")?),
         "model.event" => event(serde_json::from_value(input).map_err(|_| "invalid event")?),
         _ => Err("unsupported model operation"),

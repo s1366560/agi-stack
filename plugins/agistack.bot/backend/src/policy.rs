@@ -2,6 +2,20 @@
 use agistack_bot_contracts::decisions::{contract, instruction};
 use serde_json::{json, Value};
 
+// A due tick revalidates the live account. Its owner may have been promoted
+// since a restricted key queued the job. Never substitute that new authority.
+pub(crate) fn same_actor(saved: &Value, live: &Value) -> bool {
+    let local = |p: &Value| match p["auth_method"].as_str()? {
+        "system" | "local_ipc" => Some(true),
+        "jwt" | "api_key" | "device_token" | "event_bus" | "event_bus_superadmin" => Some(false),
+        _ => None,
+    };
+    saved["role"]
+        .as_str()
+        .is_some_and(|role| !role.is_empty() && live["role"] == role)
+        && local(saved).is_some_and(|domain| local(live) == Some(domain))
+}
+
 pub(crate) fn process(topic: &str, input: Value) -> Result<Value, &'static str> {
     match topic {
         "bot.receive" => {
@@ -45,6 +59,28 @@ pub(crate) fn process(topic: &str, input: Value) -> Result<Value, &'static str> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resumed_work_never_inherits_a_higher_role_or_a_different_identity_domain() {
+        let actor = |role: &str, method: &str| json!({"role":role, "auth_method":method});
+        assert!(same_actor(
+            &actor("owner", "local_ipc"),
+            &actor("owner", "system")
+        ));
+        assert!(same_actor(
+            &actor("member", "jwt"),
+            &actor("member", "event_bus")
+        ));
+        assert!(!same_actor(
+            &actor("member", "api_key"),
+            &actor("owner", "event_bus")
+        ));
+        assert!(!same_actor(
+            &actor("owner", "jwt"),
+            &actor("owner", "system")
+        ));
+        assert!(!same_actor(&Value::Null, &Value::Null));
+    }
+
     #[test]
     fn decisions_explain_evidence_limits_without_widening_tool_permissions() {
         for (observe, direct, report, guidance) in [

@@ -1,6 +1,5 @@
 use super::*;
 use sha2::{Digest, Sha256};
-use std::path::{Component, Path};
 
 fn check(ok: bool, msg: &str) -> Result<()> {
     if ok {
@@ -67,16 +66,8 @@ impl Runtime {
         let key = &caller.owner;
         b.name = b.name.trim().into();
         check(!b.name.is_empty() && b.name.len() <= 256, "invalid name")?;
-        let workspace = Path::new(&b.workspace);
         check(
-            !b.workspace.contains('\0')
-                && workspace.components().all(|part| match part {
-                    Component::Normal(_) | Component::CurDir => true,
-                    Component::ParentDir => false,
-                    Component::RootDir | Component::Prefix(_) => {
-                        workspace.is_absolute() && workspace.parent().is_some()
-                    }
-                }),
+            workspace_path::valid_workspace(&b.workspace),
             "invalid workspace",
         )?;
         let bindings = self

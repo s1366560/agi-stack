@@ -1,7 +1,7 @@
 //! The scheduler, not the model, attests to placement in this chat. An
 //! accepted schedule is not delivery and delivery is not a user read receipt.
 use super::*;
-use agistack_runtime::journal::JournalQuery;
+use crate::journal::JournalQuery;
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {

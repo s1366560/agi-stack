@@ -231,7 +231,8 @@ async function mount(boot: FrameBoot, port: MessagePort) {
   let selectorVersion = 0;
   const registerCloseGuard = boot.surface === 'settings' ? guestEditor(send) : undefined;
   const providerUi = bindings ? {...ui,ports:{version:1,bindings}} : ui;
-  const { Provider, reconnect } = guestProvider(providerUi,boot.providerPort,sdk,boot.props.canOpen === true,page);
+  const { Provider, reconnect } = guestProvider(providerUi,boot.providerPort,sdk,boot.props.canOpen === true,page,
+    boot.surface === 'views' && !boot.channel ? boot.name : undefined);
   const { Hydration, hydrate } = guestHydration(ui,boot.hydrationPort,sdk);
   if (boot.hydrationPort || (plan && boot.props.planRole === 'controller')) send('labels',ui?.translations);
   const app = createRoot(root, {onUncaughtError:() => send('failed')});

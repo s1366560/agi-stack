@@ -464,10 +464,16 @@ async fn seed_retirement_retries_after_restart_before_same_archive_can_rejoin() 
     *pair.backend.local_vault.lock().unwrap() = true;
     pm.kernel.attach_secret_port(vault.clone());
     let pkg = [root.join(format!("{PANEL_ID}.agipkg"))];
-    assert!(pm.provision_missing(&pkg).await.is_err());
+    assert_eq!(
+        pm.provision_missing(&pkg).await.unwrap_err(),
+        "lost retirement transaction"
+    );
+    assert!(pm.ledger.read().unwrap().pending_seed_retirement.is_some());
+    assert!(pm.parallel_installation(PANEL_ID).is_none());
     assert_eq!(vault.0.load(Ordering::Relaxed), 0);
     *pair.backend.fail_commit.lock().unwrap() = false;
     pm.provision_missing(&pkg).await.unwrap();
+    assert!(pm.ledger.read().unwrap().pending_seed_retirement.is_none());
     let second = pm.parallel_installation(PANEL_ID).unwrap();
     assert_ne!(first, second);
     drop(pm.lock_profile().await.unwrap());

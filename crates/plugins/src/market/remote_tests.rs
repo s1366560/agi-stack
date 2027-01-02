@@ -6,28 +6,28 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::*;
 
 #[test]
-fn official_market_defaults_to_v2_and_migrates_legacy_configs_without_resetting_user_choices() {
+fn official_market_defaults_to_v3_and_migrates_legacy_configs_without_resetting_user_choices() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path();
 
-    // 1. Brand-new profile defaults to official signed v2 URL.
+    // 1. Brand-new profile defaults to official signed v3 URL.
     let fresh = PluginMarketService::open(profile).list_indexes();
     let official = default_github_index();
     assert_eq!(
         official.url,
-        "https://s1366560.github.io/agi-stack/v2/index.json"
+        "https://s1366560.github.io/agi-stack/v3/index.json"
     );
     assert!(official.enabled);
     assert_eq!(official.priority, 0);
     assert!(official.public_key.is_some());
     assert_eq!(fresh[0], official);
     assert_eq!(
-        official_v1_fallback_url(&official),
-        Some("https://s1366560.github.io/agi-stack/index.json")
+        official_fallback_url(&official),
+        Some("https://s1366560.github.io/agi-stack/v2/index.json")
     );
 
     // 2. Real Desktop 0.2.0 persisted market-indexes.json (agi-stack/index.json + pinned official key)
-    //    migrates cleanly to v2 while preserving custom name, priority, and opt-out (enabled=false).
+    //    migrates cleanly to v3 while preserving custom name, priority, and opt-out (enabled=false).
     let real_020_json = serde_json::json!([
         {
             "id": "agistack-github",
@@ -103,8 +103,13 @@ fn official_market_defaults_to_v2_and_migrates_legacy_configs_without_resetting_
         PluginMarketService::open(profile).list_indexes()
     };
     assert!(save(&legacy_demos).contains(&expected));
+    let old_v2 = MarketIndexConfig {
+        url: "https://s1366560.github.io/agi-stack/v2/index.json".into(),
+        ..legacy_demos.clone()
+    };
+    assert!(save(&old_v2).contains(&expected));
 
-    // 5. Disk cache isolation: migrated v2 URL never collides with stale 0.2.0 v1 cache.
+    // 5. Disk cache isolation: migrated v3 URL never collides with stale 0.2.0 v1 cache.
     let service = PluginMarketService::open(profile);
     let legacy_v1_entry = MarketIndexConfig {
         url: "https://s1366560.github.io/agi-stack/index.json".into(),
@@ -155,7 +160,7 @@ fn official_market_defaults_to_v2_and_migrates_legacy_configs_without_resetting_
         },
     ] {
         assert!(save(&custom).contains(&custom));
-        assert_eq!(official_v1_fallback_url(&custom), None);
+        assert_eq!(official_fallback_url(&custom), None);
     }
 }
 
@@ -422,10 +427,11 @@ async fn official_v2_fetch_falls_back_to_signed_v1_strictly_on_404_or_410_and_fa
         server.abort();
     }
 
-    // Case 8: v2 200 with valid sig but unknown schema_version (even if version==1) or version==3
-    //         MUST fail closed and NEVER fall back to v1.
+    // Case 8: A signed response with an unknown schema, inconsistent version
+    // or a v3 catalog missing its policy must never fall back to v1.
     for unknown_doc in [
         serde_json::json!({ "schema_version": 99, "version": 1, "packages": [] }),
+        serde_json::json!({ "schema_version": 4, "version": 4, "packages": [] }),
         serde_json::json!({ "schema_version": 3, "version": 3, "packages": [] }),
         serde_json::json!({ "schema_version": 2, "version": 99, "packages": [] }),
         serde_json::json!({ "schema_version": "future", "version": 1, "packages": [] }),
@@ -450,10 +456,14 @@ async fn official_v2_fetch_falls_back_to_signed_v1_strictly_on_404_or_410_and_fa
             )
             .await
             .unwrap_err();
-        assert!(
-            err.contains("schema_version") || err.contains("unsupported"),
-            "expected schema/version rejection, got: {err}"
-        );
+        if unknown_doc["schema_version"] == 3 {
+            assert!(err.contains("invalid market policy"), "{err}");
+        } else {
+            assert!(
+                err.contains("schema_version") || err.contains("unsupported"),
+                "expected schema/version rejection, got: {err}"
+            );
+        }
         assert!(!hits.lock().unwrap().iter().any(|p| p == "/index.json"));
         server.abort();
     }
@@ -518,7 +528,7 @@ async fn stale_cache_never_masks_signature_or_unknown_schema_errors() {
         "index signature verification failed: bad sig"
     ));
     assert!(!cache::allows_stale_fallback(
-        "$.schema_version: unsupported index schema_version 99, expected 1 or 2"
+        "$.schema_version: unsupported index schema_version 99, expected 1, 2 or 3"
     ));
     assert!(!cache::allows_stale_fallback(
         "$.version: unsupported index format 3, expected 1"

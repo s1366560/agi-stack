@@ -265,6 +265,9 @@ impl PgPluginRegistryStore {
         let mut candidate_retired_shas: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         if !touched_plugins.is_empty() {
+            for id in &touched_plugins {
+                super::retirement::lock_namespace(&mut tx, id).await?;
+            }
             let plugin_list: Vec<&str> = touched_plugins.into_iter().collect();
             let prev_rows: Vec<(String, Option<String>)> = sqlx::query_as(
                 "SELECT current_archive_sha256, previous_archive_sha256
@@ -342,6 +345,8 @@ impl PgPluginRegistryStore {
             .await
             .map_err(|e| CoreError::Storage(format!("pg clear re-referenced gc_after_ms: {e}")))?;
         }
+
+        self.prepare_retirement(&mut tx, mutation).await?;
 
         for pkg in &mutation.upsert_packages {
             sqlx::query(

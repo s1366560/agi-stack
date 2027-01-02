@@ -194,3 +194,102 @@ test('a CUA fixture binary is isolated from the unsigned checkout cache and othe
     assert.deepEqual(readdirSync(cache), []);
   }
 });
+
+test('stream and checkpoint fixtures keep v2 services isolated from v3 signed builds', async t => {
+  const {streamPackages} = await import('../tests/e2e/lib/stream_upgrade.mjs');
+  const {serialReleases} = await import('../tests/e2e/lib/agent_upgrade.mjs');
+  const {kit, cli, cache} = fixture(t);
+  const built = [];
+  const publisher = kit({cli(command, file, ...args) {
+    if (command === 'pack') {
+      const source = name => readFileSync(join(file, name), 'utf8');
+      const manifest = source('agistack-plugin.toml');
+      const version = text => text.match(/^version = "([^"]+)"$/m)?.[1];
+      const cargo = source('backend/Cargo.toml');
+      assert.equal(version(cargo), version(manifest));
+      if (cargo.includes('[workspace]')) {
+        const section = text => text.split(/(?=^\[)/m).find(block => block.startsWith('[profile.release]'))
+          ?.split(/\r?\n/).filter(line => line.trim() && !line.trim().startsWith('#'));
+        const expected = section(readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8'));
+        assert.ok(expected?.length > 1);
+        assert.deepEqual(section(cargo), expected);
+        assert.doesNotMatch(cargo, /\[profile\.release\.package\./);
+      }
+      built.push({manifest, guest:source('backend/src/guest.rs')});
+    }
+    cli(command, file, ...args);
+  }});
+  await streamPackages(publisher, {legacy:true});
+  serialReleases(publisher);
+  assert.deepEqual(readdirSync(cache).sort(), ['agent-runtime', 'llm-router']);
+  assert.equal(built.length, 9);
+  const services = built.filter(row => row.manifest.includes('event:request:host.service.'));
+  assert.equal(services.length, 5);
+  for (const {manifest, guest} of services) {
+    assert.doesNotMatch(manifest, /\[delivery\]|host_port:|parallel = true/);
+    assert.match(manifest, /\[compatibility.service_contracts\]/);
+    assert.match(guest, /delegate_service!|__agistack_service_v1_agent-runtime/);
+    if (manifest.includes('id = "agistack.agent-runtime"')) {
+      if (manifest.includes('version = "0.2.6"')) {
+        assert.match(manifest, /agent-runtime = "\^1\.0\.0"/);
+        assert.doesNotMatch(manifest, /cua\.permission\.(check|review)/);
+      } else {
+        assert.match(manifest, /agent-runtime = "\^1\.2\.0"/);
+        assert.match(manifest, /"event:request:cua\.permission\.review"/);
+      }
+    }
+  }
+  assert.equal(services.filter(row => row.guest.includes('injected activation fault')).length, 1);
+  for (const {manifest} of built.filter(row => !services.includes(row))) {
+    assert.match(manifest, /schema_version = "3.0"/);
+    assert.match(manifest, /host_port:(harness|model_provider):v1/);
+    if (manifest.includes('host_port:harness:v1')) {
+      assert.match(manifest, /"event:request:cua\.permission\.review"/);
+    }
+  }
+});
+
+test('explicit pack budget extends only cold builds, lock waits and release test deadlines', async () => {
+  const {packTimeout, releaseTimeout} = await import('../tests/e2e/lib/signed_packages.mjs');
+  for (const value of ['', 'abc', '0', '-1', '12junk', '2147483648']) {
+    assert.equal(packTimeout('pack', value), 300_000);
+    assert.equal(releaseTimeout(600_000, 4, value), 600_000);
+  }
+  assert.equal(packTimeout('pack', '900000'), 900_000);
+  assert.equal(packTimeout('sign', '900000'), 300_000);
+  assert.equal(releaseTimeout(600_000, 4, '900000'), 3_000_000);
+  assert.equal(releaseTimeout(600_000, 4, '1'), 600_000);
+  assert.equal(releaseTimeout(600_000, 4, '2147483647'), 2_147_483_647);
+});
+
+test('checkout releases reuse only unmodified first versions', async t => {
+  const {release} = await import('../tests/e2e/lib/stream_upgrade.mjs');
+  const {kit, cache, calls} = fixture(t);
+  const ids = ['bot', 'bot-agent-bridge', 'bot-acp', 'rightbar'];
+  for (const id of ids) {
+    release(kit(), id, [], false);
+    release(kit(), id, [], false);
+  }
+  assert.deepEqual(readdirSync(cache).sort(), [...ids].sort());
+  assert.equal(calls.filter(call => call === 'pack').length, ids.length * 3);
+  release(kit(), 'bot', [], false, {firstManifest:source => source + '\n# variant\n'});
+  assert.equal(calls.filter(call => call === 'pack').length, ids.length * 3 + 2);
+});
+
+test('CUA helper overrides stay private even when install and release use the same publisher', async t => {
+  const {release} = await import('../tests/e2e/lib/stream_upgrade.mjs');
+  const {kit, cache} = fixture(t);
+  const publisher = kit();
+  const helper = join(publisher.stage, 'helper');
+  writeFileSync(helper, 'dedicated binary');
+  publisher.options.env.AGISTACK_CUA_HELPER_BIN = helper;
+  const installed = publisher.pack('cua');
+  const [one, two] = release(publisher, 'cua', [], false);
+  for (const pkg of [installed, one, two]) {
+    const programs = join(readFileSync(pkg, 'utf8').split(' signed by ')[0], 'programs');
+    const [target] = readdirSync(programs);
+    const [binary] = readdirSync(join(programs, target));
+    assert.equal(readFileSync(join(programs, target, binary), 'utf8'), 'dedicated binary');
+  }
+  assert.deepEqual(readdirSync(cache), []);
+});

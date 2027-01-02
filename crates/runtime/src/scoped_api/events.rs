@@ -4,6 +4,30 @@ use crate::event_bus::{EventBailHandler, Registration, SubscriptionOptions};
 use crate::{topic_matches, DispatchMode, PLUGIN_SCHEMA_VERSION_V2};
 
 impl ScopedHostApi {
+    pub fn on_execution_end(&self, callback: impl FnOnce() + Send + 'static) -> RuntimeResult<()> {
+        self.kernel.events().on_execution_end(callback)
+    }
+
+    pub fn execution_principal(&self) -> Option<PrincipalContext> {
+        self.kernel.events().execution_principal()
+    }
+
+    pub fn execution_identity(&self) -> Option<crate::event_bus::ExecutionIdentity> {
+        self.kernel.events().execution_identity()
+    }
+
+    pub fn same_execution(&self, owner: &crate::event_bus::ExecutionIdentity) -> bool {
+        owner.matches(self.kernel.events())
+    }
+
+    pub fn require_execution_capability(&self, capability: &str) -> RuntimeResult<()> {
+        let tenant = self.kernel.events().execution_tenant();
+        self.require_capability(
+            tenant.as_deref().unwrap_or_else(|| self.mount_tenant()),
+            capability,
+        )
+    }
+
     /// Recheck a grant on a blocking worker, including after waiting for a
     /// file lock. The callback cannot extend the originating execution.
     pub fn capability_check(
@@ -114,6 +138,23 @@ impl ScopedHostApi {
         }
         let cap = format!("event:subscribe:{pattern}");
         self.require_capability(&tenant_scope, &cap)?;
+        if let Some(table) = self.private_operations()? {
+            return table.handle(
+                pattern,
+                cap,
+                Arc::new(move |env| {
+                    let handler = handler.clone();
+                    let allowed = tenant_scope == "*" || tenant_scope == env.tenant_id;
+                    Box::pin(async move {
+                        if !allowed {
+                            return Err(RuntimeError::Other("subscription tenant mismatch".into()));
+                        }
+                        handler(env).await;
+                        Ok(Value::Null)
+                    })
+                }),
+            );
+        }
         let api = self.clone();
         self.kernel.events().subscribe_ordered_in(
             self.scope(),
@@ -126,6 +167,9 @@ impl ScopedHostApi {
             Arc::new(move |env| {
                 let (api, cap, handler) = (api.clone(), cap.clone(), handler.clone());
                 Box::pin(async move {
+                    let Ok(_invocation) = api.effects.admissions.enter() else {
+                        return;
+                    };
                     if api
                         .check_operation(&env.to_principal(), &cap)
                         .await
@@ -149,6 +193,9 @@ impl ScopedHostApi {
         let topic = topic.into();
         let cap = format!("event:handle:{topic}");
         self.require_capability(self.mount_tenant(), &cap)?;
+        if let Some(table) = self.private_operations()? {
+            return table.handle(topic, cap, handler);
+        }
         let owner = Arc::new(self.clone());
         let api = owner.clone();
         self.kernel.events().handle_scoped(
@@ -158,6 +205,7 @@ impl ScopedHostApi {
                 let (api, cap, handler) = (api.clone(), cap.clone(), handler.clone());
                 Box::pin(async move {
                     let principal = env.to_principal();
+                    let _invocation = api.effects.admissions.enter()?;
                     api.check_operation(&principal, &cap).await?;
                     env.bind_native_service(api.service.is_some());
                     let result = handler(env).await;
@@ -189,6 +237,7 @@ impl ScopedHostApi {
                 let (api, cap, handler) = (api.clone(), cap.clone(), handler.clone());
                 Box::pin(async move {
                     let principal = env.to_principal();
+                    let _invocation = api.effects.admissions.enter()?;
                     api.check_operation(&principal, &cap).await?;
                     let result = handler(env).await;
                     if api.manifest.runtime.parallel {
@@ -207,6 +256,15 @@ impl ScopedHostApi {
         topic: String,
         payload: Value,
     ) -> RuntimeResult<EventEnvelope> {
+        // A Wasm request may choose a payload. Desktop decisions must use
+        // the failed operation's server-side target and reviewed revision.
+        if topic == super::desktop::REVIEW_TOPIC {
+            return Err(RuntimeError::PermissionDenied {
+                plugin: self.plugin_id.clone(),
+                capability: format!("event:request:{topic}"),
+                reason: "desktop review requires an authenticated receipt".into(),
+            });
+        }
         self.require_capability(&principal.tenant_id, &format!("event:request:{topic}"))?;
         Ok(EventEnvelope::new(
             topic,
@@ -235,9 +293,29 @@ impl ScopedHostApi {
         topic: impl Into<String>,
         payload: Value,
     ) -> RuntimeResult<Value> {
+        self.events_request_with_origin(principal, topic, payload, crate::ResourceOrigin::None)
+            .await
+    }
+
+    pub async fn events_request_with_origin(
+        &self,
+        principal: &PrincipalContext,
+        topic: impl Into<String>,
+        payload: Value,
+        origin: crate::ResourceOrigin,
+    ) -> RuntimeResult<Value> {
         let env = self.request_envelope(principal, topic.into(), payload)?;
         let topic = env.topic.clone();
-        let result = self.kernel.events().request_in(self.scope(), env).await;
+        let result = if let Some(resource) = self.resource_handler(&topic)? {
+            let reply = resource(principal.clone(), env.payload, origin).await;
+            self.resource_handler(&topic)?;
+            reply
+        } else if topic == crate::sandbox_duplex::HOST_DUPLEX {
+            self.sandbox_duplex_call(principal, env.payload, &origin)
+                .await
+        } else {
+            self.kernel.events().request_in(self.scope(), env).await
+        };
         if self.manifest.runtime.parallel {
             self.require_capability(&principal.tenant_id, &format!("event:request:{topic}"))?;
         }
@@ -342,14 +420,14 @@ impl ScopedHostApi {
             scope => bus.request_snapshot_in(scope, principal),
         };
         let (owner, registration) = snapshot
-            .provider_registration(self.scope(), topic, dependency)
+            .provider_registration(self.scope(), topic, dependency, &self.manifest)
             .ok_or_else(denied)?;
         let response = self
             .stamped_request(principal, &owner, topic, payload, Some(registration))
             .await?;
         self.require_capability(&principal.tenant_id, &grant)?;
         if snapshot
-            .provider_registration(self.scope(), topic, dependency)
+            .provider_registration(self.scope(), topic, dependency, &self.manifest)
             .is_none_or(|(current, _)| current != owner)
         {
             return Err(denied());
@@ -369,7 +447,7 @@ impl ScopedHostApi {
         let unavailable = || RuntimeError::Other("bound event source unavailable".into());
         let source = self.execution_activation(target).ok_or_else(unavailable)?;
         let reply = if let Some(registration) = registration {
-            let env = EventEnvelope::new(topic, self.plugin_id.clone(), principal, payload);
+            let env = self.request_envelope(principal, topic.into(), payload)?;
             self.kernel
                 .events()
                 .request_bound(self.scope(), env, registration)
@@ -414,6 +492,18 @@ impl ScopedHostApi {
         let topic = topic.into();
         let cap = format!("event:intercept:{topic}");
         self.require_capability(self.mount_tenant(), &cap)?;
+        if let Some(table) = self.private_operations()? {
+            return table.handle(
+                topic,
+                cap,
+                Arc::new(move |env| {
+                    middleware(
+                        env,
+                        Box::new(|next| Box::pin(async move { Ok(next.payload) })),
+                    )
+                }),
+            );
+        }
         // Plan Mode is a property of an Agent session. This must happen
         // before resolving its pinned document, including for older guests.
         let session_plan = topic == "tools.pipeline"
@@ -442,6 +532,13 @@ impl ScopedHostApi {
                         return next(env).await;
                     }
                     let principal = env.to_principal();
+                    let _invocation = match api.effects.admissions.enter() {
+                        Ok(invocation) => invocation,
+                        // Draining a tool removes it from discovery without
+                        // interrupting other providers or nested calls.
+                        Err(_) if cap == "event:intercept:tools.catalog" => return next(env).await,
+                        Err(error) => return Err(error),
+                    };
                     api.check_operation(&principal, &cap).await?;
                     let result = handler(env, next).await;
                     if api.manifest.runtime.parallel {
@@ -532,21 +629,21 @@ impl ScopedHostApi {
     ) -> RuntimeResult<String> {
         let denied = || RuntimeError::Other("no matching provider".into());
         self.require_capability(tenant, &format!("event:request:{topic}"))?;
-        if !self
-            .manifest
-            .dependencies
-            .iter()
-            .any(|d| d.target == capability)
-        {
-            return Err(denied());
-        }
         let id = self
             .kernel
             .events()
             .handler_owner(self.scope(), topic)
             .ok_or_else(denied)?;
         let provider = self.kernel.active_manifest(&id).ok_or_else(denied)?;
-        if !provider.provides.iter().any(|item| item == capability)
+        let accepts = self.manifest.dependencies.iter().any(|d| {
+            (d.target == capability || d.target == id)
+                && self.manifest.accepts_protocol(&d.target, &provider)
+                && d.version_range.as_ref().is_none_or(|range| {
+                    crate::dependency_version_satisfies(&provider.version, range)
+                })
+        });
+        if !accepts
+            || !provider.provides.iter().any(|item| item == capability)
             || !provider
                 .events
                 .handles
@@ -562,6 +659,49 @@ impl ScopedHostApi {
             return Err(denied());
         }
         Ok(id)
+    }
+
+    // Only the signed delegation for this exact requester and handler can
+    // borrow a v3 provider's user permission. Legacy bridges used capabilities.
+    pub(crate) fn permits_bridge_dependency(
+        bridge: &PluginManifestV2,
+        provider: &PluginManifestV2,
+        requester: &str,
+        handler: &str,
+        permission: &str,
+    ) -> bool {
+        if let Some(delivery) = &bridge.delivery {
+            let Some(grant) = delivery.delegations.get(handler) else {
+                return false;
+            };
+            if grant.source != requester
+                || grant.provider != provider.id
+                || grant.permission != permission
+                || !bridge
+                    .permissions
+                    .required
+                    .contains(&format!("event:request:{}", grant.topic))
+                || !provider
+                    .events
+                    .handles
+                    .iter()
+                    .any(|h| topic_matches(&h.topic, &grant.topic))
+            {
+                return false;
+            }
+        }
+        bridge.dependencies.iter().any(|d| {
+            let matches = if bridge.delivery.is_some() {
+                d.target == provider.id
+            } else {
+                provider.provides.contains(&d.target)
+            };
+            matches
+                && bridge.accepts_protocol(&d.target, provider)
+                && d.version_range.as_deref().is_none_or(|range| {
+                    crate::dependency_version_satisfies(&provider.version, range)
+                })
+        })
     }
 
     pub fn check_provider_permission(
@@ -589,10 +729,13 @@ impl ScopedHostApi {
             || (!target.dependencies.is_empty()
                 && self.kernel.active_manifests().iter().any(|m| {
                     declares(m)
-                        && target
-                            .dependencies
-                            .iter()
-                            .any(|d| m.provides.contains(&d.target))
+                        && Self::permits_bridge_dependency(
+                            &target,
+                            m,
+                            &self.plugin_id,
+                            topic,
+                            permission,
+                        )
                         && self.execution_activation(&m.id).is_some()
                 }));
         if !permitted

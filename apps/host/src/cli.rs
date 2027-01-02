@@ -358,7 +358,17 @@ pub async fn dispatch_early_cli() -> Result<bool, Box<dyn std::error::Error>> {
     match raw_args.first().map(String::as_str) {
         Some("plugin") => {
             crate::logging::init_host_logging();
-            crate::plugin_cli::run(&raw_args[1..])
+            if matches!(&raw_args[1..], [flag] if matches!(flag.as_str(), "--version" | "-V")) {
+                println!(
+                    "{}",
+                    format_version_line(
+                        &crate::host_contracts_cli::host_release_version()?,
+                        agistack_plugins::AGISTACK_PLUGIN_API_VERSION
+                    )
+                );
+                return Ok(true);
+            }
+            agistack_plugin_cli::run_with_migration(&raw_args[1..], crate::plugin_migration::run)
                 .await
                 .map_err(CliDiagnostic)?;
             Ok(true)

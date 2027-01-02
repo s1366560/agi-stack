@@ -90,7 +90,7 @@ describe('WorkspaceStatusBar', () => {
   it('opens a workflow approval through the sole notification button and keeps it pending until resolved', () => {
     const store = new NotificationStore();
     const jump = vi.fn();
-    const { result } = renderHook(() => useWorkspaceStatusEvents(store, jump, {workflows:true,chat:true}));
+    const { result } = renderHook(() => useWorkspaceStatusEvents(store, jump, {workflows:true,chat:'agistack.agent-runtime:chat'}));
     function Shell() {
       const [origin, setOrigin] = useState<HTMLElement | null>(null);
       return <NotificationCenter store={store} origin={origin} onOpen={setOrigin} refresh={vi.fn()}
@@ -129,7 +129,7 @@ describe('WorkspaceStatusBar', () => {
 
   it('separates failures, approvals, sources and sessions even when the correlation IDs match', () => {
     const store = new NotificationStore();
-    const { result } = renderHook(() => useWorkspaceStatusEvents(store, vi.fn(), {workflows:true,chat:true}));
+    const { result } = renderHook(() => useWorkspaceStatusEvents(store, vi.fn(), {workflows:true,chat:'agistack.agent-runtime:chat'}));
     const send = result.current.handleStatusFrame;
     const data = { session_id: 's', run_id: '42', approval_call_id: '42' };
     act(() => {
@@ -157,7 +157,7 @@ describe('WorkspaceStatusBar', () => {
     const store = new NotificationStore();
     const jump = vi.fn();
     const {result,rerender} = renderHook(
-      (workflows:boolean) => useWorkspaceStatusEvents(store, jump, {workflows,chat:false}),
+      (workflows:boolean) => useWorkspaceStatusEvents(store, jump, {workflows,chat:undefined}),
       {initialProps:true},
     );
     act(()=>result.current.handleStatusFrame(frame('workflow.approval.requested', {call_id:'first'})));
@@ -178,7 +178,7 @@ describe('WorkspaceStatusBar', () => {
     const initialProps: { store?: NotificationStore; open: typeof jump } = { store: first, open: jump };
     const { result, rerender, unmount } = renderHook(
       ({ store, open }) =>
-        useWorkspaceStatusEvents(store, open, {workflows:true,chat:true}),
+        useWorkspaceStatusEvents(store, open, {workflows:true,chat:'agistack.agent-runtime:chat'}),
       { initialProps },
     );
     const issue = frame('agent.run.failed', { run_id: '42' });

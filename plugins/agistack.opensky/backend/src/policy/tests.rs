@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use super::*;
 
 mod regressions;
+mod workflow_edits;
 
 pub(super) fn action(kind: &str, effect: &str) -> DesktopActionDto {
     DesktopActionDto {
@@ -456,7 +457,7 @@ fn manifest_validates_against_abi_and_json_schema() {
     manifest
         .validate()
         .expect("PluginManifestV2::validate must pass");
-    assert_eq!(manifest.schema_version, "2.1");
+    assert_eq!(manifest.schema_version, "3.0");
     assert_eq!(manifest.id, "agistack.opensky");
     assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest.compatibility.platforms, vec!["desktop"]);
@@ -567,4 +568,79 @@ fn guest_policy_dispatch_routes_pure_operations() {
     assert_eq!(batch["ok"], true);
 
     assert!(dispatch("opensky.unknown_op", Value::Null).is_none());
+}
+
+#[test]
+fn workflow_scheduler_retains_checkpoints_and_bounded_waits() {
+    let choose = |action: &str, duration_ms: u64| {
+        dispatch(
+            "opensky.schedule_step",
+            json!({
+                "index":3,"total":6,"action":action,"duration_ms":duration_ms
+            }),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        choose("click", 0),
+        json!({"index":3,"input":true,"screen":true,"wait_ms":0,"poll_ms":40})
+    );
+    assert_eq!(choose("wait", 999_999)["wait_ms"], 15_000);
+    assert_eq!(choose("wait_for", 500)["wait_ms"], 500);
+    assert!(dispatch(
+        "opensky.schedule_step",
+        json!({"index":4,"total":4,"action":"wait"})
+    )
+    .is_none());
+}
+
+#[test]
+fn voice_policy_uses_the_selected_locale_and_a_single_desktop_tool() {
+    let plan = super::dispatch("opensky.voice", json!({"locale":"zh-CN"})).unwrap();
+    assert!(plan["instruction"].as_str().unwrap().contains("zh-CN"));
+    assert_eq!(
+        plan["tool"]["name"],
+        agistack_opensky_contracts::TOOL_DESKTOP
+    );
+    assert_eq!(
+        plan["tool"]["parameters"]["properties"]["actions"]["maxItems"],
+        16
+    );
+    assert!(super::dispatch("opensky.voice", json!({})).is_none());
+}
+
+#[test]
+fn floating_bar_prompt_and_skill_are_package_decisions() {
+    let plan = dispatch(
+        "opensky.text",
+        json!({
+            "locale": "zh-CN",
+            "title": "Calendar",
+            "app": "example.calendar",
+            "controls": [{"control_ref": "c123-1", "name": "Save", "role": "button"}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(plan["allowed_tools"], json!(["desktop"]));
+    let instruction = plan["instruction"].as_str().unwrap();
+    assert!(instruction.contains("zh-CN"));
+    assert!(instruction.contains("Calendar"));
+    assert!(instruction.contains("example.calendar"));
+    assert!(instruction.contains("c123-1 [button] \"Save\""));
+    let empty = dispatch("opensky.text", json!({"locale":"fr", "controls":[]})).unwrap();
+    assert!(!empty["instruction"]
+        .as_str()
+        .unwrap()
+        .contains("single-use refs):"));
+    assert!(dispatch("opensky.text", json!({"locale":"en", "controls":[{}]})).is_none());
+    let presentation = dispatch("opensky.presentation", Value::Null).unwrap();
+    let skill = &presentation["skill"];
+    assert!(instruction.contains(super::text::CONTROL_PREFERENCE));
+    assert!(skill["body"]
+        .as_str()
+        .unwrap()
+        .contains(super::text::CONTROL_PREFERENCE));
+    assert_eq!(skill["allowed_tools"], plan["allowed_tools"]);
+    assert_eq!(skill["name"], "opensky-desktop");
+    assert!(skill["body"].as_str().unwrap().contains("desktop"));
 }

@@ -2,6 +2,8 @@ import { useMemo, type KeyboardEvent } from 'react';
 import type { HostRuntimeBridgeApi, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { useI18n } from '@/i18n/localeRuntime';
 import type { ScheduleTab } from '@/host/layout/urlRouter';
+import { isAllowedPluginModuleUrl } from '@/host/clientBootGraph';
+import { resolveSurface, surfaceSlot } from './surfacePolicy';
 import { principalPermission } from '@/host/principalPermission';
 import type { PrincipalDto } from '@/generated/PrincipalDto';
 import type { UiAssemblyDto } from '@/generated/UiAssemblyDto';
@@ -13,12 +15,12 @@ type Views = {schedule?:RetainedView; flow?:RetainedView};
 // The host supplies a destination for the existing authenticated slot. A
 // workflow package never receives a new view grant or the scheduler's SDK.
 export function hasWorkflowSlot(assembly: UiAssemblyDto, principal: PrincipalDto | null) {
-  const id = 'agistack.workflows';
+  const {owner:id,legacy} = resolveSurface(assembly,'workflows');
   return principalPermission(principal,'agistack.workflows:read') &&
     assembly.active_plugins.includes(id) && !assembly.session_plugins?.includes(id) &&
     !!assembly.parallel_plugins?.includes(id) && assembly.slots.some(slot =>
-      slot.plugin_id === id && slot.slot === 'orchestration.workflows' && slot.id === 'workflows' &&
-      slot.renderer === 'client_module' && slot.export_name === 'WorkflowPanel' && !!slot.module_url);
+      surfaceSlot(assembly,'workflows',slot) && !!slot.module_url &&
+      (legacy ? slot.export_name === 'WorkflowPanel' : !!slot.entry && isAllowedPluginModuleUrl(slot.module_url,id)));
 }
 
 // Each observer keeps its own lease, notification channel and React context.

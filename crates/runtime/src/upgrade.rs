@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex};
 use crate::{HostEventBus, RuntimeError, RuntimeResult};
 use futures::channel::oneshot;
 
+mod drain;
+pub use drain::PluginDrain;
+pub(crate) use drain::{Admissions, Invocation};
+
 #[cfg(test)]
 mod tests;
 
@@ -86,6 +90,7 @@ pub struct Execution {
     registry: Registry,
     key: u64,
     grants: Option<(crate::PermissionGrantTable, String, Vec<String>)>,
+    admission: Option<crate::event_bus::ExecutionIdentity>,
 }
 
 #[must_use]
@@ -118,6 +123,7 @@ impl HostEventBus {
             registry: self.upgrade_slots.clone(),
             key,
             grants,
+            admission: self.execution_identity(),
         })
     }
 
@@ -208,10 +214,9 @@ impl Execution {
         self.registry
             .lock()
             .is_ok_and(|state| state.active.contains_key(&self.key))
-            && self
-                .grants
-                .as_ref()
-                .is_none_or(|(table, plugin, initial)| table.same_execution_grants(plugin, initial))
+            && self.grants.as_ref().is_none_or(|(table, plugin, initial)| {
+                table.same_execution_grants(plugin, initial, self.admission.as_ref())
+            })
     }
 
     pub fn requested(&self) -> bool {

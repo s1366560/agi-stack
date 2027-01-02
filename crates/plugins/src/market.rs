@@ -11,11 +11,12 @@
 mod cache;
 pub(crate) mod errors;
 mod local;
+mod policy;
 mod remote;
 mod types;
 pub use local::{LOCAL_INDEX_ID, LOCAL_SPEC_PREFIX};
 #[cfg(test)]
-use remote::official_v1_fallback_url;
+use remote::official_fallback_url;
 use remote::LEGACY_GITHUB_MARKET_INDEX_URLS;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,7 @@ struct CachedIndexFile {
 /// Manages market index configuration, remote/cached index parsing, and CJK-aware search.
 pub struct PluginMarketService {
     config_path: PathBuf,
+    official_policy: policy::OfficialPolicy,
     cache_dir: PathBuf,
     indexes: RwLock<Vec<MarketIndexConfig>>,
     requests: cache::Requests,
@@ -62,6 +64,7 @@ impl PluginMarketService {
         let indexes = load_or_default_indexes(&config_path);
         Self {
             config_path,
+            official_policy: policy::OfficialPolicy::open(profile_dir),
             cache_dir,
             indexes: RwLock::new(indexes),
             requests: Default::default(),
@@ -135,8 +138,12 @@ impl PluginMarketService {
             .write()
             .map_err(|_| "market settings unavailable")?;
         crate::agipkg::write_atomic(&self.config_path, body.as_bytes())?;
-        self.requests.invalidate();
-        *guard = next.clone();
+        // Cluster reconciliation replays the same configuration on every
+        // revision. Only an actual change invalidates in-flight downloads.
+        if *guard != next {
+            self.requests.invalidate();
+            *guard = next.clone();
+        }
         if self.local.get().is_some() {
             next.push(local::config());
         }
@@ -474,7 +481,10 @@ impl PluginMarketService {
         ))
     }
 
-    pub(crate) async fn default_catalog(&self) -> Result<Vec<MarketPluginSummary>, String> {
+    pub(crate) async fn default_catalog(
+        &self,
+        host: &agistack_runtime::HostCapabilitiesSnapshot,
+    ) -> Result<Vec<MarketPluginSummary>, String> {
         let expected = default_github_index();
         let idx = self
             .list_indexes()
@@ -488,9 +498,13 @@ impl PluginMarketService {
                     && i.public_key == expected.public_key
             })
             .ok_or("official signed index disabled or changed")?;
-        self.cached_index(&idx, true)
-            .await
-            .map(|(items, _, _)| items)
+        let (mut items, releases, _) = self.cached_index(&idx, true).await?;
+        for item in &mut items {
+            let (resolution, _) =
+                crate::compat_resolver::resolve_market_item(item, host, &releases, "stable");
+            item.resolution = Some(resolution);
+        }
+        Ok(items)
     }
 
     async fn load_index_items_with_refresh(
@@ -624,7 +638,7 @@ pub use crate::market_parsers::{
 };
 
 pub const DEFAULT_GITHUB_MARKET_INDEX_URL: &str =
-    "https://s1366560.github.io/agi-stack/v2/index.json";
+    "https://s1366560.github.io/agi-stack/v3/index.json";
 
 fn default_github_index() -> MarketIndexConfig {
     let pubkey = option_env!("AGISTACK_OFFICIAL_PUBLISHER_KEY")
@@ -656,8 +670,8 @@ fn load_or_default_indexes(path: &Path) -> Vec<MarketIndexConfig> {
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(mut parsed) = serde_json::from_str::<Vec<MarketIndexConfig>>(&raw) {
             parsed.retain(|idx| !local::reserved(idx));
-            // Upgrade legacy official default URLs (old repo path or v1 default)
-            // to the Contract-Aware v2 index only when ID, kind and pinned official
+            // Upgrade legacy official default URLs (old repo path or v1/v2 default)
+            // to the signed v3 index only when ID, kind and pinned official
             // public key match. Preserve user label, priority, opt-out and custom markets.
             let official = default_github_index();
             for idx in &mut parsed {

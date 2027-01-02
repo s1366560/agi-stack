@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261231-bot-agent-standalone",
+  "summary": "Move private Agent delegation from the Bot bridge continuation to its standalone Wasm package.",
+  "changes": [
+    {
+      "plugin_id": "agistack.bot-agent-bridge",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Ship a Schema 3.0 guest with host-owned asynchronous calls and durable, run-bound delegation receipts."
+    }
+  ]
+}

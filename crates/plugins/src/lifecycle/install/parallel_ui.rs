@@ -50,16 +50,21 @@ pub(super) fn compatible(
 // Both published modules export the same selector as default and by name.
 // Keep the old lease intact and accept only the declaration of that alias.
 fn selector_export_alias(original: &PluginManifestV2, named: &PluginManifestV2) -> bool {
+    named.version == "0.3.1" && named_selector(original).as_ref() == Some(named)
+}
+
+// Only this published adapter exposed the same selector both ways. Its
+// standalone successor may take the same alias when draining the adapter.
+pub(super) fn named_selector(original: &PluginManifestV2) -> Option<PluginManifestV2> {
     if original.id != "agistack.cloud-edge"
         || original.version != "0.3.0"
-        || named.version != "0.3.1"
         || !matches!(service_name(original), Ok(Some("cloud-edge")))
         || !granted_view(original)
     {
-        return false;
+        return None;
     }
     let [slot] = original.ui.slots.as_slice() else {
-        return false;
+        return None;
     };
     if slot.id != "execution-target-selector"
         || slot.slot != "composer.toolbar"
@@ -67,12 +72,12 @@ fn selector_export_alias(original: &PluginManifestV2, named: &PluginManifestV2) 
         || slot.entry.as_deref() != Some("ui/client.mjs")
         || slot.export_name.is_some()
     {
-        return false;
+        return None;
     }
     let mut expected = original.clone();
-    expected.version.clone_from(&named.version);
+    expected.version = "0.3.1".into();
     expected.ui.slots[0].export_name = Some("ExecutionTargetSelector".into());
-    expected == *named
+    Some(expected)
 }
 
 // A view-only service already has a client entry, even without a settings

@@ -678,7 +678,9 @@ async fn diagnostics_and_permissions_fail_closed_without_bridge_and_separate_hel
         Arc::new(NoopUnavailableBridge::new()) as Arc<dyn SurfaceBridgeTransport>,
     ));
     kernel_no_bridge.attach_desktop_port(port_no_bridge as Arc<dyn ScopedDesktopPort>);
-    let grants = agistack_opensky_plugin::manifest().permissions.required;
+    let grants = agistack_opensky_plugin::legacy_manifest()
+        .permissions
+        .required;
     kernel_no_bridge
         .mount_plugin(Arc::new(OpenskyPlugin::new()), None, Some(grants.clone()))
         .await

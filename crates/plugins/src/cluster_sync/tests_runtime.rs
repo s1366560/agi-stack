@@ -140,6 +140,18 @@ async fn declarative_only_mode_blocks_all_runtime_writes_and_crashed_worker_leas
     pod.set_management_mode(PluginManagementMode::DeclarativeOnly);
     assert!(pod.list_plugins_versioned().await.is_ok());
     assert_eq!(
+        pod.delete_retained_data("test.demo", "generation", 1, 1)
+            .await
+            .unwrap_err(),
+        ERR_DECLARATIVE_ONLY
+    );
+    assert_eq!(
+        pod.retry_retirement("test.demo", "generation")
+            .await
+            .unwrap_err(),
+        ERR_DECLARATIVE_ONLY
+    );
+    assert_eq!(
         pod.toggle_plugin("any", true, false).await.unwrap_err(),
         ERR_DECLARATIVE_ONLY
     );

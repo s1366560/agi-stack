@@ -133,7 +133,8 @@ it('warns about running terminals only for the affected providers, including cas
   fireEvent.click(screen.getByText('Advanced'));
   fireEvent.click(screen.getByRole('button', {name:/Uninstall.*Shells/}));
   const dialog = screen.getByRole('dialog');
-  expect(dialog).toHaveTextContent(/purges/);
+  expect(dialog).toHaveTextContent('removes the package and settings, revokes access, and clears credentials');
+  expect(dialog).toHaveTextContent('Stored plugin data is kept until you delete it separately');
   expect(dialog).toHaveTextContent(/terminal processes/);
   fireEvent.click(within(dialog).getByText('Cancel'));
   expect(actions.onUninstall).not.toHaveBeenCalled();

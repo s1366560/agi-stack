@@ -272,6 +272,13 @@ impl ScopedWsPort for HostWsRouteRegistry {
                 continue;
             }
             if let Some(params) = match_segments(&entry.segments, &req_parts) {
+                if previous.is_some()
+                    && !guard
+                        .iter()
+                        .any(|active| entry.info.same_registration(&active.info))
+                {
+                    return None;
+                }
                 return Some(MatchedWsRoute {
                     info: entry.info.clone(),
                     path_params: params,

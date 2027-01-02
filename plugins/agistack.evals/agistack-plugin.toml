@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.evals"
 name = "Evaluations"
 version = "0.1.0"
@@ -10,6 +10,15 @@ provides = ["capability:evals"]
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+required_capabilities = ["host_port:eval_transport:v1"]
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:evals" = 1 }
+requires = {}
 
 [runtime]
 kind = "wasm_module"
@@ -18,7 +27,8 @@ parallel = true
 
 [permissions]
 required = [
-    "event:request:host.service.evals",
+    "event:request:host.eval_transport",
+    "evals:transport",
     "secret:self",
     "ui:view",
     "ui:client_module",

@@ -268,3 +268,109 @@ async fn stale_ui_routes_cannot_call_a_replacement() {
         }
     }
 }
+
+#[tokio::test]
+async fn http_route_replacement_during_admission_dispatches_only_compatible_unpinned_requests() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Change {
+        Compatible,
+        Permission,
+        Removed,
+        HeaderPin,
+        QueryPin,
+    }
+
+    const ID: &str = "demo.hello";
+    const URL: &str = "/api/v1/p/demo.hello/sessions";
+    const PAYLOAD: &[u8] = br#"{"title":"handoff"}"#;
+    for change in [
+        Change::Compatible,
+        Change::Permission,
+        Change::Removed,
+        Change::HeaderPin,
+        Change::QueryPin,
+    ] {
+        let state = setup().await.with_ipc_secret("test-ipc");
+        let routes = state.kernel.routes().clone();
+        let old = EffectStack::new();
+        let mut spec = PluginRouteSpec {
+            method: "POST".into(),
+            path: "/sessions".into(),
+            auth: RouteAuthMode::Required,
+            permission: Some("demo.hello:read".into()),
+            response_mode: Default::default(),
+            description: String::new(),
+            request_schema: None,
+            response_schema: None,
+        };
+        routes
+            .register(
+                ID,
+                &spec,
+                route_handler(|_| async { panic!("dispatched the obsolete handler") }),
+                &old,
+            )
+            .unwrap();
+
+        // A body stream is polled after the initial match, before the bound
+        // rematch. Edit the live registrations directly so the binding has
+        // no retired lifecycle snapshot to fall back to.
+        let retired = old.clone();
+        let replacement = EffectStack::new();
+        let active = replacement.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let body = Body::from_stream(futures::stream::once(async move {
+            assert!(retired.dispose_sync());
+            if change != Change::Removed {
+                if change == Change::Permission {
+                    spec.permission = None;
+                }
+                routes
+                    .register(
+                        ID,
+                        &spec,
+                        route_handler(move |request| {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                assert_eq!(request.body, PAYLOAD);
+                                PluginHttpResponse::ok_json(&json!({"created":true}))
+                            }
+                        }),
+                        &active,
+                    )
+                    .unwrap();
+            }
+            Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(PAYLOAD))
+        }));
+
+        // Use the current generation so an ordinary stale-generation check
+        // alone cannot satisfy the pinned cases.
+        let generation = crate::plugin_events::generation(&state, ID).unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .header("authorization", "Bearer test-ipc");
+        let request = match change {
+            Change::HeaderPin => request
+                .uri(URL)
+                .header("x-agistack-plugin-generation", generation),
+            Change::QueryPin => request.uri(format!("{URL}?__agistack_generation={generation}")),
+            _ => request.uri(URL),
+        };
+        let response = build_router(state, None)
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(old.state(), agistack_runtime::EffectState::Disposed);
+        let (status, count) = if change == Change::Compatible {
+            (StatusCode::OK, 1)
+        } else {
+            (StatusCode::CONFLICT, 0)
+        };
+        assert_eq!(response.status(), status, "{change:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), count, "{change:?}");
+        assert!(replacement.dispose_sync());
+    }
+}

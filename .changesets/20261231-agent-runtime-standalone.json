@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261231-agent-runtime-standalone",
+  "summary": "Publish session commands, approvals, starter suggestions and project marker selection, schedule title prompts and recovery policies in the standalone Agent runtime guest.",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Use Schema 3.0 and the authenticated harness resource port while preserving journal bindings and operation fences."
+    }
+  ]
+}

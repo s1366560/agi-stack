@@ -1,9 +1,10 @@
 //! Owner-local hints, shared by authenticated requests and the scheduler.
 use crate::{BotSnapshot, Owner, Result, Runtime};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use tokio::sync::Notify;
 
@@ -100,8 +101,14 @@ impl Runtime {
         if page.revision != after {
             return Ok(page);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let _ =
             tokio::time::timeout(Duration::from_millis(wait_ms.min(max_wait_ms)), notified).await;
+        #[cfg(target_arch = "wasm32")]
+        {
+            drop(notified);
+            self.store.0.wait_for_change(wait_ms.min(max_wait_ms))?;
+        }
         self.project(key, after, true, true).await
     }
 }

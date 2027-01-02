@@ -82,7 +82,7 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: pnpm install --frozen-lockfile
       - run: make cua-helper
-      - run: node --test apps/host/src/plugin_cli/project/build.test.mjs tests/e2e/cua/public_editor.test.mjs tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs tests/e2e/cua/real*.test.mjs
+      - run: node --test apps/plugin-cli/src/project/build.test.mjs tests/e2e/cua/public_editor.test.mjs tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs tests/e2e/cua/real*.test.mjs
       - run: |
           if [[ -n "$AGISTACK_CUA_PUBLIC_VERSION" ]]; then
             [[ "$AGISTACK_CUA_PUBLIC_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]

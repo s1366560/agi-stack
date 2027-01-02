@@ -89,3 +89,27 @@ fn disabling_then_enabling_never_revives_a_paused_turn() {
     assert!(fresh.authorized());
     assert!(other.authorized());
 }
+
+#[test]
+fn registration_changes_without_an_admitted_replacement_do_not_reauthorize_a_turn() {
+    let kernel = crate::HostKernel::new("cloud");
+    for cap in [
+        "route:register:/export",
+        "route:register:/notes/*",
+        "event:request:notes",
+        "llm:use",
+    ] {
+        let initial = vec!["event:handle:notes".to_string()];
+        kernel
+            .permissions()
+            .set_plugin_grants("agent", initial.clone());
+        let old = kernel.events().enter_execution("agent").unwrap();
+        kernel
+            .permissions()
+            .set_plugin_grants("agent", [initial[0].clone(), cap.to_string()]);
+        assert!(!old.authorized());
+        let next = kernel.events().enter_execution("agent").unwrap();
+        kernel.permissions().set_plugin_grants("agent", initial);
+        assert!(!next.authorized());
+    }
+}

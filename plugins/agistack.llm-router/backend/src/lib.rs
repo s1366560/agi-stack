@@ -4,9 +4,7 @@ pub fn manifest() -> agistack_plugin_sdk::PluginManifestV2 {
 }
 
 #[cfg(feature = "in-host")]
-mod plugin;
-#[cfg(feature = "in-host")]
-pub use plugin::*;
+pub use agistack_model_provider::{manifest as legacy_manifest, *};
 
 #[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]
 mod guest;
@@ -21,6 +19,10 @@ fn manifest_matches_package_directory() {
 }
 
 #[cfg(any(test, all(target_arch = "wasm32", not(feature = "in-host"))))]
+mod catalog;
+#[cfg(any(test, all(target_arch = "wasm32", not(feature = "in-host"))))]
 mod protocol;
 #[cfg(test)]
 mod protocol_tests;
+#[cfg(any(test, all(target_arch = "wasm32", not(feature = "in-host"))))]
+mod routing;

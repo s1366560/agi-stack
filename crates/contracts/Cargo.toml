@@ -15,4 +15,9 @@ agistack-core = { path = "../core", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 ts-rs = { version = "10", features = ["serde-json-impl", "no-serde-warnings"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 uuid.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { version = "1", default-features = false }

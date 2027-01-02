@@ -1,0 +1,362 @@
+{
+  "schema_version": "2.1",
+  "id": "agistack.cua",
+  "name": "Desktop Computer Use",
+  "version": "0.6.0",
+  "description": "Inspect and control desktop applications with per-app consent. Actual input requires operating system permissions.",
+  "category": "automation",
+  "keywords": [
+    "cua",
+    "computer-use",
+    "desktop",
+    "automation",
+    "ptc"
+  ],
+  "listed_by_default": true,
+  "provides": [
+    "capability:cua",
+    "tool:cua",
+    "tool:cua_run_code",
+    "tool:cua_reset",
+    "tool:cua_get_api_reference"
+  ],
+  "projections": [],
+  "compatibility": {
+    "host_api": "^0.2.0",
+    "platforms": [
+      "*"
+    ],
+    "service_contracts": {
+      "cua": "^1.2.0"
+    }
+  },
+  "runtime": {
+    "parallel": true,
+    "kind": "wasm_module",
+    "entry": "backend/plugin.wasm",
+    "tools": [],
+    "allowed_host_tools": [],
+    "mcp_servers": [],
+    "desktop_helper": {
+      "program": "agistack-cua-helper"
+    },
+    "limits": {}
+  },
+  "dependencies": [
+    {
+      "target": "capability:skills",
+      "optional": true
+    }
+  ],
+  "permissions": {
+    "required": [
+      "event:intercept:tools.catalog",
+      "event:handle:tools.invoke.cua",
+      "event:handle:cua.permission.check",
+      "event:handle:cua.permission.review",
+      "event:handle:tools.invoke.cua_run_code",
+      "event:handle:tools.invoke.cua_reset",
+      "event:handle:tools.invoke.cua_get_api_reference",
+      "event:publish:cua.operation.submit",
+      "event:publish:cua.operation.prepare",
+      "event:subscribe:agent.session.deleted",
+      "event:subscribe:host.plugin.activated",
+      "event:request:host.service.cua",
+      "event:request:skills.register_runtime",
+      "event:request:skills.unregister_runtime",
+      "route:register:/status",
+      "route:register:/automation",
+      "route:register:/access/system",
+      "route:register:/access/applications",
+      "route:register:/access/icons",
+      "route:register:/access/system-input",
+      "route:register:/access/request-permission",
+      "route:register:/access/open-settings",
+      "route:register:/access/catalog",
+      "route:register:/access/decision",
+      "route:register:/access/revoke",
+      "route:register:/access/retry-approval",
+      "route:register:/reset",
+      "ui:client_module",
+      "ui:slot:rightbar.tab.body",
+      "ui:view"
+    ],
+    "optional": [
+      "ui:notify"
+    ],
+    "declares": [
+      {
+        "id": "agistack.cua:manage",
+        "description": "Manage Computer Use system input policy, permissions, and saved application grants",
+        "default_roles": [
+          "owner",
+          "admin"
+        ]
+      }
+    ]
+  },
+  "events": {
+    "subscribes": [
+      {
+        "topic": "agent.session.deleted",
+        "description": "Release desktop input and handles owned by a deleted session"
+      },
+      {
+        "topic": "host.plugin.activated",
+        "description": "Register the computer-use runtime skill when skills-rules activates"
+      }
+    ],
+    "publishes": [
+      {
+        "topic": "cua.operation.submit",
+        "description": "Published when a validated CUA operation is submitted after consent"
+      },
+      {
+        "topic": "cua.operation.prepare",
+        "description": "Published immediately before a CUA operation executes on the native provider"
+      }
+    ],
+    "handles": [
+      {
+        "topic": "cua.permission.review",
+        "description": "Review one local owner decision on a bound Computer Use operation"
+      },
+      {
+        "topic": "cua.permission.check",
+        "description": "Recheck the local desktop permission and paused target without sending input"
+      },
+      {
+        "topic": "tools.invoke.cua",
+        "description": "Execute a structured DSH Computer Use operation"
+      },
+      {
+        "topic": "tools.invoke.cua_run_code",
+        "description": "Execute an async JavaScript program with the preinstalled global `cua` object API"
+      },
+      {
+        "topic": "tools.invoke.cua_reset",
+        "description": "Reset retained session handles and release held inputs"
+      },
+      {
+        "topic": "tools.invoke.cua_get_api_reference",
+        "description": "Return the capability-aware Computer Use object API reference"
+      }
+    ],
+    "intercepts": [
+      {
+        "topic": "tools.catalog",
+        "priority": 26,
+        "description": "Advertise DSH Computer Use tools (cua_run_code, cua, cua_reset, cua_get_api_reference)"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/status",
+      "auth": "required",
+      "description": "Inspect desktop Computer Use provider status and policy"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/access/system",
+      "auth": "required",
+      "description": "Inspect OS-level Accessibility, Screen Recording, or Windows desktop permissions"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/access/applications",
+      "auth": "required",
+      "description": "List saved Always-allow and Always-deny application permissions"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/access/icons",
+      "auth": "required",
+      "description": "Load native application icons for saved grants and refusals"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/access/system-input",
+      "auth": "required",
+      "description": "Read system mouse/keyboard input policy"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/access/system-input",
+      "auth": "required",
+      "permission": "agistack.cua:manage",
+      "description": "Update system mouse/keyboard input policy"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/access/request-permission",
+      "auth": "required",
+      "permission": "agistack.cua:manage",
+      "description": "Request an OS-level system permission through the native provider"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/access/open-settings",
+      "auth": "required",
+      "permission": "agistack.cua:manage",
+      "description": "Open the OS privacy settings pane for a system permission"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/access/catalog",
+      "auth": "required",
+      "permission": "agistack.cua:manage",
+      "description": "Search running applications as the local desktop owner without granting access"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/access/decision",
+      "auth": "required",
+      "permission": "agistack.cua:manage",
+      "description": "Save an explicit desktop permission decision for one exact application ID"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/access/revoke",
+      "auth": "required",
+      "permission": "agistack.cua:manage",
+      "description": "Revoke a saved Always-allow application grant"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/access/retry-approval",
+      "auth": "required",
+      "permission": "agistack.cua:manage",
+      "description": "Clear a saved Always-deny refusal so future selections prompt again"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/reset",
+      "auth": "required",
+      "permission": "agistack.cua:manage",
+      "description": "Reset session handles and release held inputs"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/automation",
+      "auth": "required",
+      "permission": "agistack.cua:manage",
+      "description": "Check current automation control without changing the target"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/automation",
+      "auth": "required",
+      "permission": "agistack.cua:manage",
+      "description": "Pause or resume automation across sessions on this target"
+    }
+  ],
+  "settings": {
+    "placement": "settings",
+    "scope": "tenant",
+    "category": "automation",
+    "secret_fields": [],
+    "schema": {
+      "type": "object",
+      "properties": {
+        "helper_bin": {
+          "title": "Native CUA Helper Binary Path (Optional)",
+          "type": "string"
+        },
+        "system_input_blocked": {
+          "title": "Block System Mouse and Keyboard Input on First Setup",
+          "type": "boolean"
+        },
+        "max_click_hold_ms": {
+          "title": "Maximum Click Hold Duration (ms)",
+          "type": "integer"
+        }
+      }
+    },
+    "defaults": {
+      "helper_bin": "",
+      "system_input_blocked": true,
+      "max_click_hold_ms": 5000
+    },
+    "ui_schema": {
+      "search_keywords": "电脑操作 辅助程序 computer use",
+      "helper_bin": {
+        "legacy_only": true
+      },
+      "system_input_blocked": {
+        "legacy_only": true
+      },
+      "max_click_hold_ms": {
+        "legacy_only": true
+      }
+    }
+  },
+  "ui": {
+    "isolation": "sandbox",
+    "commands": [],
+    "external_imports": [],
+    "slots": [
+      {
+        "slot": "rightbar.tab.body",
+        "id": "cua-live",
+        "title": "Computer control status",
+        "description": "Check system permissions and pause or resume automation across this computer",
+        "order": 55,
+        "renderer": "client_module",
+        "scope": "session_maybe",
+        "entry": "ui/client.mjs",
+        "export_name": "CuaLiveTab",
+        "tab": {
+          "icon": "monitor",
+          "multiple": false,
+          "keep_mounted": true,
+          "locations": [
+            "right",
+            "float"
+          ],
+          "default_location": "right"
+        }
+      }
+    ],
+    "views": [
+      {
+        "id": "computer-use",
+        "title": "Computer Use",
+        "description": "Manage desktop permissions, system input policy, and saved application grants",
+        "icon": "monitor",
+        "nav_group": "environment",
+        "order": 68,
+        "chrome": "standard",
+        "renderer": "client_module",
+        "entry": "ui/client.mjs"
+      }
+    ],
+    "notifications": {
+      "types": [
+        "notice"
+      ],
+      "actions": [
+        "open_record"
+      ]
+    }
+  },
+  "assets": {
+    "ui_dir": "ui"
+  }
+}

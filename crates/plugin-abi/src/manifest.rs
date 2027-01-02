@@ -1,8 +1,4 @@
-//! Complete self-describing Plugin Schema v2 data model (`wasm32-clean`).
-//!
-//! Mirrors `schemas/agistack-plugin.schema.json`. Every plugin in AGI Stack --
-//! whether packaged as `native_module`, `wasm_js`, `mcp`, or `declarative` --
-//! is described exclusively by [`PluginManifestV2`] with zero privileged tiers.
+//! Portable plugin manifests for legacy packages and signed delivery schema 3.0.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,12 +7,15 @@ use serde_json::{json, Value};
 
 use crate::DispatchMode;
 
+mod delivery;
+pub use delivery::*;
 mod execution;
 pub use execution::{PluginActivation, PluginExecution, PluginIntervalSpec, PluginRuntimeSpec};
 mod extensions;
 mod notifications;
 pub use extensions::*;
 pub use notifications::*;
+pub mod resource_ports;
 mod settings;
 mod ui;
 
@@ -478,6 +477,9 @@ pub struct PluginAssetsSpec {
 pub struct PluginManifestV2 {
     #[serde(default = "default_schema_version")]
     pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub delivery: Option<PluginDeliverySpec>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub multi_instance: bool,
@@ -545,6 +547,7 @@ impl PluginManifestV2 {
     ) -> Self {
         Self {
             schema_version: PLUGIN_SCHEMA_VERSION_V2.to_string(),
+            delivery: None,
             multi_instance: false,
             id: id.into(),
             name: name.into(),
@@ -613,10 +616,11 @@ impl PluginManifestV2 {
         let portable = self.supports_portable_runtime();
         if self.schema_version != PLUGIN_SCHEMA_VERSION_V2 && !portable {
             return Err(format!(
-                "unsupported schema_version '{}', expected 2.0, 2.1 or 2.2",
+                "unsupported schema_version '{}', expected 2.0, 2.1, 2.2 or 3.0",
                 self.schema_version
             ));
         }
+        self.validate_delivery()?;
         self.validate_execution()?;
         if let Some(path) = &self.runtime.bytecode_entry {
             if !portable

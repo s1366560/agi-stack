@@ -42,6 +42,8 @@ impl Requests {
 
 pub(super) fn allows_stale_fallback(err: &str) -> bool {
     !err.contains("signature")
+        && !err.contains("market policy")
+        && !err.contains("v3 index")
         && !err.contains("$.schema_version")
         && !err.contains("$.version")
         && !err.contains("unsupported index")
@@ -162,6 +164,25 @@ impl PluginMarketService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replaying_a_cluster_snapshot_keeps_the_fetch_current() {
+        let temp = tempfile::tempdir().unwrap();
+        let market = PluginMarketService::open(temp.path());
+        let mut source = default_github_index();
+        source.url = "https://example.org/replayed.json".into();
+        let indexes = market.replace_indexes(vec![source.clone()]).unwrap();
+        let generation = market.requests.generation.load(Ordering::Acquire);
+        let path = market.cache_path(&source);
+        let download = market.requests.flight(generation, &path).unwrap();
+        for _ in 0..2 {
+            market.replace_indexes(indexes.clone()).unwrap();
+            assert!(market.current(&source, generation).is_ok());
+        }
+        let current = market.requests.generation.load(Ordering::Acquire);
+        let joined = market.requests.flight(current, &path).unwrap();
+        assert!(Arc::ptr_eq(&download, &joined));
+    }
+
     #[test]
     fn replacing_the_source_fences_late_results_and_isolates_cache() {
         let temp = tempfile::tempdir().unwrap();

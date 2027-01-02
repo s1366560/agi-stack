@@ -149,4 +149,44 @@ async fn cloud_sandbox_uses_bound_provider_for_commands_and_files() {
     );
     assert!(!ws.path().join("probe").exists());
     assert_eq!(provider.list_sandboxes(None).await.unwrap().len(), 1);
+
+    // The real adapter must keep its admission across provider I/O. The mock
+    // executes the shell command in its own workspace. Release it only after a
+    // second command and a filesystem request have both been turned away.
+    use futures::FutureExt;
+    let release = ws.path().join("release");
+    let mut pending = write_probe();
+    pending
+        .extra_env
+        .insert("RELEASE".into(), release.display().to_string());
+    pending.args[1] = r#"i=0
+        until [ -f "$RELEASE" ]; do
+            i=$((i+1))
+            [ "$i" -lt 200 ] || exit 1
+            sleep 0.05
+        done"#
+        .into();
+    let mut command = adapter.exec(&actor, "test.tools", pending);
+    assert!(command.as_mut().now_or_never().is_none());
+    let mut drain = Box::pin(kernel.drain_plugin("test.sandbox"));
+    assert!(drain.as_mut().now_or_never().is_none());
+    assert!(adapter.uses_remote_fs(Some("test-session")));
+    let err = adapter
+        .exec(&actor, "test.tools", write_probe())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("replacement pending"), "{err}");
+    let err = adapter
+        .fs_op(&actor, "test.tools", check_probe())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("replacement pending"), "{err}");
+    std::fs::write(release, b"done").unwrap();
+    assert_eq!(command.await.unwrap().exit_code, 0);
+    drop(drain.await.unwrap());
+    let result = adapter
+        .exec(&actor, "test.tools", write_probe())
+        .await
+        .unwrap();
+    assert_eq!(result.backend.as_deref(), Some("mock"));
 }

@@ -14,7 +14,39 @@ export function packageProgram(kit, id, version, script, edit = text => text) {
   if (script !== null) {
     const target = join(source, 'programs', os + '-' + arch);
     mkdirSync(target,{recursive:true});
-    writeFileSync(join(target,'agistack-' + id + '-mcp'), script, {mode:0o700});
+    const suffix = os === 'windows' ? '.exe' : '';
+    writeFileSync(join(target,'agistack-' + id + '-mcp' + suffix), script, {mode:0o700});
   }
   return kit.pack(id,source);
+}
+
+// Freeze the pre-profile launch contract for fixtures that intentionally sign
+// an arbitrary recording peer or exercise old argument bindings. New desktop
+// packages are never given the v2 launcher fields.
+export function legacyProgramManifest(text) {
+  const profile = /^desktop_profile = "(browser|lsp)"$/m.exec(text)?.[1];
+  if (!profile) throw Error('Expected a desktop program profile');
+  const bindings = profile === 'browser' ? `
+[[runtime.mcp_servers.args_from_settings]]
+flag = "--bridge-url"
+setting = "bridge_url"
+default = "ws://127.0.0.1:9229/api/v1/browser-bridge/ws"
+
+[runtime.mcp_servers.env_from_settings.AGISTACK_BROWSER_BRIDGE_URL]
+setting = "bridge_url"
+default = "ws://127.0.0.1:9229/api/v1/browser-bridge/ws"
+` : `
+[[runtime.mcp_servers.args_from_settings]]
+flag = "--command"
+setting = "command"
+
+[[runtime.mcp_servers.args_from_settings]]
+flag = "--language"
+setting = "language"
+`;
+  return text
+    .replace(/^schema_version = "3.0"$/m, 'schema_version = "2.1"')
+    .replace(/^required_capabilities = .*?^\[runtime\]/ms, '[runtime]')
+    .replace(/^desktop_profile = .*$/m, 'sidecar_setting = "sidecar_bin"')
+    .replace('[runtime.limits]', bindings + '\n[runtime.limits]');
 }

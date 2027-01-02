@@ -98,6 +98,17 @@ pub struct ExecutionBinding(Arc<Task>);
 pub struct ExecutionIdentity(Weak<Task>);
 
 impl ExecutionIdentity {
+    // The ticket must have entered on this exact retained activation.
+    // Revocation, unmount, and unrelated edits cannot synthesize a lease.
+    pub(crate) fn retains_grants(&self, plugin: &str, grants: &[String]) -> bool {
+        self.0.upgrade().is_some_and(|task| {
+            task.previous.lock().is_ok_and(|rows| {
+                rows.get(&(ScopePath::Global, plugin.to_owned()))
+                    .is_some_and(|old| !old.revoked.load(Ordering::Acquire) && old.grants == grants)
+            })
+        })
+    }
+
     pub fn is_live(&self) -> bool {
         self.0.strong_count() != 0
     }
@@ -418,6 +429,29 @@ impl HostEventBus {
                 .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&key)
         })
+    }
+
+    /// Invalidate every execution view that captured this outgoing row.
+    /// Retain the tombstone so old calls cannot fall through to the live row.
+    pub(crate) fn revoke_retired(&self, scope: &ScopePath, row: &str) {
+        let tasks: Vec<_> = self
+            .executions
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let key = (scope.clone(), row.to_owned());
+        for task in tasks {
+            let previous = task.previous.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old) = previous.get(&key) {
+                old.revoked.store(true, Ordering::Release);
+                // Multiple bindings can point to the same retired activation.
+                // Each has its own cached event dispatch table.
+                task.retired_gen.fetch_add(1, Ordering::Release);
+            }
+        }
     }
 
     /// Count distinct retired activation generations still retained by live

@@ -158,6 +158,26 @@ impl ScopedJournalPort for PgJournal {
     }
 
     async fn compare_and_append(&self, k: JournalScope, b: JournalBatch) -> RuntimeResult<bool> {
+        Ok(self.commit_batch(k, b, None).await?.is_some())
+    }
+
+    async fn compare_channel_and_append(
+        &self,
+        k: JournalScope,
+        b: JournalBatch,
+        expected: i64,
+    ) -> RuntimeResult<Option<i64>> {
+        self.commit_batch(k, b, Some(expected)).await
+    }
+}
+
+impl PgJournal {
+    async fn commit_batch(
+        &self,
+        k: JournalScope,
+        mut b: JournalBatch,
+        channel_claim: Option<i64>,
+    ) -> RuntimeResult<Option<i64>> {
         let mut tx = self.0.begin().await.map_err(failure)?;
         check(&k)?;
         if let Some((project, artifact)) = &b.policy_admission {
@@ -191,6 +211,55 @@ impl ScopedJournalPort for PgJournal {
                 return Err(RuntimeError::Other("worker publication changed".into()));
             }
         }
+        if let Some(expected) = channel_claim {
+            let anchor = b.channel_anchor(expected)?;
+            // Serialize the read and allocation on the same owner row that all
+            // writers update. Keep the existing policy -> owner lock order.
+            let revision = sqlx::query_scalar::<_, i64>(
+                "SELECT rev FROM plugin_journal_state
+                 WHERE plugin_id=$1 AND tenant=$2 AND owner=$3 AND body=$4 AND due IS NULL
+                 FOR UPDATE",
+            )
+            .bind(&k.plugin)
+            .bind(&k.tenant)
+            .bind(&k.user)
+            .bind(&b.body)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(failure)?;
+            let Some(revision) = revision.filter(|rev| *rev >= b.expected_revision) else {
+                return Ok(None);
+            };
+            check(&k)?;
+            // A separate statement under READ COMMITTED sees entries of any
+            // writer that held the row lock while this transaction waited.
+            let latest = sqlx::query_scalar::<_, i64>(
+                "SELECT seq FROM plugin_journal_entries
+                 WHERE plugin_id=$1 AND tenant=$2 AND owner=$3 AND category=$4 AND channel=$5
+                 ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(&k.plugin)
+            .bind(&k.tenant)
+            .bind(&k.user)
+            .bind(&anchor.category)
+            .bind(&anchor.channel)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(failure)?;
+            if latest.unwrap_or(0) != expected {
+                return Ok(None);
+            }
+            b.expected_revision = revision;
+        }
+        let assigned = b
+            .expected_revision
+            .checked_add(1)
+            .ok_or_else(|| RuntimeError::Other("journal revision overflow".into()))?;
+        if channel_claim.is_some() {
+            for row in &mut b.append {
+                row.seq = assigned;
+            }
+        }
         let q=if b.expected_revision==0 {
             sqlx::query("INSERT INTO plugin_journal_state(plugin_id,tenant,owner,rev,due,body) VALUES ($1,$2,$3,1,$4,$5)
                 ON CONFLICT(plugin_id,tenant,owner) DO NOTHING")
@@ -203,7 +272,7 @@ impl ScopedJournalPort for PgJournal {
             q.bind(b.expected_revision)
         };
         if q.execute(&mut *tx).await.map_err(failure)?.rows_affected() != 1 {
-            return Ok(false);
+            return Ok(None);
         }
         check(&k)?;
         for (category, channel, seq) in b.trim {
@@ -227,11 +296,11 @@ impl ScopedJournalPort for PgJournal {
             .await
             .map_err(failure)?
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
         tx.commit().await.map_err(failure)?;
-        Ok(true)
+        Ok(Some(assigned))
     }
 }
 

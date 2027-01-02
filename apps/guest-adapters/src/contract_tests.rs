@@ -20,7 +20,7 @@ mod bot_contract_tests {
         let loads_cb = loads.clone();
         kernel
             .register_guest_adapter_with_contracts(
-                agistack_bot::manifest(),
+                agistack_bot::legacy_manifest(),
                 bot_service_contracts("desktop"),
                 move || {
                     loads_cb.fetch_add(1, Ordering::SeqCst);
@@ -108,7 +108,7 @@ mod cloud_sandbox_contract_tests {
         assert_eq!(versions, vec!["0.2.7", "0.2.6", "0.2.5"]);
         assert_eq!(summaries["cloud-sandbox"][2].legacy_versions, vec!["0.2.5"]);
 
-        let current = agistack_cloud_sandbox::manifest();
+        let current = agistack_cloud_sandbox::legacy_service_manifest();
         let mut compat_026 = current.clone();
         strip_post_026_cloud_sandbox_surface(&mut compat_026);
         let mut legacy_025 = current.clone();
@@ -199,7 +199,7 @@ mod llm_router_contract_tests {
         assert_eq!(versions, vec!["0.3.8", "0.3.7"]);
         assert_eq!(summaries["llm-router"][1].legacy_versions, vec!["0.3.7"]);
 
-        let current = agistack_llm_router::manifest();
+        let current = agistack_llm_router::legacy_manifest();
         let mut req_038 = agistack_runtime::CompatibilityContracts::default();
         req_038
             .service_contracts
@@ -260,10 +260,10 @@ mod explicit_v1_contract_tests {
         let loads_ce = loads.clone();
         kernel
             .register_guest_adapter_with_contracts(
-                agistack_cloud_edge::manifest(),
+                agistack_cloud_edge::legacy_manifest(),
                 service_versions(
                     "cloud-edge",
-                    agistack_cloud_edge::manifest(),
+                    agistack_cloud_edge::legacy_manifest(),
                     "desktop",
                     &["0.2.0", "0.2.1"],
                     agistack_cloud_edge::legacy_service_manifest,

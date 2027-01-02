@@ -131,9 +131,10 @@ export const MARKET_PROGRAM_CRATE_DIRS = Object.freeze([
   'apps/cua-helper/linux',
 ]);
 
-// Extra-Cargo crate -> owning plugin mappings for native UI companions whose crate
-// is packaged into the plugin .agipkg without a direct Cargo.toml edge from backend/.
+// Select signed E2E suites for native companions and Host resources with
+// no direct Cargo dependency from the guest backend.
 export const PLUGIN_COMPANION_CRATES = Object.freeze({
+  'crates/eval-transport': 'agistack.evals',
   'apps/opensky-ui': 'agistack.opensky',
   'apps/cua-helper/linux': 'agistack.cua',
 });
@@ -386,6 +387,8 @@ export function affectedE2eSuitesForPlugins(pluginIds) {
 }
 
 export const PG_INTEGRATION_PATTERNS = Object.freeze([
+  /^crates\/plugins\/src\/(?:cluster_sync\/|lifecycle\/install\/|config\/transaction\.rs$)/,
+  /^apps\/host\/src\/session_document\.rs$/,
   /^crates\/storage-pg\//,
   /^crates\/saas-governance\//,
   /^apps\/admin-api\//,
@@ -471,6 +474,11 @@ export function formatStepSummary(plan) {
 const DESKTOP_RELEASE_INPUTS = new Set([
   'scripts/lib/rfc2253-dn.mjs',
   'scripts/plugin-governance/client-readiness.mjs',
+  'scripts/plugin-governance/restricted-mcp.mjs',
+  'scripts/plugin-governance/release-dependencies.mjs',
+  'scripts/plugin-governance/release-transitions.mjs',
+  'scripts/plugin-governance/payload-probe.mjs',
+  'scripts/plugin-governance/market-policy.mjs',
   'scripts/plugin-governance/automation-bundle.mjs',
   'scripts/plugin-governance/semver.mjs',
 ]);
@@ -478,3 +486,28 @@ const DESKTOP_RELEASE_INPUTS = new Set([
 export function affectsDesktopRelease(file) {
   return file.startsWith('scripts/desktop-') || DESKTOP_RELEASE_INPUTS.has(file);
 }
+
+// This case needs a real packaged Linux shell and runs beside the CUA fixtures
+// in Tools E2E. It imports the desktop transport and its public-market helpers.
+export const PACKAGED_MCP_INPUTS = new Set([
+  'tests/e2e/desktop_mcp_first_run.mjs',
+  'scripts/desktop-stage-resources.mjs',
+  'scripts/lib/profile-defaults.mjs',
+  'scripts/check-market-publication.mjs',
+  'scripts/plugin-governance/candidate-index.mjs',
+  'scripts/plugin-governance/automation-bundle.mjs',
+  'scripts/plugin-governance/contract-continuity.mjs',
+  'scripts/plugin-governance/market-policy.mjs',
+  'scripts/plugin-governance/release-dependencies.mjs',
+  'scripts/plugin-governance/release-transitions.mjs',
+  'scripts/plugin-governance/payload-probe.mjs',
+  'scripts/plugin-governance/semver.mjs',
+  'apps/desktop/electron-builder.yml',
+  'apps/desktop/tsconfig.json',
+  'apps/desktop/electron/main.ts',
+  'apps/desktop/electron/desktopBridge.ts',
+  'apps/desktop/electron/chromeBridge.ts',
+  'apps/desktop/electron/hostProcess.ts',
+  'apps/desktop/electron/loginShellEnv.ts',
+  'apps/desktop/electron/updaterConfig.ts',
+]);

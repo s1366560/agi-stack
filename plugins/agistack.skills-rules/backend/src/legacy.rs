@@ -44,7 +44,8 @@ pub(super) fn contract(version: &str) -> Option<PluginManifestV2> {
     ] {
         old.permissions.required.push(grant.into());
     }
-    // These historical packages predate host notifications and isolation.
+    // These releases predate signed UI roles, host notifications and isolation.
+    old.ui.binding = None;
     old.ui.notifications = None;
     old.ui.isolation = None;
     old.permissions.optional.retain(|p| p != "ui:notify");

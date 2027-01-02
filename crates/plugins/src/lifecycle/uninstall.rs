@@ -9,6 +9,9 @@ use crate::manager::PluginManager;
 use crate::manifest::load_package_manifest;
 use crate::task_queue::{TaskCompletion, TaskContext};
 
+mod retirement;
+pub use retirement::PluginRetirementView;
+
 impl PluginManager {
     pub(super) async fn execute_uninstall_task(
         &self,
@@ -37,12 +40,13 @@ impl PluginManager {
             return Err("plugin_manager/row_conflict".into());
         }
         tx.next.remove_plugin(plugin_id);
-        let manifest = self
+        let package = self
             .packages
             .read()
             .ok()
-            .and_then(|packages| packages.get(plugin_id).map(|pkg| pkg.manifest.clone()))
+            .and_then(|packages| packages.get(plugin_id).cloned())
             .ok_or_else(|| format!("plugin '{plugin_id}' is not installed"))?;
+        let manifest = package.manifest.clone();
         let durable = self
             .kernel
             .retains_policy(&manifest)
@@ -88,19 +92,48 @@ impl PluginManager {
                 .plugin_grants(plugin_id)
                 .iter()
                 .any(|cap| super::is_desktop_capability(cap));
+        // WS handlers and SSE response bodies keep their admission until the
+        // transport closes. They need revocation on publication to make progress.
+        let streaming = manifest.routes.iter().any(|route| {
+            route.method.eq_ignore_ascii_case("WS")
+                || route.response_mode != agistack_runtime::RouteResponseMode::Unary
+        });
+        let drain = if was_active && !streaming {
+            ctx.report(
+                40,
+                "draining",
+                Some("Waiting for active plugin calls".into()),
+            );
+            let busy = "plugin_manager/parallel_slots_busy: active plugin calls";
+            let guard = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                self.kernel.drain_plugin(plugin_id),
+            )
+            .await
+            .map_err(|_| busy)?
+            .map_err(|_| busy)?;
+            ctx.check_cancelled()?;
+            Some(guard)
+        } else {
+            None
+        };
         let change = self.stage_lifecycle(std::iter::once(plugin_id))?;
         let mut next = self
             .ledger
             .read()
             .map_err(|_| "package ledger unavailable")?
             .clone();
-        let record = next.packages.remove(plugin_id);
+        let record = next.packages.get(plugin_id);
         let seed = next
             .parallel
-            .remove(plugin_id)
-            .map(|release| release.installation)
-            .or_else(|| record.and_then(|r| r.seed_installation.map(|s| s.id)))
+            .get(plugin_id)
+            .map(|release| release.installation.clone())
+            .or_else(|| record.and_then(|r| r.seed_installation.as_ref().map(|s| s.id.clone())))
             .filter(|id| id.starts_with("seed:"));
+        if seed.is_none() {
+            self.check_local_retirement(plugin_id)?;
+        }
+        let generation = self.stage_retirement(&mut next, &package)?;
         next.pending_seed_retirement =
             seed.as_ref()
                 .map(|installation| crate::log_store::PendingSeedRetirement {
@@ -143,18 +176,9 @@ impl PluginManager {
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                ctx.report(60, "removing", Some("Removing package directory".into()));
-                let target_dir = self.installed_dir.join(plugin_id);
-                let backup = self
-                    .profile_dir
-                    .join(format!("uninstall-{}", uuid::Uuid::new_v4()));
-                let staged = target_dir.exists();
-                if staged {
-                    if let Err(error) = std::fs::rename(&target_dir, &backup) {
-                        change.rollback().await;
-                        return Err(format!("stage uninstall: {error}"));
-                    }
-                }
+                // Leave every file in place until the durable retirement record
+                // is published. A crash before that point preserves the old install.
+                ctx.report(60, "removing", Some("Revoking plugin access".into()));
                 let fence = if durable {
                     self.prepare_policy_change(&manifest, &retiring, None, &tx, &next)
                         .await
@@ -170,6 +194,7 @@ impl PluginManager {
                     }
                     let publish = || {
                         let mut publication = self.lock_install_publication()?;
+                        ctx.begin_commit()?;
                         publication.publish(tx, next)?;
                         publication.packages.remove(plugin_id);
                         if detach {
@@ -210,58 +235,33 @@ impl PluginManager {
                     }
                 })();
                 if let Err(error) = commit {
-                    if staged {
-                        std::fs::rename(&backup, &target_dir)
-                            .map_err(|_| crate::config::commit::RECOVERY_PENDING)?;
-                    }
                     change.rollback().await;
                     self.restore_ui_revocation(leases, &error)?;
                     return Err(error);
                 }
-                let _backup = TempDirCleanup::new(backup);
-                if manifest.runtime.parallel && !self.kernel.has_retired_executions(plugin_id) {
-                    self.collect_unselected(plugin_id, None);
-                }
                 self.kernel.permissions().revoke_plugin_grants(plugin_id);
-                // A shared seed's backend purges shared data under the same
-                // lock as retirement. By now another pod may own a new seed.
-                if seed.is_none() {
-                    self.purge_config_secrets(plugin_id, &manifest).await;
-                    if let Ok(storage) = self.kernel.storage_port() {
-                        let _ = storage.purge_plugin(plugin_id).await;
-                    }
-                    if let Some(secrets) = self.kernel.secret_port() {
-                        let _ = secrets.purge_plugin(plugin_id).await;
-                    }
-                }
-
                 self.artifact_cache.invalidate_plugin(plugin_id);
-                self.artifact_cache.invalidate_dir(&target_dir);
+                self.artifact_cache.invalidate_dir(&package.dir);
                 if let Ok(mut pr) = self.pending_restarts.write() {
                     pr.retain(|item| item.plugin_id != plugin_id);
                 }
+                if let Ok(mut tracked) = self.cascade_disabled_dependents.write() {
+                    tracked.remove(plugin_id);
+                    tracked.retain(|_, deps| {
+                        deps.retain(|id| id != plugin_id);
+                        !deps.is_empty()
+                    });
+                }
 
-                self.logs.record(
-                    "info",
-                    "uninstall",
-                    Some(plugin_id),
-                    Some(ctx.task_id()),
-                    format!("Uninstalled plugin '{plugin_id}'"),
-                    json!({}),
-                );
-
-                Ok::<_, String>((
-                    change.commit(),
-                    TaskCompletion {
-                        summary_line: Some(format!("Uninstalled '{plugin_id}'")),
-                        needs_restart: false,
-                        needs_reload: true,
-                    },
-                ))
+                let notify = change.commit();
+                if let Some(guard) = drain {
+                    guard.commit();
+                }
+                Ok::<_, String>(notify)
             })
             .await;
         let mut recovery = self.recover_policy_change().await;
-        let (notify, result) = publication?;
+        let notify = publication?;
         if seed.is_some() && recovery.is_ok() && retirement_error.is_none() {
             recovery = self.finish_seed_retirement(false).await;
         }
@@ -279,7 +279,27 @@ impl PluginManager {
         if let Some(error) = retirement_error {
             return Err(error);
         }
-        Ok(result)
+        ctx.report(
+            85,
+            "cleanup",
+            Some("Removing credentials and unreferenced files".into()),
+        );
+        if seed.is_none() {
+            self.retry_retirement(plugin_id, &generation).await?;
+        }
+        self.logs.record(
+            "info",
+            "uninstall",
+            Some(plugin_id),
+            Some(ctx.task_id()),
+            format!("Uninstalled plugin '{plugin_id}', retained scoped data"),
+            json!({ "was_active": was_active }),
+        );
+        Ok(TaskCompletion {
+            summary_line: Some(format!("Uninstalled '{plugin_id}', retained scoped data")),
+            needs_restart: false,
+            needs_reload: true,
+        })
     }
 
     /// Called under the exclusive profile lock, after policy recovery has
@@ -288,7 +308,7 @@ impl PluginManager {
     pub(crate) async fn finish_seed_retirement(&self, retry: bool) -> Result<(), String> {
         use crate::config::commit::RECOVERY_PENDING;
 
-        let pending = {
+        let (pending, retired) = {
             let ledger = self.ledger.read().map_err(|_| RECOVERY_PENDING)?;
             let Some(pending) = &ledger.pending_seed_retirement else {
                 return Ok(());
@@ -301,7 +321,10 @@ impl PluginManager {
             {
                 return Err(RECOVERY_PENDING.into());
             }
-            pending.clone()
+            (
+                pending.clone(),
+                ledger.retired.get(&pending.plugin_id).cloned(),
+            )
         };
         let backend = self.ui_leases.backend()?.ok_or(RECOVERY_PENDING)?;
         if retry {
@@ -313,14 +336,31 @@ impl PluginManager {
         }
         if backend.uses_local_seed_vault() {
             if let Some(secrets) = self.kernel.secret_port() {
+                if secrets.requires_cluster_retirement() {
+                    return Err(RECOVERY_PENDING.into());
+                }
                 secrets
                     .purge_plugin(&pending.plugin_id)
                     .await
                     .map_err(|_| RECOVERY_PENDING)?;
+            } else if retired.as_ref().is_some_and(|r| r.requires_vault) {
+                return Err(RECOVERY_PENDING.into());
             }
+        }
+        // A stale seed replica owns only its local code and any local vault.
+        // Never expose shared KV deletion or revoke a successor's credentials.
+        if let Some(row) = &retired {
+            if row.phase != crate::log_store::RetirementPhase::CleanupPending {
+                return Err(RECOVERY_PENDING.into());
+            }
+            self.revoke_exemption(&pending.plugin_id)
+                .map_err(|_| RECOVERY_PENDING)?;
+            self.cleanup_files(&pending.plugin_id, row, true)
+                .map_err(|_| RECOVERY_PENDING)?;
         }
         let mut ledger = self.ledger.write().map_err(|_| RECOVERY_PENDING)?;
         let mut next = ledger.clone();
+        next.retired.remove(&pending.plugin_id);
         next.pending_seed_retirement = None;
         next.save(&self.ledger_path)?;
         *ledger = next;

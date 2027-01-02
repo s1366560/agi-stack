@@ -286,6 +286,7 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
 
     let manifest = PluginManifestV2 {
         schema_version: PLUGIN_SCHEMA_VERSION_V2.to_string(),
+        delivery: None,
         multi_instance: false,
         id,
         name: v1.name,
@@ -330,6 +331,7 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
             ..Default::default()
         },
         ui: PluginUiSpec {
+            binding: None,
             isolation: None,
             notifications: None,
             native_companion: None,

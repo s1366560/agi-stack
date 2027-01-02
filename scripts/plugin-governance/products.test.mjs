@@ -77,11 +77,25 @@ test('market products retain stable versions and reject changes to approved down
   const next = '1.1.0-beta.1';
   const pkg = { id, name: '<Test & Co>', version, versions: [asset(next), asset(version)] };
   const options = {
-    index: { version: 2, schema_version: 2, packages: [pkg] },
+    index: { version: 3, schema_version: 3, release_policy: { schema_version: 1, releases: [] }, packages: [pkg] },
     releases: [{ id, version: next }], families: [], repository, trusted: new Set([signer]),
     releaseState: { packages: { [id]: { latest_stable_version: version, version_digests: { [version]: sha256 } } } },
   };
   const html = productPage(marketProducts(options));
+  assert.throws(() => marketProducts({ ...options, index: { version: 2, schema_version: 2 } }), /v3/);
+  const child = 'agistack.optional';
+  const family = {
+    ...options, families: [[id, child]], releases: [...options.releases, { id: child, version }],
+  };
+  assert.throws(() => marketProducts(family), /missing/i);
+  // Suppress the whole product if a selected child has been withdrawn.
+  options.index.release_policy.releases.push({
+    plugin_id: child, version, state: 'withdrawn', reason: 'Sunset', archive_sha256: sha256,
+  });
+  const hidden = marketProducts(family);
+  assert.deepEqual(hidden.products, []);
+  assert.deepEqual(hidden.members, []);
+  assert.equal(marketProducts(options).products.length, 1);
   assert(html.includes('&lt;Test &amp; Co&gt;'));
   assert(html.includes(asset(version).download_url));
   assert(!html.includes(next));

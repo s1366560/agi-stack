@@ -103,6 +103,7 @@ permission = "agistack.deliverables:write"
 description = "Revert a file in the Git workspace"
 
 [ui]
+binding = { version = 1, role = "changes", target = "view", key = "changes", provider = "DeliverablesProvider" }
 isolation = "sandbox"
 
 [[ui.views]]

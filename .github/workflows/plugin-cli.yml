@@ -24,12 +24,12 @@ jobs:
       - name: Build unsigned package tooling
         run: |
           set -euo pipefail
-          cargo build --locked -p agistack-host -p agistack-plugin-host
+          cargo build --locked -p agistack-plugin-cli -p agistack-plugin-host
           stage="$(mktemp -d)"
-          for bin in agistack-host agistack-plugin-host; do
+          for bin in agistack-plugin agistack-plugin-host; do
             strip --strip-debug -o "$stage/$bin" "target/debug/$bin"
           done
-          tar -C "$stage" -I 'zstd -T2 -1' -cf "$RUNNER_TEMP/plugin-host.tar.zst" agistack-host agistack-plugin-host
+          tar -C "$stage" -I 'zstd -T2 -1' -cf "$RUNNER_TEMP/plugin-host.tar.zst" agistack-plugin agistack-plugin-host
       - uses: actions/upload-artifact@v7
         with:
           name: plugin-host

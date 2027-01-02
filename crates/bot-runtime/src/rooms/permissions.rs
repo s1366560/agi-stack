@@ -1,7 +1,6 @@
 //! Unified Room workspace, approval mode pinning (`Account.room_approvals`),
 //! and room-scoped tool / grant enforcement.
 use super::super::*;
-use std::path::{Component, Path};
 
 pub(crate) struct PreparedRoomSave {
     pub room: BotRoom,
@@ -12,16 +11,7 @@ pub(crate) struct PreparedRoomSave {
 }
 
 fn validate_workspace_path(path: &str) -> Result<()> {
-    let workspace = Path::new(path);
-    let ok = !path.contains('\0')
-        && workspace.components().all(|part| match part {
-            Component::Normal(_) | Component::CurDir => true,
-            Component::ParentDir => false,
-            Component::RootDir | Component::Prefix(_) => {
-                workspace.is_absolute() && workspace.parent().is_some()
-            }
-        });
-    if !ok {
+    if !workspace_path::valid_workspace(path) {
         return Err("invalid workspace".into());
     }
     Ok(())
@@ -110,7 +100,7 @@ impl Runtime {
             return Err("Confirm automatic execution for this group workspace".into());
         }
 
-        let absolute = !room_ws.is_empty() && Path::new(room_ws).is_absolute();
+        let absolute = !room_ws.is_empty() && workspace_path::is_absolute(room_ws);
         let restoring = active && old.as_ref().is_some_and(|prev| prev.archived);
         let verify_root = active && absolute && (ws_changed || restoring);
         let need_auto_pin = active

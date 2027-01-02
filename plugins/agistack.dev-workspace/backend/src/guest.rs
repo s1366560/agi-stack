@@ -1,45 +1,58 @@
 use agistack_plugin_sdk::{
-    agistack_plugin, AgiStackPlugin, EventEnvelope, GuestHostApi, PluginError, PluginManifestV2,
+    agistack_plugin, AgiStackPlugin, EventEnvelope, GuestHostApi, PluginError, PluginHttpRequest,
+    PluginHttpResponse, PluginManifestV2,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[agistack_plugin(DevWorkspaceGuestFactory)]
 #[derive(Default)]
 pub struct DevWorkspaceGuest;
+
+fn response(status: u16, value: &Value) -> PluginHttpResponse {
+    PluginHttpResponse {
+        status,
+        headers: [("content-type".into(), "application/json".into())].into(),
+        body: value.to_string().into_bytes(),
+    }
+}
 
 #[agistack_plugin_sdk::async_trait(?Send)]
 impl AgiStackPlugin for DevWorkspaceGuest {
     fn manifest() -> PluginManifestV2 {
         Self::build_manifest()
     }
-
     async fn activate(&mut self, _: &GuestHostApi) -> Result<(), PluginError> {
         Ok(())
     }
 
-    fn service(&self, operation: &str) -> Option<&'static str> {
-        static OPS: std::sync::OnceLock<std::collections::BTreeSet<String>> =
-            std::sync::OnceLock::new();
-        let permitted = OPS.get_or_init(|| {
-            let manifest = Self::build_manifest();
-            manifest
-                .permissions
-                .required
-                .into_iter()
-                .chain(manifest.permissions.optional)
-                .collect()
-        });
-        permitted.contains(operation).then_some("dev-workspace")
+    async fn handle_route(
+        &self,
+        req: PluginHttpRequest,
+        host: &GuestHostApi,
+    ) -> Result<PluginHttpResponse, PluginError> {
+        let op = match crate::plan::route(&req, |op, input| {
+            std::future::ready(crate::policy::dispatch(op, input))
+        })
+        .await
+        {
+            Ok(op) => op,
+            Err((code, message)) => return Ok(response(code, &json!({"error":message}))),
+        };
+        let result = host.events_request("host.mounts", json!(op)).await?;
+        let status = result["status"]
+            .as_u64()
+            .and_then(|s| u16::try_from(s).ok())
+            .unwrap_or(503);
+        Ok(response(status, &result["value"]))
     }
 
     async fn handle_event(
         &self,
         env: EventEnvelope,
-        _: &GuestHostApi,
+        host: &GuestHostApi,
     ) -> Result<Value, PluginError> {
-        crate::policy::dispatch(&env.topic, env.payload)
-            .ok_or_else(|| PluginError::new("INVALID_OPERATION", "invalid workspace policy input"))
+        let op = crate::plan::event(&env.topic)
+            .ok_or_else(|| PluginError::new("INVALID_OPERATION", "invalid workspace event"))?;
+        host.events_request("host.mounts", json!(op)).await
     }
 }
-
-agistack_plugin_sdk::stream_service!(DevWorkspaceGuest, "dev-workspace");

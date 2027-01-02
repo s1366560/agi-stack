@@ -376,7 +376,22 @@ async fn cross_plugin_multi_tenant_isolation_holds_across_all_cloud_plugins() {
         .unwrap_err();
     assert!(matches!(sched_err, RuntimeError::PermissionDenied { .. }));
     assert_eq!(s.post(ORCH, "/schedules", &tb, json!({ "scope_id": sess_b, "title": "Own Beta", "prompt": "HELLO_BETA", "kind": "after", "after_seconds": 1 })).await.0, 200);
-    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    // Observe the scheduled turn before comparing the other tenant's
+    // session. Under load the scheduler may miss its first polling interval.
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while s
+            .harness
+            .load_session(&sess_b)
+            .await
+            .unwrap()
+            .events()
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("tenant B's scheduled turn was not delivered");
     assert_eq!(
         s.harness
             .load_session(&sess_a)

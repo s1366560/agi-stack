@@ -215,6 +215,7 @@ poll_interval_secs = 1
 hidden = true
 
 [ui]
+binding = { version = 1, role = "schedules", target = "view", key = "schedules", provider = "SchedulesProvider" }
 isolation = "sandbox"
 slots = []
 external_imports = []

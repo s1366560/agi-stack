@@ -28,7 +28,7 @@ async fn snapshot_packaged_profiles_keep_their_own_scopes() {
         assert!(!kernel.events().has_handler("host.agent.op"));
         assert!(!kernel.events().has_handler(TOPIC_AGENT_CMD_AUTHORIZE));
         kernel
-            .preflight_guest_service(&agistack_agent_runtime::manifest())
+            .preflight_guest_service(&agistack_agent_runtime::legacy_agent_manifest())
             .unwrap();
         assert_eq!(
             kernel
@@ -37,7 +37,7 @@ async fn snapshot_packaged_profiles_keep_their_own_scopes() {
             profile == HostProfile::Desktop
         );
         kernel
-            .preflight_guest_service(&agistack_llm_router::manifest())
+            .preflight_guest_service(&agistack_llm_router::legacy_manifest())
             .unwrap();
         assert_eq!(
             kernel
@@ -45,7 +45,7 @@ async fn snapshot_packaged_profiles_keep_their_own_scopes() {
                 .is_ok(),
             profile == HostProfile::Desktop
         );
-        let mut weakened = agistack_agent_runtime::manifest();
+        let mut weakened = agistack_agent_runtime::legacy_agent_manifest();
         weakened.routes[0].permission = None;
         assert!(kernel.preflight_guest_service(&weakened).is_err());
         kernel.dispose().await;

@@ -1,0 +1,35 @@
+[package]
+name = "agistack-plugin-cli"
+description = "Standalone AGI Stack plugin build, verification and market tooling"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "agistack-plugin"
+path = "src/main.rs"
+
+[features]
+dev = ["dep:agistack-api", "dep:serde"]
+
+[dependencies]
+agistack-plugins = { path = "../../crates/plugins" }
+agistack-ptc-wasm = { path = "../../crates/ptc-wasm" }
+agistack-runtime = { path = "../../crates/runtime" }
+agistack-api = { path = "../../crates/api", optional = true }
+agistack-net-guard = { path = "../../crates/net-guard" }
+jsonschema = { version = "0.33", default-features = false }
+tempfile = "3"
+toml = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { workspace = true, optional = true }
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+agistack-api = { path = "../../crates/api" }
+axum = "0.8"
+serde.workspace = true

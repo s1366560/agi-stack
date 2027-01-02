@@ -429,3 +429,109 @@ fn first_ui_transition_allows_matching_client_module_view_and_command() {
         .push("sandbox:exec".into());
     assert!(!first_ui_transition(&before, &extra_backend));
 }
+
+#[test]
+fn a_bridge_delegates_only_to_its_declared_versioned_service() {
+    let mut bridge = Client::default().manifest();
+    let mut target = Model(true).manifest();
+    // Capability-based v2 adaptors still resolve the service they depend on.
+    assert!(ScopedHostApi::permits_bridge_dependency(
+        &bridge,
+        &target,
+        "demo.bot",
+        "bot.command",
+        GRANT
+    ));
+    bridge.dependencies[0].target = PROVIDER.into();
+    bridge.dependencies[0].version_range = Some("^1.0".into());
+    bridge.delivery = Some(
+        serde_json::from_value(json!({
+            "abi_major":3, "data_read_min":1, "data_read_max":1, "data_write":1,
+            "delegations":{"bot.command":{
+                "source":"demo.bot", "provider":PROVIDER, "permission":GRANT, "topic":TOPIC
+            }}
+        }))
+        .unwrap(),
+    );
+    let permitted = |m: &PluginManifestV2, requester, topic, permission| {
+        ScopedHostApi::permits_bridge_dependency(&bridge, m, requester, topic, permission)
+    };
+    assert!(permitted(&target, "demo.bot", "bot.command", GRANT));
+    assert!(!permitted(&target, "other.bot", "bot.command", GRANT));
+    assert!(!permitted(&target, "demo.bot", "bot.other", GRANT));
+    assert!(!permitted(
+        &target,
+        "demo.bot",
+        "bot.command",
+        "other:write"
+    ));
+    target.version = "2.0.0".into();
+    assert!(!permitted(&target, "demo.bot", "bot.command", GRANT));
+    target.version = "1.0.0".into();
+    target.id = "other.service".into();
+    assert!(!permitted(&target, "demo.bot", "bot.command", GRANT));
+}
+
+#[test]
+fn sandbox_execution_holds_the_owner_drain_and_cancel_reopens_it() {
+    use futures::FutureExt;
+
+    #[derive(Default)]
+    struct Binder(OnceLock<ScopedHostApi>);
+
+    #[async_trait]
+    impl ZeroPrivilegePlugin for Binder {
+        fn manifest(&self) -> PluginManifestV2 {
+            let mut m = PluginManifestV2::new(
+                "demo.binder",
+                "Binder",
+                "1.0.0",
+                PluginRuntimeKind::NativeModule,
+            );
+            m.permissions.required = vec![
+                "llm:bind".into(),
+                "sandbox:provider:bind".into(),
+                "sandbox:exec".into(),
+            ];
+            m
+        }
+        async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+            self.0.get_or_init(|| host.clone());
+            host.model_bind("test", "model", true, None, Arc::new(1_u64))?;
+            host.sandbox_provider_bind("test", "sandbox", true, Arc::new(2_u64))
+        }
+    }
+
+    futures::executor::block_on(async {
+        let kernel = HostKernel::new("cloud");
+        let plugin = Arc::new(Binder::default());
+        kernel
+            .mount_plugin(plugin.clone(), None, None)
+            .await
+            .unwrap();
+        let host = plugin.0.get().unwrap();
+        let model = kernel.execution_model_handle::<u64>().unwrap();
+        let sandbox = kernel.active_sandbox_provider_handle::<u64>().unwrap();
+        let scoped = host.sandbox_provider_current::<u64>().unwrap().unwrap();
+        let mut drain = Box::pin(kernel.drain_plugin("demo.binder"));
+        assert!(drain.as_mut().now_or_never().is_none());
+        assert!(kernel.active_sandbox_provider_handle::<u64>().is_none());
+        assert!(host.sandbox_provider_current::<u64>().is_err());
+        drop(model);
+        assert!(drain.as_mut().now_or_never().is_none());
+        drop(sandbox);
+        assert!(drain.as_mut().now_or_never().is_none());
+        drop(drain);
+        assert!(kernel.active_sandbox_provider_handle::<u64>().is_some());
+        drop(scoped);
+        let grants = kernel.permissions().plugin_grants("demo.binder");
+        kernel.permissions().revoke_plugin_grants("demo.binder");
+        assert!(kernel.try_active_sandbox_provider_handle::<u64>().is_err());
+        kernel
+            .permissions()
+            .set_plugin_grants("demo.binder", grants);
+        assert!(kernel.active_sandbox_provider_handle::<u64>().is_some());
+        kernel.drain_plugin("demo.binder").await.unwrap().commit();
+        assert!(kernel.active_sandbox_provider_handle::<u64>().is_none());
+    });
+}

@@ -160,7 +160,7 @@ test('missing diffs, unsafe changes, build inputs and packaging changes fail clo
   assert.deepEqual(fx.run('--event=pull_request').plugin_ids, all);
   for (const f of ['rust-toolchain.toml', 'Cargo.toml', '.github/workflows/plugin-build.yml',
     'scripts/ci-plugin-plan.mjs', 'scripts/ci-plugin-pack.mjs', '.github/workflows/plugin-pack.yml',
-    '.github/workflows/plugin-cli.yml', 'apps/host/src/plugin_cli/project/check.rs', 'plugins/agistack.removed/agistack-plugin.toml',
+    '.github/workflows/plugin-cli.yml', 'apps/plugin-cli/src/project/check.rs', 'apps/host/src/plugin_cli/project/check.rs', 'plugins/agistack.removed/agistack-plugin.toml',
     'unknown/build-system', 'new-toolchain.config']) {
     assert.deepEqual(fx.plan(f).plugin_ids, all, f);
   }

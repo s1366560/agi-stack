@@ -5,6 +5,7 @@ export type FrameBoot = {
   type:'agistack:frame';
   entry:string;
   channel?:string;
+  agentKey?:string;
   channelState?:unknown;
   plugin:string;
   providerPort?:string;

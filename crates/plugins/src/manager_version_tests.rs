@@ -58,7 +58,7 @@ fn host_capabilities_snapshot_tracks_immutable_product_version_and_keeps_host_ap
     assert_eq!(default_snap.host_version, "0.2.0");
     assert_eq!(default_snap.host_api, AGISTACK_PLUGIN_API_VERSION);
     assert_eq!(default_snap.host_api, "0.2.0");
-    assert_eq!(default_snap.max_schema_version, "2.2");
+    assert_eq!(default_snap.max_schema_version, "3.0");
 
     let blank_pm = PluginManager::new_with_host_version(
         "desktop",
@@ -84,7 +84,7 @@ fn host_capabilities_snapshot_tracks_immutable_product_version_and_keeps_host_ap
         let snap = pm.host_capabilities_snapshot();
         assert_eq!(snap.host_version, version);
         assert_eq!(snap.host_api, "0.2.0");
-        assert_eq!(snap.max_schema_version, "2.2");
+        assert_eq!(snap.max_schema_version, "3.0");
     }
 
     assert!(PluginManager::new_with_host_version(

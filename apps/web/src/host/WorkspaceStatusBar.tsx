@@ -36,10 +36,10 @@ function identifier(value: unknown) {
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
-type Destinations = { workflows: boolean; chat: boolean };
+type Destinations = { workflows: boolean; chat?: string };
 
 function connectWorkspaceEvents(store: NotificationStore, signal: AbortSignal, jump: (viewId: string) => void) {
-  let available: Destinations = { workflows: false, chat: false };
+  let available: Destinations = { workflows: false };
   const channels = new Map<string, ReturnType<NotificationStore['connect']>>();
   // Keep only the translation callbacks for live notices, never SSE payloads.
   const captions = new Map<string, () => void>();
@@ -64,12 +64,14 @@ function connectWorkspaceEvents(store: NotificationStore, signal: AbortSignal, j
     if (captions.has(id)) return;
     const channel = channels.get(source_plugin) ?? store.connect(source_plugin, signal);
     channels.set(source_plugin, channel);
-    const viewId = workflow ? 'host:workflows' : 'agistack.agent-runtime:chat';
-    const publish = () => channel.publishNotice({
-      id, sessionId, viewId, title: localeRuntime.translate(key),
-      action: (workflow ? available.workflows : available.chat)
-        ? { label: localeRuntime.translate('notice.openPanel'), run: () => jump(viewId) } : undefined,
-    });
+    const publish = () => {
+      const viewId = workflow ? 'host:workflows' : available.chat;
+      channel.publishNotice({
+        id, sessionId, viewId, title: localeRuntime.translate(key),
+        action: viewId && (!workflow || available.workflows)
+          ? { label: localeRuntime.translate('notice.openPanel'), run: () => jump(viewId) } : undefined,
+      });
+    };
     captions.set(id, publish);
     publish();
   }

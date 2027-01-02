@@ -232,9 +232,14 @@ impl PluginManager {
         let log_path = profile_dir.join("plugin-hub.log");
 
         let _ = std::fs::create_dir_all(&installed_dir);
-        let patch = ProfileState::load(&patch_path);
+        let mut patch = ProfileState::load(&patch_path);
         let compatibility = CompatibilityStore::load(&compat_path);
-        let ledger = InstalledVersionsLedger::load(&ledger_path);
+        let ledger = InstalledVersionsLedger::try_load(&ledger_path).unwrap_or_else(|_| {
+            // An unreadable ledger could contain pending credential cleanup or
+            // retained ownership. Fail closed just like a malformed patch.
+            patch.current.version = 0;
+            InstalledVersionsLedger::default()
+        });
         let market = Arc::new(PluginMarketService::open(&profile_dir));
         let task_kernel = kernel.clone();
         let tasks = Arc::new(PluginTaskQueue::with_observer(Arc::new(move |snap| {
@@ -317,6 +322,7 @@ impl PluginManager {
             post_commit: Default::default(),
             auto_reclaim_idle_ms: std::sync::atomic::AtomicU64::new(DEFAULT_AUTO_RECLAIM_IDLE_MS),
         });
+        mgr.market.bind_policy_manager(&mgr);
         mgr.register_host_event_handlers();
         mgr
     }
@@ -501,7 +507,7 @@ impl PluginManager {
                 let mut manifest = pkg.manifest.clone();
                 manifest.id = plugin_id.into();
                 let plugin = self
-                    .prepare_disk_implementation(&pkg, false, restoring)
+                    .prepare_disk_implementation(&pkg, false, restoring, None)
                     .await?;
                 return self.mount_zero_privilege(&manifest, plugin, grants).await;
             }

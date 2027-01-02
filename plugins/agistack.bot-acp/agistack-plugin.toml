@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.bot-acp"
 name = "Bot · ACP Client"
 version = "0.3.10"
@@ -11,28 +11,39 @@ provides = ["capability:bot.acp.v1"]
 routes = []
 projections = []
 
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:bot.acp.v1" = 1 }
+
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
-
-[compatibility.service_contracts]
-bot-acp = "^1.0.0"
+required_capabilities = ["execution:process:v2", "host_port:sandbox_duplex:v1", "wasm_abi:journal:v1"]
 
 [runtime]
 kind = "wasm_module"
 parallel = true
+execution = "process"
+activation = "on_request"
 entry = "backend/plugin.wasm"
 tools = []
 allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+max_memory_bytes = 33554432
+max_fuel = 200000000
+max_wall_ms = 25000
 
 [permissions]
 required = [
-    "event:request:host.service.bot-acp",
+    "event:request:host.sandbox_duplex",
     "event:handle:bot.acp.v1",
-    "event:subscribe:host.plugin.deactivated",
+    "event:request:bot.acp.channel.v1",
+    "event:handle:bot.acp.channel.v1",
     "event:publish:bot.v2.event.bridge",
     "process:acp",
     "storage:journal:self",
@@ -54,6 +65,7 @@ default_roles = [
 [events]
 metadata_only_topics = ["*"]
 intercepts = []
+subscribes = []
 
 [[events.publishes]]
 client_visible = false
@@ -61,9 +73,9 @@ mode = "emit"
 topic = "bot.v2.event.bridge"
 description = "Push durable ACP delegation lifecycle events to the Bot coordinator"
 
-[[events.subscribes]]
-topic = "host.plugin.deactivated"
-description = "Stop live delegations when the requester or provider unloads"
+[[events.handles]]
+topic = "bot.acp.channel.v1"
+description = "Continue a private channel in the guest release that opened it"
 
 [[events.handles]]
 topic = "bot.acp.v1"

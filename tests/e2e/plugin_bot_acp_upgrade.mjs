@@ -1,14 +1,14 @@
 // Run with node --test tests/e2e/plugin_bot_acp_upgrade.mjs after building the Host.
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
-import {waitUntil} from './lib/env.mjs';
+import {DEFAULT_TIMEOUT_MS,waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
+import {signedPackages,releaseTimeout} from './lib/signed_packages.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 
 // The same real peer serves both releases. Reuse the RPC id across processes
@@ -22,6 +22,9 @@ const record = row => appendFileSync('acp.jsonl', JSON.stringify({pid,...row})+'
 const reply = data => console.log(JSON.stringify({jsonrpc:'2.0',...data}));
 let text, prompt;
 record({event:'launch'});
+// The peer can report both EOF and actual exit even if the container's
+// init process leaves orphaned children in the zombie state.
+process.stdin.once('end',()=>process.once('exit',()=>record({event:'eof-exit'})));
 createInterface({input:process.stdin}).on('line', line => {
   const {id,method,params,result} = JSON.parse(line);
   if (method === 'initialize') return reply({id,result:{protocolVersion:1,agentCapabilities:{}}});
@@ -56,7 +59,7 @@ const alive = pid => {
 };
 
 test('signed ACP keeps original channels, fences duplicate decisions and never restarts an uncertain prompt',
-  {timeout:600_000, skip:process.platform === 'win32'}, async t => {
+  {timeout:releaseTimeout(600_000,3), skip:process.platform === 'win32'}, async t => {
     const kit = signedPackages();
     const mock = await startMockLlm();
     let host;
@@ -78,16 +81,20 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
         match=>match.startsWith('const') ? 'const PROMPT_PREFIX: &str = "[V2] ";'
           : 'update("completed", &format!("[V2 result] {text}"))'],
     ],true);
-    host = await startHost(kit.options);
+    host = await startHost({...kit.options,extraArgs:['--local-market-dir',dirname(v1)]});
+    const pid = host.child.pid;
     await kit.install(host,['llm-router','bot']);
     const get = path => host.json('GET',path);
     const post = (path,json={}) => host.json('POST',path,{json});
+    const ready = async () => {
+      assert.ok((await get(bot+'/capabilities')).targets.includes(target),'signed ACP endpoint is available');
+    };
     const publish = async pkg => {
       const task = await installLocalPluginAndWait(host,pkg,{acceptRisk:false});
       assert.equal(task.status,'done',task.error);
+      await ready();
     };
     await publish(legacy);
-    assert.ok((await get(bot+'/capabilities')).targets.includes(target));
     assert.ok((await host.configureMockLlm(mock)).ok);
     const pending = new Set();
     mock.setDefaultTurn(({body})=>{
@@ -107,21 +114,26 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
       return decide({action:'answer',text:'Result received',verified:true,verification:'Read peer confirmation'});
     });
     const tasks = async () => (await get(bot+'/snapshot')).tasks;
-    const observe = async (select,state,label) => {
+    const observe = async (select,state,label,timeoutMs=20_000) => {
       const found = await waitUntil(async ()=>{
         const row = (await tasks()).find(select);
         return [state,'failed','completed','cancelled'].includes(row?.state) && row;
-      },{timeoutMs:20_000,label});
+      },{timeoutMs,label});
       assert.equal(found.state,state,label+' '+(found.failure?.code||found.state));
       return found;
     };
     const waitFor = (id,state) => observe(task=>task.task_id===id,state,id+' '+state);
+    let warmed;
     const delegate = async label => {
       const saved = await post(bot+'/bots',{name:'ACP '+label,targets:[target]});
       pending.add(label);
       const root = await post(bot+'/messages',{message_id:'message-'+label,conversation_id:'bot:'+saved.id,text:'Task '+label});
+      // Each Host restart rebuilds the model tokenizer on its first dispatch.
+      const coldStart = warmed !== host && process.env.AGISTACK_E2E_TIMEOUT_MS
+        ? Math.max(20_000,Math.min(DEFAULT_TIMEOUT_MS,60_000)) : undefined;
       const child = await observe(task=>task.root_task_id===root.task_id && task.target===target,
-        'waiting_approval','ACP approval '+label);
+        'waiting_approval','ACP approval '+label,coldStart);
+      warmed = host;
       assert.ok(child.approval_id);
       const frames = events('prompt').filter(({text})=>text.includes(label));
       assert.equal(frames.length,1);
@@ -148,9 +160,38 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
     };
 
     const prior = await delegate('initial-channel');
-    await publish(v1);
+    // An unreviewed transport change must leave live sessions untouched.
+    const denied=await installLocalPluginAndWait(host,v1,{acceptRisk:false});
+    assert.equal(denied.status,'failed');
+    assert.equal(denied.error,'parallel release requires additional permissions');
     assert.ok(alive(prior.pid));
     await approve(prior);
+    const index='agistack-local';
+    await post('/api/v1/plugins/market/indexes/refresh',{index_id:index});
+    const {items}=await get('/api/v1/plugins/market/search?index_id='+index);
+    const bridge='agistack.bot-acp';
+    const spec=items.find(row=>row.id===bridge)?.install_spec;
+    assert.ok(spec,'expected the signed ACP client in the local market');
+    const {update_review:review}=await post('/api/v1/plugins/inspect',{spec});
+    assert.equal(review.plugin_id,bridge);
+    assert.deepEqual([...review.missing_permissions].sort(),[
+      'event:handle:bot.acp.channel.v1','event:request:bot.acp.channel.v1','event:request:host.sandbox_duplex',
+    ]);
+    const upgrade=await post(plugin+'/update',{
+      local_spec:spec,approved_review:review,target_version:review.target_version,
+      expected_sha256:review.expected_sha256,
+    });
+    const applied=await host.pollPluginTask(upgrade.id);
+    assert.equal(applied.status,'done',applied.error);
+    assert.equal(applied.needs_restart,false);
+    assert.equal(host.child.pid,pid);
+    const installed=async ()=>(await get('/api/v1/plugins')).plugins.find(p=>p.id===bridge);
+    const migrated=await installed();
+    assert.equal(migrated.state,'active',migrated.last_error);
+    assert.deepEqual(migrated.permissions_granted.filter(p=>p.startsWith('event:request:host.')),[
+      'event:request:host.sandbox_duplex',
+    ]);
+    await ready();
     const original = await delegate('original-channel');
     assert.ok(!original.text.startsWith('[V2] '));
     await publish(v2);
@@ -164,6 +205,7 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
     const rollback = await post(plugin+'/rollback/'+current.revision);
     const result = await host.pollPluginTask(rollback.id);
     assert.equal(result.status,'done',result.error);
+    await ready();
     await approve(newer);
 
     const lost = await delegate('disconnect-after-choice');
@@ -189,7 +231,8 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
       },{label:'ACP peer receives approval before Host exit'});
       assert.ok(host.child.kill('SIGKILL'));
       await host.stop({keepDirs:true});
-      await waitUntil(()=>!alive(interrupted.pid),{label:'orphaned peer observes closed stdin'});
+      await waitUntil(()=>events('eof-exit').some(e=>e.pid===interrupted.pid),
+        {label:'orphaned peer exits after its input pipe closes'});
       assert.equal(latest.get().status,null);
     } finally { db.close(); }
     host = await startHost(kit.options);
@@ -205,11 +248,11 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
     await publish(v2);
     const active = await delegate('revoke-after-update');
     assert.ok(alive(revoked.pid) && alive(active.pid));
-    await host.json('PUT',plugin+'/permissions',{json:{granted_permissions:[
-      'event:request:host.service.bot-acp','event:handle:bot.acp.v1',
-      'event:subscribe:host.plugin.deactivated','storage:journal:self',
-      'storage:kv:self','sandbox:duplex','secret:self',
-    ]}});
+    const grants=(await installed()).permissions_granted;
+    assert.ok(grants.includes('process:acp'));
+    await host.json('PUT',plugin+'/permissions',{json:{
+      granted_permissions:grants.filter(grant=>grant!=='process:acp'),
+    }});
     await waitUntil(()=>!alive(revoked.pid) && !alive(active.pid),
       {timeoutMs:10_000,label:'both revoked ACP processes exit'});
     assert.ok(!(await get(bot+'/capabilities')).targets.includes(target));

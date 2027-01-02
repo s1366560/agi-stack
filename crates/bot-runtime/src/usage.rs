@@ -1,6 +1,6 @@
 //! Token usage metering ("usage" journal rows) and ranged analytics aggregation.
 use super::*;
-use agistack_runtime::journal::JournalQuery;
+use crate::journal::JournalQuery;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike, Utc};
 
 pub(super) const USAGE_CATEGORY: &str = "usage";

@@ -9,7 +9,7 @@ import {REPO_ROOT,waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
-import {signedPackages} from './lib/signed_packages.mjs';
+import {signedPackages,releaseTimeout} from './lib/signed_packages.mjs';
 import {botSurfaces,assertGuestBoundary,clickGuestControl} from './lib/plugin_frames.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 
@@ -22,7 +22,7 @@ const marker='[V2] ';
 const botName='Release review';
 
 test('Bot pages keep their original UI and send work to the live version through rollback',
-  {timeout:600000},async t=>{
+  {timeout:releaseTimeout(600_000,2)},async t=>{
     const kit=signedPackages();
     const mock=await startMockLlm();
     let host,browser;

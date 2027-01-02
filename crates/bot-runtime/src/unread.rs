@@ -1,7 +1,7 @@
 //! The journal retains unread notices. This small projection tracks their
 //! counts by conversation and originating Bot. Changing mute is a read filter.
 use super::{Account, Owner, Result, Store};
-use agistack_runtime::journal::JournalQuery;
+use crate::journal::JournalQuery;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

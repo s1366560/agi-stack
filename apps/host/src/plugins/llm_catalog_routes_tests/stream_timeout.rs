@@ -8,9 +8,7 @@ use agistack_core::agent::{
 use agistack_llm::{build_surface_model, LlmProviderConfig};
 use agistack_llm_router::llm_secrets::ProviderKeys;
 use agistack_ptc_wasm::WasmModuleHost;
-use agistack_runtime::{
-    PluginFactory, PluginManifestV2, RuntimeResult, ScopedHostApi, ZeroPrivilegePlugin,
-};
+use agistack_runtime::{RuntimeResult, ScopedHostApi};
 use std::{process::Command, time::Duration};
 use tokio::{net::TcpStream, sync::Notify, time::timeout};
 
@@ -44,39 +42,18 @@ fn compile_guest() -> WasmModuleHost {
     WasmModuleHost::compile(&bytes, agistack_llm_router::manifest()).unwrap()
 }
 
-#[derive(Clone)]
-struct ShortDeadline(String);
-
-impl PluginFactory for ShortDeadline {
-    fn manifest(&self) -> PluginManifestV2 {
-        agistack_llm_router::manifest()
-    }
-
-    fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
-        Arc::new(self.clone())
-    }
-}
-
-#[async_trait::async_trait]
-impl ZeroPrivilegePlugin for ShortDeadline {
-    fn manifest(&self) -> PluginManifestV2 {
-        agistack_llm_router::manifest()
-    }
-
-    async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
-        assert!(host.has_stream_policy());
-        let mut config = LlmProviderConfig::openai("", "chat").with_allow_loopback(true);
-        config.base_url = self.0.clone();
-        config.stream_idle_timeout_secs = 1;
-        let model = build_surface_model(host.bind_policy(config)).unwrap();
-        host.model_bind(
-            "openai",
-            "chat",
-            true,
-            None,
-            Arc::new(BoundModelHandle(model)),
-        )
-    }
+async fn bind_deadline(host: &ScopedHostApi, url: String) -> RuntimeResult<()> {
+    let mut config = LlmProviderConfig::openai("", "chat").with_allow_loopback(true);
+    config.base_url = url;
+    config.stream_idle_timeout_secs = 1;
+    let model = build_surface_model(host.bind_policy(config)).unwrap();
+    host.model_bind(
+        "openai",
+        "chat",
+        true,
+        None,
+        Arc::new(BoundModelHandle(model)),
+    )
 }
 
 async fn send(
@@ -173,9 +150,19 @@ async fn guest_idle_timeout_does_not_stall_a_second_call_or_fall_back() {
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let kernel = HostKernel::new("desktop");
     kernel
-        .register_guest_adapter(agistack_llm_router::manifest(), move || {
-            Arc::new(ShortDeadline(url))
-        })
+        .register_resource_port(
+            "agistack.llm-router",
+            "host.model_provider",
+            agistack_runtime::manifest::resource_ports::CAP_MODEL_PROVIDER,
+            &["llm:use", "llm:bind", "secret:self", "storage:kv:self"],
+            move |api| {
+                let url = url.clone();
+                async move {
+                    bind_deadline(&api, url).await?;
+                    api.resource_operations(|_| Ok(()), |_, _| None)
+                }
+            },
+        )
         .unwrap();
     kernel
         .mount_plugin(Arc::new(guest), None, None)

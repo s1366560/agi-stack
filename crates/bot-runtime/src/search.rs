@@ -1,6 +1,6 @@
 //! Bounded full-text chat search across hot `Account.events` and archived `"event"` journal rows.
 use super::*;
-use agistack_runtime::journal::JournalQuery;
+use crate::journal::JournalQuery;
 use std::collections::BTreeSet;
 
 const MAX_QUERY_CHARS: usize = 200;

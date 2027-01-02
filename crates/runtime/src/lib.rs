@@ -57,6 +57,16 @@ pub use event_bus::{
     TopicCatalogEntry, TopicKind,
 };
 pub use host_api::{route_handler, HostKernel, PluginFactory, ZeroPrivilegePlugin};
+
+/// Authenticated input captured at the dispatch boundary. Never decoded from
+/// guest-provided JSON. Protected effects can require the exact original input.
+#[derive(Default, Clone)]
+pub enum ResourceOrigin {
+    #[default]
+    None,
+    Event(std::sync::Arc<EventEnvelope>),
+    Route(std::sync::Arc<PluginHttpRequest>),
+}
 pub use host_capabilities::{
     authorization_contract_fingerprint, contract_version_satisfies, CompatibilityContracts,
     HostCapabilitiesSnapshot, ServiceContractSpec, ServiceContractSummary,
@@ -80,20 +90,21 @@ pub use manifest::{
     collect_secret_field_names, is_valid_companion_program_name, is_valid_plugin_id,
     is_valid_program_target, DeclaredPermission, EventHandleSpec, EventInterceptSpec,
     EventPublishSpec, EventSubscribeSpec, InterceptPhase, PluginActivation, PluginAssetsSpec,
-    PluginCompatibilitySpec, PluginDependencySpec, PluginEventsSpec, PluginExecution,
-    PluginIntervalSpec, PluginManifestV2, PluginNativeCompanionSpec, PluginPermissionsSpec,
-    PluginProjectionSpec, PluginRouteSpec, PluginRuntimeKind, PluginRuntimeLimits,
-    PluginRuntimeSpec, PluginSettingsSpec, PluginToolSpec, PluginUiCommandSpec, PluginUiRenderer,
-    PluginUiSlotSpec, PluginUiSpec, PluginUiViewChrome, PluginUiViewSpec, PolicyRetentionSpec,
-    ProgramVariantSpec, RouteAuthMode, RouteResponseMode, SettingsScope,
-    NATIVE_COMPANION_CHUNK_BYTES, NATIVE_COMPANION_MAX_BYTES, PLUGIN_SCHEMA_VERSION_V2,
-    PLUGIN_SCHEMA_VERSION_V2_1, PLUGIN_SCHEMA_VERSION_V2_2, SHARED_CATALOG_CAPABILITY,
+    PluginCompatibilitySpec, PluginDeliverySpec, PluginDependencySpec, PluginEventsSpec,
+    PluginExecution, PluginIntervalSpec, PluginManifestV2, PluginNativeCompanionSpec,
+    PluginPermissionsSpec, PluginProjectionSpec, PluginRouteSpec, PluginRuntimeKind,
+    PluginRuntimeLimits, PluginRuntimeSpec, PluginSettingsSpec, PluginToolSpec,
+    PluginUiCommandSpec, PluginUiRenderer, PluginUiSlotSpec, PluginUiSpec, PluginUiViewChrome,
+    PluginUiViewSpec, PolicyRetentionSpec, ProgramVariantSpec, RouteAuthMode, RouteResponseMode,
+    SettingsScope, NATIVE_COMPANION_CHUNK_BYTES, NATIVE_COMPANION_MAX_BYTES,
+    PLUGIN_SCHEMA_VERSION_V2, PLUGIN_SCHEMA_VERSION_V2_1, PLUGIN_SCHEMA_VERSION_V2_2,
+    PLUGIN_SCHEMA_VERSION_V3, SHARED_CATALOG_CAPABILITY,
 };
 mod families;
 pub use families::{plugin_owner, OwnerTable, PLUGIN_FAMILIES};
 pub use plugin::{
-    dependency_version_satisfies, CapabilityRegistry, FiberInfo, FiberState, PluginMetadata,
-    PluginRegistry,
+    dependency_version_matches, dependency_version_satisfies, CapabilityRegistry, FiberInfo,
+    FiberState, PluginMetadata, PluginRegistry,
 };
 pub use routes::{
     format_sse_frame, HostRouteRegistry, MatchedRoute, PluginBodyStream, PluginHttpBody,

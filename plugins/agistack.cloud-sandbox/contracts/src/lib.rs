@@ -1,5 +1,7 @@
 //! Public wire DTOs for `agistack.cloud-sandbox`.
 
+pub mod resource;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 

@@ -114,7 +114,7 @@ impl PluginManager {
         self.review_at(candidate, trust, digest, self.patch_revision()?, None)
     }
 
-    fn review_at(
+    pub(crate) fn review_at(
         &self,
         candidate: &PluginManifestV2,
         trust: &PackageTrust,

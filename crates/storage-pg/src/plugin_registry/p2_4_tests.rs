@@ -584,3 +584,6 @@ async fn pg_live_p2_4_skewed_clock_pins_cross_project_refs_and_heartbeat_last_sy
         "sync revision advance must advance last_sync_ms"
     );
 }
+
+#[path = "retirement_tests.rs"]
+mod retirement_tests;

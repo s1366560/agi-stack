@@ -179,7 +179,7 @@ test('Same signed view on Chrome and Electron opens, upgrades, disables, restore
   t.after(kit.cleanup);
   const versions = [buildRevision(kit, 1), buildRevision(kit, 2)];
   const feed = join(kit.stage, 'current.agipkg');
-  const nextAgent = agentRevision(kit, '0.3.901', { parallel: true });
+  const nextAgent = agentRevision(kit, '0.6.901', { parallel: true });
   const { serial, second, incompatible } = serialReleases(kit);
   await t.test('Signed Agent waits for a step boundary and rolls back a guest activation failure', async () => {
     const isolated = signedPackages();

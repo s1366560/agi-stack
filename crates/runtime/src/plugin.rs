@@ -635,87 +635,18 @@ impl CapabilityRegistry {
     }
 }
 
-/// Lightweight wasm32-clean SemVer range matcher supporting `^`, `~`, `>=`, `<=`,
-/// `>`, `<`, `=`, `*`, space/comma AND clauses, and `||` OR clauses.
+/// Use the contract matcher for both dependency admission and upgrades.
 pub fn dependency_version_satisfies(version: &str, range: &str) -> bool {
-    let Ok(ver) = parse_semver_tuple(version) else {
-        return false;
-    };
-    let trimmed = range.trim();
-    if trimmed.is_empty() || trimmed == "*" || trimmed.eq_ignore_ascii_case("latest") {
-        return true;
-    }
-    trimmed.split("||").any(|or_clause| {
-        let clause = or_clause.trim();
-        !clause.is_empty()
-            && clause
-                .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                .filter(|t| !t.is_empty())
-                .all(|comp| match_semver_comparator(ver, comp))
-    })
+    dependency_version_matches(version, range).unwrap_or(false)
 }
 
-fn parse_semver_tuple(raw: &str) -> Result<(u64, u64, u64), ()> {
-    let trimmed = raw.trim().trim_start_matches('v');
-    let core = trimmed
-        .split('+')
-        .next()
-        .unwrap_or(trimmed)
-        .split('-')
-        .next()
-        .unwrap_or(trimmed);
-    let mut parts = core.split('.');
-    let major = parts.next().ok_or(())?.parse::<u64>().map_err(|_| ())?;
-    let minor = match parts.next() {
-        Some(s) => s.parse::<u64>().map_err(|_| ())?,
-        None => 0,
+/// Legacy manifests may spell the stable wildcard as "latest" or an empty range.
+pub fn dependency_version_matches(version: &str, range: &str) -> Result<bool, String> {
+    let range = range.trim();
+    let range = if range.is_empty() || range.eq_ignore_ascii_case("latest") {
+        "*"
+    } else {
+        range
     };
-    let patch = match parts.next() {
-        Some(s) => s.parse::<u64>().map_err(|_| ())?,
-        None => 0,
-    };
-    if parts.next().is_some() {
-        return Err(());
-    }
-    Ok((major, minor, patch))
-}
-
-fn match_semver_comparator(ver: (u64, u64, u64), comp: &str) -> bool {
-    if comp == "*" || comp == "x" || comp == "X" {
-        return true;
-    }
-    if let Some(rest) = comp.strip_prefix(">=") {
-        return parse_semver_tuple(rest).is_ok_and(|b| ver >= b);
-    }
-    if let Some(rest) = comp.strip_prefix("<=") {
-        return parse_semver_tuple(rest).is_ok_and(|b| ver <= b);
-    }
-    if let Some(rest) = comp.strip_prefix('>') {
-        return parse_semver_tuple(rest).is_ok_and(|b| ver > b);
-    }
-    if let Some(rest) = comp.strip_prefix('<') {
-        return parse_semver_tuple(rest).is_ok_and(|b| ver < b);
-    }
-    if let Some(rest) = comp.strip_prefix('^') {
-        let Ok(base) = parse_semver_tuple(rest) else {
-            return false;
-        };
-        let upper = if base.0 > 0 {
-            (base.0 + 1, 0, 0)
-        } else if base.1 > 0 {
-            (0, base.1 + 1, 0)
-        } else {
-            (0, 0, base.2 + 1)
-        };
-        return ver >= base && ver < upper;
-    }
-    if let Some(rest) = comp.strip_prefix('~') {
-        let Ok(base) = parse_semver_tuple(rest) else {
-            return false;
-        };
-        let upper = (base.0, base.1 + 1, 0);
-        return ver >= base && ver < upper;
-    }
-    let rest = comp.strip_prefix('=').unwrap_or(comp);
-    parse_semver_tuple(rest).is_ok_and(|b| ver == b)
+    crate::contract_version_satisfies(version, range)
 }

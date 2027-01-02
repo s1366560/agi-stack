@@ -11,6 +11,7 @@ import {fixtureAdminPassword,pgFixture} from './lib/plan_pg.mjs';
 import {extractToolResultText,findToolResults,startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
 import {allowLoopbackNetworkPolicy,startMockCubeSandboxServer} from './lib/phase_mocks.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
+import {verifyCloudReleases} from './lib/cloud_upgrade.mjs';
 
 const edge='/api/v1/p/agistack.cloud-edge';
 const agent='/api/v1/p/agistack.agent-runtime';
@@ -42,6 +43,10 @@ test('disconnected Desktop runs local tools in the selected folder despite a bou
   });
   await host.json('PUT',target,{json:{mode:'cloud'}});
   await host.json('PUT',target,{json:{mode:'local'}});
+  await verifyCloudReleases(kit,host,async()=>{
+    assert.equal((await host.json('GET',target)).target.mode,'local');
+    assert.equal((await host.json('GET',sandbox+'/status')).cubesandbox_api_url,cube.url);
+  });
   await host.stop({keepDirs:true});
   host=await startHost(kit.options);
   assert.equal((await host.json('GET',edge+'/cloud/status')).connected,false);

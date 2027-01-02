@@ -1,0 +1,55 @@
+schema_version = "3.0"
+id = "example.echo"
+name = "Restricted echo"
+version = "1.0.0"
+description = "Echo text using a signed Linux stdio program."
+category = "developer-tools"
+provides = ["capability:restricted-echo"]
+projections = []
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:restricted-echo" = 1 }
+
+[compatibility]
+host_api = "^0.2.0"
+platforms = ["desktop"]
+required_capabilities = ["host_port:restricted_stdio"]
+
+[runtime]
+kind = "mcp"
+parallel = true
+tools = []
+allowed_host_tools = []
+
+[[runtime.mcp_servers]]
+name = "restricted_echo"
+transport = "stdio"
+program = "restricted-echo-mcp"
+sidecar_bin = "restricted-echo-mcp"
+enabled = true
+required = true
+
+[[dependencies]]
+target = "agistack.mcp"
+optional = false
+
+[permissions]
+required = [
+    "event:request:mcp.server.connect",
+    "event:request:mcp.server.disconnect",
+    "event:request:mcp.server.status",
+    "route:register:/status",
+]
+optional = []
+declares = []
+
+[[routes]]
+response_mode = "unary"
+method = "GET"
+path = "/status"
+auth = "required"
+description = "Inspect the signed echo program and its connection."

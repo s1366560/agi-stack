@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::task::JoinSet;
 mod bridge;
 mod lease;
@@ -479,6 +480,7 @@ impl Account {
 impl Runtime {
     /// Aborting this future on unload also aborts the JoinSet. Unfinished
     /// calls are fenced, and interrupted writes are never dispatched twice.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn serve(&self) {
         while self.publish().await.is_err() {
             if !self.ports.is_current() {
@@ -615,6 +617,7 @@ impl Runtime {
         };
         // Renewals never extend the RPC timeout. No wall clock limit spans
         // multiple steps, user approvals or waits for other participants.
+        #[cfg(not(target_arch = "wasm32"))]
         let limit = if j.stopping() {
             10_000
         } else if j.external() {
@@ -622,7 +625,14 @@ impl Runtime {
         } else {
             125_000
         };
-        let Some(result) = self.dispatch_with_lease_watch(&c, &j, limit).await else {
+        #[cfg(target_arch = "wasm32")]
+        let result = {
+            let _binding = lease::watch(self.clone(), c.clone(), j.clone());
+            self.dispatch(&c, &j).await
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let Some(result) = self.dispatch_with_lease_watch(&c, &j, limit).await
+        else {
             return;
         };
         let (result, block) = match result {
@@ -665,6 +675,9 @@ impl Runtime {
         match committed {
             Ok(Some(revision)) => {
                 self.notify.notify_one();
+                #[cfg(target_arch = "wasm32")]
+                self.ports.changed(&c, revision).await;
+                #[cfg(not(target_arch = "wasm32"))]
                 let _ = tokio::time::timeout(
                     Duration::from_millis(200),
                     self.ports.changed(&c, revision),
@@ -684,3 +697,49 @@ impl Runtime {
 mod tests;
 
 mod dispatch;
+
+#[cfg(target_arch = "wasm32")]
+impl Runtime {
+    /// A Host tick presents a single authenticated, due owner. The package
+    /// still chooses the unit of work and builds the journal transaction.
+    pub async fn tick(&self, caller: &Caller, reserved: bool, starting: bool) -> Result<()> {
+        self.publish().await?;
+        let key = &caller.owner;
+        let instance = self.worker_instance();
+        let select = |account: &mut Account, scope: ClaimScope<'_>| {
+            account.claim_scoped(scope, reserved, starting, |auth, topic| {
+                let actor = Caller {
+                    owner: key.clone(),
+                    auth: auth.clone(),
+                };
+                self.ports.authorized(&actor, topic)
+                    && (topic.is_empty() || self.ports.ready(&actor, topic))
+            })
+        };
+        let resumed = if let Some(id) = instance.as_deref() {
+            self.store
+                .update(key, |a| select(a, ClaimScope::Continuing(id)))
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let picked = match resumed {
+            Some(result) => result,
+            None => {
+                self.claim_store()?
+                    .update(key, |a| {
+                        select(a, ClaimScope::Published(instance.as_deref()))
+                    })
+                    .await?
+            }
+        };
+        if let Some(job) = picked {
+            self.execute(key.clone(), job).await;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use lease::check_worker_lease;

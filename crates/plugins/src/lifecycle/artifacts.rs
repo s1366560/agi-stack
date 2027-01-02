@@ -293,6 +293,12 @@ impl PluginManager {
     ) -> Result<InstalledPackageState, String> {
         let dir = self.artifact_dir(&record.sha256)?;
         if let Some(meta) = self.artifact_cache.get(&dir, &record.sha256) {
+            // Signed market policy can advance independently of the artifact
+            // and trust store. A cached rollback/UI slot must obey it too.
+            if let Some(trust) = &meta.trust {
+                self.market()
+                    .check_official_release(&meta.manifest, trust, false)?;
+            }
             let trust_ok = meta.trust.as_ref().is_some_and(|trust| {
                 trust.trusted
                     && trust.portable
@@ -365,11 +371,14 @@ impl PluginManager {
                         .packages
                         .get(id)
                         .ok_or("missing automation component")?;
+                    // A workflow-only release leaves the sibling at its
+                    // earlier revision. The current envelope signs the exact
+                    // expected bytes of both components independently.
                     if reserved.contains(id)
                         || ledger
                             .parallel
                             .get(id)
-                            .is_none_or(|r| r.revision != revision)
+                            .is_none_or(|r| r.revision == 0 || r.revision > revision)
                         || (id != ID
                             && (row.source != SOURCE
                                 || row.sha256 != automations::component_digest(&archive, id)?))

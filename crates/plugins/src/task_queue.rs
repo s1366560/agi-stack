@@ -93,6 +93,25 @@ impl TaskContext {
         }
     }
 
+    /// Serialize the last cancellation check with cancel(). The publication
+    /// itself can fail, but its result can no longer be hidden by a late cancel.
+    pub(crate) fn begin_commit(&self) -> Result<(), String> {
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .map_err(|_| "task queue lock poisoned")?;
+        self.check_cancelled()?;
+        for id in &self.member_ids {
+            let entry = state
+                .active_tasks
+                .get_mut(id)
+                .ok_or("task no longer active")?;
+            entry.committing = true;
+        }
+        Ok(())
+    }
+
     /// Serialize the last cancellation checkpoint with cancel(). Once the
     /// publisher wins, only the actual commit result can finish the task.
     pub(crate) fn begin_publication(&self) -> Result<(), String> {
@@ -218,6 +237,7 @@ impl PreparedTask {
 }
 
 struct TaskEntry {
+    committing: bool,
     seq: u64,
     snapshot: PluginTaskSnapshot,
     cancelled: Arc<AtomicBool>,
@@ -374,6 +394,7 @@ impl PluginTaskQueue {
                     guard.active_tasks.insert(
                         snapshot.id.clone(),
                         TaskEntry {
+                            committing: false,
                             seq,
                             snapshot: snapshot.clone(),
                             cancelled: Arc::clone(&cancelled),
@@ -492,6 +513,9 @@ impl PluginTaskQueue {
                         )
                     }
                     PluginTaskStatus::Running => {
+                        if guard.active_tasks[task_id].committing {
+                            return Err("plugin_manager/commit_in_progress".into());
+                        }
                         if guard.active_tasks[task_id].publishing {
                             return Ok(guard.active_tasks[task_id].snapshot.clone());
                         }

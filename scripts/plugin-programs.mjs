@@ -1,4 +1,4 @@
-// Assemble native CI outputs before the host CLI chunks, hashes and signs them.
+// Assemble native CI outputs before the standalone plugin CLI chunks, hashes and signs them.
 import { copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';

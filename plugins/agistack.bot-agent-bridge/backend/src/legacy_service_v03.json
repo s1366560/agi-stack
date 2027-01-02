@@ -1,0 +1,102 @@
+{
+  "schema_version": "2.1",
+  "id": "agistack.bot-agent-bridge",
+  "name": "Bot · Agent Bridge",
+  "version": "0.3.10",
+  "description": "Run delegated Bot tasks in isolated Agent sessions and return progress, approvals and results.",
+  "category": "integrations",
+  "keywords": [
+    "bot",
+    "agent",
+    "bridge",
+    "delegation"
+  ],
+  "listed_by_default": false,
+  "provides": [
+    "capability:bot.agent.v1"
+  ],
+  "routes": [],
+  "projections": [],
+  "compatibility": {
+    "host_api": "^0.2.0",
+    "platforms": [
+      "*"
+    ],
+    "service_contracts": {
+      "bot-agent-bridge": "^1.0.0"
+    }
+  },
+  "runtime": {
+    "parallel": true,
+    "kind": "wasm_module",
+    "entry": "backend/plugin.wasm",
+    "tools": [],
+    "allowed_host_tools": [],
+    "mcp_servers": [],
+    "limits": {}
+  },
+  "dependencies": [
+    {
+      "target": "capability:agent-runtime",
+      "optional": true
+    }
+  ],
+  "permissions": {
+    "required": [
+      "event:request:host.service.bot-agent-bridge",
+      "event:handle:bot.agent.v1",
+      "event:subscribe:host.plugin.deactivated",
+      "event:request:agent.command.targets",
+      "event:request:agent.command.open_private",
+      "event:request:agent.session.events",
+      "event:request:agent.command.send_message",
+      "event:request:agent.command.steer_private",
+      "event:request:agent.command.resolve_approval",
+      "event:request:agent.command.cancel",
+      "event:publish:bot.v2.event.bridge",
+      "storage:journal:self",
+      "storage:kv:self"
+    ],
+    "optional": [],
+    "declares": []
+  },
+  "events": {
+    "metadata_only_topics": [
+      "*"
+    ],
+    "intercepts": [],
+    "publishes": [
+      {
+        "client_visible": false,
+        "mode": "emit",
+        "topic": "bot.v2.event.bridge",
+        "description": "Push durable delegation lifecycle events to the Bot coordinator"
+      }
+    ],
+    "subscribes": [
+      {
+        "topic": "host.plugin.deactivated",
+        "description": "Stop live delegations when the requester or provider unloads"
+      }
+    ],
+    "handles": [
+      {
+        "topic": "bot.agent.v1",
+        "description": "Isolated Bot delegation and progress via bot.agent.v1"
+      }
+    ]
+  },
+  "settings": {
+    "scope": "tenant",
+    "secret_fields": [],
+    "defaults": {},
+    "ui_schema": {}
+  },
+  "ui": {
+    "views": [],
+    "slots": [],
+    "commands": [],
+    "external_imports": []
+  },
+  "assets": {}
+}

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261231-tools-workspace-standalone",
+  "summary": "Ship workspace tools as an independent Wasm plugin with a scoped filesystem and terminal port.",
+  "changes": [
+    {
+      "plugin_id": "agistack.tools-workspace",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Migrate the catalog, tool policies and status route to Schema 3.0 and bind resource operations to the authenticated request."
+    }
+  ]
+}

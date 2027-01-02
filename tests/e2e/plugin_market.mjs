@@ -5,6 +5,7 @@ import {basename, join} from 'node:path';
 import {copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {signedPackages} from './lib/signed_packages.mjs';
 import {assertBinaryExists, DEFAULT_TIMEOUT_MS} from './lib/env.mjs';
+import {buildAutomationRelease} from './lib/automation_release.mjs';
 import {parseToml} from '../../scripts/plugin-governance/toml.mjs';
 import {verifyPublication} from '../../scripts/check-market-publication.mjs';
 import {startHost} from './lib/host_process.mjs';
@@ -60,12 +61,19 @@ test('6. signed offline market, DSH previews and full package restart', async t 
   const index = join(stage,'index.json');
   writeFileSync(input,'trusted_keys: trusted.json\nsources:\n  - kind: directory\n    path: packages\n    base_url: https://cdn.example.org/packages\n');
   const v2 = join(stage,'v2','index.json');
-  cli('index-gen','--input',input,'--output',index,'--v2-output',v2,'--sign-key',join(stage,'publisher.key'));
+  const v3 = join(stage,'v3','index.json');
+  cli('index-gen','--input',input,'--output',index,'--v2-output',v2,'--v3-output',v3,'--sign-key',join(stage,'publisher.key'));
   cli('index-verify',index,'--trusted-keys',join(stage,'trusted.json'));
-  verifyPublication({host:assertBinaryExists('host'),index:v2,keys:join(stage,'trusted.json'),plugins:'plugins'});
+  cli('index-verify',v2,'--trusted-keys',join(stage,'trusted.json'));
+  verifyPublication({host:assertBinaryExists('host'),index:v3,keys:join(stage,'trusted.json'),plugins:'plugins'});
   const parsed = JSON.parse(cli('preview',index,'--base-url','https://market.example/index.json'));
   assert.equal(parsed.kind,'agistack');
-  assert.deepEqual(parsed.items.map(p=>p.id).sort(),ids.sort());
+  const legacy = ids.filter(id => !parseToml(readFileSync(join('plugins',id,'agistack-plugin.toml'),'utf8')).delivery);
+  assert.deepEqual(parsed.items.map(p=>p.id).sort(),legacy.sort());
+  const listed = file => JSON.parse(readFileSync(file,'utf8')).packages.map(p=>p.id).sort();
+  assert.deepEqual(listed(v2), [...legacy, envelope].sort());
+  assert.deepEqual(listed(v3), [...ids, envelope].sort());
+  ids.sort();
   assert.ok(parsed.items.every(p=>p.install_spec===p.id && p.versions[0].signer_key_id));
 
   // Keep the original signed releases for older hosts. Run the whole new
@@ -189,7 +197,8 @@ test('6. signed offline market, DSH previews and full package restart', async t 
   // prompting while retaining the normal approval policy for an allowed call.
   await Promise.all([
     host.json('POST',api+session+'/messages',{json:{message:'Show report'}}),
-    approveFixtureTools(host,session_id,[['list','plugin_manager']]),
+    // The first turn cold-starts multiple on-demand workers in the full catalog.
+    approveFixtureTools(host,session_id,[['list','plugin_manager']],{timeoutMs:DEFAULT_TIMEOUT_MS}),
   ]);
   const events=await get(session+'/events');
   for(const call of ['present','inspect','list']) {
@@ -223,18 +232,6 @@ test('6. signed offline market, DSH previews and full package restart', async t 
   assert.equal((await items())[0].content,'Package result');
   assert.ok((await get('subagent-team/status')).active);
 });
-
-function buildAutomationRelease(kit, files, packages) {
-  const {cli,stage}=kit;
-  const envelope = 'agistack.automations';
-  const version = parseToml(readFileSync(join('plugins',envelope,'agistack-plugin.toml'),'utf8')).version;
-  cli('bundle-automations','--version',version,'--out-dir',packages,
-    '--orchestration',files.get('agistack.orchestration'),'--workflows',files.get('agistack.workflows'));
-  const bundleFile = join(packages,envelope+'-'+version+'.agipkg');
-  cli('sign',bundleFile,'--key',join(stage,'publisher.key'));
-  cli('verify',bundleFile,'--trusted-keys',join(stage,'trusted.json'));
-  return bundleFile;
-}
 
 test('fresh automation bootstrap orders a later runtime provider before its disabled components', async t => {
   const kit = signedPackages();

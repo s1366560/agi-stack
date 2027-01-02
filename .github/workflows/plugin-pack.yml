@@ -47,8 +47,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/debug
-          tar -C target/debug --zstd -xf "$RUNNER_TEMP/plugin-host.tar.zst" agistack-host agistack-plugin-host
-          test -x target/debug/agistack-host
+          cli=agistack-host
+          if tar --zstd -tf "$RUNNER_TEMP/plugin-host.tar.zst" | grep -Fx agistack-plugin >/dev/null; then
+            cli=agistack-plugin
+          fi
+          tar -C target/debug --zstd -xf "$RUNNER_TEMP/plugin-host.tar.zst" "$cli" agistack-plugin-host
+          test -x "target/debug/$cli"
           test -x target/debug/agistack-plugin-host
       - uses: pnpm/action-setup@v6
         with:
@@ -61,7 +65,7 @@ jobs:
         id: tools
         run: node scripts/ci-plugin-pack.mjs --tools
       - uses: dtolnay/rust-toolchain@1.100.1
-        if: steps.tools.outputs.wasm == 'true'
+        if: steps.tools.outputs.wasm == 'true' || steps.tools.outputs.restricted == 'true'
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2

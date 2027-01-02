@@ -552,13 +552,7 @@ jobs:
         env: *signed-test-env
         run: |
           set -euo pipefail
-          npm install --prefix "$RUNNER_TEMP/desktop-lsp" --ignore-scripts --no-audit --no-fund pyright@1.1.407
-          export PATH="$RUNNER_TEMP/desktop-lsp/node_modules/.bin:$PATH"
-          # The desktop obtains PATH from a login shell, which can reset a step's PATH.
-          if ! bash -ilc 'command -v pyright-langserver'; then
-            sudo ln -s "$(command -v pyright-langserver)" /usr/local/bin/pyright-langserver
-          fi
-          bash -ilc 'command -v pyright-langserver && command -v node'
+          bash scripts/desktop-delivery-language-server.sh
           pnpm --filter @agistack/web exec vite build
           pnpm --filter @agistack/desktop build
           # This is a same-runner test of the shared debug executables. Release packaging
@@ -721,6 +715,12 @@ jobs:
           set -euo pipefail
           cargo test --locked -p agistack-storage-pg --lib tunnel_broker::tests::pg16_tunnel_broker -- --ignored --nocapture
           cargo test --locked -p agistack-storage-pg --test integration -- --ignored
+          cargo test --locked -p agistack-storage-pg --lib pg_live_retirement_ -- --ignored
+          # This crash/restart test owns its schema and spawns child processes.
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE agistack_policy_recovery;"
+          TEST_DATABASE_URL="${TEST_DATABASE_URL%/*}/agistack_policy_recovery" \
+            cargo test --locked -p agistack-plugins --lib postgres_policy_publication_recovers_on_restart -- --ignored
+          cargo test --locked -p agistack-storage-pg --test multi_replica_state retirement:: -- --ignored
           cargo test --locked -p agistack-saas-governance --test pg_governance_parity --test pg_data_plane_revocation --test pg_p3_parity --test pg_pr2a_hardening --test pg_pr2b_parity -- --ignored
           cargo test --locked -p agistack-operator --test pg_restore_docker -- --ignored
           cargo test --locked -p agistack-host --bin agistack-host governance_wiring -- --ignored
@@ -738,6 +738,11 @@ jobs:
           cargo build --locked -p agistack-host -p agistack-admin-api
           psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS agistack_admin_e2e;" -c "CREATE DATABASE agistack_admin_e2e;"
           TEST_DATABASE_URL="postgres://agistack:agistack@127.0.0.1:5432/agistack_admin_e2e" node --test tests/e2e/admin_portal_isolation.mjs
+
+  standalone-delivery:
+    needs: plan
+    if: needs.plan.outputs.run_plugin_host == 'true'
+    uses: ./.github/workflows/signed-delivery.yml
 
   containers:
     name: Container & Compose Validation

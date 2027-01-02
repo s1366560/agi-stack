@@ -115,7 +115,7 @@ pub const MIGRATION_0013_SQL: &str =
 pub const MIGRATION_0016_SQL: &str = include_str!("../migrations/0016_cloud_plugin_registry.sql");
 
 /// Minimum applied `_sqlx_migrations` version required by this release.
-pub const MIN_REQUIRED_MIGRATION_VERSION: i64 = 20;
+pub const MIN_REQUIRED_MIGRATION_VERSION: i64 = 22;
 
 /// Static SQL for migration `0018` (SaaS governance hardening: UI lease tenant attribution,
 /// tenant status constraint, double-confirm redemption ledger, and retention indexes).

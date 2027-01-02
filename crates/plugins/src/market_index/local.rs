@@ -44,6 +44,25 @@ struct Release {
     entry: MarketVersionEntry,
 }
 
+pub(crate) fn compatible_seed(
+    root: &Path,
+    path: &Path,
+    id: &str,
+    host: &agistack_runtime::HostCapabilitiesSnapshot,
+) -> Result<bool, String> {
+    let (version, mut release) = inspect(root, path.to_owned())?;
+    if release.summary.id != id || root.join(format!("{id}-{version}.agipkg")) != path {
+        return Err("seed identity mismatch".into());
+    }
+    release.summary.versions.push(release.entry);
+    Ok(
+        crate::compat_resolver::resolve_market_item(&release.summary, host, &[], "stable")
+            .0
+            .latest_installable_version
+            .is_some(),
+    )
+}
+
 fn inspect(root: &Path, path: PathBuf) -> Result<(Version, Release), String> {
     let bytes = read_archive(root, &path)?;
     let pkg = agipkg::verify_index_release(&bytes, None)?;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -252,6 +253,70 @@ test('workspace build feeds repeatable exports and still runs nextest and doctes
   assert.match(steps, /cargo test --locked --doc --quiet "\${DOC_ARGS\[@\]}"/);
 });
 
+test('standalone delivery runs when only the matrix driver or a fixture changes', () => {
+  const workflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const job = workflow.split(/^  standalone-delivery:/m)[1]?.split(/^  [\w-]+:/m)[0];
+  assert.ok(job?.includes("needs.plan.outputs.run_plugin_host == 'true'"));
+  const deliveryPath = '.github/workflows/signed-delivery.yml';
+  assert.ok(job.includes('uses: ./' + deliveryPath));
+  const delivery = readFileSync(path.join(REPO_ROOT, deliveryPath), 'utf8');
+  assert.ok(delivery.includes('make test-plugin-matrix'));
+  const makefile = readFileSync(path.join(REPO_ROOT, 'Makefile'), 'utf8');
+  const release = makefile.split('ifeq ($(AGISTACK_DELIVERY_BUILD),release)')[1].split('\nelse')[0];
+  assert.match(release, /cargo build --locked --release -p agistack-plugin-cli -p agistack-plugin-host/);
+  assert.ok(delivery.includes('needs: [delivery-image, delivery-history]'));
+  assert.ok(delivery.includes('AGISTACK_HISTORY_WRITER='));
+  assert.ok(delivery.includes('CREATE DATABASE agistack_history'));
+  assert.ok(delivery.includes('TEST_HISTORY_DATABASE_URL='));
+  assert.ok(delivery.includes('TEST_RETIREMENT_DATABASE_URL='));
+  const matrix = readFileSync(path.join(REPO_ROOT,'scripts/test-delivery-matrix.sh'),'utf8');
+  assert.ok(matrix.includes('agistack-storage-pg --test delivery_migration -- --ignored'));
+  assert.ok(matrix.includes('AGISTACK_MIGRATION_HOST='));
+  assert.ok(matrix.includes('xvfb-run -a node --test tests/e2e/plugin_delivery_roundtrip.mjs'));
+  assert.ok(delivery.includes('matrix.build'));
+  assert.ok(delivery.includes('steps: *delivery-steps'));
+  for (const file of [
+    'scripts/test-delivery-matrix.sh',
+    'scripts/desktop-linux-host.sh',
+    'scripts/package-delivery-products.sh',
+    'scripts/build-delivery-history.sh',
+    'scripts/desktop-delivery-language-server.sh',
+    deliveryPath,
+    '.dockerignore',
+    'apps/desktop/package.json',
+    'apps/web/package.json',
+    'crates/storage-pg/tests/delivery_migration.rs',
+    'crates/storage-pg/migrations/0022_plugin_release_fences.sql',
+    'apps/web/src/host/frame/bridge.ts',
+    'apps/web/src/plugins/packages/surfaceBindings.ts',
+    'tests/e2e/lib/delivery_process.mjs',
+    'tests/e2e/lib/delivery_continuity.mjs',
+    'tests/e2e/lib/delivery_dependencies.mjs',
+    'Dockerfile',
+    '.github/workflows/plugin-market-index.yml',
+    '.github/workflows/desktop-release.yml',
+    'tests/e2e/lib/prepare_delivery.mjs',
+    'tests/e2e/lib/delivery_faults.mjs',
+    'tests/e2e/lib/delivery_history.mjs',
+    'tests/e2e/lib/delivery_business.mjs',
+    'tests/e2e/lib/delivery_remote.mjs',
+    'tests/e2e/lib/delivery_publication.mjs',
+    'tests/e2e/lib/delivery_transitions.mjs',
+    'tests/e2e/lib/delivery_client.mjs',
+    'tests/e2e/lib/delivery_shell.mjs',
+    'tests/e2e/plugin_bound_views_ui.mjs',
+    'tests/e2e/lib/packaged_desktop.mjs',
+    'tests/e2e/plugin_stream_upgrade.mjs',
+    'scripts/plugin-governance/release-transitions.mjs',
+    'tests/e2e/lib/delivery_cycle.mjs',
+    'tests/e2e/plugin_delivery_roundtrip.mjs',
+    'tests/e2e/plugin_cloud_delivery.mjs',
+  ]) {
+    const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(plan.run_plugin_host, true, file);
+  }
+});
+
 test('packaged desktop bridge, startup and stage changes exercise signed tools only', () => {
   for (const file of [
     'apps/desktop/electron/main.ts',
@@ -317,7 +382,10 @@ test('workflow contracts preserve fail-closed rust-lint-wasm gating, desktop_onl
   // Desktop Release workflow contract: build-web overlaps preflight while package still requires both;
   // desktop host builds disable cross-crate LTO strictly via step-scoped Cargo env overrides so root
   // Cargo.toml and [profile.release] stay untouched (zero Stage 4B plugin/MCP inputDigest drift).
-  const desktopWorkflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/desktop-release.yml'), 'utf8');
+  const desktopJob = readFileSync(path.join(REPO_ROOT, '.github/workflows/desktop-release.yml'), 'utf8');
+  assert.ok(desktopJob.includes('bash scripts/desktop-linux-host.sh'));
+  const desktopWorkflow = desktopJob + readFileSync(path.join(REPO_ROOT, 'scripts/desktop-linux-host.sh'),'utf8');
+  assert.doesNotMatch(desktopWorkflow, /legacy-services|legacy-bot-agent-bridge/);
   assert.match(desktopWorkflow, /package:\s*\n\s*name:.*\n\s*needs:\s*\[preflight,\s*build-web\]/);
   assert.match(desktopWorkflow, /key:\s*desktop-host-fast-\$\{\{\s*matrix\.target\s*\}\}/);
   assert.match(desktopWorkflow, /-v "\$CARGO_DIR\/bin:\/opt\/cargo-bin:ro"/);
@@ -344,4 +412,44 @@ test('workflow contracts preserve fail-closed rust-lint-wasm gating, desktop_onl
   const rootCargo = readFileSync(path.join(REPO_ROOT, 'Cargo.toml'), 'utf8');
   assert.match(rootCargo, /\[profile\.release\]\nopt-level = "z"\nlto = true\ncodegen-units = 1\nstrip = true/);
   assert.doesNotMatch(rootCargo, /\[profile\.release-desktop\]/);
+});
+
+test('editing apps/opensky-ui or crates/desktop-surface-protocol marks agistack.opensky catalog and --market-programs affected', () => {
+  for (const file of ['apps/opensky-ui/src/main.rs', 'crates/desktop-surface-protocol/src/lib.rs']) {
+    const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(plan.mode, 'incremental', `Expected incremental mode for ${file}`);
+    assert.equal(plan.run_market_programs, true, `Expected run_market_programs=true for ${file}`);
+    assert.equal(plan.run_signed_catalog, true, `Expected run_signed_catalog=true for ${file}`);
+    assert.equal(plan.run_plugin_host, true, `Expected run_plugin_host=true for ${file}`);
+    assert.ok(
+      plan.reasons.some((r) => r.includes('agistack.opensky')),
+      `Expected agistack.opensky in plan reasons for ${file}, got: ${JSON.stringify(plan.reasons)}`,
+    );
+
+    const cliOut = execFileSync(
+      process.execPath,
+      ['scripts/ci-impact.mjs', `--changed-files=${file}`, '--market-programs'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    assert.equal(cliOut.trim(), 'build', `Expected --market-programs=build for ${file}`);
+  }
+
+  const openskyUi = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['apps/opensky-ui/src/main.rs'] });
+  assert.equal(openskyUi.run_signed_sessions, false);
+  assert.equal(openskyUi.run_signed_automation, false);
+  assert.equal(openskyUi.run_tools_e2e, false);
+
+  const openskyManifest = planCiImpact({
+    repoRoot: REPO_ROOT,
+    changedFiles: ['plugins/agistack.opensky/agistack-plugin.toml'],
+  });
+  assert.equal(openskyManifest.run_market_programs, true);
+  assert.equal(openskyManifest.run_signed_catalog, true);
+
+  const programsUnitTest = planCiImpact({
+    repoRoot: REPO_ROOT,
+    changedFiles: ['scripts/plugin-programs.test.mjs'],
+  });
+  assert.equal(programsUnitTest.run_market_programs, true);
+  assert.equal(programsUnitTest.run_script_tests, true);
 });

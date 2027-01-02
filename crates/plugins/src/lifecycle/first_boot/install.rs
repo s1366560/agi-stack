@@ -14,6 +14,7 @@ impl PluginManager {
         if self.runtime().plugin_registry().is_active(id) {
             return Ok(());
         }
+        self.recover_seed_before_provisioning().await?;
         if self.parallel_entry(id).is_some()
             || self
                 .installed_dir
@@ -29,7 +30,7 @@ impl PluginManager {
             allow_incompatible: false,
             risk_reason: None,
         };
-        let task = if let Some(path) = seed.and_then(|dir| find_seed_archive(dir, id)) {
+        let task = if let Some(path) = self.select_seed(seed, id).await? {
             let spec = path
                 .canonicalize()
                 .map_err(|e| e.to_string())?
@@ -104,7 +105,11 @@ impl PluginManager {
                 .ok_or_else(|| format!("{id} did not activate"));
         } else {
             if catalog.is_none() {
-                *catalog = Some(self.market.default_catalog().await);
+                *catalog = Some(
+                    self.market
+                        .default_catalog(&self.host_capabilities_snapshot())
+                        .await,
+                );
             }
             let items = catalog
                 .as_ref()

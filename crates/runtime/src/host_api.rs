@@ -10,24 +10,26 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
 mod adapter;
+mod capabilities;
 mod desktop;
 mod lifecycle;
 mod owners;
 mod policy_runs;
+pub(crate) mod resources;
 use crate::registry::Registry;
 use adapter::ZeroPrivilegeFiberAdapter;
 pub(crate) use lifecycle::release_retired;
 pub use lifecycle::{LifecycleBatch, LifecycleView};
 pub use policy_runs::PolicyRunGuard;
+pub use resources::ResourceHandler;
 
 use async_trait::async_trait;
-use futures::future::BoxFuture;
 use serde_json::{json, Value};
 
 use crate::context::{Context, Fiber, RuntimeError, RuntimeResult};
 use crate::event_bus::{EventEnvelope, HostEventBus};
 use crate::manifest::PluginManifestV2;
-use crate::routes::{HostRouteRegistry, PluginRouteHandler};
+use crate::routes::HostRouteRegistry;
 use crate::security::{PermissionGrantTable, PrincipalContext};
 use crate::ws_routes::{HostWsRouteRegistry, ScopedWsPort};
 use crate::{EffectStack, EffectState, ScopePath};
@@ -62,6 +64,7 @@ pub(super) struct ActiveManifestEntry {
 #[derive(Clone)]
 pub struct HostKernel {
     pub(crate) services: crate::scoped_api::service::Services,
+    resource_ports: resources::Ports,
     scope: ScopePath,
     lifecycle: Arc<Mutex<Option<lifecycle::Pending>>>,
     policy_runs: policy_runs::Admissions,
@@ -120,6 +123,7 @@ impl HostKernel {
         let _ = events.execution_grants.set(permissions.clone());
         Self {
             services: Default::default(),
+            resource_ports: Default::default(),
             scope: ScopePath::Global,
             lifecycle: Default::default(),
             policy_runs: Default::default(),
@@ -145,6 +149,9 @@ impl HostKernel {
             settings_default_overlays: Arc::new(RwLock::new(BTreeMap::new())),
             host_capabilities: Arc::new(RwLock::new(BTreeSet::from([
                 "activation:on_tool".to_owned(),
+                // Signed sandbox UI bindings. Packages that no longer expose
+                // their legacy entry must require this host capability.
+                "ui:binding:v1".to_owned(),
                 "package:automations-v1".to_owned(),
                 "execution:process".to_owned(),
                 "execution:process:v2".to_owned(),
@@ -190,29 +197,6 @@ impl HostKernel {
             .and_then(|(_, effects)| effects.try_push_sync(callback))
             .map(|_| ())
             .ok_or_else(|| RuntimeError::Other("activation no longer available".into()))
-    }
-
-    /// Replace the Host's advertised runtime capabilities (used by
-    /// `preflight_guest_service_with_contracts` and `capabilities_snapshot`).
-    pub fn set_host_capabilities(&self, capabilities: impl IntoIterator<Item = String>) {
-        if let Ok(mut guard) = self.host_capabilities.write() {
-            *guard = capabilities.into_iter().collect();
-        }
-    }
-
-    /// Advertise an additional Host runtime capability.
-    pub fn register_host_capability(&self, capability: impl Into<String>) {
-        if let Ok(mut guard) = self.host_capabilities.write() {
-            guard.insert(capability.into());
-        }
-    }
-
-    /// Return the sorted list of capabilities currently provided by this Host.
-    pub fn host_capabilities(&self) -> Vec<String> {
-        self.host_capabilities
-            .read()
-            .map(|guard| guard.iter().cloned().collect())
-            .unwrap_or_default()
     }
 
     /// Overlay non-secret default settings for `plugin_id` (used for host env seeding
@@ -361,7 +345,7 @@ impl HostKernel {
     pub(crate) fn set_active_model(
         &self,
         effects: &crate::effect::EffectStack,
-        binding: HostModelBinding,
+        mut binding: HostModelBinding,
     ) -> RuntimeResult<()> {
         let mut guard = self
             .active_model
@@ -373,6 +357,7 @@ impl HostKernel {
                 binding.metadata.owner_plugin
             )));
         }
+        binding.admissions = effects.admissions.clone();
         *guard = Some(binding);
         Ok(())
     }
@@ -402,7 +387,7 @@ impl HostKernel {
     /// consult live authority, even while an older stream is draining.
     pub fn execution_model_handle<T: Send + Sync + 'static>(
         &self,
-    ) -> Option<(HostModelMetadata, Arc<T>)> {
+    ) -> Option<(HostModelMetadata, crate::host_ports::AdmittedModel<T>)> {
         if self.scope != ScopePath::Global {
             return None;
         }
@@ -414,8 +399,10 @@ impl HostKernel {
         self.permissions
             .check_plugin_capability(&binding.metadata.owner_plugin, &tenant, "llm:bind")
             .ok()?;
-        let handle = binding.downcast::<T>()?;
-        Some((binding.metadata, handle))
+        let model =
+            crate::host_ports::AdmittedModel::new(binding.downcast::<T>()?, &binding.admissions)
+                .ok()?;
+        Some((binding.metadata, model))
     }
 
     /// Clear the active model binding if it is owned by `plugin_id`.
@@ -433,7 +420,7 @@ impl HostKernel {
     pub(crate) fn set_active_sandbox_provider(
         &self,
         effects: &crate::effect::EffectStack,
-        binding: HostSandboxProviderBinding,
+        mut binding: HostSandboxProviderBinding,
     ) -> RuntimeResult<()> {
         let mut guard = self
             .active_sandbox_provider
@@ -445,15 +432,9 @@ impl HostKernel {
                 binding.metadata.owner_plugin
             )));
         }
+        binding.admissions = effects.admissions.clone();
         *guard = Some(binding);
         Ok(())
-    }
-
-    pub(crate) fn active_sandbox_provider_binding(&self) -> Option<HostSandboxProviderBinding> {
-        self.active_sandbox_provider
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
     }
 
     /// Return metadata for the currently bound active cloud sandbox provider.
@@ -464,13 +445,31 @@ impl HostKernel {
             .and_then(|g| g.as_ref().map(|b| b.metadata.clone()))
     }
 
-    /// Return both metadata and downcast handle for the currently bound active cloud sandbox provider.
+    /// Background maintenance can skip a pass if the provider is draining.
     pub fn active_sandbox_provider_handle<T: Send + Sync + 'static>(
         &self,
-    ) -> Option<(HostSandboxProviderMetadata, Arc<T>)> {
-        let binding = self.active_sandbox_provider_binding()?;
-        let typed = binding.downcast::<T>()?;
-        Some((binding.metadata, typed))
+    ) -> Option<crate::host_ports::AdmittedSandbox<T>> {
+        self.try_active_sandbox_provider_handle().ok().flatten()
+    }
+
+    /// Only an absent provider permits fallback. A draining provider rejects work.
+    pub fn try_active_sandbox_provider_handle<T: Send + Sync + 'static>(
+        &self,
+    ) -> RuntimeResult<Option<crate::host_ports::AdmittedSandbox<T>>> {
+        let selected = self
+            .active_sandbox_provider
+            .read()
+            .map_err(|_| RuntimeError::Other("active sandbox provider lock poisoned".into()))?
+            .as_ref()
+            .map(HostSandboxProviderBinding::admit::<T>)
+            .transpose()?;
+        if let Some((meta, _)) = &selected {
+            let tenant = self.events.execution_tenant().unwrap_or_else(|| "*".into());
+            self.permissions
+                .check_plugin_capability(&meta.owner_plugin, &tenant, "sandbox:provider:bind")
+                .map_err(RuntimeError::Other)?;
+        }
+        Ok(selected)
     }
 
     /// Clear the active cloud sandbox provider binding if it is owned by `plugin_id`.
@@ -616,7 +615,22 @@ impl HostKernel {
             if dep.optional {
                 continue;
             }
-            if !self.is_dependency_spec_satisfied(&dep.target, dep.version_range.as_deref()) {
+            let protocol_matches = if manifest
+                .delivery
+                .as_ref()
+                .is_some_and(|spec| spec.requires.contains_key(&dep.target))
+            {
+                let providers = self.providers_for_capability(&dep.target);
+                matches!(providers.as_slice(), [id] if self.active_manifest(id).is_some_and(|p| {
+                    manifest.accepts_protocol(&dep.target,&p) && dep.version_range.as_deref()
+                        .is_none_or(|range| crate::dependency_version_satisfies(&p.version,range))
+                }))
+            } else {
+                true
+            };
+            if !protocol_matches
+                || !self.is_dependency_spec_satisfied(&dep.target, dep.version_range.as_deref())
+            {
                 let dependency = match dep
                     .version_range
                     .as_deref()
@@ -766,18 +780,16 @@ pub trait PluginFactory: Send + Sync {
 /// The single uniform trait implemented by every plugin in AGI Stack (zero privilege).
 #[async_trait]
 pub trait ZeroPrivilegePlugin: Send + Sync {
+    /// Trusted digest from the signed loader, never a self-asserted manifest version.
+    fn package_artifact(&self) -> Option<&str> {
+        None
+    }
+
     fn manifest(&self) -> PluginManifestV2;
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()>;
 }
 
-/// Convenience helper for building a [`PluginRouteHandler`] from an async closure.
-pub fn route_handler<F, Fut>(f: F) -> PluginRouteHandler
-where
-    F: Fn(crate::routes::PluginHttpRequest) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = crate::routes::PluginHttpResponse> + Send + 'static,
-{
-    Arc::new(move |req| Box::pin(f(req)) as BoxFuture<'static, crate::routes::PluginHttpResponse>)
-}
+pub use crate::routes::route_handler;
 
 #[cfg(test)]
 #[path = "host_api_tests.rs"]

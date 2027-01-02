@@ -398,3 +398,42 @@ fn progress_received_during_inference_waits_for_the_next_window() {
     assert!(acc.jobs[&parent].due > now());
     assert!(matches!(acc.claim(),Err(e) if e=="no work"));
 }
+
+fn heartbeat() -> BotEventPayload {
+    BotEventPayload::TaskHeartbeat {
+        delegation_key: "active-agent".into(),
+        lease_until_ms: now() + 25_000,
+        summary: String::new(),
+    }
+}
+
+#[test]
+fn a_running_peer_progress_event_keeps_the_next_receipt_poll_prompt() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    let poll = acc.claim().unwrap().unwrap();
+    assert_eq!(poll.task.task_id, child);
+    let payload = progress("Finished read", Some(PROGRESS_PEER_TOOL_FINISHED));
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "read", payload)));
+    let running = json!({"status":"running","text":"","accepted":true});
+    acc.complete(&poll, &Ok((running, vec![]))).unwrap();
+    let job = &acc.jobs[&child];
+    assert_eq!(job.task.state, BotState::Running);
+    assert_eq!(job.phase, Phase::Bridge("poll".into()));
+    assert!(job.due <= now() + 1_000);
+}
+
+#[test]
+fn a_heartbeat_cannot_defer_a_due_receipt_or_consume_its_lease() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    let due = acc.jobs[&child].due;
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "ready", heartbeat())));
+    assert_eq!(acc.jobs[&child].due, due);
+    let poll = acc.claim().unwrap().unwrap();
+    assert_eq!(poll.task.task_id, child);
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "leased", heartbeat())));
+    assert!(acc.jobs[&child].holds(&poll));
+    let result = json!({"status":"completed","text":"Verified delivery"});
+    acc.complete(&poll, &Ok((result, vec![]))).unwrap();
+    assert_eq!(acc.jobs[&child].task.state, BotState::Completed);
+    assert_eq!(acc.jobs[&parent].phase, Phase::Review);
+}

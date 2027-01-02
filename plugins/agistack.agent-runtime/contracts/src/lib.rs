@@ -1,5 +1,6 @@
 //! Public event topics and request shape. The agent runtime alone checks
 //! ownership and visibility against its session store.
+pub mod operations;
 use serde::Serialize;
 use serde_json::Value;
 

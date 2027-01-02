@@ -15,9 +15,14 @@ pub use agistack_cloud_edge_contracts::{
     DeviceTunnelFrame, DeviceTunnelRelayPort, RelayedTunnelFrame,
 };
 
-#[cfg(feature = "dev-workspace")]
+mod desktop_resources;
 mod dev_workspace;
 pub mod dev_workspace_registry;
+mod evals;
+mod harness_port;
+mod mounts;
+mod sandbox_port;
+mod tools_port;
 pub mod workspace_sync;
 
 #[cfg(feature = "cloud-sandbox")]
@@ -25,10 +30,8 @@ pub mod cloud_sandbox {
     pub use agistack_cloud_sandbox::{CloudSandboxFactory, CLOUD_SANDBOX_PLUGIN_ID};
 }
 
-pub const DUPLEX_ENDPOINT_SOURCES: &[(&str, &str)] = &[
-    #[cfg(feature = "bot-acp")]
-    (agistack_bot_acp::PLUGIN_ID, "AGISTACK_BOT_ACP_ENDPOINTS"),
-];
+pub const DUPLEX_ENDPOINT_SOURCES: &[(&str, &str)] =
+    &[("agistack.bot-acp", "AGISTACK_BOT_ACP_ENDPOINTS")];
 
 pub struct Resources {
     pub runtime_profile: String,
@@ -60,11 +63,55 @@ pub struct Resources {
 impl Resources {
     /// Bind declarations only. Each loader captures just the ports it needs.
     pub fn bind(self, kernel: &HostKernel) -> RuntimeResult<()> {
-        // A distribution with no native continuations supports standalone guests.
-        let _ = kernel;
+        kernel.set_plugin_default_settings_overlay("agistack.llm-router",serde_json::json!({
+            "provider":self.default_provider,"model":self.default_model,"base_url":self.default_base_url
+        }));
+        kernel.register_host_capability(
+            agistack_runtime::manifest::resource_ports::CAP_SANDBOX_DUPLEX,
+        );
+        if self.runtime_profile == "desktop" {
+            mounts::register(kernel, self.workspace_root.clone())?;
+        }
+        agistack_device_transport::register(
+            kernel,
+            self.runtime_profile.clone(),
+            self.tunnel_relay.clone(),
+        )?;
+        tools_port::register(kernel, &self)?;
+        agistack_work_ports::register(kernel)?;
+        agistack_model_provider::Provider::new(
+            self.models_registry.clone(),
+            self.image_resolver.clone(),
+            self.default_provider.clone(),
+            self.default_model.clone(),
+            self.default_base_url.clone(),
+        )
+        .register(kernel)?;
+        harness_port::register(kernel, &self)?;
+        desktop_resources::assistant(kernel, &self)?;
+        sandbox_port::register(
+            kernel,
+            self.default_docker_image.clone(),
+            self.docker_hardening.clone(),
+            self.sandbox_quota.clone(),
+            self.workspace_coordinator.clone(),
+        )?;
+
+        if self.runtime_profile == "desktop"
+            && cfg!(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            ))
+        {
+            kernel.register_host_capability(agistack_runtime::manifest::CAP_DESKTOP_STDIO);
+        }
+        #[cfg(target_os = "linux")]
+        if self.runtime_profile == "desktop" && std::path::Path::new("/usr/bin/bwrap").is_file() {
+            kernel.register_host_capability(agistack_runtime::manifest::CAP_RESTRICTED_STDIO);
+        }
         // Contract discovery must never open a device or inspect its latches.
         // The first loaded adapter restores them before either can send input.
-        #[cfg(any(feature = "cua", feature = "mcp"))]
         let load_device = {
             let directory = (self.runtime_profile == "desktop").then(|| self.data_dir.clone());
             let shared = Arc::new(std::sync::OnceLock::new());
@@ -79,30 +126,27 @@ impl Resources {
                 }))
             }
         };
-        #[cfg(feature = "evals")]
-        {
-            // An explicitly installed package can be inspected on other
-            // profiles, but only Cloud may load a control-plane credential.
-            let cloud = self.runtime_profile == "cloud";
-            let project = self.harness.session_project_id().to_owned();
-            kernel.register_guest_adapter(agistack_evals::manifest(), move || {
-                let setting = |name: &str| cloud.then(|| std::env::var(name).ok()).flatten();
-                Arc::new(agistack_evals::EvalsFactory::new(
-                    project,
-                    setting("AGISTACK_EVALS_CONTROL_URL"),
-                    setting("AGISTACK_EVALS_CONTROL_TOKEN"),
-                ))
-            })?;
-        }
+        evals::register(
+            kernel,
+            &self.runtime_profile,
+            self.harness.session_project_id().to_owned(),
+        )?;
+        desktop_resources::input(kernel, &self, load_device.clone())?;
+        agistack_mcp_connections::register(
+            kernel,
+            self.data_dir.join("mcp_servers.json"),
+            self.mcp_config_store.clone(),
+            load_device.clone(),
+        )?;
         #[cfg(feature = "cloud-edge")]
         {
             let profile = self.runtime_profile.clone();
             let tunnel_relay = self.tunnel_relay;
             kernel.register_guest_adapter_with_contracts(
-                agistack_cloud_edge::manifest(),
+                agistack_cloud_edge::legacy_manifest(),
                 service_versions(
                     "cloud-edge",
-                    agistack_cloud_edge::manifest(),
+                    agistack_cloud_edge::legacy_manifest(),
                     &self.runtime_profile,
                     &["0.2.0", "0.2.1"],
                     agistack_cloud_edge::legacy_service_manifest,
@@ -144,10 +188,10 @@ impl Resources {
                 .flatten();
             let load_device = load_device.clone();
             kernel.register_guest_adapter_with_contracts(
-                agistack_cua_plugin::manifest(),
+                agistack_cua_plugin::legacy_manifest(),
                 service_versions(
                     "cua",
-                    agistack_cua_plugin::manifest(),
+                    agistack_cua_plugin::legacy_manifest(),
                     &self.runtime_profile,
                     &["0.3.2", "0.3.3", "0.3.4", "0.3.9", "0.4.0"],
                     agistack_cua_plugin::legacy_service_manifest,
@@ -181,7 +225,7 @@ impl Resources {
                 .then(|| self.harness.attachments().cloned())
                 .flatten();
             kernel.register_guest_adapter_with_contracts(
-                agistack_opensky_plugin::manifest(),
+                agistack_opensky_plugin::legacy_manifest(),
                 OpenskyFactory::service_contracts(),
                 move || {
                     let mut opensky = OpenskyFactory::new();
@@ -202,16 +246,16 @@ impl Resources {
         }
         #[cfg(feature = "bot")]
         kernel.register_guest_adapter_with_contracts(
-            agistack_bot::manifest(),
+            agistack_bot::legacy_manifest(),
             bot_service_contracts(&self.runtime_profile),
             || Arc::new(agistack_bot::BotFactory::default()),
         )?;
         #[cfg(feature = "bot-acp")]
         kernel.register_guest_adapter_with_contracts(
-            agistack_bot_acp::manifest(),
+            agistack_bot_acp::legacy_bridge_manifest(),
             service_versions(
                 "bot-acp",
-                agistack_bot_acp::manifest(),
+                agistack_bot_acp::legacy_bridge_manifest(),
                 &self.runtime_profile,
                 &["0.2.1", "0.2.2"],
                 agistack_bot_acp::legacy_service_manifest,
@@ -220,10 +264,10 @@ impl Resources {
         )?;
         #[cfg(feature = "bot-agent-bridge")]
         kernel.register_guest_adapter_with_contracts(
-            agistack_bot_agent_bridge::manifest(),
+            agistack_bot_agent_bridge::legacy_bridge_manifest(),
             service_versions(
                 "bot-agent-bridge",
-                agistack_bot_agent_bridge::manifest(),
+                agistack_bot_agent_bridge::legacy_bridge_manifest(),
                 &self.runtime_profile,
                 &["0.2.1", "0.2.2"],
                 agistack_bot_agent_bridge::legacy_service_manifest,
@@ -234,10 +278,10 @@ impl Resources {
         {
             let mcp_config_store = self.mcp_config_store;
             kernel.register_guest_adapter_with_contracts(
-                agistack_mcp_plugin::manifest(),
+                agistack_mcp_plugin::legacy_manifest(),
                 service_versions(
                     "mcp",
-                    agistack_mcp_plugin::manifest(),
+                    agistack_mcp_plugin::legacy_manifest(),
                     &self.runtime_profile,
                     &["0.3.5"],
                     agistack_mcp_plugin::legacy_service_manifest,
@@ -258,11 +302,11 @@ impl Resources {
         {
             let root = self.workspace_root.clone();
             kernel.register_guest_adapter_with_contracts(
-                agistack_tools_workspace::manifest(),
+                agistack_tools_workspace::legacy_tools_manifest(),
                 vec![agistack_runtime::ServiceContractSpec::from_manifest(
                     "tools-workspace",
                     "1.0.0",
-                    agistack_tools_workspace::manifest(),
+                    agistack_tools_workspace::legacy_tools_manifest(),
                 )],
                 move || {
                     Arc::new(
@@ -283,10 +327,10 @@ impl Resources {
         }
         #[cfg(feature = "agent-runtime")]
         kernel.register_guest_adapter_with_contracts(
-            agistack_agent_runtime::manifest(),
+            agistack_agent_runtime::legacy_agent_manifest(),
             service_versions(
                 "agent-runtime",
-                agistack_agent_runtime::manifest(),
+                agistack_agent_runtime::legacy_agent_manifest(),
                 &self.runtime_profile,
                 &[
                     "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7", "0.3.0",
@@ -405,7 +449,7 @@ fn bot_service_contracts(profile: &str) -> Vec<agistack_runtime::ServiceContract
     let mut specs = vec![agistack_runtime::ServiceContractSpec::from_manifest(
         "bot",
         "2.1.0",
-        agistack_bot::manifest(),
+        agistack_bot::legacy_manifest(),
     )];
     for (contract_ver, sample_ver, legacy_vers) in [
         (
@@ -463,7 +507,7 @@ fn strip_post_025_cloud_sandbox_surface(manifest: &mut agistack_runtime::PluginM
 
 #[cfg(feature = "cloud-sandbox")]
 fn cloud_sandbox_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
-    let current = agistack_cloud_sandbox::manifest();
+    let current = agistack_cloud_sandbox::legacy_service_manifest();
     let mut compat_026 = current.clone();
     strip_post_026_cloud_sandbox_surface(&mut compat_026);
     let mut legacy_025 = current.clone();
@@ -482,7 +526,7 @@ fn register_cloud_sandbox_adapter(
     load: impl FnOnce() -> Arc<dyn agistack_runtime::PluginFactory> + Send + Sync + 'static,
 ) -> RuntimeResult<()> {
     kernel.register_guest_adapter_with_contracts(
-        agistack_cloud_sandbox::manifest(),
+        agistack_cloud_sandbox::legacy_service_manifest(),
         cloud_sandbox_service_contracts(),
         load,
     )
@@ -496,7 +540,7 @@ fn register_cloud_sandbox_adapter(
 ///   `agistack.llm-router@0.3.7` packages remain loadable for rollback continuity.
 #[cfg(feature = "llm-router")]
 fn llm_router_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
-    let current = agistack_llm_router::manifest();
+    let current = agistack_llm_router::legacy_manifest();
     let mut legacy_037 = current.clone();
     legacy_037.version = "0.3.7".into();
     legacy_037.permissions.required.retain(|cap| {
@@ -520,7 +564,7 @@ fn register_llm_router_adapter(
     load: impl FnOnce() -> Arc<dyn agistack_runtime::PluginFactory> + Send + Sync + 'static,
 ) -> RuntimeResult<()> {
     kernel.register_guest_adapter_with_contracts(
-        agistack_llm_router::manifest(),
+        agistack_llm_router::legacy_manifest(),
         llm_router_service_contracts(),
         load,
     )

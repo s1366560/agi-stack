@@ -5,9 +5,9 @@ pub fn manifest() -> agistack_plugin_sdk::PluginManifestV2 {
 }
 
 #[cfg(feature = "in-host")]
-mod plugin;
-#[cfg(feature = "in-host")]
-pub use plugin::*;
+pub use agistack_desktop_input::{manifest as legacy_manifest, *};
+#[cfg(any(test, all(target_arch = "wasm32", not(feature = "in-host"))))]
+mod skill;
 
 #[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]
 mod guest;

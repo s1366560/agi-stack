@@ -30,7 +30,7 @@ agistack-host plugin sign "$release" --key "$PUBLISHER_KEY"
 agistack-host plugin verify "$release" --trusted-keys "$TRUSTED_KEYS"
 ```
 
-外层包与每个组件必须由同一发布者签名。归档只接受两个指定身份的并行 Wasm 组件，并校验各自的宿主服务。外层签名覆盖两个完整归档的摘要。不要重新签署已发布的相同版本，时间戳变化也会改变归档。
+外层包与每个组件必须由同一发布者签名。归档只接受两个指定身份的并行 Wasm 组件，并校验各自的清单与兼容性。外层签名覆盖两个完整归档的摘要。不要重新签署已发布的相同版本，时间戳变化也会改变归档。
 
 ## 预检与接管
 
@@ -51,20 +51,34 @@ agistack-host plugin verify "$release" --trusted-keys "$TRUSTED_KEYS"
 
 ## 官方市场发布
 
-统一发布计划为外层包分配独立版本。任一组件发布新版本时，计划会同时安排外层包更新。发布工作流使用计划选定的已签名组件。复用旧组件时按受信 v2 索引核验原归档摘要。所有待发布制品通过检查后，工作流才开始上传。
+统一发布计划为外层包分配独立版本。任一组件发布新版本时，计划会同时安排外层包更新。发布工作流使用计划选定的已签名组件。复用旧组件时按线上签名索引核验原归档摘要。所有待发布制品通过检查后，工作流才开始上传。
 
-市场只在 v2 索引提供外层包。发布前仍须有满足能力要求的已发布客户端，旧版客户端继续获取独立组件。详情见[插件版本治理](plugin-version-governance.md)。
+市场在 v2 和 v3 索引提供外层包。发布前须有满足能力要求的已发布客户端，旧版客户端继续获取独立组件。详情见[插件版本治理](plugin-version-governance.md)。
 
-### 只发布自动化组件
+### 单独发布一个组件
 
-统一发布计划支持 `plan --only agistack.automations,agistack.orchestration,agistack.workflows --published-dir <已下载的正式包目录>`。这三个 ID 必须一起选择，计划仍按实际变更决定哪些组件需要新版本。跨越本批范围的变更声明须先按插件拆成独立文件。为保证客户端可用，请传入已验证的正式客户端发布信息和受信公钥。涉及精选插件的共享打包输入发生变化时，仍需按[版本治理](plugin-version-governance.md)比对真实载荷。
+当只有 Workflows 需要发布时，在 `$PUBLISHED` 中放入已签名的历史归档，在 `$CANDIDATES` 中放入同版本的候选归档。运行以下预览命令。
 
-范围外的已发布插件继续使用受信索引中的原归档。对暂缓更新的插件，计划会先核验本地归档摘要、身份和版本，再比对包内的依赖声明。源码中的依赖发生变化时，须将该插件纳入同批发布或另行处理。计划用 `DEFERRED_OUT_OF_SCOPE` 标识暂缓更新的插件，并在 `deferred_changesets` 保留对应声明的摘要。刷新发布记录时保留它们之前的源码和制品摘要，后续计划仍会检测尚未交付的变更。
+```bash
+node scripts/plugin-governance/cli.mjs release-pr --plugin agistack.workflows \
+  --published-dir "$PUBLISHED" --candidate-dir "$CANDIDATES" \
+  --plugin-cli ./target/debug/agistack-plugin
+```
 
-### 复用组件在 v2 索引中缺失时
+也可选择 `--plugin agistack.orchestration` 单独发布调度组件。两个命令均会在组件实际升级时自动为 Automations 外层包分配补丁版本。另一个组件沿用原签名归档，无需提供其候选包。计划将未选中的组件标记为 `deferred_not_selected`，保留其待发变更及原发布记录。外层包在发布阶段由两个签名组件生成。
+
+若变更声明指定了原子发布组，使用 `--release-group <组名>`。例如，两个组件同时声明 `release_group = "automations"` 时，应选择 `--release-group automations`。仅其中一个组件有独立变更时，无需声明发布组。创建正式发布 PR 及客户端证明的说明见[选择发布范围](plugin-independent-delivery.md#选择发布范围)。
+
+### 复用组件在签名索引中缺失时
 
 合包发布会停止，保留原发布计划。GitHub Release 的文件名和本地发布记录都不能替代线上签名索引。请先单独修复索引。
 
 1. 根据计划中的组件 ID 和版本，从对应 GitHub Release 下载原始 `.agipkg`。运行 `agistack-host plugin verify <原归档> --trusted-keys market/trusted-publishers.json`，将输出的标签、签名者和 SHA-256 与 `market/release-state.json` 中同一版本的受信发布记录逐项比对。缺少记录、制品损坏或任何一项不符时，暂停发布并查明原因。不要重签同一版本或手改摘要。
 2. 使用无待发布项的受信主线版本单独运行 [Plugin Market Index](../.github/workflows/plugin-market-index.yml)。有待发布计划时，可重跑计划合入前、仍适用的主线索引任务。确认调度结果为 `INDEX_ONLY_REUSE_PUBLISHED` 或 `PLAN_ALREADY_FULFILLED_INDEX_ONLY`，`publish_targets` 为空。工作流从原始签名制品重建索引，验签后部署到 Pages。只读预览不会部署。若无法保证保留所有已发布版本，停止修复。
-3. 重新下载线上 `v2/index.json` 和同目录的 `index.json.sig`，运行 `agistack-host plugin index-verify v2/index.json --trusted-keys market/trusted-publishers.json`。确认组件版本唯一且摘要和签名者与原记录一致，再重跑合包发布。若发现版本漂移，重新制定发布计划。
+3. 重新下载线上 `v3/index.json` 和同目录的 `index.json.sig`，运行 `agistack-plugin plugin index-verify v3/index.json --trusted-keys market/trusted-publishers.json`。尚未首次发布 v3 索引的市场可使用已签名的 v2 索引。确认组件版本唯一且摘要和签名者与原记录一致，再重跑合包发布。若发现版本漂移，重新制定发布计划。
+
+### 动态 Cloud
+
+工作副本在同一个期望修订上检查发布者、组件版本、授权及服务依赖。三份已验签归档分别存为内容寻址制品，再在一个 PostgreSQL 事务中激活制品并提交包、行和配置。回退从保留的外层签名包读取两个原始归档，按当前信任重新验证。字节未变的已接管组件不会推进修订或改写回退槽。
+
+每个副本先验证选中的组件与签名外层相符，再发布本地运行代。组件的修订号随自己的安装递增，不能拿来与外层修订号相比较。客户端等待任务完成后还要确认所有在线副本均已同步。解除管理只修改成员归属和修订号，版本、配置、授权和业务数据保持不变。旧版 Cloud 如仅写入外层记录，副本启动时会在校验可信外层归档后按期望修订补齐缺失组件。两个副本并发启动时以一次提交为准。已有组件与归档冲突时先解除旧包管理。

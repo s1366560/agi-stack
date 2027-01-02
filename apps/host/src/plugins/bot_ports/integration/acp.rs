@@ -12,7 +12,7 @@ impl ZeroPrivilegePlugin for AlternateAcp {
             "1.0.0",
             PluginRuntimeKind::NativeModule,
         );
-        let acp = agistack_bot_acp::manifest();
+        let acp = agistack_bot_acp::legacy_bridge_manifest();
         manifest.provides = acp.provides;
         manifest.events.handles = acp.events.handles;
         manifest

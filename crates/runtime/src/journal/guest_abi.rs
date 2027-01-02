@@ -14,11 +14,17 @@ use crate::{EventEnvelope, PrincipalContext, RuntimeError, RuntimeResult, Scoped
 /// journal and timer binding inside a guest invocation.
 #[derive(Clone, Default)]
 pub struct JournalCaller {
+    origin: crate::ResourceOrigin,
     principal: Option<PrincipalContext>,
+    delegated_handler: Option<String>,
     session_deleted_origin: Option<(String, String)>,
 }
 
 impl JournalCaller {
+    pub fn resource_origin(&self) -> crate::ResourceOrigin {
+        self.origin.clone()
+    }
+
     pub fn none() -> Self {
         Self::default()
     }
@@ -35,6 +41,75 @@ impl JournalCaller {
 }
 
 impl ScopedHostApi {
+    pub fn journal(&self, permission: &str) -> RuntimeResult<ScopedJournal> {
+        if !self
+            .manifest
+            .permissions
+            .declares
+            .iter()
+            .any(|d| d.id == permission)
+        {
+            return Err(denied());
+        }
+        self.journal_for_caller(permission, None)
+    }
+
+    fn journal_for_caller(
+        &self,
+        permission: &str,
+        delegated_handler: Option<String>,
+    ) -> RuntimeResult<ScopedJournal> {
+        // Constructing a handle does not access any data. Operations on it
+        // still go through check_scope and cannot run before publication.
+        if self.private_candidate()
+            && (self.has_stream_policy() || self.manifest().requires_resource_rpc())
+        {
+            self.kernel
+                .permissions()
+                .check_plugin_capability(self.plugin_id(), self.mount_tenant(), JOURNAL_CAPABILITY)
+                .map_err(|_| denied())?;
+        } else {
+            self.require_capability(self.mount_tenant(), JOURNAL_CAPABILITY)?;
+        }
+        let storage = self
+            .kernel
+            .journal
+            .storage
+            .read()
+            .ok()
+            .and_then(|v| v.clone())
+            .ok_or_else(denied)?;
+        Ok(ScopedJournal {
+            port: storage,
+            delegated_handler,
+            plugin: self.resource_id.clone(),
+            policy: super::Policy::Host {
+                host: std::sync::Arc::new(self.clone()),
+                permission: permission.to_string(),
+                principal: None,
+            },
+        })
+    }
+
+    pub(super) fn check_delegated_journal(
+        &self,
+        p: &PrincipalContext,
+        handler: &str,
+        permission: &str,
+    ) -> RuntimeResult<()> {
+        let grant = self
+            .manifest()
+            .delivery
+            .as_ref()
+            .and_then(|d| d.delegations.get(handler))
+            .filter(|grant| {
+                grant.permission == permission
+                    && self.source_can_request(&grant.source, &p.tenant_id, handler)
+            })
+            .ok_or_else(denied)?;
+        self.check_provider_permission(p, &grant.provider, permission, &grant.topic)
+    }
+
     /// Extract a fail-closed journal/timer caller from a Host-stamped event envelope.
     /// Plain `session_tool` callers without a lent native journal yield `None`.
     pub fn journal_caller_from_event(&self, env: &EventEnvelope) -> JournalCaller {
@@ -51,8 +126,28 @@ impl ScopedHostApi {
                     .map(|sid| (env.tenant_id.clone(), sid.to_owned()))
             })
             .flatten();
+        let delegated_handler = self
+            .manifest()
+            .delivery
+            .as_ref()
+            .and_then(|d| d.delegations.get(&env.topic))
+            .map(|_| env.topic.clone());
+        let principal = if delegated_handler.is_some() {
+            if self.authorize_delegated_event(env).is_err() {
+                return JournalCaller::none();
+            }
+            self.execution_principal()
+        } else {
+            env.journal_principal()
+        };
         JournalCaller {
-            principal: env.journal_principal(),
+            origin: if self.manifest().requires_resource_rpc() {
+                crate::ResourceOrigin::Event(std::sync::Arc::new(env.clone()))
+            } else {
+                crate::ResourceOrigin::None
+            },
+            delegated_handler,
+            principal,
             session_deleted_origin,
         }
     }
@@ -64,10 +159,20 @@ impl ScopedHostApi {
             JournalCaller::none()
         } else {
             JournalCaller {
+                origin: crate::ResourceOrigin::None,
                 principal: Some(principal.clone()),
+                delegated_handler: None,
                 session_deleted_origin: None,
             }
         }
+    }
+
+    pub fn guest_caller_from_request(&self, request: &crate::PluginHttpRequest) -> JournalCaller {
+        let mut caller = self.journal_caller_from_route(&request.principal);
+        if self.manifest().requires_resource_rpc() && self.public_guest_input(request).is_none() {
+            caller.origin = crate::ResourceOrigin::Route(std::sync::Arc::new(request.clone()));
+        }
+        caller
     }
 
     /// Bind this plugin's scoped journal to `caller` for `permission`.
@@ -83,7 +188,13 @@ impl ScopedHostApi {
         if principal.auth_method == "session_tool" {
             return Err(denied());
         }
-        let bound = self.journal(permission)?.for_principal(principal)?;
+        let bound = if let Some(handler) = &caller.delegated_handler {
+            self.check_delegated_journal(principal, handler, permission)?;
+            self.journal_for_caller(permission, Some(handler.clone()))?
+        } else {
+            self.journal(permission)?
+        }
+        .for_principal(principal)?;
         Ok((
             bound,
             principal.tenant_id.clone(),
@@ -212,7 +323,11 @@ impl ScopedJournal {
         Ok(self
             .load(tenant, user)
             .await?
-            .map(|(revision, body)| AbiJournalLoad { revision, body }))
+            .map(|(revision, body)| AbiJournalLoad {
+                revision,
+                body,
+                channel_compare: true,
+            }))
     }
 
     pub async fn page_guest(
@@ -259,6 +374,16 @@ impl ScopedJournal {
         let mut _admission_guard = None;
         let policy_admission = if let Some(ctx) = policy_ctx {
             if let Some(spec) = &ctx.host.manifest().runtime.policy_retention {
+                // Channel rebasing must fence the same record that controls
+                // retention. A secondary receipt cannot stand in for it.
+                if batch.expected_channel_seq.is_some()
+                    && batch
+                        .append
+                        .first()
+                        .is_none_or(|row| row.category != spec.journal_category)
+                {
+                    return Err(denied());
+                }
                 let project = ctx.host.journal_project_id();
                 let unverified_active_channels = verify_policy_entries(
                     spec,
@@ -324,32 +449,41 @@ impl ScopedJournal {
         } else {
             None
         };
-        let committed = self
-            .compare_and_append(
-                tenant,
-                user,
-                JournalBatch {
-                    publication: None,
-                    policy_admission,
-                    expected_revision: batch.expected_revision,
-                    due: None,
-                    body: batch.body,
-                    append: batch
-                        .append
-                        .into_iter()
-                        .map(|entry| JournalEntry {
-                            category: entry.category,
-                            seq: entry.seq,
-                            channel: entry.channel,
-                            item: entry.item,
-                            body: entry.body,
-                        })
-                        .collect(),
-                    trim: batch.trim,
-                    expires_at: batch.expires_at_ms,
-                },
-            )
-            .await?;
-        Ok(AbiJournalAppendResult { committed })
+        let expected = batch.expected_channel_seq;
+        let write = JournalBatch {
+            publication: None,
+            policy_admission,
+            expected_revision: batch.expected_revision,
+            due: None,
+            body: batch.body,
+            append: batch
+                .append
+                .into_iter()
+                .map(|entry| JournalEntry {
+                    category: entry.category,
+                    seq: entry.seq,
+                    channel: entry.channel,
+                    item: entry.item,
+                    body: entry.body,
+                })
+                .collect(),
+            trim: batch.trim,
+            expires_at: batch.expires_at_ms,
+        };
+        if let Some(expected) = expected {
+            let committed_revision = self
+                .port
+                .compare_channel_and_append(self.scope(tenant, user)?, write, expected)
+                .await?;
+            return Ok(AbiJournalAppendResult {
+                committed: committed_revision.is_some(),
+                committed_revision,
+            });
+        }
+        let committed = self.compare_and_append(tenant, user, write).await?;
+        Ok(AbiJournalAppendResult {
+            committed,
+            committed_revision: None,
+        })
     }
 }

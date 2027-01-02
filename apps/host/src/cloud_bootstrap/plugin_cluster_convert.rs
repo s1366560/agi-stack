@@ -400,6 +400,8 @@ pub(super) fn to_pg_mutation(m: &ClusterDesiredMutation) -> PgDesiredStateMutati
         activate_artifacts: m.activate_artifacts.clone(),
         upsert_packages: m.upsert_packages.iter().map(to_pg_package).collect(),
         delete_packages: m.delete_packages.clone(),
+        prevent_retained_reclaim: m.prevent_retained_reclaim,
+        retire_scoped_keys: m.retire_scoped_keys.clone(),
         upsert_rows: m.upsert_rows.iter().map(to_pg_row).collect(),
         delete_rows: m.delete_rows.clone(),
         upsert_publishers: m.upsert_publishers.iter().map(to_pg_publisher).collect(),

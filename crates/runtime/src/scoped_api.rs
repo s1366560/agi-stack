@@ -6,6 +6,7 @@ mod desktop;
 mod desktop_helper;
 mod events;
 pub mod guest;
+pub(crate) mod resource_ops;
 mod sandbox;
 pub use sandbox::{sanitize_confined_workspace_path, MAX_CONFINED_WORKSPACE_PATH_LEN};
 pub mod service;
@@ -21,7 +22,7 @@ use crate::effect::{EffectStack, EffectState};
 use crate::event_bus::{EventEnvelope, EventInterceptor, EventRequestHandler, EventSubscriber};
 use crate::host_api::HostKernel;
 use crate::host_ports::{
-    HostModelBinding, HostModelMetadata, SandboxAvailability, SandboxExecRequest,
+    AdmittedModel, HostModelBinding, HostModelMetadata, SandboxAvailability, SandboxExecRequest,
     SandboxExecResult, ScopedSecretPort,
 };
 use crate::manifest::{PluginManifestV2, PluginRouteSpec, RouteAuthMode};
@@ -37,6 +38,7 @@ use crate::ws_routes::{auth_mode_is_at_least_as_strict, ScopedWsHandler, ScopedW
 /// [`crate::PermissionGrantTable`] and strict `(tenant_id, plugin_id)` isolation.
 #[derive(Clone)]
 pub struct ScopedHostApi {
+    pub(crate) resources: crate::host_api::resources::Resources,
     pub(crate) desktop_helper: Option<DesktopHelper>,
     pub(crate) service: Option<service::Service>,
     pub(crate) package_id: String,
@@ -205,7 +207,10 @@ impl ScopedHostApi {
                 && !retained()
         {
             "plugin instance is no longer active"
+        } else if principal.is_none() && self.resources.is_protected(capability) {
+            "capability is reserved for an instance-bound host resource"
         } else if self.private_candidate()
+            && !self.resources.preparing(capability)
             && !allow_candidate_probe
             && !self.preparation_read(capability)
             && ![
@@ -245,7 +250,16 @@ impl ScopedHostApi {
 
     /// Validate a live grant before accessing a private native resource.
     pub fn require_capability(&self, tenant_id: &str, capability: &str) -> RuntimeResult<()> {
-        self.check_scope(tenant_id, capability)?;
+        self.check_grant(tenant_id, capability, false)
+    }
+
+    fn check_grant(
+        &self,
+        tenant_id: &str,
+        capability: &str,
+        allow_candidate_probe: bool,
+    ) -> RuntimeResult<()> {
+        self.check_scope_with_candidate(tenant_id, capability, None, allow_candidate_probe)?;
         self.kernel
             .permissions()
             .check_plugin_capability(&self.plugin_id, tenant_id, capability)
@@ -256,7 +270,7 @@ impl ScopedHostApi {
             })?;
         // A concurrent publication can swap grants after the first ownership
         // check. A previous row must never consume its successor's grant.
-        self.check_scope(tenant_id, capability)
+        self.check_scope_with_candidate(tenant_id, capability, None, allow_candidate_probe)
     }
 
     // ---- Routes API ----
@@ -295,6 +309,11 @@ impl ScopedHostApi {
 
         let cap = format!("route:register:{relative_path}");
         self.require_capability(self.mount_tenant(), &cap)?;
+        if let Some(table) = self.private_operations()? {
+            return table
+                .routes()
+                .register_private(&self.plugin_id, spec, handler, &self.effects);
+        }
         let handler = self.bound_http_handler(cap, handler);
         self.kernel
             .routes()
@@ -501,7 +520,9 @@ impl ScopedHostApi {
     fn current_writer(&self) -> RuntimeResult<()> {
         if self.manifest.runtime.parallel
             && !self.is_current()
-            && (self.has_stream_policy() || self.private_candidate())
+            && (self.has_stream_policy()
+                || self.resources.port.is_some()
+                || self.private_candidate())
         {
             return Err(RuntimeError::Other("inactive writer".into()));
         }
@@ -671,7 +692,7 @@ impl ScopedHostApi {
     /// Read the currently bound active model handle from the Host kernel (requires `"llm:use"`).
     pub fn model_current<T: Send + Sync + 'static>(
         &self,
-    ) -> RuntimeResult<Option<(HostModelMetadata, Arc<T>)>> {
+    ) -> RuntimeResult<Option<(HostModelMetadata, AdmittedModel<T>)>> {
         self.require_capability(self.mount_tenant(), "llm:use")?;
         let Some(binding) = self.kernel.active_model_binding() else {
             return Ok(None);
@@ -682,7 +703,8 @@ impl ScopedHostApi {
                 binding.metadata.owner_plugin
             ))
         })?;
-        Ok(Some((binding.metadata, handle)))
+        let model = AdmittedModel::new(handle, &binding.admissions)?;
+        Ok(Some((binding.metadata, model)))
     }
 
     /// Read non-secret metadata for the currently bound active LLM model without

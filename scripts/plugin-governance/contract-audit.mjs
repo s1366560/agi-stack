@@ -1,6 +1,8 @@
 // Canonical authorization contract fingerprinting (byte-identical to Rust
 // `crates/runtime/src/host_capabilities.rs::authorization_contract_fingerprint`),
 // manifest schema/runtime feature extraction, and undeclared compatibility auditing.
+import { resourceCapabilities, resourcePortError } from './resource-ports.mjs';
+import { restrictedMcpError } from './restricted-mcp.mjs';
 import { createHash } from 'node:crypto';
 import { trySatisfiesRange, validateSemverRange } from './semver.mjs';
 import {
@@ -261,7 +263,7 @@ export function extractManifestContractSummary(manifest) {
         .map((c) => c.trim()),
     )].sort(cmpCodepoint)
     : [];
-  const implicitCapabilitiesSet = new Set();
+  const implicitCapabilitiesSet = new Set(resourceCapabilities(manifest));
   const runtimeKind = manifest?.runtime?.kind ?? 'declarative';
   const runtimeExecution = manifest?.runtime?.execution ?? null;
   const runtimeActivation = manifest?.runtime?.activation ?? null;
@@ -403,6 +405,66 @@ function makeBlockedAudit(code, message, summary, extras = {}) {
   };
 }
 
+// Mirror crates/plugin-abi/src/manifest/delivery.rs before assigning a version.
+function deliveryError(manifest) {
+  const resourceError = resourcePortError(manifest);
+  if (resourceError) return resourceError;
+  const spec = manifest.delivery;
+  if (manifest.schema_version !== '3.0') return spec ? 'delivery requires schema 3.0' : null;
+  if (!isPlainObject(spec) || spec.abi_major !== 3 || manifest.runtime?.parallel !== true
+      || manifest.runtime?.kind === 'native_module') return 'expected a parallel guest with delivery ABI 3';
+  const companion = manifest.ui?.native_companion;
+  const helper = manifest.runtime?.desktop_helper;
+  const bound = (id, port) => manifest.id === id && manifest.runtime.kind === 'wasm_module'
+    && !manifest.runtime.execution && !manifest.runtime.activation
+    && manifest.permissions?.required?.includes('event:request:host.' + port);
+  if (companion && (companion.program !== 'agistack-opensky-ui'
+      || !bound('agistack.opensky', 'desktop_assistant')
+      || manifest.compatibility?.platforms?.length !== 1 || manifest.compatibility.platforms[0] !== 'desktop')) {
+    return 'v3 native UI requires a bound desktop surface';
+  }
+  if (helper && (helper.program !== 'agistack-cua-helper'
+      || !bound('agistack.cua', 'desktop_control') || manifest.runtime.mcp_servers?.length)) {
+    return 'v3 desktop helper requires the desktop control port';
+  }
+  if (spec.delegations !== undefined && !isPlainObject(spec.delegations)) return 'invalid delivery.delegations';
+  const peer = id => typeof id === 'string' && /^[a-z0-9][a-z0-9._-]{0,127}$/.test(id)
+    && !id.includes('..') && id !== 'host' && id !== manifest.id;
+  const exact = value => typeof value === 'string' && value.length > 0 && !value.includes('*');
+  for (const [handler, grant] of Object.entries(spec.delegations ?? {})) {
+    const required = manifest.permissions?.required ?? [];
+    if (manifest.runtime.kind !== 'wasm_module' || manifest.runtime.execution !== 'process'
+        || manifest.runtime.activation !== 'on_request'
+        || !manifest.events?.handles?.some(h => h.topic === handler)
+        || !exact(handler) || handler.startsWith('tools.invoke.')
+        || !isPlainObject(grant) || Object.keys(grant).length !== 4 || !peer(grant.source) || !peer(grant.provider)
+        || !manifest.dependencies?.some(dep => (dep.target ?? dep) === grant.provider)
+        || !exact(grant.permission) || !exact(grant.topic) || grant.topic.startsWith('host.')
+        || !required.includes('event:request:' + grant.topic) || !required.includes('storage:journal:self')) {
+      return 'delegated handler requires a declared source, provider, permission and journal';
+    }
+  }
+  const mcpError = restrictedMcpError(manifest);
+  if (mcpError) return mcpError;
+  const uint = n => Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff;
+  if (![spec.data_read_min, spec.data_read_max, spec.data_write].every(uint)
+      || spec.data_read_min > spec.data_write || spec.data_write > spec.data_read_max) {
+    return 'delivery must read its own data version';
+  }
+  const grants = [...(manifest.permissions?.required ?? []), ...(manifest.permissions?.optional ?? [])];
+  if (grants.some(grant => grant.startsWith(HOST_SERVICE_GRANT_PREFIX))) return 'v3 cannot request a host service adapter';
+  for (const [field, names] of [
+    ['provides', manifest.provides ?? []],
+    ['requires', (manifest.dependencies ?? []).map(dep => dep.target ?? dep)],
+  ]) {
+    const protocols = spec[field] ?? {};
+    const keys = new Set(names.filter(name => typeof name === 'string' && name.startsWith('capability:')));
+    if (!isPlainObject(protocols) || Object.keys(protocols).length !== keys.size
+        || [...keys].some(key => !uint(protocols[key]))) return `invalid delivery.${field} capability versions`;
+  }
+  return null;
+}
+
 export function auditPluginContractChange({
   manifest,
   baselinePackage = null,
@@ -410,6 +472,8 @@ export function auditPluginContractChange({
   targetVersion = null,
 }) {
   const summary = extractManifestContractSummary(manifest);
+  const invalidDelivery = deliveryError(manifest);
+  if (invalidDelivery) return makeBlockedAudit('BLOCK_INVALID_DELIVERY', `${manifest.id}: ${invalidDelivery}`, summary);
   const candidateVersion = typeof targetVersion === 'string' && targetVersion.trim()
     ? targetVersion.trim()
     : (typeof manifest?.version === 'string' ? manifest.version.trim() : null);
@@ -568,6 +632,12 @@ export function auditPluginContractChange({
   }
 
   // 3) Hard fail-closed manifest schema/runtime feature gate (e.g. #276 on_tool).
+  for (const capability of resourceCapabilities(manifest)) {
+    if (!summary.declaredCapabilities.includes(capability)) {
+      return makeBlockedAudit('BLOCK_UNDECLARED_RUNTIME_FEATURE',
+        manifest.id + ' must explicitly require ' + capability, summary);
+    }
+  }
   const declaredCapSet = new Set([
     ...summary.declaredCapabilities,
     ...effectiveCapabilities.filter((c) => !summary.implicitCapabilities.includes(c)),

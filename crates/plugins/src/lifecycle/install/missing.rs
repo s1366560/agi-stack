@@ -42,6 +42,7 @@ impl PluginManager {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue_missing_with_notifications(
         self: &Arc<Self>,
         req: PluginInstallRequest,
@@ -50,11 +51,32 @@ impl PluginManager {
         expected_sha256: Option<String>,
         allow_notifications: Option<bool>,
     ) -> Result<PluginTaskSnapshot, String> {
-        self.enqueue_install_with_options(
+        self.tasks
+            .enqueue_prepared(self.prepare_missing_with_notifications(
+                req,
+                pinned_remote,
+                bundle_member,
+                expected_sha256,
+                allow_notifications,
+                None,
+            )?)
+    }
+
+    pub(crate) fn prepare_missing_with_notifications(
+        self: &Arc<Self>,
+        req: PluginInstallRequest,
+        pinned_remote: Option<crate::ResolvedRemotePackage>,
+        bundle_member: Option<String>,
+        expected_sha256: Option<String>,
+        allow_notifications: Option<bool>,
+        expected_id: Option<String>,
+    ) -> Result<crate::task_queue::PreparedTask, String> {
+        self.prepare_install(
             req,
             expected_sha256,
             UpdateExecutionOptions {
                 only_missing: true,
+                expected_id,
                 allow_notifications,
                 pinned_remote,
                 bundle_member,

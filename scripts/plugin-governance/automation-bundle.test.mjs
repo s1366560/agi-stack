@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { selectReleaseScope } from './changesets.mjs';
 import { evaluatePublisherGate } from './publisher-gate.mjs';
 import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
 import { AUTOMATIONS, COMPONENTS, resolveAutomationInputs } from './automation-bundle.mjs';
@@ -40,6 +41,17 @@ test('index repair hints cannot substitute for a unique signed automation compon
   }
 });
 
+test('a named release group containing both components also selects the generated envelope', () => {
+  const inventory = { byId: new Map([AUTOMATIONS, ...COMPONENTS].map(id => [id, {}])) };
+  const changesets = { files: [{ changes: COMPONENTS.map(plugin_id => ({
+    plugin_id, bump: 'patch', release_group: 'schedules',
+  })) }] };
+  assert.deepEqual(selectReleaseScope(inventory, changesets, undefined, 'schedules'), {
+    release_group: 'schedules', plugin_ids: [AUTOMATIONS, ...COMPONENTS],
+  });
+  assert.throws(() => selectReleaseScope(inventory, changesets, COMPONENTS[0]), /--release-group/);
+});
+
 test('an envelope waits for both signed components to pass the client gate', () => {
   const items = [AUTOMATIONS, ...COMPONENTS].map((plugin_id) => ({
     plugin_id, action: 'publish', to_version: '1.2.0', from_version: '1.1.0',
@@ -47,7 +59,7 @@ test('an envelope waits for both signed components to pass the client gate', () 
   }));
   const inventory = { byId: new Map(items.map((item) => [item.plugin_id, {}])) };
   const { deferredPluginIds } = evaluatePluginsClientReadiness({ items, inventory });
-  assert.deepEqual(deferredPluginIds, new Set([AUTOMATIONS, COMPONENTS[0]]));
+  assert.deepEqual(deferredPluginIds, new Set([AUTOMATIONS, ...COMPONENTS]));
 });
 
 test('a v2-only envelope still needs the capability and a compatible signed client', () => {

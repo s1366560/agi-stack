@@ -133,7 +133,7 @@ test('first boot and starter packs with signed release archives', {timeout:Math.
       assert.deepEqual(plan.unresolved,[]);
       assert.equal(plan.to_install_count,3);
       assert.deepEqual(plan.steps.map(s=>s.plugin_id).sort(),[...core].sort());
-      assert.ok(plan.steps.some(step=>step.permissions.includes('event:request:host.service.agent-runtime')));
+      assert.ok(plan.steps.some(step=>step.permissions.includes('event:request:host.harness')));
       assert.match(plan.plan_sha256,/^[a-f0-9]{64}$/);
       const submit = digest => host.request('POST',root+'/install/batch',{json:{specs,plan_sha256:digest}});
       assert.equal((await submit('0'.repeat(64))).status,400);

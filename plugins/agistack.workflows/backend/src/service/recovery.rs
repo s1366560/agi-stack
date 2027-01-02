@@ -109,16 +109,18 @@ impl Writer {
         call: Option<&str>,
     ) -> CoreResult<()> {
         let expected = self.seq.load(Ordering::Acquire);
-        for _ in 0..16 {
+        let mut claim = crate::contention::CheckpointRetry::new(expected);
+        loop {
             let (rev, body) = self
                 .journal
                 .load(&self.tenant, &self.user)
                 .await
                 .map_err(|_| unavailable())?
                 .unwrap_or((0, "{}".into()));
-            if self.read(&run.run_id, None).await?.map_or(0, |r| r.0) != expected {
-                return Err(CoreError::Plan("stale workflow claim".into()));
-            }
+            let current = self.read(&run.run_id, None).await?.map_or(0, |r| r.0);
+            claim
+                .validate_claim(current)
+                .map_err(|err| CoreError::Plan(err.message))?;
             let seq = rev.checked_add(1).ok_or_else(unavailable)?;
             // WorkflowRunResult intentionally hides the pinned policy from HTTP.
             // Only the private journal stores its verified definition and inputs.
@@ -165,8 +167,10 @@ impl Writer {
                 self.seq.store(seq, Ordering::Release);
                 return Ok(());
             }
+            claim
+                .after_miss(chrono::Utc::now().timestamp_millis(), None)
+                .map_err(|_| unavailable())?;
         }
-        Err(unavailable())
     }
 }
 

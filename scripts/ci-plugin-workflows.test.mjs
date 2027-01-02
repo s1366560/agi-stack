@@ -179,7 +179,16 @@ test('publication dispatch precedes selective assembly and rejects missing plann
   const check = market.indexOf('Verify release plan and compute');
   const assembly = market.indexOf('node scripts/plugin-programs.mjs');
   const sign = market.indexOf('plugin sign');
-  assert.ok(check > 0 && assembly > check && sign > assembly);
+  const key = market.indexOf('PLUGIN_SIGNING_KEY_B64:');
+  const lastPack = market.lastIndexOf('plugin pack');
+  assert.ok(check > 0 && assembly > check && lastPack > assembly && key > lastPack && sign > key);
+  assert.ok(market.indexOf('node scripts/build-restricted-mcp.mjs "$dir" --install') > assembly);
+  assert.ok(market.indexOf('node scripts/build-restricted-mcp.mjs') < lastPack);
+  const independent = workflow('plugin-release');
+  const build = independent.indexOf('node scripts/build-restricted-mcp.mjs "$PLUGIN_DIR" --install');
+  assert.ok(build > 0 && build < independent.indexOf('plugin pack "$PLUGIN_DIR"'));
+  assert.match(market.slice(lastPack, key), /- name: Publish official public plugins/);
+  assert.match(market.slice(key, sign), /plugin bundle-automations/);
   assert.match(market, /--plugins "\$NATIVE_IDS"/);
   assert.match(market, /select\(\.is_mcp\).*\.plugin_id.*- \$selected/);
   assert.doesNotMatch(market, /for dir in plugins\/agistack\.browser/);

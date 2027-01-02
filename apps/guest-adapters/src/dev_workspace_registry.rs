@@ -18,16 +18,8 @@ impl WorkspaceFolderPort for DesktopFolders {
         validate_and_canonicalize_folder(raw)
     }
     fn branch(path: &Path) -> Option<String> {
-        #[cfg(feature = "dev-workspace")]
-        {
-            validate_mounted_root(path).ok()?;
-            agistack_dev_workspace::filesystem::read_git_branch(path)
-        }
-        #[cfg(not(feature = "dev-workspace"))]
-        {
-            let _ = path;
-            None
-        }
+        validate_mounted_root(path).ok()?;
+        agistack_workspace_mounts::filesystem::read_git_branch(path)
     }
 }
 

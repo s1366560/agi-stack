@@ -1,7 +1,8 @@
 // Keep all peers under the temporary profile. Browser and LSP execute the
 // native binaries contained in the signed archives, never operator binaries.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { closeSync, constants, mkdirSync, openSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { waitUntil } from './env.mjs';
 import { startMockBrowserBridgeServer } from './mcp_stdio.mjs';
@@ -26,7 +27,7 @@ export async function prepareProcesses({ profile, dataDir, workspaceDir, env, t 
 
   // processFixtures provides a controlled language server for both Linux and
   // macOS. Only its executable path is selected in the LSP plugin's settings.
-  peers.language = processFixtures(fixture('language'));
+  processFixtures(fixture('language'), { readOnlyWorkspace: true });
   const bridge = await startMockBrowserBridgeServer({ tabs: async () => {
     const title = peers.title;
     await peers.hold?.();
@@ -94,10 +95,31 @@ function bridgeGate(peers) {
   return { ready: () => entered, resume: () => { peers.hold = undefined; hold.resolve(); } };
 }
 
-function languageGate(peers) {
-  const path = suffix => peers.language.marker('lsp-one-' + suffix);
-  writeFileSync(path('pause'), '');
-  return { ready: () => existsSync(path('ready')), resume: () => writeFileSync(path('resume'), '') };
+// The profile only grants workspace reads. A nonblocking writer can open
+// the FIFO once our server is waiting inside the real definition request.
+function languageGate(t, workspaceDir) {
+  const path = join(workspaceDir, '.lsp-pause');
+  execFileSync('mkfifo', ['-m', '600', path]);
+  let fd;
+  t.after(() => { if (fd !== undefined) closeSync(fd); });
+  return {
+    ready() {
+      if (fd !== undefined) return true;
+      try {
+        fd = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK);
+        return true;
+      } catch (error) {
+        if (error.code === 'ENXIO') return false;
+        throw error;
+      }
+    },
+    resume() {
+      unlinkSync(path);
+      writeFileSync(fd, '1');
+      closeSync(fd);
+      fd = undefined;
+    },
+  };
 }
 
 function acrossRollback(tool, gate, request) {
@@ -167,7 +189,7 @@ export async function processProbe(ctx) {
     case 'agistack.browser':
       return browser;
     case 'agistack.lsp':
-      return acrossRollback(tool, () => languageGate(processes), async stage => {
+      return acrossRollback(tool, () => languageGate(processes.t, workspaceDir), async stage => {
         await checkSidecar(get, 'lsp');
         const source = 'definition-' + stage;
         writeFileSync(join(workspaceDir, 'main.c'), source);
@@ -201,7 +223,9 @@ export async function processProbe(ctx) {
         const content = 'isolated-' + stage;
         const path = 'probe-' + stage + '.txt';
         writeFileSync(join(workspaceDir, path), content);
-        assert.ok((await tool(stage, 'read', { path })).includes(content));
+        const result = await tool(stage, 'read', { path });
+        assert.ok(result.includes(content));
+        if (ctx.delivery) assert.equal(result.includes('[delivery-v2]'),stage==='updated');
       };
     case 'agistack.cua':
       return async stage => {

@@ -72,6 +72,7 @@ impl PluginManager {
             return Err(format!("component selection changed or disabled: {id}"));
         }
         self.check_component_owner(id)?;
+        self.ensure_not_retired(id)?;
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let data = read_local_archive_bounded(Path::new(spec))?;
         agipkg::extract(&data, dir.path(), true)?;
@@ -112,6 +113,7 @@ impl PluginManager {
             return Err(format!("component requires additional permissions: {id}"));
         }
         let sha256 = compute_dir_sha256(dir.path())?;
+        self.check_retained_owner(&manifest, &trust, &sha256)?;
         if let Some(created) = self.stage_artifact(dir.path(), &sha256)? {
             staged_files.push(created);
         }

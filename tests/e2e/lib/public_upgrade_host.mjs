@@ -14,6 +14,9 @@ const networkFailure = /MARKET_DNS_FAILED|MARKET_UNAVAILABLE(?!: \S+ HTTP 4\d\d)
 // Only approve the exact changes between the pinned public baselines
 // and the new releases. A different permission set needs a fresh review.
 const grantChanges = new Map([
+  ['agistack.agent-runtime', {
+    from: '0.6.0', to: '0.7.0', added: ['event:request:cua.permission.review'], removed: [],
+  }],
   ['agistack.bot', {
     from: '0.3.0',
     added: [
@@ -102,12 +105,23 @@ function checkReview(review, from, target, digest, permissions) {
   assert.deepEqual(review.missing_permissions.toSorted(), permissions.toSorted());
 }
 
+function packagedCuaGrants(pkg, from) {
+  if (pkg.id !== 'agistack.cua' || pkg.desktopHelper !== 'agistack-cua-helper') return;
+  const check = ['route:register:/automation', 'route:register:/access/catalog', 'event:handle:cua.permission.check'];
+  const review = 'event:handle:cua.permission.review';
+  if (pkg.version === '0.6.0') {
+    if (['0.5.0', '0.5.1'].includes(from)) return {added: [review], removed: []};
+    if (from === '0.3.9') return {added: [...check, review], removed: []};
+    return;
+  }
+  if (from === '0.3.7' || (from === '0.3.9' && ['0.5.0', '0.5.1'].includes(pkg.version))) {
+    return {added: check, removed: []};
+  }
+}
+
 function approvedGrantChange(pkg, report) {
-  const packagedCua = pkg.id === 'agistack.cua' && pkg.desktopHelper === 'agistack-cua-helper';
-  const expected = packagedCua && (report.installed_version === '0.3.7'
-    || (report.installed_version === '0.3.9' && pkg.version === '0.5.0'))
-    ? {added: ['route:register:/automation', 'route:register:/access/catalog', 'event:handle:cua.permission.check'], removed: []}
-    : grantsFor(pkg.id, report.installed_version, pkg.version);
+  const expected = packagedCuaGrants(pkg, report.installed_version)
+    ?? grantsFor(pkg.id, report.installed_version, pkg.version);
   if (!expected) return {};
   assert.deepEqual(report.added_permissions.toSorted(), expected.added.toSorted());
   assert.deepEqual(report.removed_permissions.toSorted(), expected.removed.toSorted());

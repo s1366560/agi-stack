@@ -372,7 +372,12 @@ async fn dispatch_event_op(
         b"events_request" => {
             let req = event_request(raw)?;
             Ok(host
-                .events_request(principal, req.topic, req.payload)
+                .events_request_with_origin(
+                    principal,
+                    req.topic,
+                    req.payload,
+                    ctx.journal_caller.resource_origin(),
+                )
                 .await
                 .map_err(|e| map_host_err("event_request", e)))
         }

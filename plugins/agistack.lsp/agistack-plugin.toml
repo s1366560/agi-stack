@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.lsp"
 name = "LSP Code Intelligence"
 version = "0.4.4"
@@ -13,6 +13,16 @@ projections = []
 host_api = "^0.2.0"
 platforms = ["desktop"]
 
+required_capabilities = ["host_port:desktop_stdio:v1"]
+
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:lsp" = 1 }
+requires = {}
+
 [runtime]
 kind = "mcp"
 parallel = true
@@ -24,17 +34,9 @@ name = "agistack_lsp"
 transport = "stdio"
 program = "agistack-lsp-mcp"
 sidecar_bin = "agistack-lsp-mcp"
-sidecar_setting = "sidecar_bin"
+desktop_profile = "lsp"
 enabled = true
 workspace_snapshot = true
-
-[[runtime.mcp_servers.args_from_settings]]
-flag = "--command"
-setting = "command"
-
-[[runtime.mcp_servers.args_from_settings]]
-flag = "--language"
-setting = "language"
 
 [runtime.limits]
 

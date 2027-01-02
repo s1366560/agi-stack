@@ -410,6 +410,11 @@ test('public catalog accepts only reviewed grants for specific upgrade pairs', a
     ['opensky', '0.1.0', '0.2.0', ['event:handle:opensky.sharing.check', 'route:register:/sharing']],
     ['subagent-team', '0.3.0', '0.5.1', ['route:register:/control']],
     ['cua', '0.3.9', '0.5.0', ['route:register:/automation', 'route:register:/access/catalog', 'event:handle:cua.permission.check']],
+    ['cua', '0.3.9', '0.5.1', ['route:register:/automation', 'route:register:/access/catalog', 'event:handle:cua.permission.check']],
+    ['cua', '0.3.9', '0.6.0', ['route:register:/automation', 'route:register:/access/catalog',
+      'event:handle:cua.permission.check', 'event:handle:cua.permission.review']],
+    ['cua', '0.5.1', '0.6.0', ['event:handle:cua.permission.review']],
+    ['agent-runtime', '0.6.0', '0.7.0', ['event:request:cua.permission.review']],
   ]) {
     const {api, report, sent} = fixture(t);
     const id = 'agistack.' + name;

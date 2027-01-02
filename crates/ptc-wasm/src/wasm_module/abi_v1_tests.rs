@@ -324,6 +324,39 @@ async fn standalone_wasm_preserves_session_tool_and_denies_session_tool_journal(
 }
 
 #[tokio::test]
+async fn unavailable_resource_exposes_no_guest_detail_or_zero_effect_proof() {
+    let reply = r#"{"Err":{"code":"resource_unavailable","message":"private provider path"}}"#;
+    let bytes = custom_wat(
+        &base_manifest(),
+        "clock_now_ms",
+        json!({}),
+        Some(reply),
+        &format!(
+            "call $call_host drop i64.const {}",
+            packed(2048, reply.len())
+        ),
+    );
+    let kernel = HostKernel::new("cloud");
+    let code = WasmModuleHost::compile(&bytes, base_manifest()).unwrap();
+    kernel
+        .mount_plugin(Arc::new(code), None, None)
+        .await
+        .unwrap();
+    let caller = test_user("t1", "u1", "member");
+    let err = kernel
+        .events()
+        .request_snapshot(&caller)
+        .request_to(
+            "test.abi_v1",
+            EventEnvelope::new("tools.invoke.demo", "host", &caller, json!({})),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RuntimeError::Other(msg) if msg == "plugin resource unavailable"));
+    kernel.dispose().await;
+}
+
+#[tokio::test]
 async fn tool_rejected_only_allowed_when_zero_host_calls_made() {
     let m = base_manifest();
     let reject_json = r#"{"Err":{"code":"tool_rejected","message":"missing query"}}"#;

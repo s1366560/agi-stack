@@ -12,34 +12,12 @@ pub fn manifest() -> agistack_plugin_sdk::PluginManifestV2 {
 }
 
 #[cfg(feature = "in-host")]
-mod binding_store;
-#[cfg(feature = "in-host")]
-mod cloud_client;
-#[cfg(feature = "in-host")]
-mod cloud_ws_bridge;
-#[cfg(feature = "in-host")]
-mod device_registry;
-#[cfg(feature = "in-host")]
-mod execution_model;
-#[cfg(feature = "in-host")]
-mod plugin;
-#[cfg(feature = "in-host")]
-mod relay;
-#[cfg(feature = "in-host")]
-mod routes;
-#[cfg(feature = "in-host")]
-mod task_dispatcher;
-#[cfg(feature = "in-host")]
-mod tunnel_client;
-#[cfg(feature = "in-host")]
-mod tunnel_server;
+pub use agistack_device_transport::{
+    legacy_service_manifest, manifest as legacy_manifest, CloudEdgeFactory, CloudEdgePlugin,
+    DeviceTunnelRelayPort, RelayedTunnelFrame,
+};
 
-#[cfg(feature = "in-host")]
-pub use plugin::{legacy_service_manifest, CloudEdgeFactory, CloudEdgePlugin};
-#[cfg(feature = "in-host")]
-pub use relay::{DeviceTunnelRelayPort, RelayedTunnelFrame};
-
-#[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod guest;
 
 #[test]

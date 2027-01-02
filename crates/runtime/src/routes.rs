@@ -119,6 +119,15 @@ impl PluginHttpRequest {
     }
 }
 
+/// Convenience helper for building a [`PluginRouteHandler`] from an async closure.
+pub fn route_handler<F, Fut>(f: F) -> PluginRouteHandler
+where
+    F: Fn(crate::routes::PluginHttpRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = crate::routes::PluginHttpResponse> + Send + 'static,
+{
+    Arc::new(move |req| Box::pin(f(req)) as BoxFuture<'static, crate::routes::PluginHttpResponse>)
+}
+
 /// Boxed byte-chunk stream returned by streaming plugin HTTP/SSE route handlers (`wasm32-clean`).
 pub type PluginBodyStream = BoxStream<'static, Result<Vec<u8>, String>>;
 
@@ -334,6 +343,19 @@ pub struct RegisteredRouteInfo {
     pub description: String,
 }
 
+impl RegisteredRouteInfo {
+    // A retained execution may reuse its original handler only while the same
+    // registration and access contract remain live. Descriptions may change.
+    pub(crate) fn same_registration(&self, live: &Self) -> bool {
+        self.plugin_id == live.plugin_id
+            && self.method == live.method
+            && self.relative_path == live.relative_path
+            && self.auth == live.auth
+            && self.permission == live.permission
+            && self.response_mode == live.response_mode
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Segment {
     Static(String),
@@ -385,6 +407,32 @@ impl HostRouteRegistry {
         handler: PluginRouteHandler,
         effects: &EffectStack,
     ) -> RuntimeResult<RegisteredRouteInfo> {
+        let (info, remove) = self.insert(plugin_id, spec, handler)?;
+        effects.push_registration(remove);
+        Ok(info)
+    }
+
+    /// A private operation table belongs to one mount, unlike public routes
+    /// which have a lifecycle draft. Detaching its entries at staging time
+    /// would mutate the live mount even if the replacement were aborted.
+    pub(crate) fn register_private(
+        &self,
+        plugin_id: &str,
+        spec: &PluginRouteSpec,
+        handler: PluginRouteHandler,
+        effects: &EffectStack,
+    ) -> RuntimeResult<RegisteredRouteInfo> {
+        let (info, remove) = self.insert(plugin_id, spec, handler)?;
+        effects.push_sync(remove);
+        Ok(info)
+    }
+
+    fn insert(
+        &self,
+        plugin_id: &str,
+        spec: &PluginRouteSpec,
+        handler: PluginRouteHandler,
+    ) -> RuntimeResult<(RegisteredRouteInfo, impl Fn() + Send + Sync + 'static)> {
         let method = spec.method.trim().to_ascii_uppercase();
         if !matches!(
             method.as_str(),
@@ -441,13 +489,12 @@ impl HostRouteRegistry {
         )?;
 
         let entries = Arc::clone(&self.entries);
-        effects.push_registration(move || {
+        let remove = move || {
             entries.edit(|guard| {
                 guard.retain(|e| e.registration_id != registration_id);
             });
-        });
-
-        Ok(info)
+        };
+        Ok((info, remove))
     }
 
     /// Match an incoming HTTP request targeting `/api/v1/p/{plugin_id}{relative_path}`.
@@ -467,6 +514,13 @@ impl HostRouteRegistry {
                 continue;
             }
             if let Some(params) = match_segments(&entry.segments, &req_parts) {
+                if previous.is_some()
+                    && !guard
+                        .iter()
+                        .any(|active| entry.info.same_registration(&active.info))
+                {
+                    return None;
+                }
                 return Some(MatchedRoute {
                     info: entry.info.clone(),
                     path_params: params,

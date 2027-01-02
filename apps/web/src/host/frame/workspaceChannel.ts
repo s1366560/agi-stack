@@ -90,18 +90,14 @@ export function workspaceChannel(read:()=>Options):FrameChannel {
       }
       if (popup && method === 'popup') return popup(a,gesture,role === 'selector');
       if (role === 'sidebar' && sidebar) {
-        const {navigation,host} = sidebar;
+        const {navigation} = sidebar;
         if (method === 'search' && typeof a === 'string' && a.length <= 4096) return navigation.search(a);
         if (gesture && method === 'new' && (a == null || (path(a) &&
             controller.snapshot.read()?.workspaces.some(w=>w.primary_root === a)))) {
           return navigation.handleNewSession(a ?? undefined);
         }
         if (gesture && typeof a === 'string' && navigation.sessions.includes(a)) {
-          if (method === 'select') {
-            const result = navigation.selectAndHydrate(a);
-            host.onNavigateView('agistack.agent-runtime:chat');
-            return result;
-          }
+          if (method === 'select') return navigation.selectAndHydrate(a);
           if (method === 'menu' && typeof b === 'number' && typeof c === 'number' && Number.isFinite(b) && Number.isFinite(c)) {
             const box = element.getBoundingClientRect();
             return navigation.openSessionMenu?.(a,box.x+Math.min(box.width,Math.max(0,b)),box.y+Math.min(box.height,Math.max(0,c)));

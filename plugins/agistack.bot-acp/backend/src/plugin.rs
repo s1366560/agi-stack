@@ -26,12 +26,12 @@ pub fn shared_factory() -> impl PluginFactory {
 
 impl PluginFactory for AcpBridge {
     fn manifest(&self) -> PluginManifestV2 {
-        let mut manifest = crate::manifest();
+        let mut manifest = crate::legacy_bridge_manifest();
         manifest.runtime.parallel = false;
         manifest
     }
     fn guest_contract(&self) -> PluginManifestV2 {
-        crate::manifest()
+        crate::legacy_bridge_manifest()
     }
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
         Arc::new(*self)

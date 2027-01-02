@@ -8,7 +8,7 @@
 
 每次委派都有单独的 Agent 会话。普通会话列表、搜索、HTTP 操作和 WebSocket 订阅均不能读取这类会话。委派使用目标 Agent 自己的工具、工作区和权限。授权前应核对目标的执行环境。取消请求后，已完成的外部操作仍可能产生影响。
 
-运行中的进度和审批由适配器推送给主持 Bot。适配器以会话所有者身份调用 `agent.session.events`，带上 `private`、`after_seq` 游标和 `wait_ms`（上限 15 秒）。Agent Runtime 在读取前订阅该会话的事件与审批变化，有新事件或待审批时立即返回，并在回复中标记 `waited`。适配器只转发工具名、工具是否完成以及截断后的 Agent 消息，不转发工具参数或工具结果；工具完成和 Agent 消息带有 `progress_code`（`peer_tool_finished`、`peer_message`），用于立即唤醒主持 Bot 的观察回合。若 Agent Runtime 版本较旧、回复中没有 `waited`，适配器回退为每 250 毫秒只查询待审批项。
+Agent 桥运行在独立 Wasm 工作进程中，通过 `host.task` 发起异步请求。Bot 查询委派状态时，桥按私有会话的 `after_seq` 游标读取 `agent.session.events`，转发进度和待审批项。事件过大时会单独查询待审批项。工具进度只包含工具名和完成状态。对外发布的 Agent 消息会截断，工具参数与结果留在私有会话中。工具完成和阶段消息对应的 `progress_code` 分别为 `peer_tool_finished`、`peer_message`。
 
 ## 外部 ACP Agent
 
@@ -34,7 +34,7 @@
 }]
 ```
 
-重启后启用 `agistack.bot-acp`，授予对应用户 `agistack.bot-acp:use` 并在 Bot 中选择目标。插件使用 `sandbox:duplex`、`process:acp` 和 `storage:journal:self`，需要凭据时通过 `secret:self` 解析自身 Vault 引用。配置中的 `secrets` 是环境变量名到该插件 Vault 键名的映射，例如 `{"MODEL_TOKEN":"review.token"}`。切勿写入密钥值。仅授权可信镜像和受控 Docker 守护服务，容器进程及拥有 Docker 管理权限的用户能访问注入的凭据。
+重启后启用 `agistack.bot-acp`，授予对应用户 `agistack.bot-acp:use` 并在 Bot 中选择目标。插件通过 `host.sandbox_duplex` 请求受限通道，要求 `sandbox:duplex`、`process:acp`、`secret:self` 和 `storage:journal:self`。宿主按端点配置解析该插件的 Vault 引用。配置中的 `secrets` 是环境变量名到该插件 Vault 键名的映射，例如 `{"MODEL_TOKEN":"review.token"}`。切勿写入密钥值。仅授权可信镜像和受控 Docker 守护服务，容器进程及拥有 Docker 管理权限的用户能访问注入的凭据。
 
 - 默认空目录、无网络、不挂载宿主目录或 Docker Socket。禁止配置 `cwd` 和 `home`。Cloud 在首次启动和热启用时都拒绝本地程序。Docker 离线、镜像不可用时目标标记为不可用。
 - 只有当宿主 `AGISTACK_SANDBOX_DUPLEX_NETWORK=true`、端点 `allow_network=true`、当前 Bot 已授权该端点联网三项同时满足时才使用 Docker bridge。其余会话使用 none。该开关独立于终端工具，bridge 可访问的内外网范围由部署方的 Docker 防火墙策略约束。
@@ -128,8 +128,8 @@ ACP 的 `list` 同时返回可用 `targets` 和当前用户的 `endpoints`。后
 
 | 操作 | 行为 |
 |---|---|
-| `start` | 快速返回运行中状态，后台独立处理请求 |
-| `poll` | 返回当前状态、文本和可选审批 ID |
+| `start` | 先登记委派，启动后返回当前状态。后续由 Bot 调度器查询进度 |
+| `poll` | 推进协议，返回当前状态、文本和可选审批 ID |
 | `approve` | 以 `approval_id` 和 `approved` 提交一次性决定 |
 | `steer_submit` | 向仍在运行的内置 Agent 追加带独立编号的消息。后续用 `poll` 携带相同的 `steer` 描述查询，见[收件状态](bot-coordination.md#追加取消与恢复) |
 | `cancel` | 请求停止当前委派，取消未决的 ACP 审批 |
@@ -138,9 +138,11 @@ Bot Runtime 持久化任务和收发记录。恢复内置 Agent 结果时只读�
 
 ### 执行名额和迟到的启动
 
-每个进程的每个桥分别限制[同时执行的委派](../crates/bot-bridge/src/admission.rs)。当前默认上限是全桥 512 个、每个租户 256 个、租户内每个用户 128 个。启动先预占名额，再发现端点并登记启动预留。结束、中断或提前返回会释放名额。查询、审批和取消无需取得启动名额。终态另存最多 512 条，保留至多 300 秒，按最早到期顺序淘汰。淘汰后仍可核对持久凭据。
+ACP 的握手、消息解析、审批和取消由签名包执行。宿主只为当前用户打开管理员预设的端点。每个宿主最多保留 512 条活跃通道，每租户 256 条，每用户 128 条。它们按用户和执行实例绑定。升级或回退后，旧通道的后续消息仍交给启动它的包处理。没有通道句柄或原会话已失联时，按日志核对状态，禁止自动重启同一委派。
 
-取消先于启动抵达时，桥在本进程按原执行键保留 16 秒的取消标记，覆盖 12 秒派发超时与一次工作租约。进入预检和分配工作进程前都要检查。取消和插件停用均可阻止准备中的启动。取消超时且没有最终回执时，委派失败。多 Host 行为参见[委派归属](bot-storage.md#postgresql-上的委派归属)。
+Agent 桥使用宿主的[异步请求配额](../apps/host/src/task_port/requests.rs)。每个插件最多保留 32 个未回收请求，单租户最多 16 个。完成结果在确认后回收，未确认时最多保留五分钟。持久回执仍可通过日志核对。
+
+两个桥都先记录早于启动到达的取消意图。迟到的同一委派不能再次启动。取消超时且没有最终回执时，委派失败。多 Host 行为参见[委派归属](bot-storage.md#postgresql-上的委派归属)。
 
 ### 审批与答复
 

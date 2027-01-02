@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.bot"
 name = "Bot"
 version = "0.7.0"
@@ -9,12 +9,16 @@ listed_by_default = true
 provides = []
 projections = []
 
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
-
-[compatibility.service_contracts]
-bot = "^2.1.0"
+required_capabilities = ["host_port:journal_worker:v1", "host_port:tool_access:v1", "wasm_abi:journal:v1", "host_port:task", "host_port:task_request:v1"]
 
 [runtime]
 parallel = true
@@ -25,30 +29,42 @@ allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+max_memory_bytes = 67108864
+max_fuel = 500000000
+max_wall_ms = 25000
 
 [[dependencies]]
-target = "capability:llm"
+target = "agistack.llm-router"
+version_range = ">=0.2.0 <1.0.0"
 optional = false
 
 [[dependencies]]
-target = "capability:workspace-tools"
+target = "agistack.tools-workspace"
+version_range = ">=0.2.0 <1.0.0"
 optional = true
 
 [[dependencies]]
-target = "capability:mcp"
+target = "agistack.mcp"
+version_range = ">=0.2.0 <1.0.0"
 optional = true
 
 [[dependencies]]
-target = "capability:bot.agent.v1"
+target = "agistack.bot-agent-bridge"
+version_range = ">=0.2.0 <1.0.0"
 optional = true
 
 [[dependencies]]
-target = "capability:bot.acp.v1"
+target = "agistack.bot-acp"
+version_range = ">=0.2.0 <1.0.0"
 optional = true
 
 [permissions]
 required = [
-    "event:request:host.service.bot",
+    "event:request:host.journal_worker",
+    "event:request:host.task",
+    "event:request:host.tool_access",
+    "event:request:bot.worker.tick.v1",
+    "event:handle:bot.worker.tick.v1",
     "event:publish:bot.v1.changed",
     "event:publish:bot.v2.changed",
     "storage:journal:self",
@@ -124,7 +140,6 @@ default_roles = [
 
 [events]
 metadata_only_topics = ["*"]
-handles = []
 intercepts = []
 
 [[events.publishes]]
@@ -137,6 +152,10 @@ client_visible = false
 mode = "emit"
 topic = "bot.v2.changed"
 description = "Asynchronous notification after durable Bot state updates"
+
+[[events.handles]]
+topic = "bot.worker.tick.v1"
+description = "Claim one due unit of work in the authenticated owner's journal"
 
 [[events.subscribes]]
 topic = "host.plugin.activated"
@@ -507,6 +526,7 @@ secret_fields = []
 [settings.ui_schema]
 
 [ui]
+binding = { version = 1, role = "standalone", target = "view", key = "workspace", provider = "StandaloneProvider" }
 isolation = "sandbox"
 external_imports = []
 

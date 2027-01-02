@@ -220,7 +220,7 @@ test('planCiImpact skips heavy jobs for docs-only, pure-script, web-only, and de
   assert.equal(desktop.frontend_scope, 'desktop_only');
   assert.equal(desktop.run_rust, false);
   assert.equal(desktop.run_rust_lint_wasm, false);
-  assert.equal(desktop.run_plugin_host, false);
+  assert.equal(desktop.run_plugin_host, true);
 
   const mixedFrontend = planCiImpact({
     repoRoot: REPO_ROOT,
@@ -294,8 +294,17 @@ test('planCiImpact scopes low-blast Rust crates, K8s operator, and single plugin
   assert.equal(cuaContract.run_frontend, true);
   assert.equal(cuaContract.run_signed_catalog, true);
   assert.equal(cuaContract.run_tools_e2e, true);
-  assert.equal(cuaContract.run_signed_sessions, false);
-  assert.equal(cuaContract.run_signed_automation, false);
+  // The desktop input port consumes the shared contract in the standalone
+  // Host. A package-only implementation change must remain narrowly scoped.
+  assert.ok(cuaContract.rust_packages.includes('agistack-desktop-input'));
+  assert.equal(cuaContract.run_signed_sessions, true);
+  assert.equal(cuaContract.run_signed_automation, true);
+  const cuaGuest = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['plugins/agistack.cua/backend/src/guest.rs'] });
+  assert.equal(cuaGuest.run_signed_catalog, true);
+  assert.equal(cuaGuest.run_tools_e2e, true);
+  assert.equal(cuaGuest.run_signed_sessions, false);
+  assert.equal(cuaGuest.run_signed_automation, false);
+  assert.deepEqual(cuaGuest.wasm_plan.guest_crates, ['agistack-cua-plugin']);
   assert.equal(cuaContract.run_market_programs, true);
   for (const file of ['apps/cua-helper/macos/Server.swift', 'apps/cua-helper/windows/Program.cs', 'apps/cua-helper/linux/src/main.rs']) {
     const change = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
@@ -621,7 +630,7 @@ test('planCiImpact covers extra-Cargo include_str! deps, ignored integration tes
 
   // Finding #8: market-programs covers plugin_cli, program.rs, and plugin-market-index.yml.
   for (const file of [
-    'apps/host/src/plugin_cli/project.rs',
+    'apps/plugin-cli/src/project.rs',
     'crates/plugins/src/program.rs',
     'scripts/lib/plugin-programs.test.mjs',
     '.github/workflows/plugin-market-index.yml',
@@ -683,46 +692,23 @@ test('ci-impact CLI handles dash-prefixed commit messages and labels without par
   assert.ok(parsed.reasons.some((r) => r.includes('ci:full')));
 });
 
-test('editing apps/opensky-ui or crates/desktop-surface-protocol marks agistack.opensky catalog and --market-programs affected', () => {
-  for (const file of ['apps/opensky-ui/src/main.rs', 'crates/desktop-surface-protocol/src/lib.rs']) {
-    const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
-    assert.equal(plan.mode, 'incremental', `Expected incremental mode for ${file}`);
-    assert.equal(plan.run_market_programs, true, `Expected run_market_programs=true for ${file}`);
-    assert.equal(plan.run_signed_catalog, true, `Expected run_signed_catalog=true for ${file}`);
-    assert.equal(plan.run_plugin_host, true, `Expected run_plugin_host=true for ${file}`);
-    assert.ok(
-      plan.reasons.some((r) => r.includes('agistack.opensky')),
-      `Expected agistack.opensky in plan reasons for ${file}, got: ${JSON.stringify(plan.reasons)}`,
-    );
-
-    const cliOut = execFileSync(
-      process.execPath,
-      ['scripts/ci-impact.mjs', `--changed-files=${file}`, '--market-programs'],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
-    );
-    assert.equal(cliOut.trim(), 'build', `Expected --market-programs=build for ${file}`);
-  }
-
-  const openskyUi = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['apps/opensky-ui/src/main.rs'] });
-  assert.equal(openskyUi.run_signed_sessions, false);
-  assert.equal(openskyUi.run_signed_automation, false);
-  assert.equal(openskyUi.run_tools_e2e, false);
-
-  const openskyManifest = planCiImpact({
-    repoRoot: REPO_ROOT,
-    changedFiles: ['plugins/agistack.opensky/agistack-plugin.toml'],
-  });
-  assert.equal(openskyManifest.run_market_programs, true);
-  assert.equal(openskyManifest.run_signed_catalog, true);
-
-  const programsUnitTest = planCiImpact({
-    repoRoot: REPO_ROOT,
-    changedFiles: ['scripts/plugin-programs.test.mjs'],
-  });
-  assert.equal(programsUnitTest.run_market_programs, true);
-  assert.equal(programsUnitTest.run_script_tests, true);
+test('a release note keeps the plugin test scope and still runs governance checks', (t) => {
+  const repoRoot = makeTempRepo(t);
+  writeFile(repoRoot, 'Cargo.toml', '[workspace]\nmembers = []\n');
+  const note = '.changesets/plugin-script.json';
+  const changedFiles = ['plugins/agistack.bot-acp/backend/src/lib.rs', note];
+  writeFile(repoRoot, note, changeset('plugin-script', { plugin_id: 'agistack.bot-acp' }));
+  const statuses = new Map([[note, 'A']]);
+  const narrowed = planCiImpact({ repoRoot, statuses, changedFiles });
+  assert.equal(narrowed.mode, 'incremental');
+  assert.equal(narrowed.run_script_tests, true);
+  assert.equal(narrowed.run_market_programs, false);
+  assert.equal(narrowed.run_signed_automation, true);
+  const mcp = planCiImpact({ repoRoot, statuses, changedFiles: [note, 'plugins/agistack.lsp/agistack-plugin.toml'] });
+  assert.equal(mcp.run_market_programs, true);
+  const unknown = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['.changesets/publish.mjs'] });
+  assert.equal(unknown.mode, 'full');
 });
-
 test('planCiImpact triggers run_pg_integration and run_containers incrementally and in full mode', () => {
   const docs = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['docs/ci-performance.md'] });
   assert.equal(docs.run_pg_integration, false);
@@ -742,6 +728,10 @@ test('planCiImpact triggers run_pg_integration and run_containers incrementally 
   assert.equal(mainPush.run_containers, true);
 
   for (const file of [
+    'crates/plugins/src/lifecycle/install/intent/tests/policy_crash.rs',
+    'crates/plugins/src/cluster_sync/reconciler.rs',
+    'crates/plugins/src/config/transaction.rs',
+    'apps/host/src/session_document.rs',
     'crates/storage-pg/src/tunnel_broker.rs',
     'crates/saas-governance/src/lib.rs',
     'apps/admin-api/src/main.rs',
@@ -796,5 +786,3 @@ test('planCiImpact triggers run_pg_integration and run_containers incrementally 
   assert.match(summary, /\| `containers` \| run \|/);
   assert.match(summary, /\| `pg-integration` \| skip \|/);
 });
-
-

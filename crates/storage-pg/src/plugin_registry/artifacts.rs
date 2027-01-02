@@ -468,6 +468,33 @@ pub(crate) async fn lock_active_artifacts_for_admission(
         return Ok(());
     }
 
+    // Pair with prepare_retirement and explicit deletion before taking
+    // artifact locks. Other schemas may still be running migration 0016.
+    let can_retire: bool =
+        sqlx::query_scalar("SELECT to_regclass('plugin_data_retirements') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ArtifactAdmissionError::Storage)?;
+    if can_retire {
+        for (plugin, artifact) in &unique {
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('plugin-retire:' || $1::text, 0))")
+                .bind(plugin).execute(&mut **tx).await.map_err(ArtifactAdmissionError::Storage)?;
+            let retired: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM plugin_data_retirements WHERE plugin_id=$1)",
+            )
+            .bind(plugin)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ArtifactAdmissionError::Storage)?;
+            if retired {
+                return Err(ArtifactAdmissionError::NotActive {
+                    plugin_id: (*plugin).to_owned(),
+                    artifact: (*artifact).to_owned(),
+                });
+            }
+        }
+    }
+
     let plugin_ids: Vec<&str> = unique.iter().map(|(p, _)| *p).collect();
     let artifacts: Vec<&str> = unique.iter().map(|(_, a)| *a).collect();
     let rows = sqlx::query(

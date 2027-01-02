@@ -176,6 +176,7 @@ secret_fields = []
 [settings.ui_schema]
 
 [ui]
+binding = { version = 1, role = "workflows", target = "slot", key = "workflows", slot = "orchestration.workflows", provider = "WorkflowProvider" }
 isolation = "sandbox"
 views = []
 commands = []

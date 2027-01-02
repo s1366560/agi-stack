@@ -14,6 +14,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
 
+mod requests;
+
 const CAP_TASK: &str = "event:request:host.task";
 const MAX_ACTIVE_TASKS_PER_TENANT: usize = 16;
 const MAX_ACTIVE_TASKS_PER_PLUGIN: usize = 32;
@@ -26,6 +28,18 @@ const MAX_TIMEOUT_MS: u64 = 300_000;
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum TaskRequest {
+    RequestStart(requests::Start),
+    RequestPoll {
+        task_id: String,
+    },
+    RequestAck {
+        task_id: String,
+    },
+    RequestCall {
+        task_id: String,
+        topic: String,
+        payload: Value,
+    },
     Spawn {
         task_id: String,
         topic: String,
@@ -67,6 +81,7 @@ struct ActiveTask {
 
 #[derive(Default)]
 struct TaskTable {
+    requests: requests::Requests,
     tasks: BTreeMap<TaskKey, ActiveTask>,
     registered_activations: BTreeSet<(String, u64)>,
 }
@@ -97,6 +112,7 @@ pub(crate) fn register(
             for (_, task) in std::mem::take(&mut guard.tasks) {
                 let _ = task.cancel_tx.send(Some("host_shutdown"));
             }
+            guard.requests.shutdown(None);
             guard.registered_activations.clear();
         }
     });
@@ -112,6 +128,7 @@ pub(crate) fn register(
         effects,
     )?;
     kernel.register_host_capability(CAP_HOST_PORT_TASK);
+    kernel.register_host_capability(requests::CAP_REQUEST);
     Ok(())
 }
 
@@ -238,6 +255,7 @@ impl TaskAuthority {
                 guard
                     .registered_activations
                     .remove(&(plugin_owned.clone(), act_id));
+                guard.requests.shutdown(Some((&plugin_owned, act_id)));
                 let doomed: Vec<TaskKey> = guard
                     .tasks
                     .iter()
@@ -253,7 +271,7 @@ impl TaskAuthority {
         });
     }
 
-    async fn execute(&self, env: EventEnvelope) -> RuntimeResult<Value> {
+    async fn execute(self: &Arc<Self>, env: EventEnvelope) -> RuntimeResult<Value> {
         let principal = event_principal(&env);
         self.authorize_caller(&env, &principal)?;
         let plugin = env.source_plugin.clone();
@@ -266,7 +284,37 @@ impl TaskAuthority {
         let req: TaskRequest = serde_json::from_value(env.payload)
             .map_err(|err| RuntimeError::Other(format!("invalid host.task request: {err}")))?;
 
+        let caller = || -> RuntimeResult<requests::Caller> {
+            Ok(requests::Caller {
+                plugin: plugin.clone(),
+                principal: principal.clone(),
+                scope: scope.clone(),
+                binding: binding.clone(),
+                activation: activation
+                    .ok_or_else(|| RuntimeError::Other("inactive request owner".into()))?,
+            })
+        };
         match req {
+            TaskRequest::RequestStart(start) => self.start_request(caller()?, start).await,
+            TaskRequest::RequestPoll { task_id } => {
+                self.continue_request(caller()?, task_id, None, false).await
+            }
+            TaskRequest::RequestAck { task_id } => {
+                self.continue_request(caller()?, task_id, None, true).await
+            }
+            TaskRequest::RequestCall {
+                task_id,
+                topic,
+                payload,
+            } => {
+                self.continue_request(
+                    caller()?,
+                    task_id,
+                    Some(requests::FollowUp { topic, payload }),
+                    false,
+                )
+                .await
+            }
             TaskRequest::Spawn {
                 task_id,
                 topic,

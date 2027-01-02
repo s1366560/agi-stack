@@ -1,7 +1,6 @@
 //! Bind the desktop workspace to its host-owned PTYs, file index and Git service.
 use super::dev_workspace_registry::DesktopFolders;
 use agistack_core::ports::CoreResult;
-use agistack_dev_workspace::{DesktopPort, TerminalPort};
 use agistack_dev_workspace_contracts::{
     CreateWorktreeRequest, GitOptionsDto, TerminalSessionDto, WorkspaceFileEntryDto, WorktreeDto,
 };
@@ -9,6 +8,7 @@ use agistack_harness::{
     list_workspace_files_multi, worktree::WorktreeError, TerminalManager, TerminalSessionInfo,
     WorktreeService,
 };
+use agistack_workspace_mounts::{DesktopPort, TerminalPort};
 use std::path::PathBuf;
 use tokio::sync::broadcast;
 

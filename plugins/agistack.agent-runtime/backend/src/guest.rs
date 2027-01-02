@@ -1,7 +1,14 @@
+//! Independently delivered session control. The guest selects operations and
+//! decides command admission, catalog visibility and recovery from bounded
+//! evidence. The host verifies identities and persists the resulting receipts.
+use agistack_agent_runtime_contracts::operations::operation;
 use agistack_plugin_sdk::{
-    agistack_plugin, AgiStackPlugin, EventEnvelope, GuestHostApi, PluginError, PluginManifestV2,
+    agistack_plugin, AgiStackPlugin, EventEnvelope, GuestHostApi, PluginError, PluginHttpRequest,
+    PluginHttpResponse, PluginManifestV2,
 };
 use serde_json::Value;
+
+const PORT: &str = "host.harness";
 
 #[agistack_plugin(AgentRuntimeGuestFactory)]
 #[derive(Default)]
@@ -17,29 +24,62 @@ impl AgiStackPlugin for AgentRuntimeGuest {
         Ok(())
     }
 
-    fn service(&self, operation: &str) -> Option<&'static str> {
-        static OPS: std::sync::OnceLock<std::collections::BTreeSet<String>> =
-            std::sync::OnceLock::new();
-        let permitted = OPS.get_or_init(|| {
-            let manifest = Self::build_manifest();
-            manifest
-                .permissions
-                .required
-                .into_iter()
-                .chain(manifest.permissions.optional)
-                .collect()
-        });
-        permitted.contains(operation).then_some("agent-runtime")
-    }
-
     async fn handle_event(
         &self,
         env: EventEnvelope,
-        _: &GuestHostApi,
+        host: &GuestHostApi,
     ) -> Result<Value, PluginError> {
-        crate::policy::dispatch(&env.topic, env.payload)
-            .ok_or_else(|| PluginError::new("INVALID_OPERATION", "invalid agent policy input"))
+        if env.source_plugin == "host"
+            && matches!(
+                env.topic.as_str(),
+                "agent.command"
+                    | "agent.permission"
+                    | "agent.presets"
+                    | "agent.recover"
+                    | "agent.starter_markers"
+                    | "agent.starters"
+                    | "agent.schedule_title"
+            )
+        {
+            return crate::policy::dispatch(&env.topic, env.payload)
+                .ok_or_else(|| PluginError::new("INVALID_OPERATION", "invalid session evidence"));
+        }
+        match operation("EVENT", &env.topic) {
+            Some(op) => host.resource_event(PORT, op).await.map_err(|err| {
+                if op == "session.authorize" && err.message.contains("not found") {
+                    PluginError::new("not_found", "not found")
+                } else {
+                    err
+                }
+            }),
+            None if matches!(
+                env.topic.as_str(),
+                "llm.model.rebound"
+                    | "sandbox.config.updated"
+                    | "workspace.switched"
+                    | "workspace.reload"
+                    | "host.plugin.activated"
+                    | "host.plugin.deactivated"
+            ) =>
+            {
+                Ok(Value::Null)
+            }
+            None => Err(PluginError::new(
+                "INVALID_OPERATION",
+                "unknown session command",
+            )),
+        }
+    }
+
+    async fn handle_route(
+        &self,
+        req: PluginHttpRequest,
+        host: &GuestHostApi,
+    ) -> Result<PluginHttpResponse, PluginError> {
+        let Some(op) = crate::policy::route(&req.method, &req.relative_path, &req.path_params)
+        else {
+            return Ok(PluginHttpResponse::not_found());
+        };
+        host.resource_route(PORT, op).await
     }
 }
-
-agistack_plugin_sdk::stream_service!(AgentRuntimeGuest, "agent-runtime");

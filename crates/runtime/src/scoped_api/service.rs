@@ -652,32 +652,11 @@ impl ScopedHostApi {
             .ok_or_else(|| RuntimeError::Other("activation no longer available".into()))
     }
 
-    pub fn on_execution_end(&self, callback: impl FnOnce() + Send + 'static) -> RuntimeResult<()> {
-        self.kernel.events().on_execution_end(callback)
-    }
-
-    pub fn execution_principal(&self) -> Option<PrincipalContext> {
-        self.kernel.events().execution_principal()
-    }
-
-    pub fn execution_identity(&self) -> Option<crate::event_bus::ExecutionIdentity> {
-        self.kernel.events().execution_identity()
-    }
-
-    pub fn same_execution(&self, owner: &crate::event_bus::ExecutionIdentity) -> bool {
-        owner.matches(self.kernel.events())
-    }
-
-    pub fn require_execution_capability(&self, capability: &str) -> RuntimeResult<()> {
-        let tenant = self.kernel.events().execution_tenant();
-        self.require_capability(
-            tenant.as_deref().unwrap_or_else(|| self.mount_tenant()),
-            capability,
-        )
-    }
-
     pub fn policy_artifact(&self) -> Option<&str> {
-        self.service.as_ref()?.gate.artifact()
+        self.resources
+            .artifact
+            .as_deref()
+            .or_else(|| self.service.as_ref()?.gate.artifact())
     }
 
     /// Only a trusted adapter can supply the artifact from a verified run record.

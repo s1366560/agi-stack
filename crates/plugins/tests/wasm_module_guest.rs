@@ -39,9 +39,12 @@ async fn observability_guest_routes_use_the_host_caller_and_live_grants() {
     assert_eq!(unsigned.status, PluginTaskStatus::Failed, "{unsigned:?}");
     let done = observer.install(&manager, manifest, true).await;
     assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
-    // Mismatched guest declarations cannot replace the authorized instance.
+    // Use a newer signed manifest to isolate the embedded declaration check
+    // from the installer's independent downgrade check.
     let mut tampered = manifest.clone();
-    tampered.version = format!("{}-tampered", manifest.version);
+    let mut next = semver::Version::parse(&manifest.version).unwrap();
+    next.patch += 1;
+    tampered.version = next.to_string();
     let failed = observer.install(&manager, &tampered, true).await;
     assert_eq!(failed.status, PluginTaskStatus::Failed, "{failed:?}");
     assert!(

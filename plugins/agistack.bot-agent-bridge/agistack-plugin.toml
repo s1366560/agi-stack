@@ -1,4 +1,4 @@
-schema_version = "2.1"
+schema_version = "3.0"
 id = "agistack.bot-agent-bridge"
 name = "Bot · Agent Bridge"
 version = "0.3.11"
@@ -10,16 +10,29 @@ provides = ["capability:bot.agent.v1"]
 routes = []
 projections = []
 
+[delivery]
+abi_major = 3
+data_read_min = 1
+data_read_max = 1
+data_write = 1
+provides = { "capability:bot.agent.v1" = 1 }
+
+[delivery.delegations."bot.agent.v1"]
+source = "agistack.bot"
+provider = "agistack.agent-runtime"
+permission = "agistack.agent-runtime:write"
+topic = "agent.command.send_message"
+
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
-
-[compatibility.service_contracts]
-bot-agent-bridge = "^1.0.0"
+required_capabilities = ["execution:process:v2", "host_port:task", "host_port:task_request:v1", "wasm_abi:journal:v1"]
 
 [runtime]
 parallel = true
 kind = "wasm_module"
+execution = "process"
+activation = "on_request"
 entry = "backend/plugin.wasm"
 tools = []
 allowed_host_tools = []
@@ -28,14 +41,14 @@ mcp_servers = []
 [runtime.limits]
 
 [[dependencies]]
-target = "capability:agent-runtime"
+target = "agistack.agent-runtime"
+version_range = ">=0.3.0 <1.0.0"
 optional = true
 
 [permissions]
 required = [
-    "event:request:host.service.bot-agent-bridge",
+    "event:request:host.task",
     "event:handle:bot.agent.v1",
-    "event:subscribe:host.plugin.deactivated",
     "event:request:agent.command.targets",
     "event:request:agent.command.open_private",
     "event:request:agent.session.events",
@@ -52,6 +65,7 @@ declares = []
 
 [events]
 metadata_only_topics = ["*"]
+subscribes = []
 intercepts = []
 
 [[events.publishes]]
@@ -59,10 +73,6 @@ client_visible = false
 mode = "emit"
 topic = "bot.v2.event.bridge"
 description = "Push durable delegation lifecycle events to the Bot coordinator"
-
-[[events.subscribes]]
-topic = "host.plugin.deactivated"
-description = "Stop live delegations when the requester or provider unloads"
 
 [[events.handles]]
 topic = "bot.agent.v1"

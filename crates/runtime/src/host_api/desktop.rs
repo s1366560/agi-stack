@@ -24,7 +24,7 @@ impl HostKernel {
     pub fn set_active_realtime_model(
         &self,
         effects: &EffectStack,
-        binding: HostRealtimeModelBinding,
+        mut binding: HostRealtimeModelBinding,
     ) -> RuntimeResult<()> {
         let mut guard = self
             .active_realtime_model
@@ -36,6 +36,7 @@ impl HostKernel {
                 binding.metadata.owner_plugin
             )));
         }
+        binding.admissions = effects.admissions.clone();
         *guard = Some(binding);
         Ok(())
     }

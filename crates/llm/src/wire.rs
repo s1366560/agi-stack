@@ -11,9 +11,11 @@ use agistack_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub mod catalog;
 mod chat;
 mod messages;
 mod responses;
+pub mod routing;
 
 /// Resolves a local content-addressed `media_id` (e.g. `att-xxxx` backed by
 /// `data_dir/blobs/<sha256>`) into `(mime_type, base64_data)` right before

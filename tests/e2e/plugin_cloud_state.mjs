@@ -34,6 +34,12 @@ async function cloudState(t, storage) {
   await kit.install(host,['llm-router','agent-runtime','plan-todo','orchestration','workflows'],auth);
   const sessions = [];
   const get = path => host.json('GET',path,{auth});
+  // A layout upgrade and restart must not change the selected session or
+  // model provider artifacts on either local or cluster-backed storage.
+  const providers = () => Promise.all(['agent-runtime','llm-router'].map(async id =>
+    (await get('/api/v1/plugins/agistack.'+id+'/release')).artifact));
+  const selected = await providers();
+  for (const artifact of selected) assert.ok(artifact);
   for (let i=0;i<2;i++) {
     const {session_id:sid} = await host.createSession({title:'cloud plan '+i},auth);
     const plan = api+'plan-todo/sessions/'+sid;
@@ -76,6 +82,7 @@ async function cloudState(t, storage) {
   ]);
   await host.json('POST',api+'agent-runtime/sessions/'+sid+'/messages',{auth,json:{message:'Save state'}});
   async function verify() {
+    assert.deepEqual(await providers(),selected);
     assert.equal((await get(plan+'/mode')).mode,'execute');
     assert.equal((await get(sessions[1].plan+'/mode')).mode,'plan');
     assert.equal((await get(plan+'/todos'))[0]?.content,'Verify persistence');
@@ -167,6 +174,7 @@ async function cloudState(t, storage) {
   assert.equal(restored.status,'done',restored.error);
   assert.equal((await get(layout+'/release')).artifact,before.artifact);
   await verifyPanels(restarted);
+  assert.deepEqual(await providers(),selected);
   const resumed = await host.json('POST',run,{auth,json:retained});
   assert.equal(resumed.status,'completed');
   assert.deepEqual(await host.json('POST',run,{auth,json:retained}),resumed);

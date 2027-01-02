@@ -1,0 +1,36 @@
+[package]
+name = "agistack-device-transport"
+description = "Authenticated device tunnels, credential binding and durable delivery receipts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+legacy = []
+
+[dependencies]
+agistack-runtime = { path = "../runtime" }
+agistack-plugin-sdk = { path = "../plugin-sdk", features = ["in-host"], version = "0.2.0" }
+agistack-cloud-edge-contracts = { path = "../../plugins/agistack.cloud-edge/contracts", features = ["in-host"], version = "0.2.0" }
+agistack-contracts = { path = "../contracts", version = "0.2.0" }
+agistack-harness = { path = "../harness", version = "0.2.0" }
+agistack-net-guard = { path = "../net-guard", version = "0.2.0", features = ["ws"] }
+async-trait = { version = "0.1" }
+futures = { version = "0.3" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "time", "sync"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+tokio-util = { version = "0.7" }
+tracing = { version = "0.1" }
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net"] }
+agistack-storage-sqlite = { path = "../storage-sqlite" }
+agistack-storage-pg = { path = "../storage-pg" }

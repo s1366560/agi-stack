@@ -185,3 +185,44 @@ async fn bundle_profile_defaults_resolve_deliverables_without_activating_the_bri
         assert_eq!(state.installed_plugins, ids);
     }
 }
+
+#[tokio::test]
+async fn a_bundle_cannot_restore_an_uninstalled_member_or_publish_a_partial_plan() {
+    let f = Fixture::new();
+    let group = agipkg::bundle::GROUPS[0];
+    for id in group {
+        f.package(id, &[], json!([]));
+    }
+    let dist = f._dir.path().join("dist");
+    agipkg::bundle::distribute(&f.seed, &dist, &f.key).unwrap();
+    *f.manager.seed_plugins_dir.write().unwrap() = Some(dist.clone());
+    let retained = group[1];
+    f.manager.ledger.write().unwrap().retired.insert(
+        retained.into(),
+        serde_json::from_value(json!({
+            "generation": "removed", "version": "3.1.4", "signer_key_id": "publisher",
+            "dir_sha256": "ff".repeat(32), "requires_vault": false,
+            "phase": "retained", "artifacts": []
+        }))
+        .unwrap(),
+    );
+    let specs = [format!("pack:{}", group[0])];
+    let plan = f.manager.resolve_install_plan(&specs).await.unwrap();
+    assert!(plan.unresolved.iter().any(|id| id == retained));
+    let batch = f
+        .manager
+        .enqueue_batch_install_at_digest(&specs, false, false, &plan.plan_sha256)
+        .await
+        .unwrap();
+    assert!(batch.enqueued_tasks.is_empty());
+    let file = dist.join(format!("{}.agibundle", group[0]));
+    assert!(f.manager.provision_missing(&[file]).await.is_err());
+    assert!(f.manager.list_plugins().await.is_empty());
+    assert!(f
+        .manager
+        .ledger
+        .read()
+        .unwrap()
+        .retired
+        .contains_key(retained));
+}

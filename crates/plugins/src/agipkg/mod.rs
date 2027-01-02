@@ -127,6 +127,29 @@ fn normalize_map(bytes: &[u8], base: &str) -> Result<Vec<u8>, String> {
     canonical(&value)
 }
 
+fn check_native_contract(
+    manifest: &PluginManifestV2,
+    contracts: &agistack_runtime::CompatibilityContracts,
+) -> Result<(), String> {
+    if manifest.delivery.is_some() && manifest.runtime.kind == PluginRuntimeKind::Mcp {
+        use agistack_runtime::manifest::{CAP_DESKTOP_STDIO, CAP_RESTRICTED_STDIO};
+        let (expected, other) = if manifest.desktop_stdio_profile().is_some() {
+            (CAP_DESKTOP_STDIO, CAP_RESTRICTED_STDIO)
+        } else {
+            (CAP_RESTRICTED_STDIO, CAP_DESKTOP_STDIO)
+        };
+        if !contracts
+            .required_capabilities
+            .iter()
+            .any(|s| s == expected)
+            || contracts.required_capabilities.iter().any(|s| s == other)
+        {
+            return Err(format!("v3 MCP requires {expected}"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_manifest(manifest: &PluginManifestV2, files: &Files) -> Result<(), String> {
     manifest.validate()?;
     crate::program::validate(manifest, files)?;
@@ -180,6 +203,7 @@ pub fn pack(stage: &Path, output: &Path) -> Result<(), String> {
     if manifest.schema_version == agistack_runtime::PLUGIN_SCHEMA_VERSION_V2 {
         manifest.schema_version = PLUGIN_SCHEMA_VERSION_V2_1.into();
     }
+    check_native_contract(&manifest, &contracts)?;
     validate_manifest(&manifest, &files)?;
     crate::manifest::check_package_transport(&manifest)?;
     crate::verify_package_entries(stage, &manifest)?;
@@ -191,7 +215,11 @@ pub fn pack(stage: &Path, output: &Path) -> Result<(), String> {
     }
     let mut envelope = serde_json::to_value(manifest).map_err(err)?;
     contracts.merge_into_manifest_value(&mut envelope);
-    envelope["sdk_api_version"] = Value::String(crate::AGISTACK_PLUGIN_API_VERSION.into());
+    envelope["sdk_api_version"] = if envelope["schema_version"] == "3.0" {
+        Value::String("3.0.0".into())
+    } else {
+        Value::String(crate::AGISTACK_PLUGIN_API_VERSION.into())
+    };
     envelope["artifact_hashes"] = payload_hashes(&files);
     files.insert(MANIFEST.into(), canonical(&envelope)?);
     files.insert(CHECKSUMS.into(), checksums(&files));
@@ -249,7 +277,9 @@ fn verify_envelope(files: Files, trusted_keys: Option<&Path>) -> Result<Verified
     )
     .map_err(err)?;
     let host_ver = semver::Version::parse(crate::AGISTACK_PLUGIN_API_VERSION).map_err(err)?;
-    let compatible_sdk = if host_ver.major > 0 {
+    let compatible_sdk = if document["schema_version"] == "3.0" {
+        sdk_ver == semver::Version::new(3, 0, 0)
+    } else if host_ver.major > 0 {
         sdk_ver.major == host_ver.major && sdk_ver.minor <= host_ver.minor
     } else {
         sdk_ver.major == 0 && sdk_ver.minor == host_ver.minor
@@ -261,6 +291,7 @@ fn verify_envelope(files: Files, trusted_keys: Option<&Path>) -> Result<Verified
     }
     let contracts = agistack_runtime::CompatibilityContracts::from_manifest_value(&document)?;
     let manifest: PluginManifestV2 = serde_json::from_value(document).map_err(err)?;
+    check_native_contract(&manifest, &contracts)?;
     validate_manifest(&manifest, &files)?;
     let (signer_key_id, trusted) = signature::check(&files, trusted_keys)?;
     Ok(VerifiedPackage {

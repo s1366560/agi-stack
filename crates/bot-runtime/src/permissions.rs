@@ -127,7 +127,7 @@ impl Runtime {
         }
         prepare(b, old.as_ref(), confirm_auto)?;
         let active = !b.disabled && !b.archived;
-        let absolute = std::path::Path::new(&b.workspace).is_absolute();
+        let absolute = workspace_path::is_absolute(&b.workspace);
         let new_root =
             !b.workspace.is_empty() && old.as_ref().is_none_or(|v| v.workspace != b.workspace);
         // A draft may have been saved while disabled. On enable, verify any

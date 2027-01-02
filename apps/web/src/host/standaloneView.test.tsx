@@ -431,7 +431,7 @@ it('requires StandaloneProvider compatibility on owned provider header actions w
   const { clearPluginUiSlots, syncPluginUiSlots } = await import('./syncPluginUiSlots');
   const { SlotHost } = await import('@/slots/SlotRegistry');
   const pluginId = 'agistack.bot';
-  const viewId = `${pluginId}:workspace`;
+  const viewId = `${pluginId}:inbox`;
   const leaseId = crypto.randomUUID();
   const rev = 'b'.repeat(64);
   const entry = 'ui/client.mjs';
@@ -439,7 +439,7 @@ it('requires StandaloneProvider compatibility on owned provider header actions w
   const slot = {
     plugin_id: pluginId, id: 'open-bot', title: 'Bot', slot: 'header.actions', badge: null,
     renderer: 'client_module' as const, description: '', order: 1,
-    action_view: viewId, action_event: null, scope: 'root' as const,
+    action_view: pluginId + ':workspace', action_event: null, scope: 'root' as const,
     entry, export_name: 'BotAction', match_key: null,
     module_url: `/api/v1/plugins/${pluginId}/assets/${entry}?rev=${rev}`, asset_url: null,
   };
@@ -448,11 +448,12 @@ it('requires StandaloneProvider compatibility on owned provider header actions w
     expires_at_ms: Date.now() + 60_000,
     graph: { plugins: [{ plugin_id: pluginId, rev, config: {}, sandbox: true, external_imports: [], entries: [leasedUrl] }] },
     assembly: {
-      ...baseAssembly, active_plugins: [pluginId],
+      ...baseAssembly, active_plugins: [pluginId], sandbox_plugins:[pluginId],
+      surface_bindings: { [pluginId]: {version:1,role:'standalone',target:'view' as const,key:'inbox',provider:'StandaloneProvider'} },
       views: [{
         plugin_id: pluginId, plugin_name: 'Bot', full_view_id: viewId, asset_url: null, module_url: leasedUrl,
         view: {
-          id: 'workspace', title: 'Bot', description: '', icon: 'bot', nav_group: 'standalone',
+          id: 'inbox', title: 'Bot', description: '', icon: 'bot', nav_group: 'standalone',
           order: 1, chrome: 'standard' as const, renderer: 'client_module' as const, entry, declarative_spec: null,
         },
       }],
@@ -461,8 +462,9 @@ it('requires StandaloneProvider compatibility on owned provider header actions w
   };
   const principal = { tenant_id: 't1', user_id: 'u1', auth_method: 'ipc', email: '', role: 'member', permissions: ['agistack.bot:use'] };
   const pages = new Map([[pluginId, lease]]);
+  const navigate = vi.fn();
   const sdkHook = renderHook(() => useHostPluginSdk(
-    [pluginId], principal, vi.fn(), vi.fn(), vi.fn(), { [pluginId]: 'gen-1' }, undefined, undefined, pages,
+    [pluginId], principal, navigate, vi.fn(), vi.fn(), { [pluginId]: 'gen-1' }, undefined, undefined, pages,
   ));
   let seenOwnedProps: Record<string, unknown> | undefined;
   const registry = new SlotRegistry();
@@ -481,6 +483,8 @@ it('requires StandaloneProvider compatibility on owned provider header actions w
     );
     await screen.findByTestId('owned-bot-action');
     expect(seenOwnedProps?.requireStandaloneProvider).toBe(true);
+    (seenOwnedProps?.open as () => void)();
+    expect(navigate).toHaveBeenCalledWith(viewId);
     act(() => clearPluginUiSlots(registry));
   } finally {
     clearPluginUiSlots(registry);

@@ -1,4 +1,4 @@
-.PHONY: help init build build-operator build-admin generate-crds dev dev-web dev-admin dev-desktop headless plugin-seeds plugin-local test test-rust test-scripts-node test-k8s test-web test-admin test-admin-e2e test-desktop test-quickjs test-plugin-cli test-plugin-process-native test-plugin-packages test-plugin-clients test-plugin-desktop-dual test-plugin-desktop-public test-plugin-cloud-public test-plugin-standalone test-plugin-history test-plugin-soak test-plugin-delivery lint fmt wasm export-ts check-export-ts check-workspace check-plugins check-arch check-i18n bench ci ci-plan clean disk-usage
+.PHONY: help init build build-operator build-admin generate-crds dev dev-web dev-admin dev-desktop headless plugin-seeds plugin-local test test-rust test-scripts-node test-k8s test-web test-admin test-admin-e2e test-desktop test-quickjs test-plugin-cli test-plugin-process-native test-plugin-packages test-plugin-clients test-plugin-desktop-dual test-plugin-desktop-public test-plugin-cloud-public test-plugin-standalone test-plugin-roundtrip test-plugin-matrix test-plugin-history test-plugin-soak test-plugin-delivery lint fmt wasm export-ts check-export-ts check-workspace check-plugins check-arch check-i18n bench ci ci-plan clean disk-usage
 
 # The Host resolves the worker alongside its own executable, including CLI checks.
 HOST_PACKAGES := -p agistack-host -p agistack-plugin-host
@@ -42,6 +42,7 @@ help:
 	@echo "  make test-plugin-desktop-public - Verify signed public upgrades and rollback in Electron"
 	@echo "  make test-plugin-cloud-public - Verify signed public upgrades in Chrome with PostgreSQL and MinIO"
 	@echo "  make test-plugin-standalone - Check standalone Wasm without native continuations"
+	@echo "  make test-plugin-roundtrip - Sign, publish, upgrade and roll back the full catalog on one Host"
 	@echo "  make test-plugin-history - Verify signed historical GitHub releases and their UI"
 	@echo "  make test-plugin-soak - Run repeated signed upgrades and rollbacks in Chrome"
 	@echo "  make test-plugin-delivery - Run the standalone, CLI, package, native, client and soak tests"
@@ -176,18 +177,32 @@ test-admin-e2e:
 test-desktop:
 	pnpm --filter @agistack/desktop test && node --test scripts/desktop-update-manifest.test.mjs scripts/desktop-host-contracts.test.mjs scripts/desktop-stage-resources.test.mjs scripts/desktop-stage-resources-cli.test.mjs scripts/desktop-verify-os-signature.test.mjs scripts/desktop-mac-notarize-dmg.test.mjs
 
-.PHONY: plugin-test-host plugin-test-web
-plugin-test-host: cua-helper
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
+.PHONY: check-plugin-host-deps plugin-test-host plugin-test-web
+# Check the default dependency graph even when CI builds the transition
+# binary for tests that start from a signed legacy archive.
+check-plugin-host-deps:
+	@set -eu; deps="$$(cargo tree --locked $(HOST_PACKAGES) -p agistack-plugin-cli -p agistack-execd -e normal,build --prefix none)"; \
+	if printf '%s\n' "$$deps" | tr '\\' '/' | grep -E '/plugins/[^/]+/backend\)'; then \
+	  echo "Unexpected plugin backend in standalone Host, worker or CLI"; exit 1; \
+	fi
+
+plugin-test-host: check-plugin-host-deps cua-helper
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES) --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
 
 plugin-test-web:
 	pnpm --filter @agistack/web build
 
 test-plugin-cli: plugin-test-host
+	cargo build --locked -p agistack-plugin-cli
+	PATH="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug:$$PATH" AGISTACK_SDK_ROOT="$(CURDIR)" \
+	    AGISTACK_PLUGIN_WASM_TARGET_DIR="$(abspath $(or $(AGISTACK_PLUGIN_WASM_TARGET_DIR),target/plugin-wasm))" \
+	    cargo test --locked -p agistack-plugin-cli --lib -- --include-ignored --test-threads=1
 	cargo test --locked -p agistack-host --test plugin_cli
 	node --test tests/e2e/plugin_cli.mjs scripts/lib/plugin-local.test.mjs scripts/lib/plugin-programs.test.mjs
 
 test-plugin-process-native: plugin-test-host
+	cargo build --locked -p agistack-plugin-cli
+	node --test tests/e2e/plugin_restricted_stdio.mjs
 	cargo build --locked --release -p agistack-browser-mcp -p agistack-lsp-mcp
 	AGISTACK_TEST_NATIVE_PROGRAM_DIR="$${CARGO_TARGET_DIR:-target}/release" node --test tests/e2e/plugin_process_upgrade.mjs
 
@@ -234,12 +249,43 @@ test-plugin-desktop-public: plugin-test-host
 test-plugin-cloud-public: plugin-test-host
 	node --test tests/e2e/plugin_cloud_dual_mount.mjs
 
-test-plugin-standalone:
-	@set -eu; deps="$$(cargo tree --locked -p agistack-host --no-default-features -e normal --prefix none)"; \
-	if printf '%s\n' "$$deps" | grep -E '/plugins/[^/]+/backend\)'; then echo "Unexpected plugin backend in standalone Host"; exit 1; fi
-	@set -eu; trap 'cargo build --locked $(HOST_PACKAGES)' EXIT; \
-	cargo build --locked $(HOST_PACKAGES) --no-default-features; \
+test-plugin-standalone: check-plugin-host-deps cua-helper
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	AGISTACK_HOST_BIN="$${CARGO_TARGET_DIR:-target}/debug/agistack-host" node --test tests/e2e/plugin_standalone.mjs
+
+test-plugin-roundtrip: check-plugin-host-deps cua-helper plugin-test-web
+	cargo build --locked $(HOST_PACKAGES) -p agistack-plugin-cli $(MCP_PACKAGES) $(COMPANION_PACKAGES)
+	AGISTACK_PLUGIN_WASM_TARGET_DIR="$(abspath $(or $(AGISTACK_PLUGIN_WASM_TARGET_DIR),target/plugin-wasm))" \
+	AGISTACK_HOST_BIN="$${CARGO_TARGET_DIR:-target}/debug/agistack-host" node --test tests/e2e/plugin_delivery_roundtrip.mjs
+
+test-plugin-matrix: check-plugin-host-deps
+ifeq ($(AGISTACK_DELIVERY_BUILD),release)
+	bash scripts/package-delivery-products.sh
+	# Process modules are validated by the CLI's own sibling worker. Neither
+	# publisher binary is substituted for the AppImage or OCI consumers.
+	CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+		cargo build --locked --release -p agistack-plugin-cli -p agistack-plugin-host
+	# Match plugin-programs.yml's per-program feature resolution and Linux helper.
+	set -e; target=$$(rustc -vV | awk '/^host:/ {print $$2}'); \
+	programs=$$(node scripts/plugin-programs.mjs --select | sed -n 's/^programs=//p'); \
+	test -n "$$programs"; \
+	for program in $$programs; do \
+		if [ "$$program" = agistack-cua-helper ]; then \
+			bash apps/cua-helper/linux/build-release.sh "$$target"; \
+			cp "target/cua-release/$$target/release/agistack-cua-helper-linux" "$(or $(CARGO_TARGET_DIR),target)/release/$$program"; \
+		else \
+			cargo build --locked --release --bins -p "$$program"; \
+		fi; \
+	done
+else
+ifeq ($(AGISTACK_DELIVERY_BUILD),migration)
+test-plugin-matrix: DELIVERY_FEATURES = --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
+endif
+test-plugin-matrix: cua-helper plugin-test-web
+	cargo build --locked $(HOST_PACKAGES) -p agistack-execd -p agistack-plugin-cli $(MCP_PACKAGES) $(COMPANION_PACKAGES) $(DELIVERY_FEATURES)
+endif
+	cargo fetch --locked --target wasm32-unknown-unknown
+	bash scripts/test-delivery-matrix.sh
 
 test-plugin-history: plugin-test-host plugin-test-web
 	node --test tests/e2e/plugin_history.mjs
@@ -250,7 +296,7 @@ test-plugin-soak: plugin-test-host plugin-test-web
 # One prebuilt release for all signed package trials. Keep the standalone
 # build separate, and run the browser benchmark after other clients exit.
 test-plugin-delivery:
-	$(MAKE) test-plugin-standalone
+	$(MAKE) test-plugin-standalone test-plugin-roundtrip
 	$(MAKE) -j1 test-plugin-cli test-plugin-packages test-plugin-process-native test-plugin-clients test-plugin-desktop-dual test-plugin-soak
 
 test-quickjs:

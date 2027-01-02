@@ -116,7 +116,7 @@ test('T4-PJOURNEY-03: Decoupled plugin-carried Edge-Cloud hybrid, revocable devi
   assert.equal((await deskHost.request('POST', '/api/v1/p/agistack.cloud-edge/cloud/connect', {
     json: { cloud_url: 'http://169.254.169.254/latest/meta-data/', token: 'tok' },
   })).status, 400);
-  assert.equal(/PrincipalContext::local_desktop\s*\(/.test(readRustNonTestDir(path.join(REPO_ROOT, 'plugins/agistack.cloud-edge/backend/src')).combined), false);
+  assert.equal(/PrincipalContext::local_desktop\s*\(/.test(['plugins/agistack.cloud-edge/backend/src', 'crates/device-transport/src'].map(dir => readRustNonTestDir(path.join(REPO_ROOT, dir)).combined).join('\n')), false);
 
   // Step 3: Decoupled Desktop <-> Cloud binding, canonical proxy, restart continuity & live revocation -> auth_required
   const connRes = await deskHost.json('POST', '/api/v1/p/agistack.cloud-edge/cloud/connect', {

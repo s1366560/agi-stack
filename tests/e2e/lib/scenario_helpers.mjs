@@ -301,11 +301,11 @@ export function waitForPendingApproval(host, sessionId, { auth, timeoutMs = DEFA
 
 // Exercise the normal approval path for a known set of scripted tool calls.
 // The caller supplies the fixture's exact IDs and tool names for this turn.
-export async function approveFixtureTools(host, sessionId, calls, { auth } = {}) {
+export async function approveFixtureTools(host, sessionId, calls, { auth, timeoutMs = 10000 } = {}) {
   const remaining = new Map(calls);
   assert.equal(remaining.size, calls.length);
   while (remaining.size) {
-    const pending = await waitForPendingApproval(host, sessionId, {auth, timeoutMs: 10000});
+    const pending = await waitForPendingApproval(host, sessionId, {auth, timeoutMs});
     for (const item of pending) {
       assert.equal(item.session_id, sessionId);
       assert.equal(item.kind, 'tool_approval');

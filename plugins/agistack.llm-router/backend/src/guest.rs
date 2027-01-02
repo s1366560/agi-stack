@@ -10,7 +10,8 @@ use serde_json::Value;
 #[derive(Default)]
 pub struct LlmRouterGuest;
 
-agistack_plugin_sdk::stream_service!(LlmRouterGuest, "llm-router");
+use agistack_plugin_sdk::{PluginHttpRequest, PluginHttpResponse};
+const PORT: &str = "host.model_provider";
 
 #[async_trait(?Send)]
 impl AgiStackPlugin for LlmRouterGuest {
@@ -21,21 +22,42 @@ impl AgiStackPlugin for LlmRouterGuest {
         Ok(())
     }
 
-    fn service(&self, operation: &str) -> Option<&'static str> {
-        Self::build_manifest()
-            .permissions
-            .required
-            .iter()
-            .any(|grant| grant == operation)
-            .then_some("llm-router")
-    }
+    async fn handle_route(
+        &self,
+        req: PluginHttpRequest,
+        host: &GuestHostApi,
+    ) -> Result<PluginHttpResponse, PluginError> {
+        let parts = req
+            .relative_path
+            .trim_matches('/')
+            .split('/')
+            .collect::<Vec<_>>();
+        let op = match (req.method.as_str(), parts.as_slice()) {
+            ("GET", ["status"]) => "read_binding",
+            ("POST", ["test"]) => "probe_endpoint",
+            ("GET", ["catalog"]) => "providers",
+            ("GET", ["catalog", "providers", _]) => "provider_metadata",
+            ("GET", ["catalog", "models"]) => "models",
+            ("POST", ["catalog", "refresh"]) => "sync_registry",
+            ("POST", ["configure"]) => "bind_model",
+            ("GET", ["realtime"]) => "read_realtime",
+            ("POST", ["realtime"]) => "bind_realtime",
+            ("DELETE", ["providers", _, "key"]) => "remove_key",
+            _ => return Ok(PluginHttpResponse::not_found()),
+        };
 
+        host.resource_route(PORT, op).await
+    }
     async fn handle_event(
         &self,
         envelope: EventEnvelope,
-        _: &GuestHostApi,
+        host: &GuestHostApi,
     ) -> Result<Value, PluginError> {
-        super::protocol::process(&envelope.topic, envelope.payload)
-            .map_err(|reason| PluginError::new("invalid_protocol", reason))
+        match envelope.topic.as_str() {
+            "llm.bot.generate" => host.resource_event(PORT, "generate").await,
+            "llm.bot.models" => host.resource_event(PORT, "model_options").await,
+            _ => super::protocol::process(&envelope.topic, envelope.payload)
+                .map_err(|reason| PluginError::new("invalid_protocol", reason)),
+        }
     }
 }

@@ -35,6 +35,7 @@ impl ModelsDevProvider {
 
     /// Deterministically pick the best active chat/tool model for this provider
     /// when the user only configures an API key without manually typing a model ID.
+    #[cfg(any(feature = "legacy-routing", test))]
     pub fn default_model_id(&self) -> Option<String> {
         if self.models.is_empty() {
             return None;
@@ -141,9 +142,11 @@ impl ModelsDevProvider {
         let model_id = model_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| self.default_model_id())
-            .ok_or_else(|| format!("provider '{}' has no models in catalog", self.id))?;
+            .map(str::to_string);
+        #[cfg(any(feature = "legacy-routing", test))]
+        let model_id = model_id.or_else(|| self.default_model_id());
+        let model_id =
+            model_id.ok_or_else(|| format!("provider '{}' needs a model selection", self.id))?;
 
         let model_meta = self.models.get(&model_id).cloned();
         let endpoint = self.resolve_endpoint(model_meta.as_ref(), base_url_override)?;
@@ -211,6 +214,7 @@ impl ModelsDevProvider {
     }
 }
 
+#[cfg(any(feature = "legacy-routing", test))]
 fn model_rank_key<'a>(
     id: &'a str,
     model: &'a ModelsDevModel,

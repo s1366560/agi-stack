@@ -282,7 +282,8 @@ enum CallError {
 
 fn outer_call_timeout(manifest: &PluginManifestV2) -> Duration {
     let wall_ms = manifest.runtime.limits.max_wall_ms.unwrap_or(5000);
-    let long_rpc = wall_ms >= 20_000
+    let long_rpc = manifest.requires_resource_rpc()
+        || wall_ms >= 20_000
         || manifest.permissions.required.iter().any(|p| {
             matches!(
                 p.as_str(),
@@ -460,7 +461,7 @@ impl Pool {
         let Ok(request) = serde_json::to_value(abi::PluginHttpRequest::from(&req)) else {
             return unavailable();
         };
-        let journal_caller = host.journal_caller_from_route(&req.principal);
+        let journal_caller = host.guest_caller_from_request(&req);
         let allow_retry = req.method == "GET";
         match self
             .call_worker(CallSpec {

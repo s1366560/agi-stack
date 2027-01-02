@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::manifest::{InterceptPhase, PluginManifestV2, PLUGIN_SCHEMA_VERSION_V2_2};
+use crate::manifest::{InterceptPhase, PluginManifestV2, PLUGIN_SCHEMA_VERSION_V3};
 
 #[path = "host_capabilities_semver.rs"]
 mod semver;
@@ -267,7 +267,7 @@ impl HostCapabilitiesSnapshot {
         Self {
             host_version: host_version.into(),
             host_api: host_api.into(),
-            max_schema_version: PLUGIN_SCHEMA_VERSION_V2_2.to_owned(),
+            max_schema_version: PLUGIN_SCHEMA_VERSION_V3.to_owned(),
             profile: profile.into(),
             os_arch: os_arch.into(),
             capabilities,

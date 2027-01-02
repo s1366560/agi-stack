@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20270101-cloud-sandbox-resource",
+  "summary": "Release cloud sandbox management as an independent Wasm guest.",
+  "changes": [
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Move all sixteen HTTP routes and workspace and configuration policies to a schema 3.0 guest. Require the identity-bound sandbox resource port and retain the v2 adapter only for legacy hosts."
+    }
+  ]
+}

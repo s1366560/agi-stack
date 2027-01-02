@@ -31,7 +31,11 @@ impl PluginFactory for Factory {
     }
 }
 
-fn package(root: &Path, manifest: &PluginManifestV2, signer: &Path) -> PluginInstallRequest {
+pub(crate) fn package(
+    root: &Path,
+    manifest: &PluginManifestV2,
+    signer: &Path,
+) -> PluginInstallRequest {
     package_with_contracts(root, manifest, signer, &Default::default())
 }
 
@@ -167,7 +171,7 @@ impl ZeroPrivilegePlugin for Durable {
     }
 }
 
-fn paired_manifest(capability: &str) -> PluginManifestV2 {
+pub(crate) fn paired_manifest(capability: &str) -> PluginManifestV2 {
     let mut v1 = PluginManifestV2::new(ID, "Notes", "1.0.0", PluginRuntimeKind::WasmModule);
     v1.schema_version = "2.1".into();
     v1.runtime.entry = Some("backend/plugin.wasm".into());

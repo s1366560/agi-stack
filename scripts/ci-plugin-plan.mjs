@@ -14,6 +14,7 @@ import { affectedPluginsForFiles, resolvePluginGraph } from './plugin-governance
 import { loadWorkspaceInventory } from './plugin-governance/inventory.mjs';
 import { readGitBlobAtCommit, resolveGitCommitOid } from './plugin-governance/l1-ref-diff.mjs';
 import { verifyReleasePlan } from './plugin-governance/plan-validator.mjs';
+import { restrictedMcp, restrictedMcpError } from './plugin-governance/restricted-mcp.mjs';
 import { parseToml } from './plugin-governance/toml.mjs';
 
 const nativeIds = new Set(PROGRAM_SPECS.map(({ plugin }) => 'agistack.' + plugin));
@@ -39,6 +40,14 @@ export function inventoryForBuild(repoRoot) {
     if (!/^agistack\.[a-z0-9][a-z0-9._-]*$/.test(plugin.id) || plugin.id.length > 128 || plugin.id.includes('..')
         || !lstatSync(path.join(repoRoot, plugin.dir, 'agistack-plugin.toml')).isFile()) {
       throw new Error('Unsafe official plugin ID or manifest');
+    }
+    const error = restrictedMcpError(plugin.manifest);
+    if (error) throw new Error(error);
+    if (restrictedMcp(plugin.manifest)) {
+      if (nativeIds.has(plugin.id) || plugin.uiCompanionProgram || plugin.desktopHelperProgram) {
+        throw new Error('Restricted MCP cannot share a desktop program matrix for ' + plugin.id);
+      }
+      continue;
     }
     const programs = [...plugin.mcpPrograms, plugin.uiCompanionProgram, plugin.desktopHelperProgram].filter(Boolean);
     for (const program of programs) {
@@ -120,7 +129,7 @@ function onlyRegistersPlugins(repoRoot, baseRef, statuses, all) {
 function globalInput(file) {
   if (globalInputs.has(file) || file.startsWith('.cargo/')) return true;
   if (/\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)(?:tests|__tests__)\/|(?:^|\/|_)tests?\.rs$/.test(file)) return false;
-  return file.startsWith('apps/host/src/plugin_cli/')
+  return file.startsWith('apps/plugin-cli/') || file.startsWith('apps/host/src/plugin_cli/')
     || file.startsWith('crates/plugins/src/agipkg/')
     || /^scripts\/plugin-governance\/(?:cargo-cfg|contract-audit|dependency-graph|inventory|l1-ref-diff|pnpm-lock|rust-.*|toml|ts-type-only)\.mjs$/.test(file);
 }

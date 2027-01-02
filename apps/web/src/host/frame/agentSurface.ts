@@ -1,4 +1,5 @@
 import type { ComponentType } from 'react';
+import { legacyChatKey } from '@/plugins/packages/surfacePolicy';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { AgentPorts } from '@agistack/agent-runtime-ui/ports';
 import type { WorkspaceInfoDto } from '@agistack/dev-workspace-contracts/generated/WorkspaceInfoDto';
@@ -39,7 +40,7 @@ export type Chat = NonNullable<ReturnType<typeof agentSurface>>;
 
 // One instance per authorized page, including during a rolling package upgrade.
 // Auxiliary documents can call a narrow set of actions but never own a socket.
-export function agentSurface(component:unknown) {
+export function agentSurface(component:unknown, key:string = legacyChatKey) {
   if (!component) return;
   let timeline = preferences({timelineDensity:read('density'),collapseTiming:read('collapseTiming'),
     autoCollapseTurns:read('autoCollapse')!=='false',foldedReplies:read('foldedReplies')});
@@ -71,6 +72,7 @@ export function agentSurface(component:unknown) {
     });
   }
   return {
+    key,view:'agistack.agent-runtime:' + key,
     Frame:component as Frame,activeSession,subscribe,invoke,
     read:()=>list, readForRestart:()=>list===empty ? undefined : list, timeline:()=>timeline,
     preferences(input:unknown) {

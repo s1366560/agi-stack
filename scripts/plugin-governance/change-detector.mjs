@@ -2,6 +2,8 @@
 // Separates real artifact changes, comment/test no-ops, unresolved multi-platform
 // MCP comparisons, rebuild noise, signer mismatches, and corrupted baselines.
 
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
+
 export const VERDICT = Object.freeze({
   REUSE_PUBLISHED: 'REUSE_PUBLISHED',
   REUSE_NOOP_DIFF: 'REUSE_NOOP_DIFF',
@@ -100,33 +102,21 @@ function classifyChangedInput({
     const changedVariants = [...new Set(probe.changedVariants ?? [])].sort();
     const missingVariants = node.targetVariants.filter((t) => !verifiedVariants.includes(t));
 
+    if (missingVariants.length > 0 || probe.status === 'missing') {
+      return {
+        verdict: VERDICT.PENDING_MATRIX_VERIFY,
+        reasons: [probe.reason ?? `Missing verified payloads for ${plugin.id}: ${missingVariants.join(', ')}`],
+        verifiedVariants,
+        missingVariants,
+        changedVariants,
+        checksumsSha256: probe.checksumsSha256 ?? basePkg.checksums_sha256 ?? null,
+      };
+    }
     if (changedVariants.length === 0) {
-      if (missingVariants.length > 0) {
-        return {
-          verdict: VERDICT.PENDING_MATRIX_VERIFY,
-          reasons: [
-            `Input changed for multi-platform ${plugin.id}; host variant matched but ${missingVariants.length} target(s) still require matrix verification`,
-          ],
-          verifiedVariants,
-          missingVariants,
-          changedVariants,
-          checksumsSha256: probe.checksumsSha256 ?? basePkg.checksums_sha256 ?? null,
-        };
-      }
       if (hasGraduate) {
         return {
           verdict: VERDICT.PLAN_BUMP,
           reasons: ['Graduate prerelease to stable'],
-          verifiedVariants,
-          missingVariants: [],
-          changedVariants: [],
-          checksumsSha256: probe.checksumsSha256 ?? basePkg.checksums_sha256 ?? null,
-        };
-      }
-      if (hasActiveChangeset) {
-        return {
-          verdict: VERDICT.BLOCK_EMPTY_BUMP,
-          reasons: [`Changeset requests bump for ${plugin.id}, but all verified target payloads are byte-identical to published baseline`],
           verifiedVariants,
           missingVariants: [],
           changedVariants: [],
@@ -284,6 +274,8 @@ export function detectChanges({
   changesets,
   payloadProbe = null,
   forceVerifyUnchanged = false,
+  requirePayload = false,
+  scope = null,
   baseVersions = null,
   changedFilesImpact = null,
   mode = 'plan',
@@ -315,6 +307,14 @@ export function detectChanges({
       });
     }
 
+    if (scope && !scope.plugin_ids.includes(plugin.id)) {
+      const integrity = basePkg && checkBaselineIntegrity(plugin.id, basePkg, trustedKeyIds);
+      results.set(plugin.id, {
+        plugin_id: plugin.id, origin: plugin.origin, verdict: integrity?.verdict ?? 'NOT_SELECTED',
+        reasons: [integrity?.reason ?? 'outside_release_scope'], warnings,
+      });
+      continue;
+    }
     if (!basePkg) {
       const hasInitial = activeChanges.some((c) => c.initial) || plugin.origin === 'official';
       results.set(plugin.id, {
@@ -349,6 +349,14 @@ export function detectChanges({
       continue;
     }
 
+    // The envelope is generated from signed component bytes after dispatch.
+    // The planner derives its patch only if a selected component will ship.
+    if (plugin.id === AUTOMATIONS && !hasActiveChangeset && scope
+      && COMPONENTS.some(id => scope.plugin_ids.includes(id))) {
+      results.set(plugin.id, { plugin_id: plugin.id, origin: plugin.origin, warnings,
+        verdict: VERDICT.REUSE_PUBLISHED, reasons: ['generated_from_signed_components'] });
+      continue;
+    }
     const hasStoredDigest = Boolean(basePkg.content_digest || basePkg.input_digest);
     const inputChanged = hasStoredDigest
       ? (basePkg.content_digest
@@ -414,21 +422,7 @@ export function detectChanges({
       continue;
     }
 
-    if (hasStoredDigest && !inputChanged && hasActiveChangeset && !hasGraduate) {
-      if (payloadProbe) {
-        const probeBlock = checkUnchangedInputProbe(
-          plugin,
-          node,
-          basePkg,
-          payloadProbe(plugin, node, basePkg),
-          trustedKeyIds,
-          warnings,
-        );
-        if (probeBlock) {
-          results.set(plugin.id, probeBlock);
-          continue;
-        }
-      }
+    if (!payloadProbe && hasStoredDigest && !inputChanged && hasActiveChangeset && !hasGraduate) {
       results.set(plugin.id, {
         plugin_id: plugin.id,
         origin: plugin.origin,
@@ -445,6 +439,24 @@ export function detectChanges({
     }
 
     const probe = payloadProbe ? payloadProbe(plugin, node, basePkg) : null;
+    if (!probe && requirePayload && basePkg.archive_sha256) {
+      results.set(plugin.id, {
+        plugin_id: plugin.id,
+        origin: plugin.origin,
+        verdict: VERDICT.PENDING_MATRIX_VERIFY,
+        reasons: [`Release of ${plugin.id} requires verified archives via --published-dir and --candidate-dir`],
+        missingVariants: node.targetVariants,
+        warnings,
+      });
+      continue;
+    }
+    if (hasStoredDigest && !inputChanged && probe && !hasGraduate) {
+      const mismatch = checkUnchangedInputProbe(plugin, node, basePkg, probe, trustedKeyIds, warnings);
+      if (mismatch) {
+        results.set(plugin.id, mismatch);
+        continue;
+      }
+    }
     const classified = classifyChangedInput({
       plugin,
       node,
@@ -462,6 +474,7 @@ export function detectChanges({
       origin: plugin.origin,
       inputChanged,
       ...classified,
+      comparison: probe?.comparison,
       warnings,
     });
   }

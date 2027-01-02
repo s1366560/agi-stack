@@ -2,6 +2,7 @@
 //! Tokenizers count text exactly for matched models. Provider framing remains
 //! estimated until the actual input/output counters arrive with the decision.
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use tiktoken_rs::{bpe_for_model, model::get_context_size, CoreBPE};
 
 pub(super) const OVERFLOW: &str =
@@ -26,7 +27,10 @@ impl From<&str> for Failure {
 pub(crate) type Preparation<T> = std::result::Result<T, Failure>;
 
 pub(super) struct Meter {
+    #[cfg(not(target_arch = "wasm32"))]
     bpe: Option<&'static CoreBPE>,
+    #[cfg(target_arch = "wasm32")]
+    bpe: Option<String>,
     proxy: bool,
     pub limit: usize,
     model_window: usize,
@@ -40,12 +44,23 @@ impl Meter {
     }
     pub fn with_model(b: &BotDefinition, ceiling: usize, resolved: Option<&str>) -> Self {
         let model = resolved.unwrap_or(&b.model).trim();
+        #[cfg(not(target_arch = "wasm32"))]
         let bpe = bpe_for_model(model).ok();
+        #[cfg(target_arch = "wasm32")]
+        let bpe = (crate::guest::tokenizer(model, false, None)["exact"] == true)
+            .then(|| model.to_string());
         // When no matching encoding ships, use a multilingual proxy with
         // headroom and a byte floor, never report this as model-exact.
         let proxy = bpe.is_none() && !model.is_empty();
         let bpe = if proxy {
-            Some(tiktoken_rs::o200k_base_singleton())
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Some(tiktoken_rs::o200k_base_singleton())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Some(model.to_string())
+            }
         } else {
             bpe
         };
@@ -84,7 +99,13 @@ impl Meter {
         } else {
             b.context_tokens as usize
         };
-        window.min(get_context_size(model).unwrap_or(window))
+        #[cfg(not(target_arch = "wasm32"))]
+        let context = get_context_size(model);
+        #[cfg(target_arch = "wasm32")]
+        let context = crate::guest::tokenizer(model, false, None)["context"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok());
+        window.min(context.unwrap_or(window))
     }
 
     pub fn block(&self, input: usize, used: u32) -> Failure {
@@ -100,7 +121,17 @@ impl Meter {
         )
     }
     pub(super) fn count(&self, s: &str) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
         let tokens = self.bpe.map_or(s.len(), |b| b.count_ordinary(s));
+        #[cfg(target_arch = "wasm32")]
+        let tokens = self
+            .bpe
+            .as_deref()
+            .and_then(|model| {
+                crate::guest::tokenizer(model, self.proxy, Some(s))["tokens"].as_u64()
+            })
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(s.len());
         if self.proxy {
             (tokens + tokens.div_ceil(2))
                 .max(s.len().div_ceil(3))

@@ -72,6 +72,17 @@ fn check_host_requirements(
         .iter()
         .any(|cap| cap == agistack_runtime::CAP_HOST_PORT_PTC_EVAL);
     for grant in &manifest.permissions.required {
+        if let Some(cap) = agistack_plugin_abi::manifest::resource_ports::capability(grant) {
+            if !contracts
+                .required_capabilities
+                .iter()
+                .any(|requested| requested == cap)
+            {
+                return Err(format!(
+                    "resource grant '{grant}' requires explicit capability '{cap}'"
+                ));
+            }
+        }
         let retired = match grant.as_str() {
             "event:request:host.ptc.eval" => !has_ptc_port_cap,
             "event:request:host.agent.op"
@@ -141,6 +152,8 @@ impl PluginManager {
         dir: &Path,
     ) -> Result<(PluginManifestV2, PackageTrust), String> {
         let (manifest, contracts, trust) = self.read_package_metadata_with_contracts(dir)?;
+        self.market()
+            .check_official_release(&manifest, &trust, false)?;
         let advertised = self.kernel.host_capabilities();
         for cap in &contracts.required_capabilities {
             let unavailable =
@@ -277,6 +290,8 @@ impl PluginManager {
         if update_id.is_some_and(|id| id != manifest.id) {
             return Err("update changed plugin identity".into());
         }
+        self.market()
+            .check_official_release(&manifest, &trust, true)?;
         trust.check_binding(&manifest, remote)?;
         trust.check_parallel(&manifest)?;
         trust.curated = curated;

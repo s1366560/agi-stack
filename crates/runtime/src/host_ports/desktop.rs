@@ -525,6 +525,7 @@ pub struct HostRealtimeModelMetadata {
 #[derive(Clone)]
 pub struct HostRealtimeModelBinding {
     pub metadata: HostRealtimeModelMetadata,
+    pub(crate) admissions: crate::upgrade::Admissions,
     owner_generation: u64,
     handle: Arc<dyn Any + Send + Sync>,
 }
@@ -547,6 +548,7 @@ impl HostRealtimeModelBinding {
         handle: Arc<T>,
     ) -> Self {
         Self {
+            admissions: Default::default(),
             metadata: HostRealtimeModelMetadata {
                 owner_plugin: owner_plugin.into(),
                 provider: provider.into(),

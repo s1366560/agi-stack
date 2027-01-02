@@ -74,6 +74,11 @@ pub struct UiAssemblySettingsSection {
 /// Authoritative UI assembly payload aggregated by the Host from all active plugins.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct UiAssemblySnapshot {
+    /// Dispatch hints keyed by the owning package. The caller must still use
+    /// the matching authorized view, slot or settings URL in this assembly.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub surface_bindings:
+        std::collections::BTreeMap<String, agistack_runtime::manifest::PluginUiBindingSpec>,
     #[serde(default)]
     pub sandbox_plugins: Vec<String>,
     #[serde(default)]

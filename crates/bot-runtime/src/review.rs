@@ -3,7 +3,7 @@
 //! cannot be replaced by a claim that the review succeeded.
 use super::*;
 mod retry;
-use agistack_contracts::recovery::{FailureDomain, FailureInfo};
+use agistack_contracts::recovery::FailureDomain;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Review {
@@ -240,7 +240,7 @@ impl Account {
             format!("Required review incomplete ({targets}). Check the delegation records for partial results.")
         };
         parent.task.failure = Some(
-            FailureInfo::new(FailureDomain::Coordination, "REQUIRED_REVIEW_MISSING")
+            crate::failure_info(FailureDomain::Coordination, "REQUIRED_REVIEW_MISSING")
                 .operation(parent.task.request_id.clone()),
         );
         self.publish_outcome(parent, BotState::Failed, &reason);

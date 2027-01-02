@@ -26,6 +26,13 @@ impl SharedMemoryVault {
 
 #[async_trait]
 impl ScopedSecretPort for SharedMemoryVault {
+    async fn purge_plugin(&self, plugin_id: &str) -> RuntimeResult<u64> {
+        let mut records = self.records.write().unwrap();
+        let before = records.len();
+        records.retain(|(_, id, _), _| id != plugin_id);
+        Ok((before - records.len()) as u64)
+    }
+
     async fn get_secret(
         &self,
         tenant_id: &str,

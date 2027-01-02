@@ -22,7 +22,7 @@ import {
   computeAuthorizationContractFingerprint,
 } from './contract-audit.mjs';
 import { resolvePluginGraph } from './dependency-graph.mjs';
-import { createSyntheticWorkspace } from './fixtures.mjs';
+import { createSyntheticWorkspace, DESKTOP_020_POLICY } from './fixtures.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { createMockMarketAdapter } from './mock-market.mjs';
 import { PUBLISH_STATE, runPublishStateMachine } from './publish-state-machine.mjs';
@@ -105,42 +105,6 @@ function makeSignedDesktopRelease({
     },
   };
 }
-
-const DESKTOP_020_POLICY = {
-  schema_version: 1,
-  host_releases: [
-    {
-      id: 'desktop-0.2.0',
-      host_version: '0.2.0',
-      client_version: '0.2.0',
-      host_api: '0.2.0',
-      max_schema_version: '2.2',
-      channel: 'stable',
-      capabilities: ['execution:process'],
-      service_contracts: { bot: ['2.0.0'] },
-    },
-  ],
-  legacy_v1_caps: { 'agistack.bot': '0.3.7' },
-  legacy_v1_allowed_versions: { 'agistack.bot': ['0.3.7', '0.3.6'] },
-  legacy_v1_upgrade_notes: {},
-  package_overrides: {
-    'agistack.bot@0.3.6': {
-      expected_sha256: 'be20cdb893be31779befeb4d0e853ea1cee8e7395c8e7218e013be6df5c5efd5',
-      service_contracts: { bot: '^2.0.0' },
-      verified_baselines: ['desktop-0.2.0'],
-    },
-    'agistack.bot@0.3.7': {
-      expected_sha256: '2a4eabf7e134401f3ff80898c4f19be7d660079aef7596554a48268c31c0676d',
-      service_contracts: { bot: '^2.0.0' },
-      verified_baselines: ['desktop-0.2.0'],
-    },
-    'agistack.bot@0.4.0': {
-      service_contracts: { bot: '^2.1.0' },
-      min_host_version: '0.3.0',
-      min_client_version: '0.3.0',
-    },
-  },
-};
 
 test('P2-1: passing clientReleases or --client-releases never silently skips contract audit', (t) => {
   const ws = createSyntheticWorkspace(t, { includeCurated: false });
@@ -428,6 +392,23 @@ test('#276 regression: manifest schema/runtime feature activation=on_tool under 
   });
   assert.equal(gateReady.status, 'READY');
   assert.equal(gateReady.blockers.length, 0);
+
+  // v3 is never projected into v1/v2, but still requires a signed v3-capable client.
+  fs.writeFileSync(manifestPath, fs.readFileSync(manifestPath, 'utf8')
+    .replace('schema_version = "2.2"', 'schema_version = "3.0"')
+    + '\n[delivery]\nabi_major = 3\ndata_read_min = 1\ndata_read_max = 1\ndata_write = 1\n');
+  const checkV3 = client => evaluatePublisherGate({
+    inventory: loadWorkspaceInventory(ws.root),
+    v2Index: v2Index0,
+    policy: DESKTOP_020_POLICY,
+    clientReleases: [client.release],
+    trustedClientKeys: client.trustedKeys,
+  });
+  assert.equal(checkV3(stableWithOnTool).status, 'BLOCKED');
+  const currentClient = makeSignedDesktopRelease({
+    version: '0.4.0', capabilities: ['execution:process', 'activation:on_tool'], maxSchemaVersion: '3.0',
+  });
+  assert.deepEqual(checkV3(currentClient).blockers, []);
 });
 
 test('publish state machine fails closed when crafted plan omits requires_client_first on a runtime-feature upgrade', (t) => {

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "20270104-opensky-workflow-policy",
+  "summary": "Compile workflow edits and resolve saved workflow references in the active Opensky package.",
+  "changes": [
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "patch",
+      "reason": "Apply the signed workflow grammar to creation, editing and learned drafts. Count Unicode characters in names while keeping storage identity and execution checks in the desktop driver."
+    }
+  ]
+}

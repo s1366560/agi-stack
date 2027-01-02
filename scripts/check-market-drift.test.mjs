@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { checkDualIndexPublication } from './check-market-publication.mjs';
 import {
   evaluateMarketDrift,
   keyIdFromPublicKey,
@@ -43,6 +44,8 @@ function makeFixture(signer, { generatedAt = '2026-12-25T01:00:00Z', assetUpdate
     description: 'Demo plugin',
     versions: [{
       version: '1.0.0',
+      dependencies: [],
+      provides: [],
       signer_key_id: signer.keyId,
       sha256: SHA_A,
       download_url: downloadUrl,
@@ -299,6 +302,8 @@ test('evaluateMarketDrift verifies curated 4-source multi-version and prerelease
     `https://github.com/s1366560/agi-stack/releases/download/${encodeURIComponent(`${id}@${ver}`)}/${id}-${ver}.agipkg`;
   const mkVer = (id, ver) => ({
     version: ver,
+    dependencies: [],
+    provides: [],
     signer_key_id: signer.keyId,
     sha256: SHA_A,
     download_url: assetUrl(id, ver),
@@ -370,6 +375,21 @@ test('evaluateMarketDrift verifies curated 4-source multi-version and prerelease
   assert.equal(ok.stats.curatedPlugins, 2);
   assert.equal(ok.stats.curatedVersions, 3);
 
+  // A stable v3 update retains the older v1/v2 curated release. A new
+  // v3-only preview has no v1 or v2 entry at all.
+  const legacy = makeEnv([packages[0], { ...packages[1], version: '2.0.0', versions: [packages[1].versions[1]] }]);
+  const projected = structuredClone(packages);
+  for (const pkg of projected.slice(1)) {
+    Object.assign(pkg.versions[0], { schema_version: '3.0', delivery: { abi_major: 3 } });
+  }
+  const v3Bytes = Buffer.from(JSON.stringify({
+    ...JSON.parse(legacy.v2Bytes), version: 3, schema_version: 3,
+    release_policy: { schema_version: 1, releases: [] }, packages: projected,
+  }));
+  assert.equal(evaluateMarketDrift({
+    ...legacy, v3Bytes, v3SigBytes: signer.sign(v3Bytes, generatedAt),
+  }).needsPublish, false);
+
   // P3 regression 1: curated source bumped 2.0.0 -> 2.0.2 ahead of GitHub Releases and live indexes -> MUST trigger publish!
   const bumpedCurated = evaluateMarketDrift({
     ...makeEnv(),
@@ -410,6 +430,114 @@ test('evaluateMarketDrift verifies curated 4-source multi-version and prerelease
   assert.match(parityErr.reason, /manifest_json mismatch/);
 });
 
+test('signed v3 governs exact archives, retains deprecated packages and accepts a fully retired catalog', () => {
+  const kp = makeSigner();
+  const fx = makeFixture(kp);
+  const v1 = JSON.parse(fx.v1Bytes);
+  const v2 = JSON.parse(fx.v2Bytes);
+  const entry = { plugin_id: 'agistack.demo', version: '1.0.0', archive_sha256: SHA_A, state: 'deprecated', reason: 'End of support' };
+  const marketPolicy = { schema_version: 1, releases: [entry] };
+  const v3 = { ...v2, version: 3, schema_version: 3, release_policy: marketPolicy };
+  const evaluate = (opts = {}) => {
+    const input = { ...fx, marketPolicy };
+    for (const [name, doc] of Object.entries({ v1, v2, v3 })) {
+      const data = Buffer.from(JSON.stringify(doc));
+      input[`${name}Bytes`] = data;
+      input[`${name}SigBytes`] = kp.sign(data);
+    }
+    return evaluateMarketDrift({ ...input, ...opts });
+  };
+  assert.equal(evaluate().needsPublish, false);
+  assert.equal(evaluate({ v3SigBytes: null }).needsPublish, true);
+  assert.throws(() => evaluate({ marketPolicy: { schema_version: 1, releases: [] } }), /release_policy mismatch/);
+  entry.archive_sha256 = 'b'.repeat(64);
+  assert.throws(() => evaluate(), /deprecated archive/);
+  entry.archive_sha256 = SHA_A;
+  entry.state = 'withdrawn';
+  assert.throws(() => evaluate(), /Hidden release/);
+  v1.packages = [];
+  v2.packages = [];
+  v3.packages = [];
+  for (entry.state of ['withdrawn', 'revoked', 'retired']) {
+    assert.equal(evaluate().needsPublish, false);
+  }
+  marketPolicy.releases.push({ ...entry });
+  assert.throws(() => evaluate(), /duplicate market policy/);
+});
+
+test('hidden legacy caps suppress only v1 and hidden allowlist members cannot reappear', () => {
+  const fx = makeFixture(makeSigner());
+  const id = 'agistack.demo';
+  const policy = { ...fx.policy, legacy_v1_caps: { [id]: '0.3.7' },
+    legacy_v1_allowed_versions: { [id]: ['0.3.7', '0.3.6'] } };
+  for (const state of ['withdrawn', 'revoked', 'retired']) {
+    for (const version of ['0.3.7', '0.3.6']) {
+      const v1 = JSON.parse(fx.v1Bytes);
+      const v2 = JSON.parse(fx.v2Bytes);
+      const marketPolicy = { schema_version: 1, releases: [
+        { plugin_id: id, version, archive_sha256: SHA_A, state, reason: 'Archived' },
+      ] };
+      const remaining = version === '0.3.7' ? '0.3.6' : '0.3.7';
+      const asset = { ...v2.packages[0].versions[0], version: remaining };
+      asset.download_url = asset.download_url.replaceAll('1.0.0', remaining);
+      v2.packages[0].versions.push(asset);
+      v1.packages = version === '0.3.7' ? [] : [{ id, version: remaining, versions: [asset] }];
+      const v3 = { ...v2, version: 3, schema_version: 3, release_policy: marketPolicy };
+      const check = () => checkDualIndexPublication({ v1, v2, v3, marketPolicy, policy });
+      check();
+      v1.packages = v1.packages.length ? [] : [{ id, version: remaining, versions: [asset] }];
+      assert.throws(check, /mismatch|missing|excluded/i);
+    }
+  }
+});
+
+test('v3 drift distinguishes a historical receipt from a new release with unknown dependencies', () => {
+  const kp = makeSigner();
+  const fx = makeFixture(kp);
+  const v3 = { ...JSON.parse(fx.v2Bytes), version: 3, schema_version: 3,
+    release_policy: { schema_version: 1, releases: [] } };
+  const [pkg] = v3.packages;
+  delete pkg.versions[0].dependencies;
+  delete pkg.versions[0].provides;
+  for (const name of ['v1', 'v2']) {
+    const doc = JSON.parse(fx[name + 'Bytes']);
+    doc.packages[0].versions = pkg.versions;
+    const bytes = Buffer.from(JSON.stringify(doc));
+    fx[name + 'Bytes'] = bytes;
+    fx[name + 'SigBytes'] = kp.sign(bytes);
+  }
+  const v3Bytes = Buffer.from(JSON.stringify(v3));
+  const inspect = exported => evaluateMarketDrift({
+    ...fx, v3Bytes, v3SigBytes: kp.sign(v3Bytes),
+    releaseState: { packages: { [pkg.id]: { exported_versions: exported } } },
+  });
+  assert.equal(inspect([pkg.version]).needsPublish, false);
+  assert.throws(() => inspect(['0.9.0']), /requires unavailable provider metadata/);
+});
+
+test('schema 3.0 stays in v3, with identical generation and signer across indexes', () => {
+  const kp = makeSigner();
+  const fx = makeFixture(kp);
+  const v2 = JSON.parse(fx.v2Bytes);
+  const v3 = { ...v2, version: 3, schema_version: 3, release_policy: { schema_version: 1, releases: [] } };
+  const asset = v3.packages[0].versions[0];
+  asset.contracts = { schema_version: '3.0' };
+  asset.schema_version = '3.0';
+  asset.delivery = { abi_major: 3 };
+  const update = (name, doc) => {
+    const data = Buffer.from(JSON.stringify(doc));
+    fx[`${name}Bytes`] = data;
+    fx[`${name}SigBytes`] = kp.sign(data);
+  };
+  update('v3', v3);
+  update('v2', v2);
+  assert.throws(() => evaluateMarketDrift(fx), /Schema projection mismatch/);
+  update('v1', { ...JSON.parse(fx.v1Bytes), packages: [] });
+  update('v2', { ...v2, packages: [] });
+  assert.equal(evaluateMarketDrift(fx).needsPublish, false);
+  update('v3', { ...v3, generated_at: '2026-01-01T01:00:00Z' });
+  assert.throws(() => evaluateMarketDrift(fx), /Atomic v3/);
+});
 test('evaluateMarketDrift honors legacy_v1_excluded for curated packages and flags Legacy v1 leaks', () => {
   const signer = makeSigner();
   const base = makeFixture(signer);
@@ -470,4 +598,3 @@ test('evaluateMarketDrift honors legacy_v1_excluded for curated packages and fla
     /leaked excluded package curated-newonly/i,
   );
 });
-

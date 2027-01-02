@@ -5,10 +5,11 @@
 // without adding any production backdoor to agistack-host or agistack-opensky-ui.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
-import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { REPO_ROOT } from './env.mjs';
+import { fixtureSource, writeFixtureManifest } from './packaged_fixture.mjs';
 
 function hostProgramTarget() {
   const os = { darwin: 'macos', win32: 'windows' }[process.platform] ?? process.platform;
@@ -348,15 +349,9 @@ export function packageOpenskyWithMockCompanion(
   { version, tag, controlPort, controlToken, edits = [] },
 ) {
   const source = join(REPO_ROOT, 'plugins', 'agistack.opensky');
-  const dir = join(kit.stage, `opensky-mock-${tag}-${version}`);
-  const backend = join(dir, 'backend');
-  for (const part of ['locale', 'ui/src', 'backend/src']) {
-    if (!existsSync(join(source, part))) continue;
-    mkdirSync(join(dir, part), { recursive: true });
-    cpSync(join(source, part), join(dir, part), { recursive: true });
-  }
+  const { dir, read, manifest } = fixtureSource(kit.stage, 'opensky', `opensky-mock-${tag}-${version}`);
   if (existsSync(join(source, 'ui/package.json'))) {
-    const uiPkg = readFileSync(join(source, 'ui/package.json'), 'utf8').replace(
+    const uiPkg = read('ui/package.json').replace(
       /"version"\s*:\s*"[^"]+"/,
       `"version": "${version}"`,
     );
@@ -365,25 +360,7 @@ export function packageOpenskyWithMockCompanion(
   if (existsSync(join(source, 'ui/tsconfig.json'))) {
     cpSync(join(source, 'ui/tsconfig.json'), join(dir, 'ui/tsconfig.json'));
   }
-  if (existsSync(join(source, 'ui/node_modules'))) {
-    symlinkSync(join(source, 'ui/node_modules'), join(dir, 'ui/node_modules'), 'dir');
-  }
-
-  const read = (file) => readFileSync(join(source, file), 'utf8');
-  const cargo = read('backend/Cargo.toml')
-    .replace(/^version = ".*"$/m, `version = "${version}"`)
-    .replace(
-      /path\s*=\s*"(\.\.[^"]+)"/g,
-      (_, relPath) => `path = ${JSON.stringify(resolve(source, 'backend', relPath))}`,
-    );
-  writeFileSync(join(backend, 'Cargo.toml'), `${cargo}\n[workspace]\n`);
-  cpSync(join(REPO_ROOT, 'Cargo.lock'), join(backend, 'Cargo.lock'));
-
-  const manifest = read('agistack-plugin.toml').replace(
-    /^version = ".*"$/m,
-    `version = "${version}"`,
-  );
-  writeFileSync(join(dir, 'agistack-plugin.toml'), manifest);
+  writeFixtureManifest(dir, read(manifest).replace(/^version = ".*"$/m, `version = "${version}"`));
 
   for (const [file, before, after] of edits) {
     const updated = read(file).replace(before, after);

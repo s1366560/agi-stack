@@ -35,6 +35,8 @@ import {
   verifyNoSameVersionDrift,
 } from './desktop-host-contracts.mjs';
 import { verifyClientReleaseReadiness } from './plugin-governance/client-readiness.mjs';
+import { parseToml } from './plugin-governance/toml.mjs';
+import { DESKTOP_STDIO } from './plugin-governance/restricted-mcp.mjs';
 
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CONTRACTS_CLI = path.join(SCRIPTS_DIR, 'desktop-host-contracts.mjs');
@@ -701,4 +703,56 @@ test('standalone verifyHostContractsRelease strictly rejects missing/auto channe
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('v3 signed desktop receipts allow zero legacy adapters and bind restricted stdio to both Linux hosts', t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agi-desktop-v3-'));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const version = '0.6.0';
+  const port = 'host_port:restricted_stdio';
+  const common = ['execution:process', DESKTOP_STDIO, 'host_port:sandbox:v1'];
+  const exportOverrides = Object.fromEntries(DESKTOP_REQUIRED_PLATFORMS.map(plat => [plat, {
+    max_schema_version: '3.0', service_contracts: {},
+    capabilities: plat.startsWith('linux-') ? [...common, port] : common,
+  }]));
+  const fix = createReleaseFixture({ rootDir, version, exportOverrides });
+  const check = () => verifyHostContractsRelease({
+    dir: fix.stageDir, trustedKeys: fix.keypair.trustedKeys, expectedVersion: version,
+  });
+  assert.deepEqual(check().services, []);
+  const file = path.join(fix.stageDir, HOST_CONTRACTS_FILENAME);
+  const doc = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual(doc.capabilities, common);
+  assert.deepEqual(doc.platforms['linux-aarch64'].capabilities, [port]);
+  assert.equal(doc.platforms['windows-aarch64'].capabilities, undefined);
+  const ready = (extra = {}) => verifyClientReleaseReadiness({
+    release: buildGithubReleaseFromDir(fix.stageDir, { version, channel: 'stable', prerelease: false }),
+    trustedKeys: fix.keypair.trustedKeys, requiredSchemaVersion: '3.0', requiredCapabilities: [port],
+    targetManifest: { schema_version: '3.0', runtime: { kind: 'mcp' } }, ...extra,
+  });
+  assert.equal(ready().ready, true, JSON.stringify(ready()));
+  assert.equal(ready({ requiredContracts: { bot: '^2.0.0' } }).ready, false);
+  assert.equal(ready({ targetManifest: null }).ready, false);
+  for (const plugin of ['browser', 'lsp']) {
+    const targetManifest = parseToml(fs.readFileSync(new URL(
+      `../plugins/agistack.${plugin}/agistack-plugin.toml`, import.meta.url), 'utf8'));
+    assert.equal(ready({ targetManifest, requiredCapabilities: [DESKTOP_STDIO] }).ready, true);
+    assert.equal(ready({ targetManifest, requiredCapabilities: [port] }).ready, false);
+  }
+  for (const mutate of [
+    d => { delete d.platforms['linux-aarch64'].capabilities; },
+    d => { d.platforms['windows-x86_64'].capabilities = [port]; },
+    d => { d.platforms['linux-x86_64'].capabilities.push('host_port:unknown'); },
+    d => { d.capabilities.push(port); },
+  ]) {
+    const changed = structuredClone(doc);
+    mutate(changed);
+    fs.writeFileSync(file, JSON.stringify(changed));
+    signManifestDirectory({ dir: fix.stageDir, privateKeyDer: fix.keypair.pkcs8Der, requireHostContracts: true });
+    writeSha256Sums(fix.stageDir);
+    assert.throws(check, /capabilit/i);
+    assert.equal(ready().ready, false);
+  }
+  exportOverrides['linux-x86_64'].capabilities = common;
+  assert.throws(() => createReleaseFixture({ rootDir, version, seed: 'partial', exportOverrides }), /capabilit/i);
 });

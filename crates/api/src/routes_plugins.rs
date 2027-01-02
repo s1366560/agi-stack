@@ -20,10 +20,10 @@ use crate::contracts_host::{
 use crate::contracts_plugins::{
     resolve_cluster_sync, resolve_overview_cluster_sync_and_tasks, CompatibilityExemptionDto,
     PluginBatchToggleRequest, PluginConfigPatchRequest, PluginConfigUpdateRequest,
-    PluginConfigUpdateResponse, PluginDiagnosticsDto, PluginInspectDto, PluginInspectRequest,
-    PluginInstallRequestDto, PluginLogEntryDto, PluginOverviewDto, PluginPatchRevision,
-    PluginRowInsertRequest, PluginRowRemoveQuery, PluginTaskDto, PluginToggleRequest,
-    PluginToggleResponse, SetExemptionRequest,
+    PluginConfigUpdateResponse, PluginDataDeletionRequest, PluginDiagnosticsDto, PluginInspectDto,
+    PluginInspectRequest, PluginInstallRequestDto, PluginLogEntryDto, PluginOverviewDto,
+    PluginPatchRevision, PluginRetirementDto, PluginRowInsertRequest, PluginRowRemoveQuery,
+    PluginTaskDto, PluginToggleRequest, PluginToggleResponse, SetExemptionRequest,
 };
 use crate::contracts_profile::PluginProfilePatchRequest;
 use crate::platform_audit::AuditedPrincipal;
@@ -34,6 +34,13 @@ use crate::state::ApiState;
 mod assets;
 #[path = "routes_plugins_market.rs"]
 mod market;
+
+#[path = "routes_plugins_errors.rs"]
+mod errors;
+use errors::{config_error, lifecycle_error};
+
+#[path = "routes_plugins_retirement.rs"]
+mod retirement;
 
 pub(crate) const PATCH_REVISION_HEADER: &str = "x-agistack-patch-revision";
 const PATCH_CONFLICT: &str = "plugin_manager/revision_conflict";
@@ -98,6 +105,13 @@ pub fn plugin_api_routes() -> Router<ApiState> {
         .route("/plugins/exemptions/{id}", delete(revoke_exemption))
         .route("/plugins/logs", get(query_logs).delete(clear_logs))
         .route("/plugins/diagnostics", get(get_diagnostics))
+        .route("/plugins/adapter-usage", get(retirement::adapter_usage))
+        .route("/plugins/retirements", get(retirement::plugin_retirements))
+        .route(
+            "/plugins/{id}/retirement/{generation}/retry",
+            post(retirement::retry_retirement),
+        )
+        .route("/plugins/{id}/data", delete(retirement::delete_plugin_data))
         .route("/plugins/batch/toggle", post(toggle_plugins))
         .route("/plugins/batch/patch", post(patch_profile))
         .route("/plugins/rows", post(insert_plugin_row))
@@ -411,44 +425,6 @@ struct PluginConfigQuery {
     versioned: bool,
 }
 
-fn lifecycle_error(message: String) -> (StatusCode, Json<Value>) {
-    match message.as_str() {
-        "plugin_manager/row_conflict" => (StatusCode::CONFLICT, Json(json!({"error":message}))),
-        PATCH_CONFLICT
-        | "CONFIG_SAVE_FAILED"
-        | "CONFIG_RECOVERY_PENDING"
-        | "CONFIG_VAULT_ERROR"
-        | "CONFIG_CONFLICT"
-        | "CONFIG_APPLY_FAILED" => config_error(message),
-        _ => bad_request(message),
-    }
-}
-
-fn config_error(message: String) -> (StatusCode, Json<Value>) {
-    use agistack_contracts::recovery::{FailureDomain, FailureInfo};
-    if let Some(mapped) = map_cluster_write_error(&message) {
-        return mapped;
-    }
-    if message == PATCH_CONFLICT {
-        let failure = FailureInfo::new(FailureDomain::Configuration, "PATCH_REVISION_CONFLICT");
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": PATCH_CONFLICT, "failure": failure })),
-        );
-    }
-    let (status, code) = match message.as_str() {
-        "CONFIG_CONFLICT" => (StatusCode::CONFLICT, "CONFIG_CONFLICT"),
-        "CONFIG_SAVE_FAILED" => (StatusCode::INTERNAL_SERVER_ERROR, "CONFIG_SAVE_FAILED"),
-        "CONFIG_VAULT_ERROR" => (StatusCode::SERVICE_UNAVAILABLE, "CONFIG_VAULT_ERROR"),
-        "CONFIG_RECOVERY_PENDING" => (StatusCode::SERVICE_UNAVAILABLE, "CONFIG_RECOVERY_PENDING"),
-        "CONFIG_APPLY_FAILED" => (StatusCode::BAD_REQUEST, "CONFIG_APPLY_FAILED"),
-        msg if msg.ends_with(" not found") => (StatusCode::NOT_FOUND, "PLUGIN_NOT_FOUND"),
-        _ => (StatusCode::BAD_REQUEST, "CONFIG_INVALID"),
-    };
-    let failure = FailureInfo::new(FailureDomain::Configuration, code);
-    (status, Json(json!({ "error": code, "failure": failure })))
-}
-
 async fn get_plugin_config(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
@@ -660,7 +636,7 @@ async fn cancel_plugin_task(
             .plugin_manager
             .cancel_task_cluster(&id)
             .await
-            .map_err(bad_request)?;
+            .map_err(lifecycle_error)?;
         Ok(Json(task.into()))
     }
     .await;

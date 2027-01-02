@@ -1,5 +1,5 @@
 //! Plugin configuration persistence, secret field vault storage, boot hydration,
-//! uninstall purge, and redacted `GET` config lookup for [`PluginManager`].
+//! and redacted `GET` config lookup for [`PluginManager`].
 
 use std::collections::BTreeSet;
 

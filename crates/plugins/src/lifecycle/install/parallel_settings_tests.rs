@@ -285,15 +285,13 @@ fn a_panel_can_change_its_copy_without_changing_its_lease_or_behavior() {
 
 fn cloud_edge_releases() -> (PluginManifestV2, PluginManifestV2) {
     // The published manifests differ only in version and the selector export.
-    let mut named: PluginManifestV2 = toml::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../plugins/agistack.cloud-edge/agistack-plugin.toml"
-    )))
+    let original: PluginManifestV2 = serde_json::from_str(include_str!(
+        "../../../../device-transport/src/legacy/manifest-v03.json"
+    ))
     .unwrap();
+    let mut named = original.clone();
     named.version = "0.3.1".into();
-    let mut original = named.clone();
-    original.version = "0.3.0".into();
-    original.ui.slots[0].export_name = None;
+    named.ui.slots[0].export_name = Some("ExecutionTargetSelector".into());
     original.validate().unwrap();
     named.validate().unwrap();
     (original, named)

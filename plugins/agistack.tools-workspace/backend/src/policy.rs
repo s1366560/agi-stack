@@ -64,3 +64,74 @@ mod tests {
         assert!(dispatch("tools.plan", json!({"name":"host.exec"})).is_none());
     }
 }
+
+/// Only the names of present fields influence the plan. Bind actual values,
+/// write observations, approval fingerprints and caller identity on the host.
+pub(crate) fn plan_input(topic: &str, payload: &Value) -> Option<Value> {
+    let name = match topic {
+        "tools.invoke.bot_workspace" => payload["tool"].as_str()?,
+        "tools.invoke.bot_reference" => return None,
+        _ => topic.strip_prefix("tools.invoke.")?,
+    };
+    let args = payload.get("arguments").unwrap_or(payload);
+    let provided: Vec<_> = args.as_object()?.keys().collect();
+    Some(json!({"name":name,"provided":provided}))
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn decision(topic: &str, payload: &Value) -> Option<Value> {
+    let mut request = json!({});
+    if matches!(
+        topic,
+        "tools.catalog" | "tools.bot.root" | "tools.invoke.bot_workspace"
+    ) {
+        let names: Vec<_> = crate::manifest()
+            .events
+            .handles
+            .into_iter()
+            .filter_map(|handler| {
+                handler
+                    .topic
+                    .strip_prefix("tools.invoke.")
+                    .filter(|name| !name.starts_with("bot_"))
+                    .map(str::to_owned)
+            })
+            .collect();
+        request["catalog"] = dispatch("tools.catalog", json!(names))?;
+    }
+    if let Some(input) = plan_input(topic, payload) {
+        request["plan"] = dispatch("tools.plan", input)?;
+    } else if !matches!(
+        topic,
+        "tools.catalog" | "tools.bot.root" | "tools.invoke.bot_reference"
+    ) {
+        return None;
+    }
+    Some(request)
+}
+
+#[test]
+fn guest_decisions_send_no_input_authority_or_paths_to_the_resource_port() {
+    let payload = json!({
+        "tool":"read", "arguments":{"path":"private", "limit_lines":4},
+        "observation":{"target":"secret"}, "principal":{"role":"admin"}
+    });
+    let request = decision("tools.invoke.read", &payload).unwrap();
+    assert_eq!(
+        request,
+        json!({"plan":{"defaults":{"offset_line":1},"content_prefix":""}})
+    );
+    let bot = decision("tools.invoke.bot_workspace", &payload).unwrap();
+    assert_eq!(request["plan"], bot["plan"]);
+    assert_eq!(bot["catalog"].as_array().unwrap().len(), 10);
+    assert_eq!(
+        bot["catalog"],
+        decision("tools.catalog", &Value::Null).unwrap()["catalog"]
+    );
+    assert_eq!(
+        decision("tools.invoke.bot_reference", &payload).unwrap(),
+        json!({})
+    );
+    assert!(decision("tools.invoke.other", &payload).is_none());
+    assert!(decision("workspace.reload", &payload).is_none());
+}
