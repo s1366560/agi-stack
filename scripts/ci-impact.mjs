@@ -679,6 +679,11 @@ export function planCiImpact({
   if (runScriptTests) reasons.push('scripts changed');
   if (reasons.length === 0) reasons.push('docs/metadata-only change');
 
+  const deliveryProduct = files.some(file => [
+    'Dockerfile', '.github/workflows/desktop-release.yml', '.github/workflows/plugin-market-index.yml',
+    'scripts/desktop-linux-host.sh', 'scripts/package-delivery-products.sh',
+    'scripts/desktop-delivery-language-server.sh',
+  ].includes(file));
   const runSignedCatalog = signedSuites.has('catalog');
   const runSignedSessions = signedSuites.has('sessions');
   const runSignedAutomation = signedSuites.has('automation');
@@ -707,7 +712,7 @@ export function planCiImpact({
     run_signed_sessions: runSignedSessions,
     run_signed_automation: runSignedAutomation,
     run_tools_e2e: runToolsE2e,
-    run_plugin_host: runSignedCatalog || runSignedSessions || runSignedAutomation || runToolsE2e,
+    run_plugin_host: deliveryProduct || runSignedCatalog || runSignedSessions || runSignedAutomation || runToolsE2e,
     run_frontend: runFrontend,
     frontend_scope: frontendScope,
     run_script_tests: runScriptTests,

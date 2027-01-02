@@ -181,7 +181,7 @@ test-desktop:
 # Check the default dependency graph even when CI builds the transition
 # binary for tests that start from a signed legacy archive.
 check-plugin-host-deps:
-	@set -eu; deps="$$(cargo tree --locked $(HOST_PACKAGES) -p agistack-plugin-cli -e normal,build --prefix none)"; \
+	@set -eu; deps="$$(cargo tree --locked $(HOST_PACKAGES) -p agistack-plugin-cli -p agistack-execd -e normal,build --prefix none)"; \
 	if printf '%s\n' "$$deps" | tr '\\' '/' | grep -E '/plugins/[^/]+/backend\)'; then \
 	  echo "Unexpected plugin backend in standalone Host, worker or CLI"; exit 1; \
 	fi
@@ -260,11 +260,11 @@ test-plugin-roundtrip: check-plugin-host-deps cua-helper
 
 test-plugin-matrix: check-plugin-host-deps
 ifeq ($(AGISTACK_DELIVERY_BUILD),release)
-	# Scope desktop-release.yml's compiler overrides to this command. Guests
-	# and independently built programs keep their own release profiles.
+	bash scripts/package-delivery-products.sh
+	# Only the publisher and program builds come from this target directory.
+	# Consumers are extracted from the AppImage and run from the OCI image.
 	CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-		cargo build --locked --release $(HOST_PACKAGES) -p agistack-execd -p agistack-plugin-cli \
-		--features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
+		cargo build --locked --release -p agistack-plugin-cli
 	# Match plugin-programs.yml's per-program feature resolution and Linux helper.
 	set -e; target=$$(rustc -vV | awk '/^host:/ {print $$2}'); \
 	programs=$$(node scripts/plugin-programs.mjs --select | sed -n 's/^programs=//p'); \
@@ -278,8 +278,11 @@ ifeq ($(AGISTACK_DELIVERY_BUILD),release)
 		fi; \
 	done
 else
+ifeq ($(AGISTACK_DELIVERY_BUILD),migration)
+test-plugin-matrix: DELIVERY_FEATURES = --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
+endif
 test-plugin-matrix: cua-helper
-	cargo build --locked $(HOST_PACKAGES) -p agistack-execd -p agistack-plugin-cli $(MCP_PACKAGES) $(COMPANION_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) -p agistack-execd -p agistack-plugin-cli $(MCP_PACKAGES) $(COMPANION_PACKAGES) $(DELIVERY_FEATURES)
 endif
 	cargo fetch --locked --target wasm32-unknown-unknown
 	bash scripts/test-delivery-matrix.sh

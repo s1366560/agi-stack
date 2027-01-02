@@ -14,7 +14,7 @@ import { desktopHostPid, transport } from './lib/desktop_dual_electron.mjs';
 import { REPO_ROOT, waitUntil } from './lib/env.mjs';
 import { startMockLlm } from './lib/mock_llm.mjs';
 import { extractToolResultText, findToolResults, findEventsByType, getEventData } from './lib/scenario_helpers.mjs';
-import { signedPackages } from './lib/signed_packages.mjs';
+import { packTimeout, signedPackages } from './lib/signed_packages.mjs';
 
 const { _electron } = createRequire(join(REPO_ROOT, 'apps/desktop/package.json'))('playwright-core');
 const prefix = '/api/v1/p/agistack.';
@@ -138,7 +138,10 @@ async function runTools(host, mock, workspace) {
 test('packaged Desktop discovers and runs signed Browser and LSP without plugin configuration',
   { timeout: 600000 }, async t => {
     assert.ok(process.env.AGISTACK_PACKAGED_DESKTOP, 'Set AGISTACK_PACKAGED_DESKTOP to the packaged executable');
-    const kit = signedPackages();
+    const publisher = process.env.AGISTACK_E2E_PUBLISHER_BIN;
+    const kit = signedPackages(publisher ? {
+      cli: (...args) => execFileSync(publisher, args, {stdio:'pipe',timeout:packTimeout(args[0])}),
+    } : {});
     const mock = await startMockLlm();
     let running;
     t.after(async () => {

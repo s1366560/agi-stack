@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 : "${TEST_DATABASE_URL:?supply a dedicated disposable PostgreSQL database}"
 case "${AGISTACK_DELIVERY_BUILD:-standalone}" in
-  standalone) profile=debug ;;
+  standalone|migration) profile=debug ;;
   release) profile=release ;;
   *) echo "Unknown delivery build" >&2; exit 1 ;;
 esac
@@ -23,19 +23,39 @@ cleanup() {
 trap cleanup EXIT
 export AGISTACK_E2E_DELIVERY_INPUTS="$stage/unsigned"
 export AGISTACK_E2E_PUBLISHER_BIN="$build_dir/agistack-plugin"
-AGISTACK_HOST_BIN="$build_dir/agistack-host" node tests/e2e/lib/prepare_delivery.mjs
+node tests/e2e/lib/prepare_delivery.mjs
 
 # Keep the publisher and native package inputs out of executable lookup.
 # Desktop ships only the host pair. The Cloud image adds the execution daemon.
 mkdir "$stage/consumer"
-cp "$build_dir"/{agistack-host,agistack-plugin-host} "$stage/consumer/"
 unset AGISTACK_CUA_HELPER_BIN AGISTACK_BROWSER_MCP_BIN AGISTACK_CUA_MCP_BIN AGISTACK_EXECD_BIN
-export AGISTACK_HOST_BIN="$stage/consumer/agistack-host"
+unset AGISTACK_DELIVERY_IMAGE
+if [[ "$profile" == release ]]; then
+  dist="$PWD/target/delivery-release"
+  root=$(cat "$dist/desktop-root")
+  export AGISTACK_HOST_BIN="$root/resources/agistack-host"
+  AGISTACK_E2E_UNSIGNED_CACHE="$stage/unsigned/base" AGISTACK_PACKAGED_DESKTOP="$root/agi-stack" \
+    xvfb-run -a node --test tests/e2e/desktop_mcp_first_run.mjs
+else
+  cp "$build_dir"/{agistack-host,agistack-plugin-host} "$stage/consumer/"
+  export AGISTACK_HOST_BIN="$stage/consumer/agistack-host"
+fi
 node --test tests/e2e/lib/delivery_cycle.mjs
 node --test tests/e2e/plugin_delivery_roundtrip.mjs
 
-cp "$build_dir/agistack-execd" "$stage/consumer/"
-DATABASE_URL="$TEST_DATABASE_URL" "$AGISTACK_HOST_BIN" migrate
+if [[ "$profile" == release ]]; then
+  export AGISTACK_DELIVERY_IMAGE
+  AGISTACK_DELIVERY_IMAGE=$(cat "$dist/cloud-image")
+  # Keep a copy only for host digest checks. Every request goes to the image.
+  cid=$(docker create "$AGISTACK_DELIVERY_IMAGE")
+  docker cp "$cid:/usr/local/bin/agistack-host" "$stage/consumer/agistack-host"
+  docker rm "$cid" >/dev/null
+  export AGISTACK_HOST_BIN="$stage/consumer/agistack-host"
+  DATABASE_URL="$TEST_DATABASE_URL" docker run --rm --network host -e DATABASE_URL "$AGISTACK_DELIVERY_IMAGE" migrate
+else
+  cp "$build_dir/agistack-execd" "$stage/consumer/"
+  DATABASE_URL="$TEST_DATABASE_URL" "$AGISTACK_HOST_BIN" migrate
+fi
 AGISTACK_MINIO_FIXTURE_ACCESS=$(openssl rand -hex 10)
 AGISTACK_MINIO_FIXTURE_SECRET=$(openssl rand -hex 24)
 export AGISTACK_MINIO_FIXTURE_ACCESS AGISTACK_MINIO_FIXTURE_SECRET

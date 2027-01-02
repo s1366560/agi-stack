@@ -552,14 +552,7 @@ jobs:
         env: *signed-test-env
         run: |
           set -euo pipefail
-          npm install --prefix "$RUNNER_TEMP/desktop-lsp" --ignore-scripts --no-audit --no-fund pyright@1.1.407
-          # The desktop uses a login shell. Stage the actual JS files in the
-          # read-only system tool tree, not a symlink back into the runner's temp area.
-          tool_dir=$(sudo mktemp -d /usr/local/lib/agistack-pyright.XXXXXXXX)
-          sudo cp -R "$RUNNER_TEMP/desktop-lsp/node_modules/pyright/." "$tool_dir/"
-          sudo chmod 755 "$tool_dir"
-          sudo ln -s "$tool_dir/langserver.index.js" /usr/local/bin/pyright-langserver
-          bash -ilc 'test "$(readlink -f "$(command -v pyright-langserver)")" = "$1/langserver.index.js" && command -v node' bash "$tool_dir"
+          bash scripts/desktop-delivery-language-server.sh
           pnpm --filter @agistack/web exec vite build
           pnpm --filter @agistack/desktop build
           # This is a same-runner test of the shared debug executables. Release packaging
@@ -750,19 +743,19 @@ jobs:
         include:
           - build: standalone
             check: Independent delivery on Desktop and two Cloud replicas
-          - build: release
-            check: Signed delivery with Desktop and Cloud release features
+          - build: migration
+            check: Signed delivery on the temporary migration host
     needs: plan
     if: needs.plan.outputs.run_plugin_host == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 180
     services: *delivery-postgres
-    env:
+    env: &delivery-env
       TEST_DATABASE_URL: postgres://agistack:agistack@127.0.0.1:5432/agistack_test
       AGISTACK_SDK_ROOT: ${{ github.workspace }}
       CARGO_PROFILE_DEV_DEBUG: "0"
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-    steps:
+    steps: &delivery-steps
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
@@ -786,10 +779,53 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clangd postgresql-client
           pnpm install --frozen-lockfile
+      - name: Install the packaged Desktop smoke-test dependencies
+        if: github.job == 'release-delivery'
+        run: |
+          packages=(xvfb xauth)
+          test -x /opt/google/chrome/chrome || packages+=(google-chrome-stable)
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          bash scripts/desktop-delivery-language-server.sh
+      - uses: actions/download-artifact@v8
+        if: github.job == 'release-delivery'
+        with:
+          name: delivery-image
+          path: target/delivery-image
       - name: Verify signed releases, convergence and retirement
         env:
-          AGISTACK_DELIVERY_BUILD: ${{ matrix.build }}
+          AGISTACK_DELIVERY_BUILD: ${{ github.job == 'release-delivery' && 'release' || matrix.build }}
+          AGISTACK_IMAGE_INPUT: ${{ github.job == 'release-delivery' && 'target/delivery-image' || '' }}
         run: make test-plugin-matrix
+
+  delivery-image:
+    name: Build Cloud delivery image
+    needs: plan
+    if: needs.plan.outputs.run_plugin_host == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and export the release image
+        run: |
+          mkdir output
+          docker build --target runtime --iidfile output/cloud-image .
+          docker save -o output/cloud.tar "$(cat output/cloud-image)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: delivery-image
+          path: output
+          retention-days: 2
+          if-no-files-found: error
+
+  release-delivery:
+    name: Signed delivery from Desktop AppImage and Cloud image
+    needs: [plan, delivery-image]
+    if: needs.plan.outputs.run_plugin_host == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    services: *delivery-postgres
+    env: *delivery-env
+    steps: *delivery-steps
 
   containers:
     name: Container & Compose Validation

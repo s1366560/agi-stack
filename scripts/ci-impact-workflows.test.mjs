@@ -260,6 +260,12 @@ test('standalone delivery runs when only the matrix driver or a fixture changes'
   assert.ok(job.includes('make test-plugin-matrix'));
   for (const file of [
     'scripts/test-delivery-matrix.sh',
+    'scripts/desktop-linux-host.sh',
+    'scripts/package-delivery-products.sh',
+    'scripts/desktop-delivery-language-server.sh',
+    'Dockerfile',
+    '.github/workflows/plugin-market-index.yml',
+    '.github/workflows/desktop-release.yml',
     'tests/e2e/lib/prepare_delivery.mjs',
     'tests/e2e/lib/delivery_faults.mjs',
     'tests/e2e/lib/delivery_business.mjs',
@@ -338,7 +344,10 @@ test('workflow contracts preserve fail-closed rust-lint-wasm gating, desktop_onl
   // Desktop Release workflow contract: build-web overlaps preflight while package still requires both;
   // desktop host builds disable cross-crate LTO strictly via step-scoped Cargo env overrides so root
   // Cargo.toml and [profile.release] stay untouched (zero Stage 4B plugin/MCP inputDigest drift).
-  const desktopWorkflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/desktop-release.yml'), 'utf8');
+  const desktopJob = readFileSync(path.join(REPO_ROOT, '.github/workflows/desktop-release.yml'), 'utf8');
+  assert.ok(desktopJob.includes('bash scripts/desktop-linux-host.sh'));
+  const desktopWorkflow = desktopJob + readFileSync(path.join(REPO_ROOT, 'scripts/desktop-linux-host.sh'),'utf8');
+  assert.doesNotMatch(desktopWorkflow, /legacy-services|legacy-bot-agent-bridge/);
   assert.match(desktopWorkflow, /package:\s*\n\s*name:.*\n\s*needs:\s*\[preflight,\s*build-web\]/);
   assert.match(desktopWorkflow, /key:\s*desktop-host-fast-\$\{\{\s*matrix\.target\s*\}\}/);
   assert.match(desktopWorkflow, /-v "\$CARGO_DIR\/bin:\/opt\/cargo-bin:ro"/);

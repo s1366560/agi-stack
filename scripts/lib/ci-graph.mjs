@@ -491,6 +491,7 @@ export const PACKAGED_MCP_INPUTS = new Set([
   'scripts/desktop-stage-resources.mjs',
   'scripts/lib/profile-defaults.mjs',
   'scripts/check-market-publication.mjs',
+  'scripts/plugin-governance/candidate-index.mjs',
   'scripts/plugin-governance/automation-bundle.mjs',
   'scripts/plugin-governance/contract-continuity.mjs',
   'scripts/plugin-governance/market-policy.mjs',

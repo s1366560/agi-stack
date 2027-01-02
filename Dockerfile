@@ -34,13 +34,10 @@ COPY tests tests
 COPY plugins plugins
 COPY schemas schemas
 COPY profiles profiles
-# Keep installed v2 archives and their rollback slots usable during rollout.
-# Set HOST_MIGRATION_FEATURES to the empty string after adapter retirement.
-ARG HOST_MIGRATION_FEATURES=agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/app/target \
-    cargo build --locked --release -p agistack-host -p agistack-plugin-host -p agistack-execd --features "$HOST_MIGRATION_FEATURES" \
+    cargo build --locked --release -p agistack-host -p agistack-plugin-host -p agistack-execd \
     && mkdir -p /out \
     && cp /app/target/release/agistack-host /app/target/release/agistack-plugin-host /app/target/release/agistack-execd /out/
 
