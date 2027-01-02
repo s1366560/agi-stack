@@ -13,7 +13,7 @@ export function clientArgs() {
   return ['--web-dist',process.env.AGISTACK_WEB_DIST ?? join(REPO_ROOT,'apps/web/dist')];
 }
 
-export async function exercisePanels(page,version) {
+export async function exercisePanels(page,version,{switchLayout=false}={}) {
   await page.getByTestId('nav-view-agistack.agent-runtime:chat').click();
   await chat(page).getByTestId('composer-plus-btn').waitFor();
   const button = chat(page).getByTestId('toggle-rightbar-btn');
@@ -22,6 +22,15 @@ export async function exercisePanels(page,version) {
   if (!await sidebar.isVisible()) await button.click();
   await sidebar.waitFor();
   const frame = page.locator(guestSelector('agistack.rightbar','workspace.rightbar',version));
+  if (switchLayout && !await frame.count()) {
+    // Electron deliberately preserves its workspace across reloads. Follow
+    // the user's explicit switch flow while the original layout is usable.
+    const layout=layoutFrame(page);
+    await layout.getByTestId('rightbar-settings-btn').click();
+    await layout.getByTestId('rightbar-use-published').click();
+    await frame.waitFor();
+    await sidebar.waitFor();
+  }
   assert.ok(await frame.getAttribute('data-lease'));
   await assertGuestBoundary(sidebar);
   await button.click();
@@ -31,6 +40,8 @@ export async function exercisePanels(page,version) {
 }
 
 export async function renderRightbar({host,auth,adminEmail,adminPassword},version) {
+  const leases = '/api/v1/ui/leases';
+  const previous = new Set(auth ? [] : (await host.json('GET',leases)).map(row=>row.lease_id));
   const browser = await chromium.launch({headless:true,...(process.env.CHROME_BIN ?
     {executablePath:process.env.CHROME_BIN} : {channel:'chrome'})});
   try {
@@ -56,8 +67,30 @@ export async function renderRightbar({host,auth,adminEmail,adminPassword},versio
       }
       await exercisePanels(page,version);
     }
-    await Promise.race([fault,load()]);
+    try {
+      await Promise.race([fault,load()]);
+    } finally {
+      if (auth) {
+        // Cloud layout pins belong to this browser login. Logout also
+        // releases the lease if the guest failed before it could draw a UI.
+        await page.getByTestId('host-sign-out').click();
+        const [released]=await Promise.all([
+          page.waitForResponse(r=>new URL(r.url()).pathname===leases+'/logout'),
+          page.locator('dialog[open]').getByRole('button',{name:/^(Sign out|退出登录)$/}).click(),
+        ]);
+        assert.equal(released.status(),204);
+        await page.getByTestId('host-login-submit').waitFor();
+      }
+    }
   } finally {
     await browser.close();
+    if (!auth) {
+      // IPC layouts intentionally survive closing Chromium. End only this
+      // window's leases, keeping the matrix's independent inspection lease.
+      for (const row of await host.json('GET',leases)) {
+        if (!previous.has(row.lease_id)) await host.json('DELETE',leases+'/'+row.lease_id);
+      }
+      assert.deepEqual(new Set((await host.json('GET',leases)).map(row=>row.lease_id)),previous);
+    }
   }
 }

@@ -52,7 +52,7 @@ export async function verifyPackagedUpdates({kit,lifecycle,order,current,next,ol
         assert.equal(installed.state,'active',id);
         if (id==='rightbar') {
           await page.reload();
-          await exercisePanels(page,version);
+          await exercisePanels(page,version,{switchLayout:true});
         }
       };
       await applied(await remote.update(file),id);
