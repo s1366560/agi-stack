@@ -480,7 +480,7 @@ test('standalone CLI compares actual same-version payloads and signs isolated v3
   assert.throws(() => generate([{ ...release, archive_sha256: 'b'.repeat(64) }]), /digest mismatch/);
 });
 
-test('one staged workflow and one retained signed archive produce a verifiable automation update', t => {
+function automationPatch(t) {
   const stage = mkdtempSync(join(tmpdir(), 'automation-patch-'));
   t.after(() => rmSync(stage, { recursive: true, force: true }));
   const host = resolve(process.env.CARGO_TARGET_DIR || 'target', 'debug', 'agistack-plugin');
@@ -507,6 +507,11 @@ test('one staged workflow and one retained signed archive produce a verifiable a
     { packages: [{ id: reused.plugin_id, versions: [{ version: reused.version, sha256 }] }] });
   assert.equal(a.sha256, sha256);
   assert.equal(b.sha256, null);
+  return { stage, cli, a, b, reused, changed, original };
+}
+
+test('one staged workflow and one retained signed archive produce a verifiable automation update', t => {
+  const { stage, cli, a, b, reused, changed, original } = automationPatch(t);
   cli('bundle-automations', '--version', '1.0.1', '--out-dir', stage, '--orchestration', a.file, '--workflows', b.file);
   const envelope = join(stage, AUTOMATIONS + '-1.0.1.agipkg');
   cli('sign', envelope, '--key', 'publisher.key');
@@ -514,6 +519,32 @@ test('one staged workflow and one retained signed archive produce a verifiable a
   const embedded = id => execFileSync('tar', ['-xzOf', envelope, `backend/${id}.agipkg`]);
   assert.deepEqual(embedded(reused.plugin_id), original);
   assert.deepEqual(embedded(changed.plugin_id), readFileSync(join(stage, changed.pkg_file)));
+});
+
+test('the publisher signs updated envelope presentation and rejects new execution privileges', t => {
+  const { stage, cli, a, b } = automationPatch(t);
+  const source = join(stage, 'source');
+  mkdirSync(source);
+  const file = join(source, 'agistack-plugin.toml');
+  const template = readFileSync(join('plugins', AUTOMATIONS, 'agistack-plugin.toml'), 'utf8');
+  const publish = version => {
+    cli('bundle-automations', '--source', source, '--version', version, '--out-dir', stage,
+      '--orchestration', a.file, '--workflows', b.file);
+    const envelope = join(stage, AUTOMATIONS + '-' + version + '.agipkg');
+    cli('sign', envelope, '--key', 'publisher.key');
+    cli('verify', envelope, '--trusted-keys', 'trusted.json');
+    return JSON.parse(execFileSync('tar', ['-xzOf', envelope, 'agistack-plugin.json']));
+  };
+  writeFileSync(file, template);
+  const before = publish('1.0.1');
+  const updated = template.replace(/^name = .*$/m, 'name = "Daily planning"')
+    .replace(/^description = .*$/m, 'description = "Recurring work."')
+    .replace(/^category = .*$/m, 'category = "productivity"');
+  writeFileSync(file, updated);
+  assert.deepEqual(publish('1.0.2'), { ...before, version: '1.0.2',
+    name: 'Daily planning', description: 'Recurring work.', category: 'productivity' });
+  writeFileSync(file, updated.replace('package:automations-v1', 'execution:process'));
+  assert.throws(() => publish('1.0.3'), /invalid automations source envelope/);
 });
 
 test('real signer builds 22 products and reuses the five signed module releases for Pages', (t) => {
