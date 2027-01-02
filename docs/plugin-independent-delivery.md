@@ -234,7 +234,7 @@ Workflows 在单独安装、由 Automations 管理、解除管理后单独更新
 
 运行 `AGISTACK_DELIVERY_BUILD=release make test-plugin-matrix` 构建 Linux x64 AppImage 和 Dockerfile 的 runtime 镜像。Desktop 从解包目录启动 Electron 做 Browser 和 LSP 首次安装测试，逐包矩阵直接运行其中的宿主及工作进程。Cloud 用固定镜像 ID 和发行入口启动副本。CI 分开构建并传递镜像、旧宿主和历史包。两个发行宿主都要求服务契约为空。另用 `AGISTACK_DELIVERY_BUILD=migration make test-plugin-matrix` 验证临时兼容宿主。准备环境见 [CI 维护指南](ci-performance.md)。
 
-发行测试额外从 `c6711c96f` 编译旧 Cloud 宿主、CLI、Agent 和两个组合包成员，现场签名。用旧版本公开接口分别安装只有父包和已独立安装成员的项目，关闭旧进程后用两个空目录的新副本恢复，断言只推进一次期望修订、安装身份和摘要保留、启用状态及管理归属正确。此路径不直接写安装表。手动运行需在本地拥有该 Git 提交、Xvfb、Chrome 和 Pyright。
+发行测试额外从 `c6711c96f` 编译旧 Cloud 宿主、CLI、Agent 和两个组合包成员，现场签名。用旧版本公开接口分别安装只有父包和已独立安装成员的项目，关闭旧进程后用两个空目录的新副本恢复，断言只推进一次期望修订、安装身份和摘要保留、启用状态及管理归属正确。此路径不直接写安装表。CI 用独立数据库运行历史项目，因为同一数据库内其他项目仍持有插件时，不会产生最后一个使用方的退役记录。本地可用 `TEST_HISTORY_DATABASE_URL` 指定额外的空测试库。只提供一个测试库时，历史项目在退役检查完成后创建。手动运行需在本地拥有该 Git 提交、Xvfb、Chrome 和 Pyright。
 
 ### 在本机验证切换
 

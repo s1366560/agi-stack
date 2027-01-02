@@ -87,6 +87,10 @@ jobs:
       - name: Load historical Cloud writer
         if: matrix.build == 'release'
         run: |
+          # Retention is coordinated database-wide. The historical projects
+          # must not own the namespaces the independent matrix retires.
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE agistack_history;"
+          echo "TEST_HISTORY_DATABASE_URL=${TEST_DATABASE_URL%/*}/agistack_history" >> "$GITHUB_ENV"
           tar -xf target/delivery-history/writer.tar -C target/delivery-history
           echo "AGISTACK_HISTORY_WRITER=$PWD/target/delivery-history/agistack-host" >> "$GITHUB_ENV"
       - name: Verify signed releases, convergence and retirement

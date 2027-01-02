@@ -101,7 +101,15 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
     return {host,auth,cube,pid:host.child.pid,get,rows:async ()=>(await get(api)).plugins,
       view:id=>get(control(id)+'/release')};
   }
-  await upgradeHistoricalProjects({start,kit,store,desired});
+  // A retained namespace is created only after the last owner across
+  // *all* projects in one database uninstalls. CI provisions an independent
+  // database. Local runs with a single disposable DB create the other owners
+  // after the retirement checks, leaving the same assertions in force.
+  const historyDb=process.env.TEST_HISTORY_DATABASE_URL;
+  if (historyDb) {
+    assert.notEqual(historyDb,store.DATABASE_URL);
+    await upgradeHistoricalProjects({start,kit,store:{...store,DATABASE_URL:historyDb},desired});
+  }
   const primary = await start('delivery-first');
   const peer = await start('delivery-second');
   const replicas = [primary,peer];
@@ -332,5 +340,6 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
     await fresh.get('/api/v1/p/agistack.agent-runtime/sessions/'+session_id+'/events');
   }
   await verifyRecovery({...scenario,checkCold});
+  if (!historyDb) await upgradeHistoricalProjects({start,kit,store,desired});
   assert.equal(digest(binary),frozen);
 });

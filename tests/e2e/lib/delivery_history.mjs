@@ -33,7 +33,7 @@ export async function upgradeHistoricalProjects({start,kit,store,desired}) {
   const old=buildAutomationRelease({cli,stage:kit.stage},current,dir,'0.1.2');
   for (const mixed of [false,true]) {
     const name=mixed?'mixed':'parent-only';
-    const project={...store,...pgFixture()};
+    const project={...store,...pgFixture(),DATABASE_URL:store.DATABASE_URL};
     const writer=await start('legacy-'+name,project,binary);
     let revision;
     try {

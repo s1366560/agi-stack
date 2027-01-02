@@ -62,6 +62,10 @@ if [[ "$profile" == release ]]; then
   docker rm "$cid" >/dev/null
   export AGISTACK_HOST_BIN="$stage/consumer/agistack-host"
   DATABASE_URL="$TEST_DATABASE_URL" docker run --rm --network host -e DATABASE_URL "$AGISTACK_DELIVERY_IMAGE" migrate
+  if [[ -n "${TEST_HISTORY_DATABASE_URL:-}" ]]; then
+    test "$TEST_HISTORY_DATABASE_URL" != "$TEST_DATABASE_URL"
+    DATABASE_URL="$TEST_HISTORY_DATABASE_URL" docker run --rm --network host -e DATABASE_URL "$AGISTACK_DELIVERY_IMAGE" migrate
+  fi
 else
   cp "$build_dir/agistack-execd" "$stage/consumer/"
   DATABASE_URL="$TEST_DATABASE_URL" "$AGISTACK_HOST_BIN" migrate
