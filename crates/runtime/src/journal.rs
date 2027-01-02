@@ -57,7 +57,7 @@ pub struct JournalEntry {
     pub body: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct JournalBatch {
     /// For background admission only. An existing lease is its own commit authority.
     pub publication: Option<JournalPublication>,

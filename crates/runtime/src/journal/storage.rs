@@ -1,6 +1,30 @@
 //! Host-side journal attachment and storage contracts.
 use super::*;
 
+impl JournalBatch {
+    /// The primary record and any accompanying receipts form one append.
+    /// A channel claim never authorizes editing owner state or other channels.
+    pub fn channel_anchor(&self, expected: i64) -> RuntimeResult<&JournalEntry> {
+        let first = self.append.first().ok_or_else(denied)?;
+        let proposed = self.expected_revision.checked_add(1).ok_or_else(denied)?;
+        if expected < 0
+            || expected > self.expected_revision
+            || first.category.is_empty()
+            || first.channel.is_empty()
+            || self.due.is_some()
+            || self.publication.is_some()
+            || !self.trim.is_empty()
+            || self
+                .append
+                .iter()
+                .any(|row| row.channel != first.channel || row.seq != proposed)
+        {
+            return Err(denied());
+        }
+        Ok(first)
+    }
+}
+
 impl HostKernel {
     pub(crate) async fn shared_policy_in_use(
         &self,
@@ -172,6 +196,65 @@ pub trait ScopedJournalPort: Send + Sync {
         now: i64,
         after: Option<DueKey>,
     ) -> RuntimeResult<Vec<DueKey>>;
+    /// Commit against a channel's latest sequence and return the allocated
+    /// revision. The portable fallback uses owner CAS. Shared stores can
+    /// perform the check after locking the current owner instead.
+    async fn compare_channel_and_append(
+        &self,
+        scope: JournalScope,
+        mut batch: JournalBatch,
+        expected: i64,
+    ) -> RuntimeResult<Option<i64>> {
+        let first = batch.channel_anchor(expected)?;
+        let channel = first.channel.clone();
+        let category = first.category.clone();
+        let mut attempted = None;
+        for _ in 0..16 {
+            // Load before paging so the final CAS covers the observed claim.
+            let Some((revision, body)) = self.load(scope.clone()).await? else {
+                return Ok(None);
+            };
+            if revision < batch.expected_revision
+                || body != batch.body
+                || attempted == Some(revision)
+            {
+                return Ok(None);
+            }
+            let previous = self
+                .page(
+                    scope.clone(),
+                    JournalQuery {
+                        category: category.clone(),
+                        channel: channel.clone(),
+                        through: i64::MAX,
+                        reverse: true,
+                        limit: 1,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if previous.first().map_or(0, |row| row.seq) != expected {
+                return Ok(None);
+            }
+            if !(scope.check)() {
+                return Err(denied());
+            }
+            let seq = revision.checked_add(1).ok_or_else(denied)?;
+            batch.expected_revision = revision;
+            for entry in &mut batch.append {
+                entry.seq = seq;
+            }
+            if self
+                .compare_and_append(scope.clone(), batch.clone())
+                .await?
+            {
+                return Ok(Some(seq));
+            }
+            attempted = Some(revision);
+        }
+        Ok(None)
+    }
+
     async fn compare_and_append(
         &self,
         scope: JournalScope,

@@ -242,7 +242,6 @@ impl ScopedHostApi {
 
 /// Host-attested policy admission context for standalone `[runtime.policy_retention]`
 /// Wasm guests. Never supplied by the guest payload.
-#[derive(Clone, Copy)]
 pub struct GuestPolicyCommitContext<'a> {
     pub host: &'a ScopedHostApi,
     pub current_artifact: Option<&'a str>,
@@ -372,93 +371,19 @@ impl ScopedJournal {
         batch: AbiJournalAppendBatch,
         policy_ctx: Option<GuestPolicyCommitContext<'_>>,
     ) -> RuntimeResult<AbiJournalAppendResult> {
-        let Some(expected) = batch.expected_channel_seq else {
-            return self.append_once(tenant, user, batch, policy_ctx).await;
-        };
-        let first = batch.append.first().ok_or_else(denied)?;
-        let channel = first.channel.clone();
-        let category = first.category.clone();
-        let proposed = batch.expected_revision.checked_add(1).ok_or_else(denied)?;
-        if expected < 0
-            || expected > batch.expected_revision
-            || channel.is_empty()
-            || category.is_empty()
-            || !batch.trim.is_empty()
-            || batch
-                .append
-                .iter()
-                .any(|row| row.channel != channel || row.seq != proposed)
-        {
-            return Err(denied());
-        }
-
-        // A revision covers every channel owned by this principal. Rebase only
-        // an append to the same unchanged channel, never an edit to owner state.
-        // Load before paging so the final CAS also covers the observed claim.
-        let missed = AbiJournalAppendResult {
-            committed: false,
-            committed_revision: None,
-        };
-        let mut batch = batch;
-        let mut attempted = None;
-        for _ in 0..16 {
-            let Some((revision, body)) = self.load(tenant, user).await? else {
-                return Ok(missed);
-            };
-            if revision < batch.expected_revision
-                || body != batch.body
-                || attempted == Some(revision)
-            {
-                return Ok(missed);
-            }
-            let previous = self
-                .page(
-                    tenant,
-                    user,
-                    JournalQuery {
-                        category: category.clone(),
-                        channel: channel.clone(),
-                        through: i64::MAX,
-                        reverse: true,
-                        limit: 1,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            if previous.first().map_or(0, |row| row.seq) != expected {
-                return Ok(missed);
-            }
-            let seq = revision.checked_add(1).ok_or_else(denied)?;
-            batch.expected_revision = revision;
-            for entry in &mut batch.append {
-                entry.seq = seq;
-            }
-            // Reauthorize policy admission and preserve the original expiry on
-            // every attempt, including commits following another writer.
-            let result = self
-                .append_once(tenant, user, batch.clone(), policy_ctx)
-                .await?;
-            if result.committed {
-                return Ok(AbiJournalAppendResult {
-                    committed: true,
-                    committed_revision: Some(seq),
-                });
-            }
-            attempted = Some(revision);
-        }
-        Ok(missed)
-    }
-
-    async fn append_once(
-        &self,
-        tenant: &str,
-        user: &str,
-        batch: AbiJournalAppendBatch,
-        policy_ctx: Option<GuestPolicyCommitContext<'_>>,
-    ) -> RuntimeResult<AbiJournalAppendResult> {
         let mut _admission_guard = None;
         let policy_admission = if let Some(ctx) = policy_ctx {
             if let Some(spec) = &ctx.host.manifest().runtime.policy_retention {
+                // Channel rebasing must fence the same record that controls
+                // retention. A secondary receipt cannot stand in for it.
+                if batch.expected_channel_seq.is_some()
+                    && batch
+                        .append
+                        .first()
+                        .is_none_or(|row| row.category != spec.journal_category)
+                {
+                    return Err(denied());
+                }
                 let project = ctx.host.journal_project_id();
                 let unverified_active_channels = verify_policy_entries(
                     spec,
@@ -524,32 +449,38 @@ impl ScopedJournal {
         } else {
             None
         };
-        let committed = self
-            .compare_and_append(
-                tenant,
-                user,
-                JournalBatch {
-                    publication: None,
-                    policy_admission,
-                    expected_revision: batch.expected_revision,
-                    due: None,
-                    body: batch.body,
-                    append: batch
-                        .append
-                        .into_iter()
-                        .map(|entry| JournalEntry {
-                            category: entry.category,
-                            seq: entry.seq,
-                            channel: entry.channel,
-                            item: entry.item,
-                            body: entry.body,
-                        })
-                        .collect(),
-                    trim: batch.trim,
-                    expires_at: batch.expires_at_ms,
-                },
-            )
-            .await?;
+        let expected = batch.expected_channel_seq;
+        let write = JournalBatch {
+            publication: None,
+            policy_admission,
+            expected_revision: batch.expected_revision,
+            due: None,
+            body: batch.body,
+            append: batch
+                .append
+                .into_iter()
+                .map(|entry| JournalEntry {
+                    category: entry.category,
+                    seq: entry.seq,
+                    channel: entry.channel,
+                    item: entry.item,
+                    body: entry.body,
+                })
+                .collect(),
+            trim: batch.trim,
+            expires_at: batch.expires_at_ms,
+        };
+        if let Some(expected) = expected {
+            let committed_revision = self
+                .port
+                .compare_channel_and_append(self.scope(tenant, user)?, write, expected)
+                .await?;
+            return Ok(AbiJournalAppendResult {
+                committed: committed_revision.is_some(),
+                committed_revision,
+            });
+        }
+        let committed = self.compare_and_append(tenant, user, write).await?;
         Ok(AbiJournalAppendResult {
             committed,
             committed_revision: None,

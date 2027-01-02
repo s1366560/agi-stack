@@ -146,9 +146,9 @@ requires = { "capability:search" = 2 }
 
 ### 并发写入插件日志
 
-同一用户的多个任务共用日志修订号。[Workflows](../plugins/agistack.workflows/backend/src/guest/journal.rs) 首次写入时按整份日志的修订号提交。只有在 `journal_load` 返回 `channel_compare=true` 时，才使用 `expected_channel_seq` 核对首条记录所属类别和通道的最新序号。其他任务写入后，宿主可以重新读取日志并提交本批记录。插件用返回的 `committed_revision` 继续写入，原业务步骤不会重跑。
+同一用户的多个任务共用日志修订号。[Workflows](../plugins/agistack.workflows/backend/src/guest/journal.rs) 首次写入时按整份日志的修订号提交。只有在 `journal_load` 返回 `channel_compare=true` 时，才使用 `expected_channel_seq` 核对首条记录所属类别和通道的最新序号。PostgreSQL 在同一笔事务内锁住当前用户的插件日志，再核对该通道的序号，为本批记录分配新序号。其他通道的提交不会占用该任务的重试次数。插件用返回的 `committed_revision` 继续写入，原业务步骤不会重跑。
 
-这条路径只允许在同一通道追加记录。共享状态必须保持不变，不能同时裁剪日志。宿主每次重试都重新校验权限与策略，沿用原始到期时间。更新调度状态等整份日志的变更仍需按原修订号提交。旧宿主或旧插件继续使用原有的整份日志比较方式。
+这条路径只允许在同一通道追加记录。共享状态必须保持不变，不能同时裁剪日志。提交仍受原有授权、策略准入和到期时间约束。采用整份日志比较的存储适配器在发生写入冲突后重新读取共享状态和通道，再决定是否重试。更新调度状态等整份日志的变更仍需按原修订号提交。旧宿主或旧插件继续使用原有的整份日志比较方式。
 
 ### 受限原生进程
 
