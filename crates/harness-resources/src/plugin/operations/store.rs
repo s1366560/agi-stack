@@ -56,6 +56,30 @@ pub(super) struct Store {
     pub journal: ScopedJournal,
 }
 
+// Receipts, recovery indexes and review markers all CAS the owner's head.
+// Queue short read-modify-write sections locally, across plugin generations.
+// Other replicas still have to win the storage CAS. No turn holds this lock.
+fn receipt_writer(
+    plugin: &str,
+    tenant: &str,
+    user: &str,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+    type Key = (String, String, String);
+    type Writers = HashMap<Key, Weak<tokio::sync::Mutex<()>>>;
+    static WRITERS: LazyLock<Mutex<Writers>> = LazyLock::new(Mutex::default);
+    let key = (plugin.to_owned(), tenant.to_owned(), user.to_owned());
+    let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(writer) = writers.get(&key).and_then(Weak::upgrade) {
+        return writer;
+    }
+    writers.retain(|_, writer| writer.strong_count() != 0);
+    let writer = Arc::new(tokio::sync::Mutex::new(()));
+    writers.insert(key, Arc::downgrade(&writer));
+    writer
+}
+
 fn unavailable() -> RuntimeError {
     RuntimeError::Other("OPERATION_STORAGE".into())
 }
@@ -86,6 +110,16 @@ fn normalize_legacy_receipt(receipt: &mut OperationReceipt) {
 }
 
 impl Store {
+    pub(super) async fn reserve_writer(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        receipt_writer(
+            self.host.plugin_id(),
+            &self.principal.tenant_id,
+            &self.principal.user_id,
+        )
+        .lock_owned()
+        .await
+    }
+
     pub(super) fn channel(&self, id: &str) -> String {
         // IDs contain neither colons nor whitespace. The project is host-assigned.
         format!("{}:{id}", self.project)
@@ -136,6 +170,7 @@ impl Store {
         record: &mut Record,
         input: Option<&str>,
     ) -> RuntimeResult<Option<Record>> {
+        let _writer = self.reserve_writer().await;
         let p = &self.principal;
         for _ in 0..32 {
             let (rev, state) = self
@@ -277,6 +312,35 @@ impl Store {
 mod tests {
     use super::*;
     use agistack_contracts::recovery::{FailureDomain, FailureInfo};
+
+    #[tokio::test]
+    async fn receipt_writes_queue_only_for_the_same_owner_and_release_on_cancel() {
+        let queue = receipt_writer("agent", "tenant", "user");
+        let active = queue.lock().await;
+        let waiting = receipt_writer("agent", "tenant", "user");
+        assert!(waiting.try_lock().is_err());
+        for (plugin, tenant, user) in [
+            ("other", "tenant", "user"),
+            ("agent", "other", "user"),
+            ("agent", "tenant", "other"),
+        ] {
+            assert!(receipt_writer(plugin, tenant, user).try_lock().is_ok());
+        }
+        {
+            let cancelled = waiting.lock();
+            tokio::pin!(cancelled);
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => panic!("concurrent owner write"),
+                _ = std::future::ready(()) => (),
+            }
+        }
+        drop(active);
+        assert!(waiting.try_lock().is_ok());
+        let weak = std::sync::Arc::downgrade(&queue);
+        drop((queue, waiting));
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn stale_holds_close_but_approvals_are_preserved() {

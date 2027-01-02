@@ -99,6 +99,7 @@ pub(super) fn track(
 }
 
 async fn index_pause(store: &Store, id: String, pending: Pending) -> RuntimeResult<()> {
+    let _writer = store.reserve_writer().await;
     let p = &store.principal;
     for _ in 0..32 {
         let (revision, body) = store

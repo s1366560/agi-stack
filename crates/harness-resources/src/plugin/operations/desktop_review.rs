@@ -84,6 +84,7 @@ async fn recorded(store: &Store, category: &str, key: &str) -> RuntimeResult<boo
 // Commit before opening a native pane. A lost response or a late retry must
 // never arm automatic continuation after cancellation or a restart.
 async fn record_once(store: &Store, category: &str, key: &str, sid: &str) -> RuntimeResult<bool> {
+    let _writer = store.reserve_writer().await;
     let p = &store.principal;
     for _ in 0..16 {
         let (rev, state) = store
