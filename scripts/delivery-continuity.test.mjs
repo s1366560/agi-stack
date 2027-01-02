@@ -31,7 +31,7 @@ function fixture() {
         if (path.endsWith('/workflows')) return {};
         if (path.endsWith('/sessions')) {
           assert.ok(index!==1 || !state.paused,'sent fresh session to a stopped peer');
-          assert.ok(timeoutMs<=30001,'session creation must use the workflow deadline');
+          assert.ok(timeoutMs<=30000,'session creation must use the workflow deadline');
           if (state.fail==='session') throw new Error('HTTP 503');
           return {session_id:'session-'+(++sessions)};
         }
@@ -39,6 +39,7 @@ function fixture() {
         if (state.fail==='run') throw new Error('HTTP 409');
         if (state.paused && index===0) {
           state.writes++;
+          if (state.writes===3) state.thirdWrite?.resolve();
           await state.gate?.promise;
         }
         const pending = turns.shift();
@@ -78,6 +79,19 @@ test('pause and resume each launch one initial sample, then check both replicas 
   assert.deepEqual(state.calls,[[0,true],[1,true],[0,false],[1,false]]);
 });
 
+test('an early tick cannot extend the 30 second workflow deadline',async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {mock,replicas,state} = fixture();
+  const continuity = await workflowContinuity(replicas,mock);
+  state.calls.length = 0;
+  await continuity.catchUp(run => run(),async () => {
+    // Fire a second callback without advancing the monotonic clock.
+    t.mock.timers.tick(500);
+    return 3;
+  },async () => {});
+  assert.equal(state.calls.length,5);
+});
+
 test('session and workflow failures identify the sample, time and counts without retrying',async () => {
   for (const phase of ['session','run']) {
     const {mock,replicas,state} = fixture();
@@ -103,15 +117,22 @@ test('scheduled workflows cover writes and remain held until both replicas apply
   const pause = async operation => {
     state.paused = true;
     state.gate = Promise.withResolvers();
+    state.thirdWrite = Promise.withResolvers();
     try { return await operation(); }
     finally { state.paused = false; }
   };
   await continuity.catchUp(pause,async () => {
+    // Wait for actual overlap, independent of the test runner's scheduling
+    // jitter. The sampler separately asserts the gap between dispatches.
+    const watchdog = setTimeout(() => state.thirdWrite.reject(
+      new Error('earlier requests blocked scheduled samples during writes')),5000);
     try {
-      await delay(1100);
-      assert.ok(state.writes>=3,'earlier requests blocked scheduled samples during writes');
+      await state.thirdWrite.promise;
+      assert.equal(state.writes,3);
+      assert.equal(stored.size,2,'no paused request may finish before the gate opens');
       return 3;
     } finally {
+      clearTimeout(watchdog);
       state.gate.resolve();
     }
   },async target => assert.equal(target,3));

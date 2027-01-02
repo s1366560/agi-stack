@@ -115,11 +115,14 @@ export async function workflowContinuity(replicas, mock) {
       let due = performance.now();
       function tick(queued) {
         if (failure) return;
-        schedule.times.push(performance.now());
-        const request = queued ? queued() : sample(index,due);
+        const now = performance.now();
+        schedule.times.push(now);
+        // Early timer callbacks cannot borrow time from a future tick.
+        // Late callbacks still pay the full scheduling delay.
+        const request = queued ? queued() : sample(index,Math.min(now,due));
         pending.push(request.catch(error=>{failure ??= error;}));
         due += interval;
-        schedule.timer = setTimeout(tick,Math.max(0,due-performance.now()));
+        schedule.timer = setTimeout(tick,Math.max(0,Math.ceil(due-performance.now())));
         return request;
       }
       return tick(first);
