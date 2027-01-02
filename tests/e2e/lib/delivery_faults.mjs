@@ -6,7 +6,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {api, children, control, digest, envelope, prefix} from './delivery_catalog.mjs';
 import {waitUntil} from './env.mjs';
 import {workflowContinuity} from './delivery_continuity.mjs';
-import {verifyProviderChanges} from './delivery_dependencies.mjs';
+import {verifyAliasChanges,verifyProviderChanges} from './delivery_dependencies.mjs';
+import {verifyCatalogTransitions} from './delivery_transitions.mjs';
 import {signalReplica} from './delivery_process.mjs';
 import {findEventsByType} from './scenario_helpers.mjs';
 
@@ -115,7 +116,10 @@ export async function verifyFaults({
 }) {
   const [primary, peer] = replicas;
   const {host, auth} = primary;
-  await verifyProviderChanges({kit,replicas,post,applied,rejected,synced,desired,store,writeFixture});
+  const graph = {kit,replicas,post,applied,rejected,synced,desired,store,writeFixture};
+  await verifyProviderChanges(graph);
+  await verifyAliasChanges(graph);
+  await verifyCatalogTransitions(graph);
   const initial = desired(store);
   const revision = async () => (await primary.get(api)).cluster_sync.desired_revision;
   const before = await revision();
@@ -133,7 +137,9 @@ export async function verifyFaults({
   }
 
   const config = preset => host.json('PUT', control(agent) + '/config', {auth,json:{config:{preset}}});
-  const added = await whilePaused(peer, async () => {
+  const continuity = await workflowContinuity(replicas,mock);
+  const catchUp = publish => continuity.catchUp(run=>whilePaused(peer,run),publish,synced);
+  const added = await catchUp(async () => {
     const extra = current.get(prefix(ptc));
     const add = await finishLocally(primary, await post(api+'/install',{spec:extra}), 'done');
     await waitUntil(async () => (await row(primary,ptc)).state === 'active',
@@ -150,21 +156,16 @@ export async function verifyFaults({
     assert.ok(optional.target_desired_revision > add.target_desired_revision);
     return optional.target_desired_revision;
   });
-  await synced(added);
 
-  const continuity = await workflowContinuity(replicas,mock);
   await whileAgentStreams(peer,mock,async () => {
-    let queued;
     await peer.get('/api/v1/p/' + wf + '/workflows');
-    const target = await whilePaused(peer, async () => {
+    await catchUp(async () => {
       await config('read_only');
       const changed = await finishLocally(primary,
         await update(agent,next.get(prefix(agent)),version(agent,true)), 'done');
       assert.ok(changed.target_desired_revision > added + 1);
-      queued = continuity.queued();
       return changed.target_desired_revision;
     });
-    await continuity.during(()=>synced(target), queued);
     for (const replica of replicas) {
       const provider = await row(replica, agent);
       assert.equal(provider.config.preset,'read_only');
@@ -179,7 +180,10 @@ export async function verifyFaults({
   const release = await primary.view(agent);
   await continuity.rollback(
     () => post(control(agent)+'/rollback/'+release.revision),
-    task => applied(task,'restore agent after lag'),
+    async task => {
+      await applied(task,'restore agent after lag');
+      return (await primary.get(api+'/tasks/'+task.id)).target_desired_revision;
+    },
   );
   const restored = desired(store);
   await coldReplica(replicas,start,synced)('after-catch-up-rollback');
