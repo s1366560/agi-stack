@@ -189,14 +189,31 @@ pub(super) fn lesson_steps(
     actions
         .into_iter()
         .map(|step| match step {
-            LessonAction::Pointer { action, target } => format!("{action} {target}"),
+            LessonAction::Pointer { action, target } => {
+                // The driver can only bind an exact, literal control name.
+                // Leave a visible, non-executable line for manual correction.
+                match target {
+                    Some(name)
+                        if !name.trim().is_empty()
+                            && !name.contains(['{', '}'])
+                            && name.chars().count() <= super::workflows::MAX_CONTROL_NAME_CHARS =>
+                    {
+                        format!("{action} {name}")
+                    }
+                    _ => format!("unresolved {action}"),
+                }
+            }
             LessonAction::Type => {
                 input += 1;
                 format!("type {{{{input_{input}}}}}")
             }
             LessonAction::Press { chord } => format!("press {chord}"),
-            LessonAction::Scroll { dy } if dy > 0 => format!("scroll down {dy}"),
-            LessonAction::Scroll { dy } => format!("scroll up {}", dy.unsigned_abs()),
+            LessonAction::Scroll { dx: 0, dy } if dy > 0 => format!("scroll down {dy}"),
+            LessonAction::Scroll { dx: 0, dy } if dy < 0 => {
+                format!("scroll up {}", dy.unsigned_abs())
+            }
+            // The current workflow DSL supports vertical scrolling only.
+            LessonAction::Scroll { dx, dy } => format!("scroll dx {dx} dy {dy}"),
             LessonAction::Wait { duration_ms } => {
                 format!("wait {}", duration_ms.unwrap_or(400).min(15_000))
             }

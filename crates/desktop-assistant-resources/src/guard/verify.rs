@@ -237,6 +237,19 @@ pub fn find_control_at_point(
     })
 }
 
+/// Recording and replay must agree on what identifies an exact target.
+pub(crate) fn matching_controls<'a>(
+    controls: &'a [RawControlNode],
+    target: &str,
+) -> impl Iterator<Item = (usize, &'a RawControlNode)> {
+    let normalized = target.trim().to_lowercase();
+    controls.iter().enumerate().filter(move |(_, control)| {
+        !control.is_password
+            && !is_password_role(&control.role)
+            && control.name.trim().to_lowercase() == normalized
+    })
+}
+
 /// Snapshot of a clicked accessibility target control for post-approval drift verification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TargetControlSnapshot {

@@ -495,7 +495,17 @@ pub async fn execute_batch(
             state,
             &principal.tenant_id,
             step,
-            target_control_name.as_deref(),
+            target_control_name.as_deref().filter(|name| {
+                if !is_pointer_action(&step.action) {
+                    return false;
+                }
+                let mut matches = verify::matching_controls(&active_controls, name);
+                matches.next().is_some_and(|(_, node)| {
+                    consumed_ref
+                        .as_ref()
+                        .is_none_or(|entry| node.id == entry.control_id)
+                }) && matches.next().is_none()
+            }),
             is_password_target,
         );
         state.emit_sse_for_tenant(

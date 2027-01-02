@@ -128,3 +128,41 @@ fn learning_derives_placeholders_and_directions_from_facts_in_the_package() {
         ])
     );
 }
+
+#[test]
+fn unresolved_pointers_and_nonvertical_scroll_remain_visible_but_cannot_be_saved() {
+    for (fact, expected) in [
+        (
+            json!({"kind":"pointer","action":"click","target":null}),
+            "unresolved click",
+        ),
+        (
+            json!({"kind":"pointer","action":"click","target":"A".repeat(97)}),
+            "unresolved click",
+        ),
+        (
+            json!({"kind":"pointer","action":"click_control","target":"{{user}}"}),
+            "unresolved click_control",
+        ),
+        (
+            json!({"kind":"scroll","dx":-120,"dy":60}),
+            "scroll dx -120 dy 60",
+        ),
+        (
+            json!({"kind":"scroll","dx":120,"dy":60}),
+            "scroll dx 120 dy 60",
+        ),
+        (
+            json!({"kind":"scroll","dx":120,"dy":0}),
+            "scroll dx 120 dy 0",
+        ),
+    ] {
+        let lines = dispatch(
+            "opensky.lesson_steps",
+            json!([fact,{"kind":"wait","duration_ms":100}]),
+        )
+        .unwrap();
+        assert_eq!(lines, json!([expected, "wait 100"]));
+        assert!(draft(json!({"lines":lines})).is_err());
+    }
+}

@@ -18,7 +18,6 @@ use crate::workflows::{create_workflow, CreateWorkflowInput, WorkflowError};
 
 pub const LESSON_TTL: Duration = Duration::from_secs(300);
 pub const MAX_LESSON_STEPS: usize = 32;
-const MAX_LEARNED_CONTROL_CHARS: usize = 96;
 
 #[derive(Debug, Clone)]
 pub struct WorkflowLesson {
@@ -151,7 +150,15 @@ pub async fn review_lesson(
     let Some(lesson) = state.active_lesson_snapshot(&principal.tenant_id) else {
         return Err("no active workflow learning lesson (or 5-minute TTL expired)".into());
     };
-    let mut dto = lesson.to_dto(lesson_lines(state, principal, &lesson.steps).await?);
+    let Ok(lines) = lesson_lines(state, principal, &lesson.steps).await else {
+        // Older guests cannot project extended observations. Keep the draft
+        // reviewable and cancellable. Saving still requires a valid projection
+        // or an explicit edit against this revision.
+        let mut dto = lesson.to_dto(Vec::new());
+        dto.failed = true;
+        return Ok(dto);
+    };
+    let mut dto = lesson.to_dto(lines);
     if !dto.steps.is_empty() {
         let decision: Result<agistack_opensky_contracts::resource::WorkflowDraft, String> =
             crate::policies::session(
@@ -280,13 +287,14 @@ fn sanitized_action(
     let kind = action.action.trim().to_ascii_lowercase();
     match kind.as_str() {
         "click" | "double_click" | "right_click" | "middle_click" | "click_control" => {
-            let target = clean_name(target_control_name?)
-                .chars()
-                .take(MAX_LEARNED_CONTROL_CHARS)
-                .collect::<String>()
-                .trim()
-                .to_owned();
-            (!target.is_empty() && !target.contains(['{', '}'])).then_some(LessonAction::Pointer {
+            // The display sanitizer can normalize whitespace, truncate a
+            // label or redact a secret. Only retain an unchanged label.
+            let target = target_control_name.and_then(|raw| {
+                let safe = clean_name(raw);
+                // Legacy guests interpret braces as variable substitution.
+                (safe == raw && !safe.is_empty() && !safe.contains(['{', '}'])).then_some(safe)
+            });
+            Some(LessonAction::Pointer {
                 action: kind,
                 target,
             })
@@ -296,10 +304,10 @@ fn sanitized_action(
             let chord = normalize_shortcut(action.text.as_deref()?);
             is_safe_learned_press(&chord).then_some(LessonAction::Press { chord })
         }
-        "scroll" => action
-            .dy
-            .filter(|dy| *dy != 0)
-            .map(|dy| LessonAction::Scroll { dy }),
+        "scroll" => Some(LessonAction::Scroll {
+            dx: action.dx.unwrap_or_default(),
+            dy: action.dy.unwrap_or_default(),
+        }),
         "wait" => Some(LessonAction::Wait {
             duration_ms: action.duration_ms,
         }),
@@ -366,6 +374,42 @@ mod tests {
         );
         assert!(sanitized_action(&action("press"), None, false).is_none());
         assert!(sanitized_action(&action("screenshot"), None, false).is_none());
+    }
+
+    #[test]
+    fn changed_control_names_are_neither_retained_nor_silently_dropped() {
+        let click = serde_json::from_value(json!({"action":"click","effect":"none"})).unwrap();
+        for raw in [
+            None,
+            Some(""),
+            Some("Draft  report"),
+            Some("Draft\nreport"),
+            Some("a@example.org"),
+            Some("{{user}}"),
+            Some("hidden\u{202e}account"),
+            Some(&"a".repeat(165)),
+        ] {
+            let fact = sanitized_action(&click, raw, false).unwrap();
+            assert_eq!(
+                json!(fact),
+                json!({"kind":"pointer","action":"click","target":null})
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_keeps_both_axes_and_preserves_the_legacy_vertical_wire_format() {
+        for (dx, dy) in [(0, 60), (120, 0), (120, 60), (-120, 60)] {
+            let scroll =
+                serde_json::from_value(json!({"action":"scroll","effect":"none","dx":dx,"dy":dy}))
+                    .unwrap();
+            let fact = sanitized_action(&scroll, None, false).unwrap();
+            let mut expected = json!({"kind":"scroll","dy":dy});
+            if dx != 0 {
+                expected["dx"] = json!(dx);
+            }
+            assert_eq!(json!(fact), expected);
+        }
     }
 
     #[test]

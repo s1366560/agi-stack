@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "20270106-opensky-targets",
+  "summary": "Prevent desktop lessons from replaying a different target or scroll direction.",
+  "changes": [
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "patch",
+      "reason": "Retain unresolved gestures for review and reject unsafe replay until the user corrects the draft."
+    }
+  ]
+}

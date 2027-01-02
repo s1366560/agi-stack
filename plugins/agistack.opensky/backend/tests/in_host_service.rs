@@ -666,9 +666,20 @@ async fn workflow_save_run_with_wait_for_and_in_memory_learning_lesson_redacts_s
         Some(json!({"expected_revision":reviewed.revision})),
     )
     .await;
-    assert_eq!(save_resp.status, 200);
+    assert!(reviewed.failed);
+    assert_eq!(reviewed.steps[0], "unresolved click");
+    assert_eq!(save_resp.status, 400);
+    let corrected = call_route(
+        &h.kernel,
+        "POST",
+        "/learning/save",
+        Some(json!({"expected_revision":reviewed.revision,
+            "lines":["click Account", "type {{input_1}}"]})),
+    )
+    .await;
+    assert_eq!(corrected.status, 200);
     assert_eq!(
-        parse_json::<OpenskyWorkflowDto>(&save_resp).name,
+        parse_json::<OpenskyWorkflowDto>(&corrected).name,
         "daily-checkin"
     );
 }

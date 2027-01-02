@@ -10,7 +10,7 @@ use agistack_runtime::PrincipalContext;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::execute_open_target;
-use crate::guard::verify::{query_active_controls, RawControlNode};
+use crate::guard::verify::{matching_controls, query_active_controls, RawControlNode};
 use crate::guard::{execute_batch, BatchExecutionRequest};
 use crate::plugin::OpenskyState;
 use crate::policy::bind_workflow_placeholders;
@@ -42,10 +42,8 @@ fn resolve_unique_click_target(
         )));
     }
 
-    let exact_matches: Vec<usize> = controls
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, c)| (c.name.trim().to_lowercase() == normalized).then_some(idx))
+    let exact_matches: Vec<usize> = matching_controls(controls, target)
+        .map(|(idx, _)| idx)
         .collect();
 
     match exact_matches.as_slice() {

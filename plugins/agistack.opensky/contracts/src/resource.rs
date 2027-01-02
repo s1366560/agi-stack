@@ -106,10 +106,31 @@ pub enum WorkflowSelection {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LessonAction {
-    Pointer { action: String, target: String },
+    /// None means sanitization, ambiguity or an absent name prevents
+    /// identifying the observed control. Never substitute a display label.
+    Pointer {
+        action: String,
+        target: Option<String>,
+    },
     Type,
-    Press { chord: String },
-    Scroll { dy: i32 },
-    Wait { duration_ms: Option<u64> },
-    Open { target: String },
+    Press {
+        chord: String,
+    },
+    Scroll {
+        // Preserve the original wire representation for vertical gestures.
+        // Older strict decoders must reject a non-zero horizontal component.
+        #[serde(default, skip_serializing_if = "zero")]
+        dx: i32,
+        dy: i32,
+    },
+    Wait {
+        duration_ms: Option<u64>,
+    },
+    Open {
+        target: String,
+    },
+}
+
+fn zero(value: &i32) -> bool {
+    *value == 0
 }
