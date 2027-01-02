@@ -74,6 +74,22 @@ test('capability protocol major is independent from package SemVer and cannot be
 });
 
 
+test('request handlers are exclusive inside a dependency chain but subscribers may share a topic', () => {
+  const provider = id => ({ id, dependencies: [], manifest: {
+    events: { handles: [{ topic: 'notes.read' }], subscribes: [{ topic: 'notes.change' }] },
+  } });
+  const alpha = provider('test.alpha');
+  const beta = provider('test.beta');
+  beta.dependencies.push({ target: alpha.id });
+  const plugins = [alpha, beta];
+  const inventory = { allPlugins: plugins, officialPlugins: plugins, byId: new Map(plugins.map(p => [p.id, p])) };
+  const versions = new Map(plugins.map(p => [p.id, '1.0.0']));
+  const check = () => checkReleaseDependencies(inventory, versions, new Set()).map(issue => issue.plugin_id);
+  assert.deepEqual(check(), [beta.id]);
+  beta.manifest.events.handles = [];
+  assert.deepEqual(check(), []);
+});
+
 test('only dependency chains with an acyclic installation order can serve new consumers', () => {
   const { inventory, versions } = fixture();
   versions.set('provider', '2.0.0');

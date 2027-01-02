@@ -22,6 +22,38 @@ fn legacy_and_v3_must_agree_on_persisted_data_in_both_directions() {
 }
 
 #[test]
+fn request_handlers_are_exclusive_but_subscribers_may_share_a_topic() {
+    let mut a = PluginManifestV2::new(
+        "test.alpha",
+        "Alpha",
+        "1.0.0",
+        agistack_runtime::PluginRuntimeKind::WasmModule,
+    );
+    a.events = serde_json::from_value(json!({
+        "handles":[{"topic":"notes.read"}],"subscribes":[{"topic":"notes.change"}]
+    }))
+    .unwrap();
+    let mut b = a.clone();
+    b.id = "test.beta".into();
+    b.dependencies = serde_json::from_value(json!([{"target":"test.alpha"}])).unwrap();
+    let check = |candidate: &PluginManifestV2| {
+        check_dependencies(
+            candidate,
+            std::slice::from_ref(&a),
+            &mut BTreeSet::new(),
+            &mut BTreeSet::new(),
+            &mut BTreeSet::new(),
+        )
+    };
+    assert_eq!(
+        check(&b).unwrap_err(),
+        "conflicting provider for event:notes.read"
+    );
+    b.events.handles.clear();
+    check(&b).unwrap();
+}
+
+#[test]
 fn replacement_must_still_satisfy_enabled_consumers() {
     let mut provider = PluginManifestV2::new(
         "test.provider",

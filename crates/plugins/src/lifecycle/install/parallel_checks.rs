@@ -355,13 +355,21 @@ pub(crate) fn check_dependencies<'a>(
     // A provider conflict is invalid even before any consumer is installed.
     // Apply this to the prospective graph on install, batch change, activation
     // and rollback, independent of the current replica's active registry.
-    for target in &m.provides {
+    let exclusive = |target: &str| {
         if all
             .iter()
             .any(|other| other.id != m.id && provides(other, target))
         {
             return Err(format!("conflicting provider for {target}"));
         }
+        Ok(())
+    };
+    for target in &m.provides {
+        exclusive(target)?;
+    }
+    // A request topic has one handler in this scope. Subscribers may fan out.
+    for spec in &m.events.handles {
+        exclusive(&format!("event:{}", spec.topic))?;
     }
     for dep in &m.dependencies {
         let mut found = all.iter().filter(|p| provides(p, &dep.target));
