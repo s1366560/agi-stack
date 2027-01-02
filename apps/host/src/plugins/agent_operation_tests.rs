@@ -476,7 +476,11 @@ async fn competing_resume(delayed: bool) {
     let (a, b) = if delayed {
         let gate = Arc::new(DelayedRead::new(sqlite.journal()));
         kernel.attach_journal_port(gate.clone());
-        tokio::join!(resume("resume-a"), gate.overtake(resume("resume-b")))
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(resume("resume-a"), gate.overtake(resume("resume-b")))
+        })
+        .await
+        .expect("a delayed receipt read must not block the winning resume")
     } else {
         kernel.attach_journal_port(Arc::new(sqlite.journal()));
         tokio::join!(resume("resume-a"), resume("resume-b"))

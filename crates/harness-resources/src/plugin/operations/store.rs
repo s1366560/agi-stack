@@ -110,14 +110,19 @@ fn normalize_legacy_receipt(receipt: &mut OperationReceipt) {
 }
 
 impl Store {
-    pub(super) async fn reserve_writer(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        receipt_writer(
+    pub(super) async fn reserve_writer(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        // Only shared schedulers have independent replicas advancing this
+        // owner's head. A local resume may need to settle a different attempt
+        // while our read is pending, so leave ordering to its storage CAS.
+        if !self.journal.shared_scheduling() {
+            return None;
+        }
+        let queue = receipt_writer(
             self.host.plugin_id(),
             &self.principal.tenant_id,
             &self.principal.user_id,
-        )
-        .lock_owned()
-        .await
+        );
+        Some(queue.lock_owned().await)
     }
 
     pub(super) fn channel(&self, id: &str) -> String {
