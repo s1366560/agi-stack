@@ -716,6 +716,10 @@ jobs:
           cargo test --locked -p agistack-storage-pg --lib tunnel_broker::tests::pg16_tunnel_broker -- --ignored --nocapture
           cargo test --locked -p agistack-storage-pg --test integration -- --ignored
           cargo test --locked -p agistack-storage-pg --lib pg_live_retirement_ -- --ignored
+          # This crash/restart test owns its schema and spawns child processes.
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE agistack_policy_recovery;"
+          TEST_DATABASE_URL="${TEST_DATABASE_URL%/*}/agistack_policy_recovery" \
+            cargo test --locked -p agistack-plugins --lib postgres_policy_publication_recovers_on_restart -- --ignored
           cargo test --locked -p agistack-storage-pg --test multi_replica_state retirement:: -- --ignored
           cargo test --locked -p agistack-saas-governance --test pg_governance_parity --test pg_data_plane_revocation --test pg_p3_parity --test pg_pr2a_hardening --test pg_pr2b_parity -- --ignored
           cargo test --locked -p agistack-operator --test pg_restore_docker -- --ignored

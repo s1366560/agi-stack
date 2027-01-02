@@ -728,6 +728,10 @@ test('planCiImpact triggers run_pg_integration and run_containers incrementally 
   assert.equal(mainPush.run_containers, true);
 
   for (const file of [
+    'crates/plugins/src/lifecycle/install/intent/tests/policy_crash.rs',
+    'crates/plugins/src/cluster_sync/reconciler.rs',
+    'crates/plugins/src/config/transaction.rs',
+    'apps/host/src/session_document.rs',
     'crates/storage-pg/src/tunnel_broker.rs',
     'crates/saas-governance/src/lib.rs',
     'apps/admin-api/src/main.rs',

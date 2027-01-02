@@ -387,6 +387,8 @@ export function affectedE2eSuitesForPlugins(pluginIds) {
 }
 
 export const PG_INTEGRATION_PATTERNS = Object.freeze([
+  /^crates\/plugins\/src\/(?:cluster_sync\/|lifecycle\/install\/|config\/transaction\.rs$)/,
+  /^apps\/host\/src\/session_document\.rs$/,
   /^crates\/storage-pg\//,
   /^crates\/saas-governance\//,
   /^apps\/admin-api\//,
