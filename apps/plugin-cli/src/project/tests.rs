@@ -653,3 +653,33 @@ fn generic_restricted_stdio_cannot_use_desktop_capabilities_or_command_bindings(
             .contains("manifest schema mismatch"));
     }
 }
+
+#[test]
+fn automation_source_reads_the_selected_publisher_manifest() {
+    let source = tempdir().unwrap();
+    assert!(super::automation_source(Some(source.path())).is_err());
+    fs::write(
+        source.path().join("agistack-plugin.toml"),
+        r#"schema_version = "2.1"
+id = "agistack.automations"
+name = "Daily planning"
+version = "1.2.3"
+description = "Organize recurring work."
+category = "productivity"
+[compatibility]
+host_api = "^0.2.0"
+required_capabilities = ["package:automations-v1"]
+[runtime]
+kind = "declarative"
+parallel = true
+"#,
+    )
+    .unwrap();
+    let (manifest, claims) = super::automation_source(Some(source.path()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.name, "Daily planning");
+    assert_eq!(manifest.description, "Organize recurring work.");
+    assert_eq!(manifest.category, "productivity");
+    assert_eq!(claims.required_capabilities, ["package:automations-v1"]);
+}

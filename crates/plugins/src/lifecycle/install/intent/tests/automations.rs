@@ -581,3 +581,53 @@ async fn managed_workflow_update_preserves_sibling_activation_and_rollback_histo
     assert_eq!(pm.parallel_release(schedules).await.unwrap(), before);
     assert_eq!(pm.parallel_installation(schedules), owner);
 }
+
+#[test]
+fn automation_envelope_authenticates_presentation_without_widening_authority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let key = root.join("publisher.key");
+    agipkg::keygen(&key).unwrap();
+    let [a, b] = COMPONENTS.map(|id| build(root, &key, id, "1.0.0"));
+    let original = release(root, &key, "1.0.0", [&a, &b]);
+    let envelope = agipkg::verify(&fs::read(original.spec).unwrap(), None).unwrap();
+    let mut template = envelope.manifest;
+    template.name = "Daily planning".into();
+    template.description = "Organize recurring work.".into();
+    template.category = "productivity".into();
+    let stage = tempfile::tempdir().unwrap();
+    let write = |source, claims| {
+        automations::stage_with_source(stage.path(), "1.0.1", &a, &b, Some((source, claims)))
+    };
+    let mut privileged = template.clone();
+    privileged.permissions.required.push("ui:notify".into());
+    assert!(write(privileged, envelope.contracts.clone()).is_err());
+    assert!(write(template.clone(), Default::default()).is_err());
+    write(template.clone(), envelope.contracts).unwrap();
+    let output = root.join("renamed.agipkg");
+    agipkg::pack(stage.path(), &output).unwrap();
+    agipkg::sign(&output, &key).unwrap();
+    let signed = agipkg::verify(&fs::read(&output).unwrap(), None).unwrap();
+    template.version = "1.0.1".into();
+    assert_eq!(signed.manifest, template);
+    assert!(signed.signer_key_id.is_some());
+
+    // Bypass the source checker and check the host independently.
+    let file = stage.path().join("agistack-plugin.json");
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for (index, field) in ["/runtime/parallel", "/compatibility/required_capabilities"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut changed = raw.clone();
+        *changed.pointer_mut(field).unwrap() = if index == 0 {
+            serde_json::json!(false)
+        } else {
+            serde_json::json!([])
+        };
+        fs::write(&file, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let forged = root.join(format!("forged-{index}.agipkg"));
+        agipkg::pack(stage.path(), &forged).unwrap();
+        assert!(agipkg::verify(&fs::read(&forged).unwrap(), None).is_err());
+    }
+}

@@ -390,7 +390,7 @@ jobs:
                 [[ "$proof" == "Verified $component_tag trusted "* ]] || exit 1
                 components+=("$DIST/$component_file")
               done < "$RUNNER_TEMP/automation-inputs.tsv"
-              "$HOST" plugin bundle-automations --version "$pkg_ver" --out-dir "$DIST" \
+              "$HOST" plugin bundle-automations --source plugins/agistack.automations --version "$pkg_ver" --out-dir "$DIST" \
                 --orchestration "${components[0]}" --workflows "${components[1]}"
             fi
 

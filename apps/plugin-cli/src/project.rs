@@ -19,6 +19,28 @@ const MAX_FILE: usize = 16 * 1024 * 1024;
 const MAX_TOTAL: usize = 64 * 1024 * 1024;
 const MANIFEST: &str = "agistack-plugin.toml";
 
+// Explicit release inputs take priority. Outside a source checkout the CLI
+// can still assemble a protocol-only envelope without a baked-in product name.
+pub(super) fn automation_source(
+    source: Option<&Path>,
+) -> Result<Option<(PluginManifestV2, agistack_runtime::CompatibilityContracts)>, String> {
+    let load = |dir: &Path| check::source_with_contracts(dir, true, false).map(Some);
+    if let Some(dir) = source {
+        return load(dir);
+    }
+    let relative = Path::new("plugins").join(agistack_plugins::agipkg::automations::ID);
+    if relative.join(MANIFEST).is_file() {
+        return load(&relative);
+    }
+    if let Some(root) = std::env::var_os("AGISTACK_SDK_ROOT") {
+        let dir = Path::new(&root).join(relative);
+        if dir.join(MANIFEST).is_file() {
+            return load(&dir);
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn init(dir: &Path, template: &str) -> Result<(), String> {
     init::scaffold(dir, template)
 }

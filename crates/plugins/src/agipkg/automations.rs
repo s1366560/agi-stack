@@ -10,14 +10,16 @@ pub const COMPONENTS: [&str; 2] = ["agistack.orchestration", "agistack.workflows
 pub(crate) const SOURCE: &str = "component:agistack.automations";
 const CAPABILITY: &str = "package:automations-v1";
 
-fn manifest(version: &str) -> PluginManifestV2 {
-    let mut package =
-        PluginManifestV2::new(ID, "Automations", version, PluginRuntimeKind::Declarative);
+// The envelope owns its presentation. Rebuild the rest of the manifest from
+// protocol defaults so a new label cannot smuggle in an execution surface.
+fn manifest(version: &str, presentation: Option<&PluginManifestV2>) -> PluginManifestV2 {
+    let mut package = PluginManifestV2::new(ID, ID, version, PluginRuntimeKind::Declarative);
     package.schema_version = "2.1".to_owned();
-    package.description =
-        "Schedules, goals, background jobs and workflows. Enable each component separately."
-            .to_owned();
-    package.category = "automation".to_owned();
+    if let Some(source) = presentation {
+        package.name.clone_from(&source.name);
+        package.description.clone_from(&source.description);
+        package.category.clone_from(&source.category);
+    }
     package.runtime.parallel = true;
     package.compatibility.host_api = Some("^0.2.0".to_owned());
     package
@@ -41,8 +43,28 @@ pub fn stage(
     orchestration: &Path,
     workflows: &Path,
 ) -> Result<PluginManifestV2, String> {
+    stage_with_source(stage, version, orchestration, workflows, None)
+}
+
+/// Verify the publisher's source against the same protocol as a loaded
+/// envelope. The release planner supplies the independently allocated version.
+pub fn stage_with_source(
+    stage: &Path,
+    version: &str,
+    orchestration: &Path,
+    workflows: &Path,
+    source: Option<(PluginManifestV2, CompatibilityContracts)>,
+) -> Result<PluginManifestV2, String> {
     semver::Version::parse(version).map_err(err)?;
-    let package = manifest(version);
+    let package = if let Some((mut source, claims)) = source {
+        source.version = version.to_owned();
+        if source != manifest(version, Some(&source)) || claims != contracts() {
+            return Err("invalid automations source envelope".into());
+        }
+        source
+    } else {
+        manifest(version, None)
+    };
     let mut raw = serde_json::to_value(&package).map_err(err)?;
     contracts().merge_into_manifest_value(&mut raw);
     let mut files = super::Files::new();
@@ -60,7 +82,7 @@ pub(super) fn verify(package: &VerifiedPackage, trusted_keys: Option<&Path>) -> 
     if package.manifest.id != ID {
         return Ok(());
     }
-    if package.manifest != manifest(&package.manifest.version)
+    if package.manifest != manifest(&package.manifest.version, Some(&package.manifest))
         || package.contracts != contracts()
         || package.files.keys().any(|name| {
             !matches!(name.as_str(), MANIFEST | CHECKSUMS | SIGNATURE)

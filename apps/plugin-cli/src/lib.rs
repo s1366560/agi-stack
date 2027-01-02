@@ -16,7 +16,7 @@ Usage: agistack-host plugin <command>
   preview <index.json|package.json> [--base-url <https://...>]
   dev <dir> (host CLI only) [--host http://127.0.0.1:8000] [--once] [--accept-risk]
   pack <dir> [--locked] [--prebuilt] [--out-dir ./dist] [--overwrite]
-  bundle-automations --orchestration <signed.agipkg> --workflows <signed.agipkg> --version <version> [--out-dir ./dist]
+  bundle-automations --orchestration <signed.agipkg> --workflows <signed.agipkg> --version <version> [--source <plugin-dir>] [--out-dir ./dist]
   bundle <signed-dir> --out-dir <new-dir> --key <publisher.key>
   keygen --out <publisher.key>
   sign <package.agipkg> --key <publisher.key>
@@ -49,7 +49,13 @@ impl Args {
             ),
             "bundle-automations" => (
                 false,
-                &["--orchestration", "--workflows", "--version", "--out-dir"],
+                &[
+                    "--orchestration",
+                    "--workflows",
+                    "--version",
+                    "--out-dir",
+                    "--source",
+                ],
                 &[],
             ),
             "bundle" => (true, &["--out-dir", "--key"], &[]),
@@ -259,11 +265,12 @@ pub async fn run_with_migration(
         }
         "bundle-automations" => {
             let stage = tempfile::tempdir().map_err(|e| e.to_string())?;
-            let manifest = agipkg::automations::stage(
+            let manifest = agipkg::automations::stage_with_source(
                 stage.path(),
                 args.require("--version")?,
                 Path::new(args.require("--orchestration")?),
                 Path::new(args.require("--workflows")?),
+                project::automation_source(args.opts.get("--source").map(Path::new))?,
             )?;
             let out = args.opts.get("--out-dir").map_or("./dist", String::as_str);
             pack_to(stage.path(), Path::new(out), &manifest, false)?;
