@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import {accessSync, constants, cpSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {basename, join} from 'node:path';
 import test from 'node:test';
+import {backup,DatabaseSync} from 'node:sqlite';
 import {startMockBrowserBridgeServer} from './lib/mcp_stdio.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {releaseTimeout} from './lib/signed_packages.mjs';
@@ -103,8 +104,21 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     const dataDir=join(dir,'data');
     let fresh;
     try {
+      // A live WAL can checkpoint between copying the database and the log.
+      // Each backup holds a consistent read snapshot of the committed pages.
+      const dbs=['agistack.db','identity.db'];
+      const liveFiles=new Set(dbs.flatMap(name=>['','-wal','-shm','-journal']
+        .map(suffix=>join(host.dataDir,name+suffix))));
       cpSync(host.dataDir,dataDir,{recursive:true,mode:constants.COPYFILE_FICLONE,
-        filter:file=>!lstatSync(file).isSocket() && !file.endsWith('-shm')});
+        filter:file=>!liveFiles.has(file) && !lstatSync(file).isSocket()});
+      for (const name of dbs) {
+        const db=new DatabaseSync(join(host.dataDir,name),{readOnly:true});
+        try {
+          await backup(db,join(dataDir,name));
+        } finally {
+          db.close();
+        }
+      }
       fresh=await startHost({...options,dataDir});
       assert.notEqual(fresh.child.pid,pid);
       assert.deepEqual(peerSnapshot(fresh,[]),snapshot);

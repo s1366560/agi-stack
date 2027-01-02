@@ -46,6 +46,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}

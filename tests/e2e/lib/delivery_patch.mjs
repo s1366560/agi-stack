@@ -57,6 +57,10 @@ export function patchSource(stage, id, broken = false) {
   if (base.runtime.kind === 'mcp') {
     const source = join(stage, 'release-' + id);
     cpSync(join(REPO_ROOT,'plugins', base.id), source, {recursive:true});
+    // Native packages still carry a backend manifest for the migration host.
+    // The same cross-layer version check applies to every publisher input.
+    const cargo = join(source, 'backend', 'Cargo.toml');
+    if (existsSync(cargo)) writeFileSync(cargo, update(readFileSync(cargo, 'utf8')));
     const ui = join(source, 'ui', 'package.json');
     if (existsSync(ui)) {
       const pkg = JSON.parse(readFileSync(ui, 'utf8'));

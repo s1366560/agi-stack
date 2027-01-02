@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import {realpathSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {createServer} from 'node:http';
 import {startMockCubeSandboxServer} from './phase_mocks.mjs';
@@ -92,6 +93,11 @@ async function scenario({host,auth,cube}, mock, name, workspaceDir, onRestore) {
   if (cube && ['tools-workspace','cloud-sandbox'].includes(name)) {
     const path=base+'cloud-sandbox';
     const status=await get(path+'/status');
+    onRestore(async get=>{
+      const saved=await get(path+'/status');
+      assert.equal(saved.active_provider,'cubesandbox');
+      assert.equal(saved.cubesandbox_api_url,cube.url);
+    });
     if (status.cubesandbox_api_url!==cube.url) {
       const result=await post(path+'/configure',{active_provider:'cubesandbox',
         cubesandbox_api_url:cube.url,cubesandbox_proxy_node_ip:cube.proxyNodeIp,
@@ -133,13 +139,18 @@ async function scenario({host,auth,cube}, mock, name, workspaceDir, onRestore) {
     }
     case 'agent-runtime':
     case 'llm-router':
+      if (name==='llm-router') onRestore(async get=>{
+        assert.equal((await get(base+'llm-router/status')).model,'default');
+      });
       return async stage => {
         const selected = stage === 'updated' ? 'delivery-model' : 'default';
         if (name === 'llm-router') {
           // Do not supply a model. Check the guest-selected default at the
           // actual provider boundary, including the rollback generation.
-          const bound = await host.configureMockLlm(mock,{auth,model:''});
-          assert.equal(bound.model_id, selected);
+          if (stage!=='cold') {
+            const bound = await host.configureMockLlm(mock,{auth,model:''});
+            assert.equal(bound.model_id, selected);
+          }
           assert.equal((await get(base + 'llm-router/status')).model,selected);
         }
         const from = mock.requests.length;
@@ -183,7 +194,9 @@ async function scenario({host,auth,cube}, mock, name, workspaceDir, onRestore) {
         const result = await invoke('mcp__agistack_lsp__lsp',{
           operation:'goToDefinition',file_path:'main.c',line:2,character:26,
         });
-        assert.ok(result.includes('main.c'));
+        const [definition]=JSON.parse(result.split('<system-reminder>')[0].trim());
+        assert.equal(fileURLToPath(definition.uri),realpathSync(join(workspaceDir,'main.c')));
+        assert.deepEqual(definition.range.start,{line:0,character:4});
       };
     case 'mcp':
       return async () => {

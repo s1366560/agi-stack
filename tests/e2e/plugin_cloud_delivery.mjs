@@ -13,7 +13,7 @@ import {releaseTimeout} from './lib/signed_packages.mjs';
 import {pgFixture, fixtureAdminPassword} from './lib/plan_pg.mjs';
 import {startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
 import {upgradeHistoricalProjects} from './lib/delivery_history.mjs';
-import {imageOptions} from './lib/delivery_process.mjs';
+import {imageOptions,servingPid} from './lib/delivery_process.mjs';
 import {brokenVersion, descriptor, packRelease, patchVersion} from './lib/delivery_patch.mjs';
 import {fixtureSource, writeFixtureManifest} from './lib/packaged_fixture.mjs';
 import {
@@ -198,6 +198,8 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   await verifyFaults({...scenario,mock});
   for (const replica of replicas) await remote.refresh(replica);
   const fixed = replicas.map(r=>r.pid);
+  const serving = replicas.map(r=>servingPid(r.host));
+  assert.notEqual(serving[0],serving[1]);
   for (const id of order) {
     if (!['agent-runtime','workflows','llm-router'].includes(id)) await install(current.get(prefix(id)));
   }
@@ -256,6 +258,7 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
       rows[i].find(p=>p.id===prefix(subject)),subject,false,grants,session_id)));
     for (const run of runs) await run('original');
     async function verify(patched, prior) {
+      assert.deepEqual(replicas.map(r=>servingPid(r.host)),serving);
       const state = desired(store);
       assert.deepEqual(unchanged(state),unchanged(before),'unrelated slots changed for '+id);
       for (const name of changing) {

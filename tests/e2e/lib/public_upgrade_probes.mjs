@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { waitUntil } from './env.mjs';
-import { approveFixtureTools, findEventsByType, findToolResults } from './scenario_helpers.mjs';
+import { approveFixtureTools, findEventsByType, findToolResults, getEventData } from './scenario_helpers.mjs';
 
 const api = '/api/v1/p/agistack.';
 const bot = api + 'bot';
@@ -275,6 +275,12 @@ export async function businessProbe(options) {
           const events=async get=>get(api+'agent-runtime/sessions/'+sid+'/events');
           const check=async get=>{
             const all=await events(get);
+            const ends=findEventsByType(all,'turn_end');
+            assert.equal(ends.length,1);
+            assert.equal(getEventData(ends[0]).reason,'completed');
+            const answers=findEventsByType(all,'assistant_message');
+            assert.equal(answers.length,1);
+            assert.ok(JSON.stringify(answers[0]).includes('mock-default-response'));
             const messages=findEventsByType(all,'user_message');
             assert.equal(messages.length,1);
             const body=JSON.stringify(messages[0]);

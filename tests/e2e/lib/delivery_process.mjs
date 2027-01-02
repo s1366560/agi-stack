@@ -8,6 +8,26 @@ import {mkdirSync,readFileSync,copyFileSync} from 'node:fs';
 import {basename,isAbsolute,join} from 'node:path';
 
 const containers = new WeakMap();
+// docker run stays attached to the container. Pin the actual child of
+// the image's tini entrypoint and its start time inside the container.
+export function servingPid(host) {
+  const name=containers.get(host.child);
+  if (!name) return host.child.pid;
+  const [image,init]=execFileSync('docker',['inspect','--format','{{.Image}} {{.State.Pid}}',name],
+    {encoding:'utf8'}).trim().split(' ');
+  assert.equal(image,process.env.AGISTACK_DELIVERY_IMAGE);
+  const child=execFileSync('docker',['exec',name,'sh','-ec',`
+    for stat in /proc/[0-9]*/stat; do
+      if read -r pid comm state parent rest < "$stat" 2>/dev/null &&
+         [ "$comm" = '(agistack-host)' ] && [ "$parent" = 1 ]; then
+        cut -d ' ' -f 1,22 "$stat"
+      fi
+    done
+  `],{encoding:'utf8'}).trim();
+  assert.match(child,/^\d+ \d+$/,'expected one serving host under tini');
+  return [init,child].join('/');
+}
+
 export async function signalReplica(host,signal) {
   assert.ok(['SIGSTOP','SIGCONT'].includes(signal));
   const name = containers.get(host.child);
