@@ -23,6 +23,12 @@ cleanup() {
 trap cleanup EXIT
 export AGISTACK_E2E_DELIVERY_INPUTS="$stage/unsigned"
 export AGISTACK_E2E_PUBLISHER_BIN="$build_dir/agistack-plugin"
+for binary in "$AGISTACK_E2E_PUBLISHER_BIN" "$build_dir/agistack-plugin-host"; do
+  if [[ ! -x "$binary" ]]; then
+    echo "Missing executable in publisher toolchain $binary" >&2
+    exit 1
+  fi
+done
 node tests/e2e/lib/prepare_delivery.mjs
 
 # Keep the publisher and native package inputs out of executable lookup.

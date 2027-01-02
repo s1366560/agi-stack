@@ -261,6 +261,9 @@ test('standalone delivery runs when only the matrix driver or a fixture changes'
   assert.ok(job.includes('uses: ./' + deliveryPath));
   const delivery = readFileSync(path.join(REPO_ROOT, deliveryPath), 'utf8');
   assert.ok(delivery.includes('make test-plugin-matrix'));
+  const makefile = readFileSync(path.join(REPO_ROOT, 'Makefile'), 'utf8');
+  const release = makefile.split('ifeq ($(AGISTACK_DELIVERY_BUILD),release)')[1].split('\nelse')[0];
+  assert.match(release, /cargo build --locked --release -p agistack-plugin-cli -p agistack-plugin-host/);
   assert.ok(delivery.includes('needs: [delivery-image, delivery-history]'));
   assert.ok(delivery.includes('AGISTACK_HISTORY_WRITER='));
   assert.ok(delivery.includes('matrix.build'));

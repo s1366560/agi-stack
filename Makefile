@@ -261,10 +261,10 @@ test-plugin-roundtrip: check-plugin-host-deps cua-helper
 test-plugin-matrix: check-plugin-host-deps
 ifeq ($(AGISTACK_DELIVERY_BUILD),release)
 	bash scripts/package-delivery-products.sh
-	# Only the publisher and program builds come from this target directory.
-	# Consumers are extracted from the AppImage and run from the OCI image.
+	# Process modules are validated by the CLI's own sibling worker. Neither
+	# publisher binary is substituted for the AppImage or OCI consumers.
 	CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-		cargo build --locked --release -p agistack-plugin-cli
+		cargo build --locked --release -p agistack-plugin-cli -p agistack-plugin-host
 	# Match plugin-programs.yml's per-program feature resolution and Linux helper.
 	set -e; target=$$(rustc -vV | awk '/^host:/ {print $$2}'); \
 	programs=$$(node scripts/plugin-programs.mjs --select | sed -n 's/^programs=//p'); \
