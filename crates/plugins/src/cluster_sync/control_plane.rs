@@ -440,14 +440,17 @@ impl PluginManager {
             }
         }
 
-        let mutation = ClusterDesiredMutation {
+        let mut mutation = ClusterDesiredMutation {
             expected_desired_revision: snap.head.desired_revision,
             upsert_rows,
             delete_rows,
             ..Default::default()
         };
         if membership_change {
-            if let Err(err) = self.validate_cluster_membership(&snap, &mutation).await {
+            if let Err(err) = self
+                .validate_desired_releases(&snap, &mut mutation, &[])
+                .await
+            {
                 self.restore_secret_snapshots(&vault_snapshots).await;
                 return Err(err);
             }

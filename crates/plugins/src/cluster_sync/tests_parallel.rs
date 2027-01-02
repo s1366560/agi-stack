@@ -81,6 +81,115 @@ async fn cluster_parallel_upgrade_refreshes_active_instance_alias() {
 }
 
 #[tokio::test]
+async fn cluster_release_checks_consumers_of_an_alias_with_disabled_primary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (writer, key, _) = signed_writer(tmp.path()).await;
+    let id = "test.multi";
+    let alias = "test.multi-second";
+    let install = async |name: &str, version: &str, range: Option<&str>| {
+        let mut manifest: PluginManifestV2 = serde_json::from_value(json!({
+            "schema_version":"2.1", "id":name, "name":name, "version":version,
+            "multi_instance":name == id, "runtime":{"kind":"declarative","parallel":true},
+            "assets":{"ui_dir":"ui"}
+        }))
+        .unwrap();
+        if let Some(range) = range {
+            manifest
+                .dependencies
+                .push(agistack_runtime::PluginDependencySpec {
+                    target: alias.into(),
+                    version_range: Some(range.into()),
+                    optional: false,
+                });
+        }
+        let pkg = sign_test_manifest(tmp.path(), &manifest, version, &key);
+        let task = writer
+            .enqueue_install_cluster(install_req(pkg.display().to_string()), Default::default())
+            .await
+            .unwrap();
+        assert!(writer.run_cluster_task_once().await.unwrap());
+        writer.get_task_cluster(&task.id).await.unwrap().unwrap()
+    };
+    let revision = async || writer.list_plugins_versioned().await.unwrap().1;
+    assert_eq!(
+        install(id, "1.0.0", None).await.status,
+        PluginTaskStatus::Done
+    );
+    writer
+        .insert_plugin_row_at_revision(id, alias, revision().await)
+        .await
+        .unwrap();
+    writer
+        .toggle_plugins_at_revision(
+            vec![(id.into(), false), (alias.into(), true)],
+            revision().await,
+        )
+        .await
+        .unwrap();
+    let pinned = "test.pinned";
+    let tolerant = "test.tolerant";
+    for (name, range) in [(pinned, "=1.0.0"), (tolerant, "^1.0.0")] {
+        let task = install(name, "1.0.0", Some(range)).await;
+        assert_eq!(task.status, PluginTaskStatus::Done, "{:?}", task.error);
+    }
+    let before = revision().await;
+    let failed = install(id, "1.0.1", None).await;
+    assert_eq!(failed.status, PluginTaskStatus::Failed);
+    assert!(failed.error.unwrap().contains(alias));
+    assert_eq!(revision().await, before);
+    assert_eq!(
+        writer.kernel().active_manifest(alias).unwrap().version,
+        "1.0.0"
+    );
+    assert!(writer.kernel().active_manifest(pinned).is_some());
+
+    writer.toggle_plugin(pinned, false, false).await.unwrap();
+    let upgraded = install(id, "1.0.1", None).await;
+    assert_eq!(
+        upgraded.status,
+        PluginTaskStatus::Done,
+        "{:?}",
+        upgraded.error
+    );
+    assert_eq!(
+        writer.kernel().active_manifest(alias).unwrap().version,
+        "1.0.1"
+    );
+    assert!(writer.kernel().active_manifest(tolerant).is_some());
+    let after = revision().await;
+    assert!(writer
+        .toggle_plugins_at_revision(vec![(pinned.into(), true)], after)
+        .await
+        .unwrap_err()
+        .contains(alias));
+    assert_eq!(revision().await, after);
+    let pin_next = "test.pin-next";
+    let new_pin = install(pin_next, "1.0.0", Some("=1.0.1")).await;
+    assert_eq!(
+        new_pin.status,
+        PluginTaskStatus::Done,
+        "{:?}",
+        new_pin.error
+    );
+    let rev = revision().await;
+    let release = writer.parallel_release(id).await.unwrap();
+    let task = writer
+        .enqueue_rollback_cluster(id, release.revision, None, None)
+        .await
+        .unwrap();
+    assert!(writer.run_cluster_task_once().await.unwrap());
+    let failed = writer.get_task_cluster(&task.id).await.unwrap().unwrap();
+    assert_eq!(failed.status, PluginTaskStatus::Failed);
+    assert!(failed.error.unwrap().contains(alias));
+    assert_eq!(revision().await, rev);
+    assert_eq!(
+        writer.kernel().active_manifest(alias).unwrap().version,
+        "1.0.1"
+    );
+    assert!(writer.kernel().active_manifest(pin_next).is_some());
+}
+
+#[tokio::test]
 async fn cluster_parallel_upgrade_keeps_live_panel_until_revoked_and_blocks_eviction() {
     let tmp = tempfile::tempdir().unwrap();
     let (writer, key, key_id) = signed_writer(tmp.path()).await;
