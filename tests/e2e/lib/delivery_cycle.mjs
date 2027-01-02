@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
-import { checkPreviewCandidates, generateStagedCatalog } from '../../../scripts/plugin-governance/candidate-index.mjs';
+import { verifyPreviewGraph, generateStagedCatalog } from '../../../scripts/plugin-governance/candidate-index.mjs';
 import { checkDualIndexPublication, verifyDualIndexPublication } from '../../../scripts/check-market-publication.mjs';
 import { createPayloadProbe } from '../../../scripts/plugin-governance/payload-probe.mjs';
 import { checkReleaseDependencies, pinPublishedEdges, unavailableCatalogConsumers } from '../../../scripts/plugin-governance/release-dependencies.mjs';
@@ -121,9 +121,13 @@ async function verifyTransition(t, scenario) {
   const dispatch = { status: 'READY', publish_targets: [
     { plugin_id: provider, version: '0.1.1', pkg_file: basename(patch) },
   ] };
-  const inspect = name => JSON.parse(cli('payload-digest', join(market, name), '--trusted-keys', trusted));
-  assert.throws(() => checkPreviewCandidates(JSON.parse(readFileSync(existing.v3Index)), releaseState,
-    dispatch, inspect), rejected);
+  // The release PR runs without a package signing key.
+  cli('pack', path(provider + '0.1.1'), '--prebuilt', '--out-dir', path('preview'));
+  writeFileSync(path('dispatch.json'), JSON.stringify(dispatch));
+  assert.throws(() => verifyPreviewGraph({
+    dispatch: path('dispatch.json'), index: existing.v3Index, state: path('market/release-state.json'),
+    cli: publisher, dist: path('preview'),
+  }), rejected);
   writeFileSync(path('market/release-plan.json'), JSON.stringify(plan));
   const merged = staged([{ file: patch, pkg_file: basename(patch) }]);
   assert.throws(() => verifyDualIndexPublication(merged), rejected);

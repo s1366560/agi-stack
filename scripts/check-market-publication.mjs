@@ -770,7 +770,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         policy: 'market/host-compatibility.json',
         plugins: 'plugins',
       });
-      if (process.argv[3]) {
+      if (process.argv[3] || existsSync('market/release-plan.json')) {
+        if (!process.argv[3] || !process.argv[4]) throw new Error('Release previews require a dispatch and packed candidates');
         verifyPreviewGraph({
           dispatch: process.argv[3], dist: process.argv[4], cli: './target/debug/agistack-plugin',
           index: 'site/v3/index.json', state: 'market/release-state.json',

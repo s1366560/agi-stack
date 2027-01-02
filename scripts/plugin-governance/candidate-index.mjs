@@ -49,7 +49,7 @@ export function verifyPreviewGraph({ dispatch, index, state, cli, dist }) {
 // Keep the test index out of the Pages staging directory. Use the byte-exact
 // files that will be uploaded. GitHub retries already present in the remote
 // source have been verified against the local payload and are not overlaid.
-export function generateStagedCatalog({ pending, scratch, cli, root = process.cwd() }) {
+export function generateStagedCatalog({ pending, scratch, cli, root = process.cwd(), includePrerelease = true }) {
   const site = join(scratch, 'prospective');
   const staged = join(site, 'candidates');
   mkdirSync(staged, { recursive: true });
@@ -67,7 +67,8 @@ export function generateStagedCatalog({ pending, scratch, cli, root = process.cw
   const marketPolicyPath = join(root, 'plugins/market-policy.json');
   execFileSync(cli, ['plugin', 'index-gen', '--input', sources, '--output', index,
     '--v2-output', v2Index, '--v3-output', v3Index, '--policy', marketPolicyPath,
-    '--compat-policy', policy, '--include-prerelease'], { stdio: 'inherit' });
+    '--compat-policy', policy, '--title', 'AGI Stack Official Market',
+    ...(includePrerelease ? ['--include-prerelease'] : [])], { stdio: 'inherit' });
   return {
     host: cli, index, v2Index, v3Index, marketPolicyPath, policy, keys,
     plugins: join(root, 'plugins'), releaseState: join(root, 'market/release-state.json'),

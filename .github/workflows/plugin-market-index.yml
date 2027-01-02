@@ -322,6 +322,9 @@ jobs:
         if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The CLI's GitHub source reader uses GITHUB_TOKEN for pagination.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INCLUDE_PRERELEASE: ${{ inputs.include_prerelease }}
           PLUGIN_SIGNING_KEY_B64: ${{ secrets.PLUGIN_SIGNING_KEY_B64 }}
         run: |
           set -euo pipefail

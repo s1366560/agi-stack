@@ -17,7 +17,7 @@ function run(command, args) {
 }
 
 export function publishGithubBatch({
-  dispatch, dist, scratch, githubSha, repo, inventory,
+  dispatch, dist, scratch, githubSha, repo, inventory, includePrerelease = true,
   preflight = options => verifyDualIndexPublication(generateStagedCatalog(options)),
   execute = run, cli = './target/debug/agistack-plugin',
 }) {
@@ -109,7 +109,7 @@ export function publishGithubBatch({
   }
   // A late directory rejection must not leave an immutable but unpublished
   // release on GitHub. Include verified retries in the remote source.
-  preflight({ pending, scratch, cli });
+  preflight({ pending, scratch, cli, includePrerelease });
   for (const built of pending) commitRelease(adapter, built, trustedKeys);
   if (pending.length) {
     refresh();
@@ -129,5 +129,6 @@ if (fileURLToPath(import.meta.url) === process.argv[1]) {
     dispatch: JSON.parse(readFileSync(dispatchPath, 'utf8')),
     githubSha: env.GITHUB_SHA, repo: env.GITHUB_REPOSITORY, dist, scratch,
     inventory: loadWorkspaceInventory(process.cwd()),
+    includePrerelease: env.INCLUDE_PRERELEASE !== 'false',
   });
 }

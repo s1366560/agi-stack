@@ -7,7 +7,7 @@ export function publish(kit, id, version, { dependencies = [], provides = [] } =
   const market = join(kit.stage, 'published');
   const key = join(kit.stage, 'publisher.key');
   const trusted = join(kit.stage, 'trusted.json');
-  const out = join(dir, 'dist');
+  const out = join(kit.stage, 'dist');
   const name = id + '-' + version + '.agipkg';
   mkdirSync(market, { recursive: true });
   mkdirSync(join(dir, 'locale'), { recursive: true });
