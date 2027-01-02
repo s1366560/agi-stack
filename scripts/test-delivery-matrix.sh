@@ -62,9 +62,19 @@ if [[ "$profile" == release ]]; then
   docker rm "$cid" >/dev/null
   export AGISTACK_HOST_BIN="$stage/consumer/agistack-host"
   DATABASE_URL="$TEST_DATABASE_URL" docker run --rm --network host -e DATABASE_URL "$AGISTACK_DELIVERY_IMAGE" migrate
+  if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    : "${TEST_HISTORY_DATABASE_URL:?}" "${TEST_RETIREMENT_DATABASE_URL:?}"
+  fi
   if [[ -n "${TEST_HISTORY_DATABASE_URL:-}" ]]; then
     test "$TEST_HISTORY_DATABASE_URL" != "$TEST_DATABASE_URL"
-    DATABASE_URL="$TEST_HISTORY_DATABASE_URL" docker run --rm --network host -e DATABASE_URL "$AGISTACK_DELIVERY_IMAGE" migrate
+    if [[ -n "${TEST_RETIREMENT_DATABASE_URL:-}" ]]; then
+      test "$TEST_RETIREMENT_DATABASE_URL" != "$TEST_DATABASE_URL"
+      # Seed 0020 and 0021 independently. The new image runs all subsequent
+      # migrations twice before either historical writer touches these databases.
+      cargo test --locked -p agistack-storage-pg --test delivery_migration -- --ignored --nocapture
+    else
+      DATABASE_URL="$TEST_HISTORY_DATABASE_URL" docker run --rm --network host -e DATABASE_URL "$AGISTACK_DELIVERY_IMAGE" migrate
+    fi
   fi
 else
   cp "$build_dir/agistack-execd" "$stage/consumer/"
