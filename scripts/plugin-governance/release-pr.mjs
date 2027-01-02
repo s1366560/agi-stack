@@ -147,6 +147,7 @@ export function orchestrateReleasePr({
   trustedClientKeys = null,
   hostCompatibilityPolicy = null,
   expectedPlanSha256 = null,
+  fetchComponents = null,
 }) {
   const root = path.resolve(repoRoot);
   const gitAvailable = isGitRepo(root);
@@ -299,6 +300,7 @@ export function orchestrateReleasePr({
       plan,
       inventory,
       dryRun: false,
+      githubReleases: fetchComponents,
     });
 
     const verified = verifyReleasePlan({ repoRoot: root, liveBaseline });

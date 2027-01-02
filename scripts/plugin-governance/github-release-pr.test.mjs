@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { generateKeyPairSync, sign } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { archiveFixtureArgs, createSyntheticWorkspace } from './fixtures.mjs';
-import { createGithubPrClient, runReleasePr } from './github-release-pr.mjs';
+import { createGithubPrClient, runReleasePr, fetchComponentReleases, withPublishedFallback } from './github-release-pr.mjs';
+import { createPayloadProbe } from './payload-probe.mjs';
 import { computeKeyId } from './release-state.mjs';
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
@@ -193,4 +194,47 @@ test('release-pr aborts if a candidate changes during the live preflight', async
   assert.equal(result.reason, 'BLOCK_RELEASE_PLAN_CHANGED');
   assert.equal(rows.length, 0);
   assert.equal(git('branch', '--list', 'release/plugins/*'), '');
+});
+
+test('verify an older GitHub asset from exact downloaded bytes before consuming changesets', () => {
+  const id = 'agistack.orchestration';
+  const items = [
+    { plugin_id: 'agistack.automations', action: 'publish' },
+    { plugin_id: 'agistack.workflows', action: 'publish' },
+    { plugin_id: id, to_version: '1.0.0', action: 'reuse' },
+  ];
+  const file = id + '-1.0.0.agipkg';
+  const [release] = fetchComponentReleases(items, {
+    lookup: tag => ({ tag_name: tag, assets: [{ state: 'uploaded', name: file }] }),
+    download(tag, name, dir) {
+      assert.equal(tag, id + '@1.0.0');
+      assert.equal(name, file);
+      writeFileSync(join(dir, name), 'original bytes');
+    },
+  });
+  assert.equal(release.assets[0].digest, 'sha256:' + createHash('sha256').update('original bytes').digest('hex'));
+});
+
+test('real PR planning restores unknown legacy inputs from verified releases or fails before writing', t => {
+  const { ws } = fixture(t);
+  const cli = 'target/mock-plugin';
+  const probe = createPayloadProbe({ root: ws.root, publishedDir: 'absent', cli });
+  const state = JSON.parse(readFileSync(join(ws.root, 'market/release-state.json')));
+  let downloads = 0;
+  withPublishedFallback(probe, { root: ws.root, cli, download(tag, name, dir) {
+    downloads++;
+    assert.equal(tag, bot + '@0.3.6');
+    writeFileSync(join(dir, name), readFileSync(join(ws.root, 'target/published', name)));
+  } });
+  for (let i = 0; i < 2; i++) {
+    const old = probe.published(bot, '0.3.6', state.packages[bot]);
+    assert.equal(old.archive_sha256, state.packages[bot].archive_sha256);
+    assert.deepEqual(old.dependency_metadata.dependencies, []);
+  }
+  assert.equal(downloads, 1);
+  const broken = createPayloadProbe({ root: ws.root, publishedDir: 'absent', cli });
+  withPublishedFallback(broken, { root: ws.root, cli, download(_tag, name, dir) {
+    writeFileSync(join(dir, name), 'invalid');
+  } });
+  assert.throws(() => broken.published(bot, '0.3.6', state.packages[bot]), /Could not verify historical release/);
 });

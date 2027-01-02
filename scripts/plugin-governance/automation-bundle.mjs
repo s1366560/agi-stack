@@ -65,3 +65,30 @@ export function resolveAutomationInputs(dispatch, verifiedIndex) {
     return { tag, file, sha256: automationArchiveDigest(verifiedIndex, id, version) };
   });
 }
+
+// A signed catalog entry can outlive its GitHub asset. Re-read the exact
+// release before the transaction, while changesets are still intact.
+export function reusedComponents(items) {
+  if (!items.some(item => item.plugin_id === AUTOMATIONS && item.action === 'publish')) return [];
+  return items.filter(item => COMPONENTS.includes(item.plugin_id) && item.action !== 'publish');
+}
+
+export function checkComponentAssets(items, releases) {
+  const issues = [];
+  for (const item of reusedComponents(items)) {
+    const id = item.plugin_id;
+    const version = item.to_version;
+    const tag = `${id}@${version}`;
+    const file = `${id}-${version}.agipkg`;
+    const rows = Array.isArray(releases) ? releases.filter(r => r.tag_name === tag) : [];
+    const assets = rows.length === 1 && !rows[0].draft
+      ? rows[0].assets?.filter(asset => asset.name === file) ?? [] : [];
+    const pin = item.retained_archive;
+    if (assets.length !== 1 || assets[0].state !== 'uploaded' || !pin || pin.version !== version
+        || assets[0].digest !== 'sha256:' + pin.archive_sha256) {
+      issues.push({ code: 'BLOCK_MISSING_PUBLISHED_RELEASE', plugin_id: id,
+        message: `Missing or mismatched GitHub release asset for ${tag}: ${file}` });
+    }
+  }
+  return issues;
+}

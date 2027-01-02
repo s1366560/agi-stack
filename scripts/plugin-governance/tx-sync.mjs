@@ -3,6 +3,7 @@
 // Updates agistack-plugin.toml, backend/Cargo.toml, ui/package.json, Cargo.lock,
 // optional consumer dependency version_range overrides, removes consumed changesets,
 // and writes market/release-plan.json with full rollback on any I/O failure.
+import { checkComponentAssets } from './automation-bundle.mjs';
 import { checkReleaseDependencies } from './release-dependencies.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -334,6 +335,7 @@ export function applyReleasePlanTransaction({
   planPath = 'market/release-plan.json',
   dryRun = false,
   fsOps = null,
+  githubReleases = null,
 }) {
   if (!plan || plan.status !== 'READY') {
     throw new Error(`Cannot apply release transaction: plan status must be 'READY' (got '${String(plan?.status)}')`);
@@ -363,6 +365,9 @@ export function applyReleasePlanTransaction({
     };
   }
 
+  const [unavailable] = checkComponentAssets(plan.items,
+    typeof githubReleases === 'function' ? githubReleases(plan.items) : githubReleases);
+  if (unavailable) throw new Error(`Transaction rejected: ${unavailable.message}`);
   const ops = {
     writeFileSync: fsOps?.writeFileSync ?? writeFileSync,
     renameSync: fsOps?.renameSync ?? renameSync,

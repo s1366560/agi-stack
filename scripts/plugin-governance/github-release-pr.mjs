@@ -1,7 +1,10 @@
 // The official Pages catalog and the PR target must refer to the same project.
 // Local previews never instantiate a GitHub client or fetch public metadata.
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { reusedComponents } from './automation-bundle.mjs';
 import { resolve } from 'node:path';
 import { loadBaseline } from './baseline.mjs';
 import { fetchLiveIndex } from './fetch-live-index.mjs';
@@ -104,6 +107,61 @@ export function createGithubPrClient(root, {
   };
 }
 
+// Only query exact tags outside the dry run. Older GitHub assets may lack
+// a recorded digest, in which case compare their actual downloaded bytes.
+export function fetchComponentReleases(items, {
+  lookup = tag => github(process.cwd(), `repos/${REPO}/releases/tags/${encodeURIComponent(tag)}`),
+  download = (tag, name, dir) => execFileSync('gh', ['release', 'download', tag, '--repo', REPO,
+    '--pattern', name, '--dir', dir], { stdio: 'pipe' }),
+} = {}) {
+  return reusedComponents(items).map(({ plugin_id: id, to_version: version }) => {
+    const tag = `${id}@${version}`;
+    const name = `${id}-${version}.agipkg`;
+    const release = lookup(tag);
+    const assets = release.assets?.filter(asset => asset.name === name) ?? [];
+    if (assets.length === 1 && !assets[0].digest && assets[0].state === 'uploaded') {
+      const dir = mkdtempSync(resolve(tmpdir(), 'release-member-'));
+      try {
+        download(tag, name, dir);
+        assets[0].digest = 'sha256:' + createHash('sha256').update(readFileSync(resolve(dir, name))).digest('hex');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+    return release;
+  });
+}
+
+// A missing v2 reverse edge cannot be inferred from the candidate source.
+// Before writing a real PR, resolve every unknown historical manifest from
+// the signed archive, including callers which disappeared from this checkout.
+// Offline previews never invoke this adapter.
+export function withPublishedFallback(probe, { root, cli, download = (tag, name, dir) => {
+  execFileSync('gh', ['release', 'download', tag, '--repo', REPO, '--pattern', name, '--dir', dir],
+    { stdio: 'pipe' });
+} }) {
+  const lookup = probe.published;
+  const seen = new Map();
+  probe.published = (id, version, pkg) => {
+    const tag = id + '@' + version;
+    if (seen.has(tag)) return seen.get(tag);
+    let receipt = lookup(id, version, pkg);
+    if (!receipt) {
+      const dir = mkdtempSync(resolve(tmpdir(), 'release-input-'));
+      try {
+        download(tag, id + '-' + version + '.agipkg', dir);
+        const fetched = createPayloadProbe({ root, cli, publishedDir: dir });
+        receipt = fetched.published(id, version, pkg);
+        if (!receipt) throw new Error('Could not verify historical release ' + tag);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+    seen.set(tag, receipt);
+    return receipt;
+  };
+}
+
 function assertReconciled(root, baseline, { index, sig }) {
   const dispatch = evaluatePublishDispatch({
     repoRoot: root, v2Bytes: index, v2SigBytes: sig, requireV2Signature: true, requirePayload: true,
@@ -142,6 +200,7 @@ function publisherGate(options, inventory, index, state, plan) {
 
 export async function runReleasePr(root, opts, {
   fetchCatalog = fetchLiveIndex, fetchClients = fetchGithubDesktopReleases, createClient = createGithubPrClient,
+  fetchComponents = fetchComponentReleases,
 } = {}) {
   const inputs = ['root', 'plugin', 'release-group', 'candidate-dir', 'published-dir', 'plugin-cli', 'client-releases'];
   for (const [key, value] of Object.entries(opts)) {
@@ -175,6 +234,7 @@ export async function runReleasePr(root, opts, {
     trustedClientKeys: read('apps/desktop/update-trusted-keys.json'),
     hostCompatibilityPolicy: read('market/host-compatibility.json'),
   };
+  if (opts.write) withPublishedFallback(options.payloadProbe, { root, cli: opts['plugin-cli'] });
   if (!Array.isArray(options.clientReleases)) throw new Error('--client-releases must contain a JSON array');
   const preview = () => orchestrateReleasePr({ ...options, dryRun: true });
   let result = preview();
@@ -194,6 +254,6 @@ export async function runReleasePr(root, opts, {
     return { action: 'BLOCKED', reason: 'BLOCK_PUBLISHER_GATE', blockers: gate.blockers, plan: result.plan };
   }
   return orchestrateReleasePr({
-    ...options, remote: 'origin', prClient, expectedPlanSha256: result.plan.plan_sha256,
+    ...options, remote: 'origin', prClient, fetchComponents, expectedPlanSha256: result.plan.plan_sha256,
   });
 }

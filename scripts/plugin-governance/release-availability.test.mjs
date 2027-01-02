@@ -2,7 +2,7 @@
 // same deterministic payload probe fixture as release-scope.test.mjs.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -277,4 +277,28 @@ test('the signed index rejects a replacement that newly strands a retained consu
   // An already broken historical release should not veto an independent repair.
   dep.target = 'withdrawn';
   check();
+});
+
+for (const mode of ['absent', 'invalid']) {
+  test('an ' + mode + ' legacy caller archive cannot hide its reverse constraint', t => {
+    const fx = fixture(t, { selected: [agent], snapshot: false });
+    const rel = 'plugins/' + bot + '/agistack-plugin.toml';
+    const source = readFileSync(join(fx.ws.root, rel), 'utf8');
+    fx.ws.write(rel, source.replace('optional = false', 'optional = true'));
+    const original = readFileSync(join(fx.ws.root, '.changesets/patch.json'), 'utf8');
+    const archive = 'target/published/' + bot + '-0.3.6.agipkg';
+    if (mode === 'absent') unlinkSync(join(fx.ws.root, archive));
+    else fx.ws.write(archive, 'invalid');
+    assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(issue =>
+      issue.plugin_id === bot && issue.code === 'BLOCK_UNVERIFIED_DEPENDENCY'));
+    assert.equal(readFileSync(join(fx.ws.root, '.changesets/patch.json'), 'utf8'), original);
+  });
+}
+
+test('an optional return edge also closes a cycle through an installed consumer', t => {
+  const fx = fixture(t, { selected: [agent], range: '^0.3.0' });
+  appendFileSync(join(fx.ws.root, 'plugins', agent, 'agistack-plugin.toml'),
+    '\n[[dependencies]]\ntarget = "' + bot + '"\noptional = true\n');
+  assert.throws(fx.plan, error => JSON.parse(error.stdout).blockers.some(issue =>
+    issue.plugin_id === agent && issue.code === 'BLOCK_MISSING_DEPENDENCY'));
 });

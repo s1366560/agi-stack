@@ -81,7 +81,7 @@ export function createPayloadProbe({ root, publishedDir, candidateDir, cli = 'ta
   }
   compare.published = (id, version, base) => {
     const file = archivePath(id, version);
-    if (!file) return null;
+    if (!file || !existsSync(file)) return null;
     try {
       const entry = inspect(file, true);
       const metadata = entry.dependency_metadata;
@@ -92,12 +92,6 @@ export function createPayloadProbe({ root, publishedDir, candidateDir, cli = 'ta
     } catch {
       return null;
     }
-  };
-  // Reverse consumers are not inputs to the build. Only probe those whose
-  // original archives already exist locally, without fetching other packages.
-  compare.published.hasLocal = (id, version) => {
-    const file = archivePath(id, version);
-    return file !== null && existsSync(file);
   };
   return compare;
 }

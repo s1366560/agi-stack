@@ -82,7 +82,7 @@ test('only dependency chains with an acyclic installation order can serve new co
   const check = () => checkReleaseDependencies(inventory, versions, new Set()).map(i => i.plugin_id).sort();
   assert.deepEqual(check(), ['consumer', 'event-client', 'provider']);
   provider.dependencies[0].optional = true;
-  assert.deepEqual(check(), []);
+  assert.deepEqual(check(), ['consumer', 'event-client', 'provider']);
   provider.dependencies[0].optional = false;
   const other = { id: 'other', manifest: { provides: ['capability:tools'] }, dependencies: [] };
   inventory.byId.set('other', other);
@@ -99,4 +99,18 @@ test('the signed index rejects self cycles, multi-hop cycles and mandatory downs
   const index = { packages: [asset('a', 'capability:b'), asset('b', 'c'), asset('c', 'a'),
     asset('direct', 'direct'), asset('downstream', 'a'), asset('optional', 'a', true)] };
   assert.deepEqual([...unavailableCatalogConsumers(index).keys()].sort(), ['a', 'b', 'c', 'direct', 'downstream']);
+});
+
+test('an already exported prefix of a batch still binds its original pre-upgrade archive', () => {
+  const { inventory, versions } = fixture();
+  const pkg = { trusted: true, latest_stable_version: '2.0.0', exported_versions: ['1.0.0','2.0.0'],
+    version_digests: { '1.0.0': 'a'.repeat(64), '2.0.0': 'b'.repeat(64) } };
+  const items = [...versions.keys()].map(plugin_id => ({ plugin_id, action: 'publish' }));
+  items[0].previous_archive = { version: '1.0.0', archive_sha256: 'a'.repeat(64),
+    dependency_metadata: { dependencies: [], provides: ['capability:tools'] } };
+  versions.set('provider', '2.0.0');
+  const check = () => checkReleaseDependencies(inventory, versions, null, { packages: { provider: pkg } }, items);
+  assert.deepEqual(check(), []);
+  pkg.version_digests['1.0.0'] = 'f'.repeat(64);
+  assert.ok(check().some(issue => issue.code === 'BLOCK_UNVERIFIED_DEPENDENCY'));
 });

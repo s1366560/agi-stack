@@ -4,7 +4,12 @@ import { join } from 'node:path';
 import { AUTOMATIONS, COMPONENTS, checkAutomationRelease } from './automation-bundle.mjs';
 import { hiddenRelease, indexMarketPolicy, readMarketPolicy } from './market-policy.mjs';
 import { archiveReceipt } from './payload-probe.mjs';
-import { isPrerelease, maxSemver, trySatisfiesRange, validateSemverRange } from './semver.mjs';
+import { compareSemver, isPrerelease, maxSemver, trySatisfiesRange, validateSemverRange } from './semver.mjs';
+
+function targets(id, manifest) {
+  return [id, ...(manifest?.provides ?? []),
+    ...(manifest?.events?.handles ?? []).map(({ topic }) => `event:${topic}`)];
+}
 
 export function indexProviders(inventory, getVersion, retained, baseline) {
   const ids = new Map();
@@ -23,11 +28,7 @@ export function indexProviders(inventory, getVersion, retained, baseline) {
       });
     }
     const plugin = plugins.get(id);
-    const keys = [
-      id,
-      ...(plugin.manifest?.provides ?? []),
-      ...(plugin.manifest?.events?.handles ?? []).map(({ topic }) => `event:${topic}`),
-    ];
+    const keys = targets(id, plugin.manifest);
     for (const key of keys) {
       if (!ids.has(key)) ids.set(key, new Set());
       ids.get(key).add(id);
@@ -76,51 +77,65 @@ export function shippingView(inventory, versions, items, baseline) {
   return { shipping, retained, published, policy };
 }
 
-// For legacy catalogs, follow the selected releases' mandatory edges to the
-// original archives. Unrelated retained packages need neither a local copy nor
-// a candidate build. A bundle member is an implicit, byte-exact dependency.
+// Resolve both ends of an upgrade. The new manifest alone cannot reveal
+// which capabilities are about to disappear or which old callers require them.
+function previousVersion(pkg, id, next, policy) {
+  if (!pkg) return null;
+  // On retry a prefix of this batch can already be in the live index.
+  // The staged version itself is never the predecessor.
+  const known = [pkg.latest_stable_version, pkg.latest_prerelease_version,
+    ...(pkg.exported_versions ?? []), ...Object.keys(pkg.version_digests ?? {})];
+  const versions = known.filter(v => v && compareSemver(v, next) < 0 && !hiddenRelease(policy, id, v));
+  const stable = maxSemver(versions.filter(v => !isPrerelease(v)));
+  return isPrerelease(next) ? maxSemver(versions.filter(isPrerelease)) ?? stable : stable;
+}
+
 export function pinPublishedEdges(inventory, versions, baseline, items, inspectPublished) {
   const view = shippingView(inventory, versions, items, baseline);
-  const providers = indexProviders(inventory, id => view.shipping.get(id), view.retained, baseline);
-  const pending = new Set(view.published);
-  const bundled = view.published.has(AUTOMATIONS) ? COMPONENTS : [];
-  for (const id of bundled) pending.add(id);
-  for (const id of pending) {
-    const version = view.shipping.get(id);
-    if (!version) continue;
-    let manifest = providers.plugins.get(id);
-    const pkg = baseline.packages[id];
-    if (view.retained.has(id) && (!pkg?.dependency_metadata?.[version] || bundled.includes(id))) {
-      const item = items.find(item => item.plugin_id === id);
-      item.retained_archive = inspectPublished(id, version, pkg);
-      manifest = item.retained_archive?.dependency_metadata;
+  if (!view.published.size) return;
+  const changed = new Set();
+  const byId = new Map(items.map(item => [item.plugin_id, item]));
+  const packages = { ...baseline.packages };
+  for (const id of view.published) {
+    const pkg = packages[id];
+    const version = previousVersion(pkg, id, view.shipping.get(id), view.policy);
+    let prior = pkg?.dependency_metadata?.[version];
+    if (version && !prior && archiveReceipt(pkg, version)) {
+      const receipt = inspectPublished(id, version, pkg);
+      byId.get(id).previous_archive = receipt;
+      prior = receipt?.dependency_metadata;
     }
-    for (const dep of manifest?.dependencies ?? []) {
-      if (!dep.optional) {
-        for (const provider of providers.ids.get(dep.target) ?? []) pending.add(provider);
-      }
-    }
+    for (const key of [...targets(id, prior), ...targets(id, inventory.byId.get(id)?.manifest)]) changed.add(key);
   }
 
-  // A retained caller may have dropped (or added) a constraint in this
-  // checkout. Use only available, verified archives and pin just the callers
-  // affected by a published provider. Index generation also checks the full
-  // signed catalog, including callers absent from the local archive cache.
-  if (!view.published.size || !inspectPublished.hasLocal) return;
-  const changed = new Set();
-  for (const [target, ids] of providers.ids) {
-    if ([...ids].some(id => view.published.has(id))) changed.add(target);
-  }
-  const affected = dep => !dep.optional && changed.has(dep.target);
-  for (const item of items) {
-    const id = item.plugin_id;
+  // Reconstruct old edges before following them. In particular, a retained
+  // provider's capability can have disappeared from this checkout already.
+  const bundled = view.published.has(AUTOMATIONS) ? COMPONENTS : [];
+  const receipts = new Map();
+  for (const id of view.retained) {
     const version = view.shipping.get(id);
-    const pkg = baseline.packages[id];
-    if (!version || !view.retained.has(id) || pending.has(id) || pkg?.dependency_metadata?.[version]
-        || !inspectPublished.hasLocal(id, version)) continue;
+    const pkg = packages[id];
+    if (!version || (pkg?.dependency_metadata?.[version] && !bundled.includes(id))) continue;
     const archive = inspectPublished(id, version, pkg);
-    if (archive && (archive.dependency_metadata.dependencies.some(affected)
-        || providers.plugins.get(id)?.dependencies?.some(affected))) item.retained_archive = archive;
+    receipts.set(id, archive);
+    if (archive) packages[id] = { ...pkg, dependency_metadata: { ...pkg.dependency_metadata,
+      [version]: archive.dependency_metadata } };
+  }
+  const providers = indexProviders(inventory, id => view.shipping.get(id), view.retained, { packages });
+  const relevant = new Set([...view.published, ...bundled]);
+  for (const id of view.retained) {
+    const affected = dep => changed.has(dep.target);
+    if (providers.plugins.get(id)?.dependencies?.some(affected)
+        || inventory.byId.get(id)?.dependencies?.some(affected)) relevant.add(id);
+  }
+  for (const id of relevant) {
+    if (receipts.has(id)) byId.get(id).retained_archive = receipts.get(id);
+    const deps = providers.plugins.get(id)?.dependencies ?? [];
+    for (const dep of deps) {
+      for (const provider of providers.ids.get(dep.target) ?? []) {
+        if (view.shipping.get(provider)) relevant.add(provider);
+      }
+    }
   }
 }
 
@@ -129,10 +144,12 @@ export function pinPublishedEdges(inventory, versions, baseline, items, inspectP
 function withPinnedEdges(view, baseline, items, unverified) {
   const packages = { ...baseline?.packages };
   for (const item of items) {
-    const { plugin_id: id, retained_archive: receipt } = item;
-    if (receipt === undefined || !view.retained.has(id)) continue;
-    const version = view.shipping.get(id);
+    const { plugin_id: id } = item;
+    const retained = view.retained.has(id);
+    const receipt = retained ? item.retained_archive : item.previous_archive;
+    if (receipt === undefined) continue;
     const pkg = (baseline?.visiblePackages ?? packages)[id];
+    const version = retained ? view.shipping.get(id) : previousVersion(pkg, id, view.shipping.get(id), view.policy);
     const metadata = receipt?.dependency_metadata;
     if (!pkg || !version || version !== receipt?.version || pkg.corrupted || !pkg.trusted
         || !/^[a-f0-9]{64}$/.test(receipt.archive_sha256 ?? '')
@@ -166,6 +183,10 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
   for (const { id } of inventory.officialPlugins) {
     const plugin = providers.plugins.get(id);
     if (retained.has(id) && !version(id)) continue;
+    if (unverified.has(id)) {
+      issues.push({ code: 'BLOCK_UNVERIFIED_DEPENDENCY', plugin_id: id,
+        message: `Missing or unverifiable dependency archive for ${id}` });
+    }
     if (view?.published.has(id) && hiddenRelease(view.policy, id, version(id))) {
       issues.push({ code: 'BLOCK_HIDDEN_RELEASE', plugin_id: id, message: `Cannot publish hidden version ${version(id)}` });
     }
@@ -192,7 +213,8 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
           continue;
         }
       }
-      if (dep.optional || compatibleProviders(providers, dep, usable, plugin.id).length) continue;
+      if (dep.optional && unavailable.get(id) !== dep.target) continue;
+      if (compatibleProviders(providers, dep, usable, plugin.id).length) continue;
       const candidates = [...(providers.ids.get(dep.target) ?? [])].filter(usable).map(id => `${id}@${version(id)}`);
       issues.push({
         code: candidates.length ? 'BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE' : 'BLOCK_MISSING_DEPENDENCY',
@@ -201,13 +223,46 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
       });
     }
   }
+  if (view) {
+    for (const provider of view.published) {
+      const pkg = source.packages[provider];
+      const prior = previousVersion(pkg, provider, version(provider), view.policy);
+      const previous = pkg?.dependency_metadata?.[prior];
+      for (const id of retained) {
+        if (!version(id)) continue;
+        const target = lostBinding(providers.plugins.get(id), provider, previous, prior, providers, version);
+        if (target && !issues.some(i => i.plugin_id === id)) {
+          issues.push({ code: 'BLOCK_PROVIDER_TRANSITION', plugin_id: id,
+            message: `${id} requires ${target} to remain available on ${provider}@${version(provider)}` });
+        }
+      }
+    }
+  }
   return issues;
+}
+
+// The host allows only one active provider. A catalog alternative cannot
+// substitute for an installed binding during an independent replacement.
+function lostBinding(consumer, provider, previous, prior, providers, version) {
+  if (!previous || !consumer || consumer.id === provider) return;
+  const oldTargets = targets(provider, previous);
+  for (const dep of consumer.dependencies ?? []) {
+    if (dep.optional || !oldTargets.includes(dep.target)) continue;
+    const required = consumer.manifest?.delivery?.requires?.[dep.target];
+    if (required !== undefined && previous.delivery?.provides?.[dep.target] !== required) continue;
+    if (dep.version_range && !trySatisfiesRange(prior, dep.version_range).matched) continue;
+    if (!compatibleProviders(providers, dep, version, consumer.id).includes(provider)) return dep.target;
+  }
 }
 
 // Validate the signed projection without consulting unreleased workspace
 // manifests. A legacy asset with unknown edges cannot prove that a new
 // consumer is installable. It must first be re-indexed from the signed archive.
 export function unavailableCatalogConsumers(index, targets = []) {
+  return catalogGraph(index, targets).unavailable;
+}
+
+function catalogGraph(index, targets) {
   const preferred = new Map(targets.map(({ id, version }) => [id, version]));
   const versions = new Map();
   const byId = new Map();
@@ -221,7 +276,7 @@ export function unavailableCatalogConsumers(index, targets = []) {
     byId.set(pkg.id, { id: pkg.id, manifest: asset, dependencies: asset.dependencies ?? [] });
   }
   const providers = indexProviders({ byId }, id => versions.get(id), new Set());
-  return unusableProviders(providers, versions, opaque);
+  return { providers, versions, opaque, unavailable: unusableProviders(providers, versions, opaque) };
 }
 
 // Compare against previously published versions that are still visible in
@@ -229,7 +284,7 @@ export function unavailableCatalogConsumers(index, targets = []) {
 // allowing independent repairs and emergency withdrawals to proceed.
 export function checkCatalogReleases(index, added, state) {
   if (!added.length) return;
-  const unavailable = unavailableCatalogConsumers(index, added);
+  const { unavailable, providers, versions, opaque } = catalogGraph(index, added);
   const previous = [];
   for (const { id, version } of added) {
     if (unavailable.has(id)) throw new Error(`${id}@${version} requires unavailable provider ${unavailable.get(id)}`);
@@ -241,8 +296,20 @@ export function checkCatalogReleases(index, added, state) {
     const prior = isPrerelease(version) ? maxSemver(visible.filter(isPrerelease)) ?? stable : stable;
     if (prior) previous.push({ id, version: prior });
   }
-  if (!previous.length || !unavailable.size) return;
-  const before = unavailableCatalogConsumers(index, previous);
+  if (!previous.length) return;
+  const old = catalogGraph(index, previous);
+  const before = old.unavailable;
+  for (const { id: provider, version: prior } of previous) {
+    const previousManifest = old.providers.plugins.get(provider).manifest;
+    for (const [id, consumer] of providers.plugins) {
+      if (added.some(item => item.id === id) || before.has(id)) continue;
+      if (opaque.has(id) || old.opaque.has(provider)) {
+        throw new Error(`${id}@${versions.get(id)} requires unavailable provider metadata for upgrade of ${provider}`);
+      }
+      const target = lostBinding(consumer, provider, previousManifest, prior, providers, key => versions.get(key));
+      if (target) throw new Error(`${id}@${versions.get(id)} requires unavailable provider ${target} on ${provider}`);
+    }
+  }
   for (const [id, target] of unavailable) {
     const version = index.packages.find(pkg => pkg.id === id).version;
     if (!before.has(id) && state.packages[id]?.exported_versions?.includes(version)) {
@@ -253,9 +320,34 @@ export function checkCatalogReleases(index, added, state) {
 
 // Construct the least set with a valid installation order. Removing only
 // missing edges leaves mutual providers supporting one another indefinitely.
-// Optional edges impose no installation requirement. A capability may be
-// satisfied by any compatible provider that has already entered the set.
+// Absent or incompatible optional providers impose no constraints. When
+// present and installable, the host walks them exactly like mandatory edges
+// during cycle checks. Determine that set before resolving optional edges.
 function unusableProviders(providers, versions, opaque = new Set()) {
+  const required = solve(providers, versions, opaque, () => false);
+  const eligible = id => required.has(id) || opaque.has(id) ? null : versions.get(id);
+  // Do not strand an unrelated optional client of an unavailable chain.
+  // Only optional edges that close a path to the caller constrain ordering.
+  const cyclic = new Set();
+  for (const [id, plugin] of providers.plugins) {
+    for (const dep of plugin.dependencies ?? []) {
+      if (!dep.optional) continue;
+      const pending = new Set(compatibleProviders(providers, dep, eligible, id));
+      for (const other of pending) {
+        for (const edge of providers.plugins.get(other).dependencies ?? []) {
+          for (const next of compatibleProviders(providers, edge, eligible, other)) pending.add(next);
+        }
+        if (pending.has(id)) {
+          cyclic.add(dep);
+          break;
+        }
+      }
+    }
+  }
+  return solve(providers, versions, opaque, (_, dep) => cyclic.has(dep));
+}
+
+function solve(providers, versions, opaque, follows) {
   const available = new Map();
   const missing = new Map();
   const version = id => available.get(id);
@@ -265,7 +357,7 @@ function unusableProviders(providers, versions, opaque = new Set()) {
     for (const [id, selected] of versions) {
       if (!selected || available.has(id)) continue;
       const dependencies = providers.plugins.get(id)?.dependencies ?? [];
-      const blocker = dependencies.find(dep => !dep.optional
+      const blocker = dependencies.find(dep => (!dep.optional || follows(id, dep))
         && !compatibleProviders(providers, dep, version, id).length);
       if (blocker) {
         missing.set(id, blocker.target);

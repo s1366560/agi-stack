@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
+import { AUTOMATIONS, COMPONENTS, checkComponentAssets } from './automation-bundle.mjs';
 import { VERDICT } from './change-detector.mjs';
 import { remainingChangeset, selectOnlyScope } from './changesets.mjs';
 import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
@@ -76,6 +76,7 @@ export function computePlanSha256({
         ...(item.verdict === OUT_OF_SCOPE ? { retained_dependencies: item.retained_dependencies } : {}),
         prerelease: item.prerelease,
         content_digest: item.content_digest,
+        ...(item.previous_archive !== undefined ? { previous_archive: item.previous_archive } : {}),
         ...(item.retained_archive !== undefined ? { retained_archive: item.retained_archive } : {}),
         ...(item.payload_comparison ? { payload_comparison: item.payload_comparison } : {}),
         missing_variants: item.missing_variants ?? [],
@@ -190,6 +191,7 @@ export function buildReleasePlan({
   only = null,
   publishedDir = null,
   inspectPublished = null,
+  githubReleases = null,
 }) {
   if (scope && only !== null) throw new Error('Conflicting release scope');
   if (only && inventory.byId.has(AUTOMATIONS) && [AUTOMATIONS, ...COMPONENTS].some(id => only.includes(id))) {
@@ -595,6 +597,7 @@ export function buildReleasePlan({
   }
   blockers.push(...checkReleaseDependencies(inventory, plannedVersions, deferredPluginIds, baseline, items));
 
+  if (githubReleases !== null) blockers.push(...checkComponentAssets(items, githubReleases));
   items.sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));
   const consumedChangesets = [];
   const deferredChangesets = [];

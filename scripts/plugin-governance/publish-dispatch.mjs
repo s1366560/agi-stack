@@ -63,7 +63,9 @@ function buildPublishedAssetIndex(githubReleases) {
     if (!byTag.has(tag)) byTag.set(tag, new Set());
     for (const asset of rel.assets ?? []) {
       const name = String(asset?.name ?? '');
-      if (name.endsWith('.agipkg')) byTag.get(tag).add(name);
+      if (name.endsWith('.agipkg') && (asset.state === undefined || asset.state === 'uploaded')) {
+        byTag.get(tag).add(name);
+      }
     }
   }
   return byTag;
@@ -500,7 +502,17 @@ export function evaluatePublishDispatch({
         if (!visibleTarget({ plugin_id: item.plugin_id, version: item.to_version })) {
           throw new Error(`Cannot bundle hidden component ${item.plugin_id}@${item.to_version}`);
         }
-        automationArchiveDigest(parsedV2, item.plugin_id, item.to_version);
+        const digest = automationArchiveDigest(parsedV2, item.plugin_id, item.to_version);
+        if (githubReleases) {
+          const tag = item.plugin_id + '@' + item.to_version;
+          const file = item.plugin_id + '-' + item.to_version + '.agipkg';
+          const rows = githubReleases.filter(release => release.tag_name === tag && !release.draft);
+          const assets = rows.flatMap(row => row.assets ?? []).filter(asset => asset.name === file);
+          if (rows.length !== 1 || assets.length !== 1 || assets[0].state !== 'uploaded'
+              || (assets[0].digest && assets[0].digest !== 'sha256:' + digest)) {
+            throw new Error(`Missing or mismatched GitHub release asset for ${tag}`);
+          }
+        }
       } catch (err) {
         blockers.push({ code: 'BLOCK_MISSING_PUBLISHED_RELEASE', plugin_id: item.plugin_id, message: err.message });
       }

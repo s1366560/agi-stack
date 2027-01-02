@@ -44,7 +44,8 @@ for (const [flag, single] of [[null, null], ...COMPONENTS.flatMap(id => [['--onl
     const state = buildReleaseStateFromLiveIndex({ repoRoot: fx.root, ...signed(original), requireSignature: true });
     fx.write('market/release-state.json', JSON.stringify(state));
     const githubReleases = original.packages.flatMap(({ id, versions }) => versions.map(({ version }) => ({
-      tag_name: `${id}@${version}`, assets: [{ name: `${id}-${version}.agipkg` }],
+      tag_name: `${id}@${version}`, assets: [{ name: `${id}-${version}.agipkg`, state: 'uploaded',
+        digest: 'sha256:' + state.packages[id].archive_sha256 }],
     })));
     const dispatch = (index) => evaluatePublishDispatch({
       repoRoot: fx.root, ...signed(index), requireV2Signature: true, requirePayload: true, githubReleases,
@@ -70,13 +71,30 @@ for (const [flag, single] of [[null, null], ...COMPONENTS.flatMap(id => [['--onl
     const selector = single ? [flag, single] : ['--changed-files', `${changedFile},.changesets/schedule.json`];
     const plan = runCliJson(['plan', ...archives, '--root', fx.root, '--format', 'json', ...selector]);
     assert.equal(plan.status, 'READY', JSON.stringify(plan.blockers));
-    applyReleasePlanTransaction({ repoRoot: fx.root, plan, inventory: loadWorkspaceInventory(fx.root) });
+    const missingMember = githubReleases.filter(r => r.tag_name !== reused + '@1.0.0');
+    fx.write('remote.json', JSON.stringify(missingMember));
+    assert.throws(() => runCliJson(['plan', ...archives, '--root', fx.root,
+      ...selector, '--github-releases', 'remote.json']),
+      e => JSON.parse(e.stdout).blockers.some(b => b.code === 'BLOCK_MISSING_PUBLISHED_RELEASE' && b.plugin_id === reused));
+    const inventory = loadWorkspaceInventory(fx.root);
+    const apply = releases => applyReleasePlanTransaction({ repoRoot: fx.root, plan, inventory, githubReleases: releases });
+    const wrong = structuredClone(githubReleases);
+    wrong.find(r => r.tag_name === reused + '@1.0.0').assets[0].digest = 'sha256:' + 'e'.repeat(64);
+    for (const releases of [null, missingMember, wrong]) {
+      assert.throws(() => apply(releases), /Missing or mismatched GitHub release asset/);
+      assert.equal(JSON.parse(readFileSync(path.join(fx.root, '.changesets/schedule.json'))).id, 'schedule');
+    }
+    apply(githubReleases);
     if (single) {
       assert.equal(plan.items.find(i => i.plugin_id === reused).action, 'deferred_not_selected');
       assert.equal(plan.items.find(i => i.plugin_id === AUTOMATIONS).to_version, '1.0.1');
       assert.equal(JSON.parse(readFileSync(path.join(fx.root, '.changesets/later.json'))).id, 'later');
     }
 
+    const mismatch = evaluatePublishDispatch({
+      repoRoot: fx.root, ...signed(original), requireV2Signature: true, requirePayload: true, githubReleases: wrong,
+    });
+    assert.ok(mismatch.blockers.some(b => b.code === 'BLOCK_MISSING_PUBLISHED_RELEASE' && b.plugin_id === reused));
     const blocked = dispatch(missing);
     assert.equal(blocked.status, 'BLOCKED', JSON.stringify(blocked));
     assert.deepEqual(blocked.publish_targets, []);
@@ -190,10 +208,11 @@ test('client deferral of the envelope preserves the component until the publishe
   assert.throws(() => applyReleasePlanTransaction({
     repoRoot: fx.root, plan: partial, inventory: loadWorkspaceInventory(fx.root),
   }), /must regenerate/);
-  applyReleasePlanTransaction({ repoRoot: fx.root, plan, inventory: loadWorkspaceInventory(fx.root) });
   const githubReleases = live.packages.map(({ id, version }) => ({
-    tag_name: `${id}@${version}`, assets: [{ name: `${id}-${version}.agipkg` }],
+    tag_name: `${id}@${version}`, assets: [{ name: `${id}-${version}.agipkg`, state: 'uploaded',
+        digest: 'sha256:' + state.packages[id].archive_sha256 }],
   }));
+  applyReleasePlanTransaction({ repoRoot: fx.root, plan, inventory, githubReleases });
   const dispatch = evaluatePublishDispatch({ repoRoot: fx.root, githubReleases, ...signed,
     requireV2Signature: true, requirePayload: true, hostCompatibilityPolicy: policy });
   assert.deepEqual(dispatch.publish_targets.map(t => t.plugin_id), [AUTOMATIONS, changed]);

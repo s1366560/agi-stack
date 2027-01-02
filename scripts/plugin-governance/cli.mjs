@@ -11,7 +11,7 @@ import { loadChangesets, selectOnlyScope, selectReleaseScope } from './changeset
 import { detectChanges } from './change-detector.mjs';
 import { auditPluginContractChange } from './contract-audit.mjs';
 import { affectedPluginsForFiles, resolvePluginGraph } from './dependency-graph.mjs';
-import { runReleasePr } from './github-release-pr.mjs';
+import { fetchComponentReleases, runReleasePr } from './github-release-pr.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { createMockMarketAdapter } from './mock-market.mjs';
 import { createPayloadProbe } from './payload-probe.mjs';
@@ -39,7 +39,7 @@ const USAGE = `Usage: node scripts/plugin-governance/cli.mjs <command> [options]
   pr-gate            [--root <dir>] [--base-ref <ref>] [--pr-merge] [--changed-files <a,b>] [--mode strict|warn] [--policy <file>]
   snapshot-baseline  [--root <dir>]
   precheck           [--root <dir>] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--format json|markdown] [--strict-no-manual-bump]
-  plan               [--root <dir>] [--only <id,id,...> | --plugin <id> | --release-group <name>] [--published-dir <dir> --candidate-dir <dir> [--plugin-cli <path>]] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--source-sha <sha>] [--format json|markdown]
+  plan               [--root <dir>] [--github-releases <file>] [--only <id,id,...> | --plugin <id> | --release-group <name>] [--published-dir <dir> --candidate-dir <dir> [--plugin-cli <path>]] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--source-sha <sha>] [--format json|markdown]
   apply-plan         [--root <dir>] --plan <file> [--dry-run] [--write]
   verify-plan        [--root <dir>] [--plan <file>] [--baseline <file>] [--allow-resume]
   release-pr         (--plugin <id> | --release-group <name>) --published-dir <dir> --candidate-dir <dir> [--plugin-cli <path>] [--client-releases <file>] [--dry-run | --write]
@@ -270,6 +270,8 @@ function runPlanMode(root, opts, mode) {
   const plan = buildReleasePlan({
     // Initial releases have no old payload of their own. Their retained
     // providers still need signed dependency metadata or a verified archive.
+    githubReleases: typeof opts['github-releases'] === 'string'
+      ? JSON.parse(readFileSync(path.resolve(root, opts['github-releases']), 'utf8')) : null,
     inspectPublished: payloadProbe?.published ?? (requirePayload ? () => null : null),
     scope,
     only: scope ? null : only,
@@ -321,6 +323,7 @@ function runApplyPlan(root, opts) {
   const result = applyReleasePlanTransaction({
     repoRoot: root,
     plan: planDoc,
+    githubReleases: fetchComponentReleases,
     inventory: inv,
     dryRun,
   });
