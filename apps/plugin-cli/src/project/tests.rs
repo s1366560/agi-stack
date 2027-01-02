@@ -462,6 +462,7 @@ fn payload_probe_distinguishes_signed_bytes_from_checksums() {
         serde_json::json!({
             "id":"example.probe","name":"Probe","version":"1.0.0","schema_version":"2.1",
             "runtime":{"kind":"declarative"},"provides":["capability:demo"],
+            "compatibility":{"host_api":"^0.2.0","platforms":["desktop"]},
             "dependencies":[{"target":"example.provider","optional":false}]
         })
         .to_string(),
@@ -494,6 +495,7 @@ fn payload_probe_distinguishes_signed_bytes_from_checksums() {
     let metadata = &trusted["dependency_metadata"];
     assert_eq!(metadata["dependencies"][0]["target"], "example.provider");
     assert_eq!(metadata["provides"][0], "capability:demo");
+    assert_eq!(metadata["platforms"][0], "desktop");
 }
 
 #[test]

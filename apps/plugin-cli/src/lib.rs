@@ -452,6 +452,7 @@ fn payload_digest(path: &Path, keys: Option<&Path>) -> Result<serde_json::Value,
         // Reconstruct the dependency graph of archives from catalogs that
         // predate signed per-version edges. Only report verified contents.
         "dependency_metadata": {
+            "platforms": verified.manifest.compatibility.platforms,
             "dependencies": verified.manifest.dependencies,
             "provides": verified.manifest.provides,
             "events": { "handles": verified.manifest.events.handles },

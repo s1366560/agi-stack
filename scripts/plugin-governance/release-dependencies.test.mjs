@@ -186,3 +186,18 @@ test('a compatible end state still needs a sequential update and reverse rollbac
     edge.version_range = range;
   }
 });
+
+test('a provider on another platform cannot hide a required client-first deferral', () => {
+  const { inventory, items } = fixture();
+  inventory.byId.get('consumer').manifest = { compatibility: { platforms: ['desktop'] } };
+  const fallback = { id: 'other', manifest: { provides: ['capability:tools'], platforms: ['cloud'] }, dependencies: [] };
+  inventory.byId.set(fallback.id, fallback);
+  inventory.officialPlugins.push(fallback);
+  items.push({ plugin_id: fallback.id, action: 'publish', from_version: '1.0.0', to_version: '2.0.0' });
+  const evaluate = () => evaluatePluginsClientReadiness({
+    inventory, items: structuredClone(items), clientReleases: [],
+  }).deferredPluginIds;
+  assert.ok(evaluate().has('consumer'));
+  fallback.manifest.platforms = ['web'];
+  assert.ok(!evaluate().has('consumer'));
+});

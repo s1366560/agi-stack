@@ -1,6 +1,7 @@
 // Read-only baseline loader supporting both market/release-state.json and
 // DSH v1 static market index.json outputs from `agistack-host plugin index-gen`.
 import { readFileSync } from 'node:fs';
+import { platforms } from './release-transitions.mjs';
 import { isPrerelease, maxSemver } from './semver.mjs';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
@@ -105,7 +106,7 @@ function normalizeDshV1Index(doc, trustedKeyIds) {
     // the dependencies of each signed version, including both channels.
     const edges = Object.fromEntries(versions.filter(v =>
       v?.version && Array.isArray(v.dependencies) && Array.isArray(v.provides))
-      .map(v => [v.version, { dependencies: v.dependencies, provides: v.provides,
+      .map(v => [v.version, { dependencies: v.dependencies, provides: v.provides, platforms: platforms(v, pkg.platforms),
         ...(v.delivery ? { delivery: v.delivery } : {}) }]));
     packages[pkg.id] = {
       ...(Object.keys(edges).length ? { dependency_metadata: edges } : {}),
