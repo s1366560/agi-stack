@@ -2,8 +2,8 @@
 // Neither replica is restarted between releases. Inspect both local runtimes
 // as well as the publication that the task worker committed.
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {execFileSync,spawn} from 'node:child_process';
+import {mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {basename, join} from 'node:path';
 import {gzipSync, gunzipSync} from 'node:zlib';
 import {buildAutomationRelease} from './lib/automation_release.mjs';
@@ -12,14 +12,16 @@ import {randomSecret, waitUntil} from './lib/env.mjs';
 import {releaseTimeout} from './lib/signed_packages.mjs';
 import {pgFixture, fixtureAdminPassword} from './lib/plan_pg.mjs';
 import {startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
-import {descriptor, packRelease, patchVersion} from './lib/delivery_patch.mjs';
+import {upgradeHistoricalProjects} from './lib/delivery_history.mjs';
+import {imageOptions} from './lib/delivery_process.mjs';
+import {brokenVersion, descriptor, packRelease, patchVersion} from './lib/delivery_patch.mjs';
 import {fixtureSource, writeFixtureManifest} from './lib/packaged_fixture.mjs';
 import {
   api, children, control, digest, envelope, livePeers, prefix, probeRelease, publishCatalog,
 } from './lib/delivery_catalog.mjs';
 
 import {connectDeliveryMarket} from './lib/delivery_remote.mjs';
-import {exerciseBusiness,fixtureModel,evaluationService} from './lib/delivery_business.mjs';
+import {exerciseBusiness,exerciseUpdate,fixtureModel,fixtureWorkspace,evaluationService} from './lib/delivery_business.mjs';
 import {verifyFaults,verifyRecovery} from './lib/delivery_faults.mjs';
 
 const timeoutMs = 180000;
@@ -77,24 +79,29 @@ function repackedComponent(kit, current) {
 test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   timeout:releaseTimeout(7200000,53),
 }, async t => {
-  const {kit,lifecycle,binary,frozen,order,current,next,old,patch,siblingPatch} = publishCatalog(t,'cloud');
+  const {kit,lifecycle,binary,frozen,order,current,next,old,patch,siblingPatch,broken,brokenEnvelope} = publishCatalog(t,'cloud');
   const invalid = incompatibleConsumer(kit);
   Object.assign(kit.options.env,await evaluationService(lifecycle));
+  const cube=await fixtureWorkspace(lifecycle);
   const store = {...pgFixture(),AGISTACK_REQUIRE_SHARED_VAULT:'1',AGISTACK_VAULT_MASTER_KEY:randomSecret(32)};
   const adminPassword = fixtureAdminPassword(store);
   const secretKey = randomSecret(32);
-  async function start(name) {
+  async function start(name,project=store,writer) {
     const dataDir=join(kit.stage,name);
     mkdirSync(dataDir);
     const {host,adminAuth:auth} = await startCloudWithSuperadmin(lifecycle,{adminPassword,hostOpts:{
+      ...(writer ? {spawnHost:(spec,{workspaceDir})=>spawn(writer,spec.args,{
+        cwd:workspaceDir,env:spec.env,stdio:['ignore','pipe','pipe'],
+      })} : imageOptions(kit.stage)),
       dataDir,workspaceDir:kit.options.workspaceDir,skipDefaultPlugins:true,secretKey,
-      env:{...kit.options.env,...store,AGISTACK_STORAGE_BACKEND:'postgres',
+      env:{...kit.options.env,...project,AGISTACK_STORAGE_BACKEND:'postgres',
         AGISTACK_PLUGIN_MANAGEMENT_MODE:'dynamic',AGISTACK_PLUGIN_SYNC_PERIODIC_SECS:'3',POD_NAME:name},
     }});
     const get = path => host.json('GET',path,{auth});
-    return {host,auth,pid:host.child.pid,get,rows:async ()=>(await get(api)).plugins,
+    return {host,auth,cube,pid:host.child.pid,get,rows:async ()=>(await get(api)).plugins,
       view:id=>get(control(id)+'/release')};
   }
+  await upgradeHistoricalProjects({start,kit,store,desired});
   const primary = await start('delivery-first');
   const peer = await start('delivery-second');
   const replicas = [primary,peer];
@@ -189,6 +196,7 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   await install(current.get(prefix('llm-router')));
   const mock = await fixtureModel(lifecycle,replicas);
   await verifyFaults({...scenario,mock});
+  for (const replica of replicas) await remote.refresh(replica);
   const fixed = replicas.map(r=>r.pid);
   for (const id of order) {
     if (!['agent-runtime','workflows','llm-router'].includes(id)) await install(current.get(prefix(id)));
@@ -197,7 +205,41 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   const {session_id} = await host.createSession({title:'Cloud release continuity'},auth);
   const sourceFor = (id,patched) => id===envelope ? (patched?patch:old) : (patched?next:current).get(prefix(id));
 
-  async function roundTrip(id, member='workflows', bundlePatch=patch) {
+  // Leave the two serving replicas running. Boot a temporary reader with a
+  // clean artifact store at this exact desired revision, before any other write.
+  async function recover(id,subject,runs,restored,expected) {
+    const fresh = await start('rollback-reader');
+    try {
+      assert.ok(!fixed.includes(fresh.pid));
+      await waitUntil(async ()=>(await fresh.host.request('GET','/ready',{auth:fresh.auth})).status===200,
+        {timeoutMs,label:'rollback reader ready '+id});
+      assert.deepEqual(desired(store),restored);
+      const rows=await fresh.rows();
+      for (const name of id===envelope ? [envelope,...children] : [id]) {
+        const key=prefix(name);
+        const record=restored[key];
+        const view=await fresh.view(name);
+        assert.deepEqual([Number(view.revision),view.artifact,view.previous_artifact],
+          [record[1],record[7],record[8]],key);
+        assert.equal(rows.find(r=>r.id===key)?.version,record[2],key);
+        if (id===envelope && name!==id) assert.equal(rows.find(r=>r.id===key)?.source,managed);
+      }
+      const row=rows.find(r=>r.id===prefix(subject));
+      assert.equal(await probeRelease(fresh.host,fresh.auth,row,subject,false,grants,session_id),expected);
+      for (const run of runs) await run.restore(fresh);
+      const cold=await exerciseBusiness(fresh,mock,subject,kit.options.workspaceDir);
+      await cold('cold');
+      assert.deepEqual(desired(store),restored);
+      console.log('Cloud cold rollback',id,subject);
+    } finally {
+      await fresh.host.stop();
+      rmSync(fresh.host.dataDir,{recursive:true,force:true});
+    }
+    // Wait for the reader's lease to leave the active set.
+    await synced();
+  }
+
+  async function roundTrip(id, member='workflows', bundlePatch=patch, negative=false) {
     const bundle = id===envelope;
     const subject = bundle?member:id;
     const changing = [...new Set([id,subject])];
@@ -222,8 +264,8 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
         assert.equal(installation,before[key][0]);
         assert.equal(revision,prior[key][1]+1,key);
         const second = name===envelope && patched && member==='orchestration';
-        const target = second ? patchVersion(version(name,true)) : version(name,patched);
-        const file = name===envelope && patched ? bundlePatch : sourceFor(name,patched);
+        const target = negative && patched ? brokenVersion(name) : second ? patchVersion(version(name,true)) : version(name,patched);
+        const file = negative && patched && name!==envelope ? broken : name===envelope && patched ? bundlePatch : sourceFor(name,patched);
         assert.deepEqual([v,sha],[target,digest(file)],key);
         assert.deepEqual([pv,psha],prior[key].slice(2,4),key);
       }
@@ -241,21 +283,24 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
           assert.deepEqual([release.artifact,release.previous_artifact],state[prefix(name)].slice(7),name);
         }
         const status = await probeRelease(r.host,r.auth,list.find(p=>p.id===prefix(subject)),
-          subject,patched,grants,session_id);
+          subject,patched,grants,session_id,negative && patched ? brokenVersion(subject) : undefined);
         if (!patched) assert.equal(status,original[i],id);
       }
       return state;
     }
-    const job = await remote.update(bundle ? bundlePatch : sourceFor(id,true));
+    const job = await remote.update(bundle ? bundlePatch : negative ? broken : sourceFor(id,true));
     await applied(job,id);
     const live = await verify(true,before);
-    for (const run of runs) await run('updated');
+    for (const run of runs) await exerciseUpdate(run,negative);
     await applied(await post(control(id)+'/rollback/'+live[prefix(id)][1]),id);
-    await verify(false,live);
+    const restored = await verify(false,live);
     for (const run of runs) await run('rollback');
-    console.log('Cloud updated and restored',id);
+    await remote.withdraw();
+    await recover(id,subject,runs,restored,original[0]);
+    console.log(negative?'Cloud rejected broken creation and restored':'Cloud updated and restored',id);
   }
   for (const id of order) await roundTrip(id);
+  await roundTrip('workflows','workflows',broken,true);
   await install(old);
   await ownership(managed,true);
   const adopted = desired(store);
@@ -266,9 +311,11 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   assert.deepEqual(desired(store),adopted);
   await roundTrip(envelope);
   await roundTrip(envelope,'orchestration',siblingPatch);
+  await roundTrip(envelope,'workflows',brokenEnvelope,true);
   await remove(envelope);
   await ownership('local',true);
   for (const id of children) await roundTrip(id);
+  await roundTrip('workflows','workflows',broken,true);
   for (const replica of replicas) await replica.get('/api/v1/p/agistack.agent-runtime/sessions/'+session_id+'/events');
   remote.assertDownloaded();
   assert.deepEqual(replicas.map(r=>r.pid),fixed);

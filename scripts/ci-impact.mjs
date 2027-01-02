@@ -682,7 +682,8 @@ export function planCiImpact({
   const deliveryProduct = files.some(file => [
     'Dockerfile', '.github/workflows/desktop-release.yml', '.github/workflows/plugin-market-index.yml',
     'scripts/desktop-linux-host.sh', 'scripts/package-delivery-products.sh',
-    'scripts/desktop-delivery-language-server.sh',
+    'scripts/build-delivery-history.sh',
+    'scripts/desktop-delivery-language-server.sh', '.github/workflows/signed-delivery.yml',
   ].includes(file));
   const runSignedCatalog = signedSuites.has('catalog');
   const runSignedSessions = signedSuites.has('sessions');

@@ -32,6 +32,10 @@ unset AGISTACK_CUA_HELPER_BIN AGISTACK_BROWSER_MCP_BIN AGISTACK_CUA_MCP_BIN AGIS
 unset AGISTACK_DELIVERY_IMAGE
 if [[ "$profile" == release ]]; then
   dist="$PWD/target/delivery-release"
+  if [[ -z "${AGISTACK_HISTORY_WRITER:-}" ]]; then
+    bash scripts/build-delivery-history.sh "$stage/history"
+    export AGISTACK_HISTORY_WRITER="$stage/history/agistack-host"
+  fi
   root=$(cat "$dist/desktop-root")
   export AGISTACK_HOST_BIN="$root/resources/agistack-host"
   AGISTACK_E2E_UNSIGNED_CACHE="$stage/unsigned/base" AGISTACK_PACKAGED_DESKTOP="$root/agi-stack" \

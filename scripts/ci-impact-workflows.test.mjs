@@ -257,17 +257,30 @@ test('standalone delivery runs when only the matrix driver or a fixture changes'
   const workflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
   const job = workflow.split(/^  standalone-delivery:/m)[1]?.split(/^  [\w-]+:/m)[0];
   assert.ok(job?.includes("needs.plan.outputs.run_plugin_host == 'true'"));
-  assert.ok(job.includes('make test-plugin-matrix'));
+  const deliveryPath = '.github/workflows/signed-delivery.yml';
+  assert.ok(job.includes('uses: ./' + deliveryPath));
+  const delivery = readFileSync(path.join(REPO_ROOT, deliveryPath), 'utf8');
+  assert.ok(delivery.includes('make test-plugin-matrix'));
+  assert.ok(delivery.includes('needs: [delivery-image, delivery-history]'));
+  assert.ok(delivery.includes('AGISTACK_HISTORY_WRITER='));
+  assert.ok(delivery.includes('matrix.build'));
+  assert.ok(delivery.includes('steps: *delivery-steps'));
   for (const file of [
     'scripts/test-delivery-matrix.sh',
     'scripts/desktop-linux-host.sh',
     'scripts/package-delivery-products.sh',
+    'scripts/build-delivery-history.sh',
     'scripts/desktop-delivery-language-server.sh',
+    deliveryPath,
+    'tests/e2e/lib/delivery_process.mjs',
+    'tests/e2e/lib/delivery_continuity.mjs',
+    'tests/e2e/lib/delivery_dependencies.mjs',
     'Dockerfile',
     '.github/workflows/plugin-market-index.yml',
     '.github/workflows/desktop-release.yml',
     'tests/e2e/lib/prepare_delivery.mjs',
     'tests/e2e/lib/delivery_faults.mjs',
+    'tests/e2e/lib/delivery_history.mjs',
     'tests/e2e/lib/delivery_business.mjs',
     'tests/e2e/lib/delivery_remote.mjs',
     'tests/e2e/lib/delivery_cycle.mjs',

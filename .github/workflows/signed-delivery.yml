@@ -1,0 +1,159 @@
+name: Signed plugin delivery
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  standalone-delivery:
+    name: ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: standalone
+            check: Independent delivery on Desktop and two Cloud replicas
+          - build: migration
+            check: Signed delivery on the temporary migration host
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    services: &delivery-postgres
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agistack
+          POSTGRES_PASSWORD: agistack
+          POSTGRES_DB: agistack_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agistack -d agistack_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env: &delivery-env
+      TEST_DATABASE_URL: postgres://agistack:agistack@127.0.0.1:5432/agistack_test
+      AGISTACK_SDK_ROOT: ${{ github.workspace }}
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+    steps: &delivery-steps
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: signed-guests
+          workspaces: '. -> target/plugin-wasm'
+          save-if: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.30.1
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - name: Install compiler, language server and database clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clangd postgresql-client
+          pnpm install --frozen-lockfile
+      - name: Install the packaged Desktop smoke-test dependencies
+        if: matrix.build == 'release'
+        run: |
+          packages=(xvfb xauth)
+          test -x /opt/google/chrome/chrome || packages+=(google-chrome-stable)
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          bash scripts/desktop-delivery-language-server.sh
+      - uses: actions/download-artifact@v8
+        if: matrix.build == 'release'
+        with:
+          name: delivery-image
+          path: target/delivery-image
+      - uses: actions/download-artifact@v8
+        if: matrix.build == 'release'
+        with:
+          name: delivery-history
+          path: target/delivery-history
+      - name: Load historical Cloud writer
+        if: matrix.build == 'release'
+        run: |
+          tar -xf target/delivery-history/writer.tar -C target/delivery-history
+          echo "AGISTACK_HISTORY_WRITER=$PWD/target/delivery-history/agistack-host" >> "$GITHUB_ENV"
+      - name: Verify signed releases, convergence and retirement
+        env:
+          AGISTACK_DELIVERY_BUILD: ${{ matrix.build }}
+          AGISTACK_IMAGE_INPUT: ${{ matrix.build == 'release' && 'target/delivery-image' || '' }}
+        run: make test-plugin-matrix
+
+  delivery-image:
+    name: Build Cloud delivery image
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and export the release image
+        run: |
+          mkdir output
+          docker build --target runtime --iidfile output/cloud-image .
+          docker save -o output/cloud.tar "$(cat output/cloud-image)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: delivery-image
+          path: output
+          retention-days: 2
+          if-no-files-found: error
+
+  delivery-history:
+    name: Build the historical Cloud writer and package inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: c6711c96fd997705ec37f6cca3f00cba03ed32d4
+          path: target/history-code
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.30.1
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - name: Prepare the previous host, CLI and original packages
+        run: |
+          bash scripts/build-delivery-history.sh writer target/history-code
+          tar -cf writer.tar -C writer .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: delivery-history
+          path: writer.tar
+          retention-days: 2
+          if-no-files-found: error
+
+  release-delivery:
+    name: Signed delivery from Desktop AppImage and Cloud image
+    strategy:
+      matrix:
+        build: [release]
+    needs: [delivery-image, delivery-history]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    services: *delivery-postgres
+    env: *delivery-env
+    steps: *delivery-steps
