@@ -13,7 +13,7 @@ function fixture() {
   let sessions = 0;
   const stored = new Map();
   const reads = [0,0,0];
-  const state = {revision:3,applied:[3,3],held:0,paused:false,writes:0};
+  const state = {revision:3,applied:[3,3],held:0,paused:false,writes:0,calls:[]};
   const replica = index => ({
     async get(path) {
       if (path==='/api/v1/plugins') {
@@ -32,8 +32,11 @@ function fixture() {
         if (path.endsWith('/sessions')) {
           assert.ok(index!==1 || !state.paused,'sent fresh session to a stopped peer');
           assert.ok(timeoutMs<=30001,'session creation must use the workflow deadline');
+          if (state.fail==='session') throw new Error('HTTP 503');
           return {session_id:'session-'+(++sessions)};
         }
+        state.calls.push([index,state.paused]);
+        if (state.fail==='run') throw new Error('HTTP 409');
         if (state.paused && index===0) {
           state.writes++;
           await state.gate?.promise;
@@ -57,6 +60,41 @@ test('a successful workflow response cannot substitute for persisted runs',async
   const continuity = await workflowContinuity(replicas,mock);
   stored.clear();
   await assert.rejects(continuity.finish(),/persisted workflow/);
+});
+
+test('pause and resume each launch one initial sample, then check both replicas after sync',async () => {
+  const {mock,replicas,state} = fixture();
+  const continuity = await workflowContinuity(replicas,mock);
+  state.calls.length = 0;
+  const pause = async run => {
+    state.paused = true;
+    try { return await run(); }
+    finally { state.paused = false; }
+  };
+  await continuity.catchUp(pause,async () => 3,async () => {
+    await Promise.resolve();
+    assert.deepEqual(state.calls,[[0,true],[1,true]]);
+  });
+  assert.deepEqual(state.calls,[[0,true],[1,true],[0,false],[1,false]]);
+});
+
+test('session and workflow failures identify the sample, time and counts without retrying',async () => {
+  for (const phase of ['session','run']) {
+    const {mock,replicas,state} = fixture();
+    const continuity = await workflowContinuity(replicas,mock);
+    state.fail = phase;
+    await assert.rejects(continuity.catchUp(async run => run(),async () => 3,async () => {}),err => {
+      assert.match(err.message,/handoff-[a-f0-9-]+-seq-\d+-end/);
+      assert.match(err.message,/elapsedMs=\d+ .*observed=2 completed=2/);
+      if (phase==='session') {
+        assert.match(err.message,/replica=1 .*sent=2 .*HTTP 503/);
+      } else {
+        assert.match(err.message,/replica=0 .*sent=3 .*HTTP 409/);
+      }
+      return true;
+    });
+    assert.equal(state.calls.length,phase==='session'?2:3);
+  }
 });
 
 test('scheduled workflows cover writes and remain held until both replicas apply rollback',async () => {

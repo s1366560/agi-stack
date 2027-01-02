@@ -17,30 +17,42 @@ export async function workflowContinuity(replicas, mock) {
   const runs = new Map();
   const seen = [];
   const sent = [];
+  let issued = 0;
   function answer({body}) {
     const tag = JSON.stringify(body.messages).match(/handoff-[a-f0-9-]+-seq-\d+-end/)?.[0];
     seen.push(tag);
     return {text:'done-'+tag};
   }
   mock.setDefaultTurn(answer);
+  async function measured(index,code,scheduled,operation) {
+    try {
+      return await operation();
+    } catch (cause) {
+      const elapsed = Math.round(performance.now()-scheduled);
+      throw new Error('Workflow '+code+' replica='+index+' elapsedMs='+elapsed+
+        ' issued='+issued+' sent='+sent.length+' observed='+seen.length+' completed='+runs.size+
+        ' '+cause.message,{cause});
+    }
+  }
   async function prepare(index,scheduled=performance.now()) {
     const replica = replicas[index];
     const started = performance.now();
-    const budget = scheduled+limit-started;
-    assert.ok(budget>0,'workflow sample missed its deadline');
-    const {session_id} = await post(replica,'/api/v1/p/agistack.agent-runtime/sessions',
-      {title:'Handoff'},budget);
-    assert.ok(session_id);
+    const code = id+'-seq-'+issued+'-end';
+    issued++;
+    const session_id = await measured(index,code,scheduled,async () => {
+      const budget = scheduled+limit-started;
+      assert.ok(budget>0,'workflow sample missed its deadline');
+      const session = await post(replica,'/api/v1/p/agistack.agent-runtime/sessions',
+        {title:'Handoff'},budget);
+      assert.ok(session.session_id);
+      return session.session_id;
+    });
     const ready = performance.now();
-    return async (queued=false) => {
-      // Charge the scheduled start, session creation and full workflow to one
-      // budget. Only the deliberate wait with a stopped peer is excluded.
-      const paused = queued ? performance.now()-ready : 0;
+    async function runWorkflow(paused) {
       const deadline = scheduled+limit+paused;
-      const code = id+'-seq-'+sent.length+'-end';
-      sent.push(code);
       const remaining = deadline-performance.now();
       assert.ok(remaining>0,'session creation stalled during '+code);
+      sent.push(code);
       const run = await post(replica,path+'/'+id+'/run',{session_id,input:{code}},remaining);
       const finished = performance.now();
       assert.equal(run.session_id,session_id);
@@ -56,6 +68,12 @@ export async function workflowContinuity(replicas, mock) {
       const record = {index,session_id,code,started,finished,latency:finished-scheduled-paused};
       runs.set(run.run_id,record);
       return record;
+    }
+    return (queued=false) => {
+      // Charge the scheduled start, session creation and full workflow to one
+      // budget. Only the deliberate wait with a stopped peer is excluded.
+      const paused = queued ? performance.now()-ready : 0;
+      return measured(index,code,scheduled+paused,()=>runWorkflow(paused));
     };
   }
   const sample = async (index,scheduled) => (await prepare(index,scheduled))();
@@ -69,41 +87,43 @@ export async function workflowContinuity(replicas, mock) {
   async function readBack() {
     await Promise.all(replicas.map(async (replica,index)=>{
       for (const [runId,{session_id,code}] of runs) {
-        const rows = await replica.get(base+'/runs?session_id='+encodeURIComponent(session_id));
-        const label = 'persisted workflow '+code+' on replica '+index;
-        // Each invocation has its own session. Also reject an extra run that
-        // would otherwise be hidden by looking up only the expected ID.
-        assert.equal(rows.length,1,label);
-        const [row] = rows;
-        assert.equal(row.run_id,runId,label);
-        assert.equal(row.workflow_id,id,label);
-        assert.equal(row.session_id,session_id,label);
-        assert.equal(row.status,'completed',label);
-        assert.deepEqual(row.steps.map(s=>s.output),['done-'+code],label);
+        await measured(index,code,performance.now(),async () => {
+          const rows = await replica.get(base+'/runs?session_id='+encodeURIComponent(session_id));
+          // Each invocation has its own session. Also reject an extra run that
+          // would otherwise be hidden by looking up only the expected ID.
+          assert.equal(rows.length,1,'expected exactly one persisted workflow');
+          const [row] = rows;
+          assert.equal(row.run_id,runId);
+          assert.equal(row.workflow_id,id);
+          assert.equal(row.session_id,session_id);
+          assert.equal(row.status,'completed');
+          assert.deepEqual(row.steps.map(s=>s.output),['done-'+code]);
+        });
       }
     }));
   }
 
   // Schedule against a fixed clock. Neither a slow session nor an unfinished
   // workflow is allowed to postpone the next request or hide a sampling gap.
-  async function during(indices,operation) {
+  async function during(operation) {
     const pending = [];
     const schedules = [];
     let failure;
-    function start(index) {
+    function start(index,first) {
       const schedule = {index,times:[]};
       schedules.push(schedule);
       let due = performance.now();
-      function tick() {
+      function tick(queued) {
         if (failure) return;
         schedule.times.push(performance.now());
-        pending.push(sample(index,due).catch(error=>{failure ??= error;}));
+        const request = queued ? queued() : sample(index,due);
+        pending.push(request.catch(error=>{failure ??= error;}));
         due += interval;
         schedule.timer = setTimeout(tick,Math.max(0,due-performance.now()));
+        return request;
       }
-      tick();
+      return tick(first);
     }
-    indices.forEach(start);
     let result;
     try {
       result = await operation(start);
@@ -128,16 +148,17 @@ export async function workflowContinuity(replicas, mock) {
   return {
     async catchUp(pause,publish,synced) {
       const send = await prepare(1);
-      return during([0],async start=>{
+      return during(async start=>{
         let queued;
         const target = await pause(async () => {
-          // Include a completed healthy request inside even a short pause.
-          const [revision] = await Promise.all([publish(),sample(0)]);
-          queued = send(true);
-          queued.catch(()=>{});
+          // Complete the first scheduled request inside even a short pause.
+          const healthy = start(0);
+          const [revision] = await Promise.all([publish(),healthy]);
+          // Queue the first peer request immediately before SIGCONT. Each
+          // replica's next tick stays one interval after its first request.
+          queued = start(1,()=>send(true));
           return revision;
         });
-        start(1);
         await Promise.all([synced(target),queued]);
         return target;
       });
@@ -161,7 +182,9 @@ export async function workflowContinuity(replicas, mock) {
           pending.then(() => false),
         ]);
         assert.ok(held,'workflows bypassed the model gate');
-        await during([0,1],async () => {
+        await during(async start => {
+          start(0);
+          start(1);
           const publishing = performance.now();
           const target = await confirm(await publish());
           assert.equal(target,before+1,'rollback transaction revision');
