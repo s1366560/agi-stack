@@ -8,14 +8,14 @@
 
 ### 代码边界与发布影响
 
-当前第一方目录的 27 份清单中有 24 个 Wasm、2 个 MCP 和 1 个声明式包。所有清单均启用并行安装，没有一个请求 `host.service.*`。新装的默认宿主不编译插件 backend。历史包通过显式的兼容特性使用旧服务。判断一次变更是否需要重发宿主时，应同时核对[资源端口](../crates/plugin-abi/src/manifest/resource_ports.rs)、清单权限和客户端已公布的能力。
+第一方目录包括 Wasm、MCP 和声明式包。当前清单均启用并行安装，不请求 `host.service.*`。新装的默认宿主不编译插件 backend。历史包通过显式的兼容特性使用旧服务。判断一次变更是否需要重发宿主时，应同时核对[资源端口](../crates/plugin-abi/src/manifest/resource_ports.rs)、清单权限和客户端已公布的能力。
 
 | 变更 | 负责校验的代码 | 发布影响 |
 | --- | --- | --- |
 | 单插件后端、UI 或包内程序 | [独立 CLI](../apps/plugin-cli) 和 [发布范围选择](../scripts/plugin-governance/changesets.mjs) | 单独分配版本、构建和签名。统一市场索引串行更新 |
 | 依赖关系和能力协议 | [运行时](../crates/runtime/src/plugin.rs) 和 [发布规划](../scripts/plugin-governance/release-dependencies.mjs) | 先发布提供方，再由消费者要求协议。旧提供方可用明确的插件 ID 和包版本范围过渡 |
 | 首次去掉宿主服务依赖 | [切换事务](../crates/plugins/src/lifecycle/install/parallel.rs) 和 [集群规则](../crates/plugins/src/cluster_sync/delivery.rs) | 只对该插件排空。新宿主接口先行，旧适配器保留到回退窗口结束 |
-| Web 中 11 种专用入口 | [签名绑定](../crates/plugin-abi/src/manifest/ui/binding.rs) 和 [Web 权限边界](../apps/web/src/plugins/packages/surfacePolicy.ts) | 现有角色内更换包内入口可独立发版，新增特权角色涉及宿主 |
+| Web 专用入口 | [签名绑定](../crates/plugin-abi/src/manifest/ui/binding.rs) 和 [Web 权限边界](../apps/web/src/plugins/packages/surfacePolicy.ts) | 现有角色内更换包内入口可独立发版，新增特权角色涉及宿主 |
 | 市场下架、停用及删除 | [签名策略](../crates/plugins/src/market_index/release_policy.rs)、[本地退役](../crates/plugins/src/lifecycle/uninstall/retirement.rs) 和 [PG 事务](../crates/storage-pg/src/plugin_registry/retirement.rs) | 分开控制新装、运行及数据保留。策略变更不重写历史包 |
 
 ### Wasm 和宿主的分工
@@ -39,7 +39,9 @@
 
 [模型目录](../plugins/agistack.llm-router/backend/src/catalog.rs)由当前请求所属的 Wasm 版本选择展示项并给出排序键与数量上限。宿主按批投影公开元数据，拒绝重复或越界的行号，合并后才应用全局上限。Agent 和 Evals 可以在清单中新增经授权的纯 Wasm 路由，仍需声明并取得路由注册权限。扩展路由不能向原生端口借用其他路由的身份或操作。
 
-宿主返回实时探测的配对行号和不含模型名称的顺序信息。LLM Router 负责成功分支的选择、排序和去重，宿主校验索引范围并负责连接、鉴权与密钥。Agent 在获准枚举工作区时才能匹配包内声明的标识文件，最多 16 个简单文件名。OpenSky 通过脱敏动作类型编译学习结果，无法表达的动作由插件拒绝。宿主执行授权、隐私过滤、存储和受限操作。
+宿主返回实时探测的配对行号和不含模型名称的顺序信息。LLM Router 负责成功分支的选择、排序和去重，宿主校验索引范围并负责连接、鉴权与密钥。Agent 在获准枚举工作区时才能匹配包内声明的标识文件，最多 16 个简单文件名。
+
+录制 OpenSky 工作流时，宿主过滤动作内容，签名包生成并编译草稿。若脱敏、空白规范化或截断会改变控件名，[录制器](../crates/desktop-assistant-resources/src/learning.rs)不把处理后的名称用作点击目标。滚动保留两个方向的分量。当前工作流只支持垂直滚动，含水平分量的动作无法保存为可回放步骤。
 
 端口以及受保护的操作集合也有兼容边界。修改能力实现、增加宿主尚不支持的操作或扩大受信任范围，仍需先发布宿主。CUA 助手和 Opensky 桌面程序沿用各自的签名程序、包标识和平台校验，不开放任意原生插件入口。
 
@@ -70,7 +72,7 @@ pkg=$(find "$work/releases" -name '*.agipkg' -print -quit)
 
 ### 单包和产品下载
 
-仓库的 27 个模块可组合成 22 个产品下载项。Agent、Plan 的 `.agibundle` 从签名的 v3 索引选择各成员的稳定版本，逐包核对签名和摘要，再签名分发。成员沿用各自的版本，升级一个成员无需重发同组模块。Automations 的 `.agipkg` 内嵌两个签名组件，更新组件会触发重新封装。下载页在任一选定成员被下架时隐藏整个产品，其他可用模块仍可从索引单独获取。
+市场可将独立模块组合成产品下载项。Agent、Plan 的 `.agibundle` 从签名的 v3 索引选择各成员的稳定版本，逐包核对签名和摘要，再签名分发。成员沿用各自的版本，升级一个成员无需重发同组模块。Automations 的 `.agipkg` 内嵌两个签名组件，更新组件会触发重新封装。下载页在任一选定成员被下架时隐藏整个产品，其他可用模块仍可从索引单独获取。
 
 用 `agistack-plugin bundle <signed-dir> --out-dir <new-dir> --key <publisher.key>` 构建离线产品。用 `agistack-plugin verify <distribution.agibundle> --trusted-keys <keys.json>` 校验来源。涉及本地配置和账本的 `plugin migrate` 由 `agistack-host` 持写锁执行，不能在同一配置运行时并行迁移。
 
@@ -181,7 +183,9 @@ AGISTACK_RESTRICTED_PROBE="$work/probe" cargo test --locked -p agistack-mcp --li
 
 ### UI 组合
 
-包可以在 `[ui]` 中声明 `binding = { version = 1, role = "standalone", target = "view", key = "workspace", provider = "StandaloneProvider" }`。示例角色归 Bot 包所有。宿主按已授权清单组装视图，Web 校验角色归属和导出，固定版本租约只读取其自己的绑定。旧包没有绑定时使用原有入口。改动旧客户端不认识的入口时，需在 `compatibility.required_capabilities` 加入 `ui:binding:v1`。
+包可以在 `[ui]` 中声明 `binding = { version = 1, role = "standalone", target = "view", key = "workspace", provider = "StandaloneProvider" }`。示例角色归 Bot 包所有。宿主按已授权清单组装视图，Web 校验角色归属、目标和导出。旧包没有绑定时使用原有入口。显式绑定无效时拒绝加载。改动旧客户端不认识的入口时，需在 `compatibility.required_capabilities` 加入 `ui:binding:v1`。
+
+Agent 会话和 Bot 独立页面分别按 `chat`、`standalone` 角色解析签名清单中的 `key`。即使包里还保留旧视图，新入口也按绑定选择视图。[已有页面和会话](../apps/web/src/plugins/packages/navigationAssembly.ts)在授权有效时沿用租约中的视图和模块。[浏览器用例](../tests/e2e/plugin_bound_views_ui.mjs)保留新旧视图，让旧入口主动报错，并检查会话连接与 Bot 启动。
 
 普通视图可以在包自己的 ESM 入口声明局部 Provider，键是清单里的视图 ID。宿主只解析当前授权视图对应的本地导出。该绑定在沙箱内取得当前插件的 SDK 和重新连接通知，不会取得专用页面桥或其他插件的导出。已有宿主指定的专用适配器和包级 provider 优先。
 
@@ -206,11 +210,17 @@ export const agistackUi = {
 3. 常规兼容更新沿用双版本机制。旧任务和界面仍持有旧版时，不能回收被占用的槽位。回退绑定当前发布修订号，重新检查旧包、发布者、权限和数据契约。普通安装请求不能绕过降级限制。
 4. 集群把升级审批和版本一起入队。执行副本验证签名及解包后的目录绑定，按当前安装和已授予权限重建预览，检查通过后用期望修订号提交目标配置。普通下载校验使用归档摘要。各副本独立验证并排空，切换期间可能短时运行不同版本，因此数据契约仍须双向可读。
 
-Cloud 在提交之前检查启用后的完整依赖图和两个会话版本的接口与权限。重复启用已安装的独占提供方、删除最后一个仍有消费者的提供方或提交不兼容的更新都会失败，期望修订保持不变。历史组合包只有父行时，从已验签的外层补齐成员。若同时存在独立安装的成员，保留其版本和来源，按修订条件解除旧的外层管理，避免重启后再次覆盖。
+### 市场预检与宿主准入
 
-市场预检按版本读取签名索引或已验签归档中的平台限制、能力、事件处理器、版本范围和协议。全新安装要求整条依赖链能在同一操作系统和宿主配置下运行。原地更新以同一渠道上一可见版本和保留包的当前版本为起点，检查各平台上可同时启用的提供方组合。已满足的可选依赖参与环检测。市场中存在另一提供方，不能作为替换已启用提供方的依据。
+[发布规划](../scripts/plugin-governance/release-dependencies.mjs)、[发布 PR 预览](../scripts/plugin-governance/candidate-index.mjs)和[合并索引检查](../scripts/check-market-publication.mjs)使用同一套 JavaScript 依赖规则。已发布版本从签名索引读取依赖元数据，缺失时由 Rust CLI 从已验签归档提取。预览读取待签名候选包，正式上传前用已签名候选包重新生成索引并检查。只有本地源码时，离线计划无法证明远端归档可复用。签署组合包前还须核对复用成员的远端可用性和摘要。
 
-批次逐包切换，每一步都要满足必需依赖、独占能力和无环约束。按安装组合选择可行顺序，按相反顺序回退。新增必需依赖须先安装兼容的提供方。切换期间保持其余绑定不变。静态预检无法获知旧版本混装、自定义实例或本地授权，宿主提交前还会检查实际启用图。签署组合包前，检查复用成员在远端发行中的可用性及归档摘要。正式写入前再次检查合并后的各版索引。测试流程见[签名市场用例](../tests/e2e/lib/delivery_cycle.mjs)和[双向切换用例](../tests/e2e/lib/delivery_transitions.mjs)。
+- 全新安装要求整条依赖链能在同一操作系统和宿主配置下运行。包版本范围和能力协议必须由同一个提供方满足。
+- 原地更新从上一可见版本和保留包出发。[离线检查](../scripts/plugin-governance/release-transitions.mjs)按平台枚举可同时启用的提供方组合，保留已绑定的提供方。已满足的可选依赖参与环检测。市场中的备选包不能代替已安装的绑定。
+- 批次须有逐包切换的可行顺序。每一步都检查必需依赖、独占能力、请求处理器和依赖环。新增必需依赖须先准备兼容的提供方。其余绑定保持不变时，可按相反顺序回退。
+
+静态市场看不到本机混装的历史版本、实例和授权。提交前，[Rust 宿主](../crates/plugins/src/lifecycle/install/parallel_checks.rs)独立校验已启用插件的依赖关系。[动态 Cloud](../crates/plugins/src/cluster_sync/dependencies.rs)先在预检中替换包清单，再展开全部启用实例，并核对并存会话版本的接口与权限。升级、回退和批量启停都要检查依赖实例别名的消费者。不兼容时拒绝提交，期望修订保持不变。
+
+[签名市场用例](../tests/e2e/lib/delivery_cycle.mjs)和[双向切换用例](../tests/e2e/lib/delivery_transitions.mjs)用同批归档对照发布端与宿主的决定，覆盖备选提供方掩盖的环、平台不相交、独占能力互换和新增能力冲突。允许的批次实际逐包升级并逆序回退。
 
 ### 宿主适配器退出
 
@@ -226,23 +236,39 @@ Linux AppImage、其他桌面发行包和 Cloud 运行镜像默认关闭旧业�
 
 分阶段构建时，使用 [prepare_delivery](../tests/e2e/lib/prepare_delivery.mjs) 生成同一提交的 `base/<短名>/`、`patch/<短名>/` 及 `negative/{workflows,cua,rightbar}/`，每个目录只放一个未签名归档。设置 `AGISTACK_E2E_DELIVERY_INPUTS` 指向其父目录。各插件单独使用锁文件编译，测试核对 ID、版本，并在隔离目录独立签名。不要跨提交复用归档。
 
-用本轮已签名归档执行[市场发布预览和写入前检查](../tests/e2e/lib/delivery_publication.mjs)，分别验证单件、批次和两种组合包更新。只读回环 HTTP 市场先仅展示基线。每轮只新增一个候选，重新签署索引，各副本分别刷新和验签。测试核对预检和安装时的实际下载、版本及摘要，在回退后撤下候选。另用本地包复现拒绝路径。密钥、模型服务、设备和远端文件服务均为隔离夹具，测试不会发布到生产市场。
+[市场预演](../tests/e2e/lib/delivery_publication.mjs)用本轮签名归档检查单包、批次和组合包更新。回环 HTTP 市场先展示原版，每轮只加入一个候选，重新签署索引，由各宿主刷新和验签。测试核对预检与安装的下载内容、版本和摘要，在回退后撤下候选。密钥、模型服务、设备和远端文件服务均用于隔离测试，不向生产市场发布。
 
-每个版本在固定进程上核对授权、当前和前代制品、修订及无关插件状态，并在原版、更新和回退后执行[业务用例](../tests/e2e/lib/delivery_business.mjs)。例如验证实际模型请求、项目推荐、工作流编辑、任务委派、工具结果和包内助手协议。MCP 检查程序摘要并发起实际调用。Automations 分别只更新 Workflows 和 Orchestration，另一个成员的槽位保持不变。解除管理后再独立更新并回退两个成员。
+将 `TEST_DATABASE_URL` 指向专用 PostgreSQL 测试库，再运行 `make test-plugin-matrix` 覆盖 Desktop 和[双副本动态 Cloud](../tests/e2e/plugin_cloud_delivery.mjs)。两端按清单筛选适用插件，分别签名。固定进程在原版、更新和回退后核对授权、制品、修订及无关插件状态，并执行[业务用例](../tests/e2e/lib/delivery_business.mjs)。
 
-运行 `make test-plugin-matrix` 覆盖 Desktop 和[双副本动态 Cloud](../tests/e2e/plugin_cloud_delivery.mjs)。两端按清单筛选适用插件，各自签名并核验索引。Cloud 使用专用 PostgreSQL 和临时 MinIO。冻结一个副本期间提交多个修订，恢复后在连续工作流调用下检查版本和配置收敛。每次回退后，Desktop 用独立数据快照冷启动，Cloud 从空目录连接共享存储重建，检查旧会话、已有业务记录和新调用。另行注入旧版双槽、只有父行和混合独立成员的历史项目。
+| 用例 | 核对内容 |
+| --- | --- |
+| Workflows 与 Automations | 独立安装、受管和解管后均要创建并执行工作流。组合包分别更新 Workflows 和 Orchestration，另一成员的槽位保持不变 |
+| CUA | 每阶段用新的应用 ID 提交拒绝决定。Desktop 读回新旧记录，Cloud 要返回 403 且不写入记录 |
+| Rightbar | [Chrome](../tests/e2e/lib/delivery_client.mjs) 加载当前租约的组件，展开和关闭侧栏并操作设置 |
+| OpenSky | `standalone` 作业用模拟设备和两版已验签的 Wasm 验证录制、草稿、保存和回放 |
 
-Workflows 在单独安装、由 Automations 管理、解除管理后单独更新三种路径上验证新建与执行。额外签署一个创建接口故意返回 400 的测试补丁，要求业务探针准确检出指定错误，回退后重新创建并执行成功。
+另签署故障补丁，分别让工作流创建返回指定的 400 错误、CUA 决策返回 404、Rightbar 渲染抛出指定异常。测试必须识别对应故障，回退后继续验证业务操作。
 
-每个阶段都用新的应用 ID 执行 CUA 决策。Desktop 检查已有拒绝记录，Cloud 校验禁止写入。Rightbar 用 Chrome 加载当前租约的组件、展开和关闭侧栏。两个额外签名故障包分别让决策返回 404 和组件抛出指定错误，测试必须准确识别。浏览器用例还验证 Agent 和 Bot 在原视图仍存在时切换绑定。OpenSky 使用模拟设备和两版已验签的 Wasm 验证录制、草稿、保存和回放。
+### 副本切换与冷启动
 
-每次回退后，Desktop 从文件副本和 SQLite 备份启动新进程，Cloud 从空本地目录加入共享存储。检查旧会话、设备 ID、任务板、计划及工作流结果，再发起新操作。Cloud 在副本暂停、追赶和回退期间按时发起编号调用。在两端确认修订和运行状态后再次读回每次调用的运行标识、输入和输出。该测试覆盖单副本故障，未模拟全站断电。
+Cloud 副本共享测试库和临时 MinIO。[连续性用例](../tests/e2e/lib/delivery_continuity.mjs)在一个副本暂停期间向健康端按时发送编号工作流，覆盖安装、配置和版本写入，随后检查恢复的副本是否追上目标修订。延迟包括创建会话和执行工作流。回退时让模拟模型延迟回复两端的在途请求，直到期望修订和各副本实际修订一致。两端按会话独立读回运行 ID、状态和步骤输出，更换副本后再次核对。另用[多实例用例](../tests/e2e/lib/delivery_dependencies.mjs)验证升级或回退被拒后消费者仍在运行，并演练修复旧的不一致状态。
 
-运行 `AGISTACK_DELIVERY_BUILD=release make test-plugin-matrix` 构建 Linux x64 AppImage 和 Dockerfile 的 runtime 镜像。Desktop 从解包目录启动 Electron 做 Browser 和 LSP 首次安装测试，另用空白配置、默认种子和同批签名包在[固定 Electron 主窗口](../tests/e2e/lib/delivery_shell.mjs)经由真实 HTTP 市场逐包升级和回退。逐包业务和冷读矩阵直接运行解包目录中的宿主及工作进程。迁移宿主还会排空旧模型流，切换模型和 Agent 包，随后由 AppImage 中关闭旧服务的宿主读取同一会话和附件并继续对话。Cloud 用固定镜像 ID 和发行入口启动副本。CI 分开构建并传递镜像、旧宿主和历史包。两个发行宿主都要求服务契约为空。另用 `AGISTACK_DELIVERY_BUILD=migration make test-plugin-matrix` 验证临时兼容宿主。准备环境见 [CI 维护指南](ci-performance.md)。
+逐包业务测试每次回退后，Desktop 从文件副本和 SQLite 备份启动新进程，Cloud 从空本地目录加入共享存储。测试按原标识检查会话、设备、任务板、计划和工作流结果，再发起新操作。这些用例验证恢复点和单副本故障，未模拟全站断电或并发写入时的原子快照。
 
-发行 CI 用两个空库分别执行至 0020 和 0021，写入历史业务数据、授权、停用状态及已有退役记录。随后用发行镜像连续迁移两次，验证数据保留、退役写入限制及重装修订号。手动运行时可同时设置 `TEST_HISTORY_DATABASE_URL` 与 `TEST_RETIREMENT_DATABASE_URL`，两者及主库须相互独立。
+### Linux x64 发行制品与历史迁移
 
-发行测试额外从 `c6711c96f` 编译旧 Cloud 宿主、CLI、Agent 和两个组合包成员，现场签名。用旧版本公开接口分别安装只有父包、已有独立成员、含待审批任务及成员版本不同的项目，关闭旧进程后用两个空目录的新副本恢复，断言只推进一次期望修订、安装身份和摘要保留、启用状态及管理归属正确。此路径不直接写安装表。CI 用独立数据库运行历史项目，因为同一数据库内其他项目仍持有插件时，不会产生最后一个使用方的退役记录。本地可用 `TEST_HISTORY_DATABASE_URL` 指定额外的空测试库。只提供一个测试库时，历史项目在退役检查完成后创建。手动运行需在本地拥有该 Git 提交、Xvfb、Chrome 和 Pyright。
+运行 `AGISTACK_DELIVERY_BUILD=release make test-plugin-matrix` 使用[实际打包的发行制品](../scripts/package-delivery-products.sh)。这组打包、安装和业务验证限于 Linux x64。其他平台能否安装和运行，仍需在目标系统上验证。准备环境见 [CI 维护指南](ci-performance.md)。
+
+- Desktop 解包 AppImage，启动 Electron 验证 Browser 和 LSP 首次安装。另用空白配置和默认种子，通过[同一 Electron 主窗口](../tests/e2e/lib/delivery_shell.mjs)逐包更新和回退，检查 Rightbar 布局租约切换。逐包业务和冷启动测试直接运行解包目录中的宿主及工作进程。
+- Cloud 按固定镜像 ID 和 Dockerfile 的 `runtime` 入口启动副本。发行宿主均要求旧服务契约为空。
+- [旧服务切换](../tests/e2e/plugin_stream_upgrade.mjs)先用带适配器的临时宿主停止接收新的模型路由请求，排空在途流，切换 LLM Router 和 Agent。随后停止临时宿主，用 AppImage 中的宿主打开同一目录，核对会话事件、附件内容和制品修订并继续对话。单独测试兼容宿主可用 `AGISTACK_DELIVERY_BUILD=migration make test-plugin-matrix`。
+
+发行 CI 分别验证数据库结构升级和旧项目恢复。
+
+1. [数据库迁移](../crates/storage-pg/tests/delivery_migration.rs)将两个空库分别迁移至 0020 和 0021，再写入业务数据、配置、授权和停用实例。0021 库另写退役记录。使用发行镜像迁移至 0022 并重跑迁移，检查原有记录、退役后的写入限制和重装后的修订号。手动运行这项检查需同时设置 `TEST_HISTORY_DATABASE_URL` 和 `TEST_RETIREMENT_DATABASE_URL`，两个空库与主库 `TEST_DATABASE_URL` 须彼此独立。
+2. [旧项目恢复](../tests/e2e/lib/delivery_history.mjs)在已迁移的数据库上运行。从 `c6711c96f` 构建旧 Cloud 宿主、CLI 和插件，用旧宿主的公开接口创建历史项目，覆盖仅安装父包、已有部分或全部独立成员、独立成员与内嵌版本不同的情形。旧进程退出后，新副本从空目录启动。只有父包时补齐并停用成员，已有独立成员时解除父包管理，保留原安装身份、版本和摘要。测试核对期望修订只推进一次。仅有 Workflows 独立安装的项目还保留一项待审批工作流，新副本用原运行 ID 和审批标识完成审批，两端读回结果。
+
+本地仅提供主库时，历史项目在退役检查结束后创建。手动构建旧宿主需要本地已有该 Git 提交。发行测试还需 Xvfb、Chrome 和 Pyright。
 
 ### 在本机验证切换
 
