@@ -177,9 +177,10 @@ export async function verifyFaults({
     }
   });
   const release = await primary.view(agent);
-  await continuity.during(async () => {
-    await applied(await post(control(agent)+'/rollback/'+release.revision),'restore agent after lag');
-  });
+  await continuity.rollback(
+    () => post(control(agent)+'/rollback/'+release.revision),
+    task => applied(task,'restore agent after lag'),
+  );
   const restored = desired(store);
   await coldReplica(replicas,start,synced)('after-catch-up-rollback');
   assert.deepEqual(desired(store),restored);

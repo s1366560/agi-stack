@@ -15,11 +15,12 @@ export async function workflowContinuity(replicas, mock) {
   const runs = new Set();
   const seen = [];
   const sent = [];
-  mock.setDefaultTurn(({body}) => {
+  function answer({body}) {
     const tag = JSON.stringify(body.messages).match(/handoff-[a-f0-9-]+-seq-\d+-end/)?.[0];
     seen.push(tag);
     return {text:'done-'+tag};
-  });
+  }
+  mock.setDefaultTurn(answer);
   async function prepare(replica) {
     const {session_id} = await replica.host.createSession({title:'Handoff'},replica.auth);
     return async () => {
@@ -47,6 +48,20 @@ export async function workflowContinuity(replicas, mock) {
     assert.deepEqual([...seen].sort(),[...sent].sort(),'missing or replayed consumer request');
     assert.equal(runs.size,sent.length);
   };
+  async function during(operation, firstRequest) {
+    let done = false;
+    const moving = operation().finally(()=>{done=true;});
+    // Keep submitting independently of the queued request and the other
+    // replica. Bound concurrent work, and fail even a single stalled turn.
+    async function pump(replica) {
+      do {
+        await sample(replica);
+        await delay(150);
+      } while (!done);
+    }
+    await Promise.all([moving,firstRequest,...replicas.map(pump)]);
+    await checkBoth();
+  }
   await checkBoth();
   const first = await prepare(replicas[1]);
   return {
@@ -57,19 +72,34 @@ export async function workflowContinuity(replicas, mock) {
       response.catch(()=>{});
       return response;
     },
-    async during(operation, firstRequest) {
-      let done = false;
-      const moving = operation().finally(()=>{done=true;});
-      // Keep submitting independently of the queued request and the other
-      // replica. Bound concurrent work, and fail even a single stalled turn.
-      async function pump(replica) {
-        do {
-          await sample(replica);
-          await delay(150);
-        } while (!done);
+    during,
+    async rollback(publish, confirm) {
+      // Even a fast local rollback must cross a real consumer invocation on
+      // each replica. Hold both upstream replies until the server accepts it.
+      const submit = await Promise.all(replicas.map(prepare));
+      const gate = Promise.withResolvers();
+      const entered = submit.map(() => Promise.withResolvers());
+      mock.enqueueTurns(entered.map(ready => async request => {
+        const response = answer(request);
+        ready.resolve();
+        await gate.promise;
+        return response;
+      }));
+      const pending = Promise.all(submit.map(send => send()));
+      try {
+        const held = await Promise.race([
+          Promise.all(entered.map(ready => ready.promise)).then(() => true),
+          pending.then(() => false),
+        ]);
+        assert.ok(held,'workflows bypassed the model gate');
+        await during(async () => {
+          const task = await publish();
+          gate.resolve();
+          await confirm(task);
+        }, pending);
+      } finally {
+        gate.resolve();
       }
-      await Promise.all([moving,firstRequest,...replicas.map(pump)]);
-      await checkBoth();
     },
     async finish() {
       await checkBoth();
