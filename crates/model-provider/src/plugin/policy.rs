@@ -104,6 +104,7 @@ pub(super) fn legacy_probe(models: Vec<(&str, bool)>, status: Option<u16>) -> (V
         .map(|(id, _)| id.to_owned())
         .collect();
     ids.sort();
+    ids.dedup();
     let fallback = !ids.is_empty() && matches!(status, Some(404 | 405));
     (ids, fallback)
 }

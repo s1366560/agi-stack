@@ -129,8 +129,6 @@ pub(crate) async fn list_openai_models(config: &LlmProviderConfig) -> CoreResult
             }
         }
     }
-    models.sort();
-    models.dedup();
     Ok(models)
 }
 

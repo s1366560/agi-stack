@@ -173,19 +173,17 @@ pub fn register_llm_routes(
                     };
                     let probe = probe_provider_models(&cfg).await;
                     let status = probe.as_ref().err().and_then(probe_error_http_status);
-                    let (catalog_models,fallback) = if probe.as_ref().is_ok_and(|rows| !rows.is_empty()) {
-                        (Vec::new(),false)
-                    } else {
-                        match super::routing::probe(&h, catalog.provider(lookup_id), status).await {
+                    let live = probe.as_deref().unwrap_or_default();
+                    let (selected_models, fallback) =
+                        match super::routing::probe(&h, catalog.provider(lookup_id), status, live).await {
                             Ok(decision) => decision,
                             Err(e) => return PluginHttpResponse::error(503,e),
-                        }
-                    };
+                        };
 
                     match probe {
                         Ok(live_models) => {
                             let verified = !live_models.is_empty();
-                            let count = live_models.len();
+                            let count = selected_models.len();
                             PluginHttpResponse::ok_json(&TestLlmResponse {
                                 connection_verified: Some(verified),
                                 ok: true,
@@ -197,7 +195,7 @@ pub fn register_llm_routes(
                                 } else {
                                     "No live models returned. Connection unverified.".to_string()
                                 },
-                                available_models: if verified { live_models } else { catalog_models },
+                                available_models: selected_models,
                             })
                         }
                         Err(err) => {
@@ -212,7 +210,7 @@ pub fn register_llm_routes(
                                     message: format!(
                                         "Endpoint '{prov_id}' ({model_id}) does not expose /models. Catalog only, connection unverified."
                                     ),
-                                    available_models: catalog_models,
+                                    available_models: selected_models,
                                 })
                             } else {
                                 PluginHttpResponse::ok_json(&TestLlmResponse {
@@ -222,7 +220,7 @@ pub fn register_llm_routes(
                                     model: model_id,
                                     latency_ms: started.elapsed().as_millis() as u64,
                                     message: err_text,
-                                    available_models: catalog_models,
+                                    available_models: selected_models,
                                 })
                             }
                         }

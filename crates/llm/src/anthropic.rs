@@ -99,8 +99,6 @@ impl AnthropicClient {
                 }
             }
         }
-        models.sort();
-        models.dedup();
         Ok(models)
     }
 

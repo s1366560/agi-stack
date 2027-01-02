@@ -210,6 +210,7 @@ async fn probe_can_only_reorder_public_catalog_rows() {
             &Discovery(json!({"rows":rows,"fallback":true})),
             Some(provider),
             Some(405),
+            &[],
         )
         .await
     };
@@ -225,4 +226,45 @@ async fn probe_can_only_reorder_public_catalog_rows() {
     ] {
         assert!(choose(invalid).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn live_probe_preserves_row_identity_but_never_projects_private_identifiers() {
+    #[derive(Clone, Debug)]
+    struct Live(Value);
+    #[async_trait::async_trait]
+    impl ModelPolicy for Live {
+        async fn apply(&self, op: &str, input: Value) -> CoreResult<Value> {
+            assert_eq!(op, "model.probe");
+            assert_eq!(input["live"], true);
+            let rows = input["models"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[1], rows[2]);
+            assert!(rows[0]["id"].as_str() > rows[1]["id"].as_str());
+            assert!(!input.to_string().contains("private"));
+            Ok(json!({"rows":self.0,"fallback":true}))
+        }
+    }
+    #[async_trait::async_trait]
+    impl ProviderKeys for Live {
+        async fn provider_key(&self, _: &str) -> Option<String> {
+            panic!("a completed probe cannot consult credentials")
+        }
+        fn decision_policy(&self) -> Option<Arc<dyn ModelPolicy>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+    let live = ["private-z", "private-a", "private-a"].map(str::to_owned);
+    let choose = async |rows: Value| probe(&Live(rows), None, None, &live).await;
+    assert_eq!(
+        choose(json!([0])).await.unwrap(),
+        (vec![live[0].clone()], false)
+    );
+    assert_eq!(
+        choose(json!([2, 0])).await.unwrap(),
+        (vec![live[2].clone(), live[0].clone()], false)
+    );
+    assert_eq!(choose(json!([])).await.unwrap(), (vec![], false));
+    assert!(choose(json!([1, 1])).await.is_err());
+    assert!(choose(json!([3])).await.is_err());
 }

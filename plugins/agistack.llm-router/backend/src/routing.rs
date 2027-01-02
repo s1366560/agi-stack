@@ -65,6 +65,11 @@ pub(super) fn decide(operation: &str, input: Value) -> Result<Value, &'static st
                 .filter(|&i| models[i]["chat"] == true)
                 .collect();
             rows.sort_by_key(|&i| models[i]["id"].as_str());
+            if input["live"] == true {
+                // The transport projects one opaque lexical key per response row,
+                // in wire order. The guest owns selection and duplicate policy.
+                rows.dedup_by_key(|&mut i| models[i]["id"].as_str());
+            }
             let fallback = !rows.is_empty() && matches!(input["status"].as_u64(), Some(404 | 405));
             Ok(json!({"rows":rows,"fallback":fallback}))
         }
@@ -180,4 +185,13 @@ fn discovery_is_ordered_and_only_missing_endpoints_allow_catalog_fallback() {
         assert_eq!(choice["rows"], json!([1, 0]));
         assert_eq!(choice["fallback"], matches!(status, 404 | 405));
     }
+}
+
+#[test]
+fn signed_discovery_decides_order_and_uniqueness_for_live_rows() {
+    let input = json!({"live":true, "models":[
+        {"id":"1","chat":true}, {"id":"0","chat":true}, {"id":"0","chat":true}
+    ]});
+    let reply = decide("model.probe", input).unwrap();
+    assert_eq!(reply, json!({"rows":[1,0],"fallback":false}));
 }
