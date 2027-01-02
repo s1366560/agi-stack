@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "20270106-orchestration-journal",
+  "summary": "Keep schedule writes on owner-wide journal comparisons with the updated SDK.",
+  "changes": [
+    {
+      "plugin_id": "agistack.orchestration",
+      "bump": "patch",
+      "reason": "Use the compatible request defaults and retain whole-state writes for schedule changes."
+    }
+  ]
+}

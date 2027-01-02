@@ -165,7 +165,7 @@ pub(super) async fn mutate_journal<T>(
                     append,
                     trim: Vec::new(),
                     admit_policy: false,
-                    expires_at_ms: None,
+                    ..Default::default()
                 },
             )
             .await?;

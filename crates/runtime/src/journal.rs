@@ -6,6 +6,8 @@ use crate::{
 use async_trait::async_trait;
 use std::sync::{Arc, RwLock};
 
+#[cfg(test)]
+mod channel_tests;
 mod guest_abi;
 mod publication;
 #[cfg(test)]

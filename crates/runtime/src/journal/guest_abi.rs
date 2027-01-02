@@ -242,6 +242,7 @@ impl ScopedHostApi {
 
 /// Host-attested policy admission context for standalone `[runtime.policy_retention]`
 /// Wasm guests. Never supplied by the guest payload.
+#[derive(Clone, Copy)]
 pub struct GuestPolicyCommitContext<'a> {
     pub host: &'a ScopedHostApi,
     pub current_artifact: Option<&'a str>,
@@ -323,7 +324,11 @@ impl ScopedJournal {
         Ok(self
             .load(tenant, user)
             .await?
-            .map(|(revision, body)| AbiJournalLoad { revision, body }))
+            .map(|(revision, body)| AbiJournalLoad {
+                revision,
+                body,
+                channel_compare: true,
+            }))
     }
 
     pub async fn page_guest(
@@ -361,6 +366,90 @@ impl ScopedJournal {
     }
 
     pub async fn compare_and_append_guest(
+        &self,
+        tenant: &str,
+        user: &str,
+        batch: AbiJournalAppendBatch,
+        policy_ctx: Option<GuestPolicyCommitContext<'_>>,
+    ) -> RuntimeResult<AbiJournalAppendResult> {
+        let Some(expected) = batch.expected_channel_seq else {
+            return self.append_once(tenant, user, batch, policy_ctx).await;
+        };
+        let first = batch.append.first().ok_or_else(denied)?;
+        let channel = first.channel.clone();
+        let category = first.category.clone();
+        let proposed = batch.expected_revision.checked_add(1).ok_or_else(denied)?;
+        if expected < 0
+            || expected > batch.expected_revision
+            || channel.is_empty()
+            || category.is_empty()
+            || !batch.trim.is_empty()
+            || batch
+                .append
+                .iter()
+                .any(|row| row.channel != channel || row.seq != proposed)
+        {
+            return Err(denied());
+        }
+
+        // A revision covers every channel owned by this principal. Rebase only
+        // an append to the same unchanged channel, never an edit to owner state.
+        // Load before paging so the final CAS also covers the observed claim.
+        let missed = AbiJournalAppendResult {
+            committed: false,
+            committed_revision: None,
+        };
+        let mut batch = batch;
+        let mut attempted = None;
+        for _ in 0..16 {
+            let Some((revision, body)) = self.load(tenant, user).await? else {
+                return Ok(missed);
+            };
+            if revision < batch.expected_revision
+                || body != batch.body
+                || attempted == Some(revision)
+            {
+                return Ok(missed);
+            }
+            let previous = self
+                .page(
+                    tenant,
+                    user,
+                    JournalQuery {
+                        category: category.clone(),
+                        channel: channel.clone(),
+                        through: i64::MAX,
+                        reverse: true,
+                        limit: 1,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if previous.first().map_or(0, |row| row.seq) != expected {
+                return Ok(missed);
+            }
+            let seq = revision.checked_add(1).ok_or_else(denied)?;
+            batch.expected_revision = revision;
+            for entry in &mut batch.append {
+                entry.seq = seq;
+            }
+            // Reauthorize policy admission and preserve the original expiry on
+            // every attempt, including commits following another writer.
+            let result = self
+                .append_once(tenant, user, batch.clone(), policy_ctx)
+                .await?;
+            if result.committed {
+                return Ok(AbiJournalAppendResult {
+                    committed: true,
+                    committed_revision: Some(seq),
+                });
+            }
+            attempted = Some(revision);
+        }
+        Ok(missed)
+    }
+
+    async fn append_once(
         &self,
         tenant: &str,
         user: &str,
@@ -461,6 +550,9 @@ impl ScopedJournal {
                 },
             )
             .await?;
-        Ok(AbiJournalAppendResult { committed })
+        Ok(AbiJournalAppendResult {
+            committed,
+            committed_revision: None,
+        })
     }
 }

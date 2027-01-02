@@ -176,6 +176,7 @@ pub(super) async fn commit_run(
     let mut claim = crate::contention::CheckpointRetry::new(expected_seq);
     loop {
         let loaded = host.journal_load(perm).await?;
+        let channel_compare = loaded.as_ref().is_some_and(|head| head.channel_compare);
         let (rev, state_body) = match loaded {
             Some(l) => (l.revision, l.body),
             None => (0, "{}".to_owned()),
@@ -208,6 +209,7 @@ pub(super) async fn commit_run(
                 perm,
                 AbiJournalAppendBatch {
                     expected_revision: rev,
+                    expected_channel_seq: channel_compare.then_some(expected_seq),
                     body: state_body,
                     append,
                     trim: Vec::new(),
@@ -217,6 +219,12 @@ pub(super) async fn commit_run(
             )
             .await?;
         if res.committed {
+            if channel_compare {
+                return res
+                    .committed_revision
+                    .filter(|actual| *actual >= seq)
+                    .ok_or_else(|| PluginError::new("storage", "missing checkpoint revision"));
+            }
             return Ok(seq);
         }
         claim.after_miss(host.clock_now_ms().await?, expires_at_ms)?;

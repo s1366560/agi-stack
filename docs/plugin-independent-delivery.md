@@ -144,6 +144,12 @@ requires = { "capability:search" = 2 }
 
 同时声明 `host_port:task`、`host_port:task_request:v1` 及实际使用的权限。通过 `host.task` 的 `request_start` 提交请求，`request_poll` 取结果，`request_call` 向同一服务发出跟进请求，`request_ack` 释放终态。父请求已完成但尚未确认时，子请求可用 `parent_task_id` 继承原执行上下文。先拿到子请求的启动确认，再释放父请求。相同任务号不能改变请求内容。超时上限为一小时，终态最多保留五分钟。取消通知只用于请求停止，最终状态取自原请求。宿主重启后用业务日志恢复，不能凭内存中缺少任务就再次发送消息。
 
+### 并发写入插件日志
+
+同一用户的多个任务共用日志修订号。[Workflows](../plugins/agistack.workflows/backend/src/guest/journal.rs) 首次写入时按整份日志的修订号提交。只有在 `journal_load` 返回 `channel_compare=true` 时，才使用 `expected_channel_seq` 核对首条记录所属类别和通道的最新序号。其他任务写入后，宿主可以重新读取日志并提交本批记录。插件用返回的 `committed_revision` 继续写入，原业务步骤不会重跑。
+
+这条路径只允许在同一通道追加记录。共享状态必须保持不变，不能同时裁剪日志。宿主每次重试都重新校验权限与策略，沿用原始到期时间。更新调度状态等整份日志的变更仍需按原修订号提交。旧宿主或旧插件继续使用原有的整份日志比较方式。
+
 ### 受限原生进程
 
 [原生示例](../scripts/examples/restricted-mcp) 使用 Linux 桌面端签名 MCP stdio。需要已启用 MCP、可用的 `/usr/bin/bwrap`、用户命名空间和 `host_port:restricted_stdio`。下例构建 Linux x86_64 变体，正式发布还要构建 AArch64。构建脚本检查目标架构与静态 ELF，程序按目标写入签名包。
