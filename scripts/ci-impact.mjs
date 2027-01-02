@@ -680,11 +680,14 @@ export function planCiImpact({
   if (reasons.length === 0) reasons.push('docs/metadata-only change');
 
   const deliveryProduct = files.some(file => [
+    'apps/web/package.json', 'apps/desktop/package.json', '.dockerignore',
+    'crates/storage-pg/tests/delivery_migration.rs',
     'Dockerfile', '.github/workflows/desktop-release.yml', '.github/workflows/plugin-market-index.yml',
     'scripts/desktop-linux-host.sh', 'scripts/package-delivery-products.sh',
     'scripts/build-delivery-history.sh',
     'scripts/desktop-delivery-language-server.sh', '.github/workflows/signed-delivery.yml',
-  ].includes(file));
+  ].includes(file) || file.startsWith('crates/storage-pg/migrations/') ||
+    file.startsWith('apps/web/src/host/') || file.startsWith('apps/web/src/plugins/packages/'));
   const runSignedCatalog = signedSuites.has('catalog');
   const runSignedSessions = signedSuites.has('sessions');
   const runSignedAutomation = signedSuites.has('automation');

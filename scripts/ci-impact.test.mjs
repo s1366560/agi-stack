@@ -220,7 +220,7 @@ test('planCiImpact skips heavy jobs for docs-only, pure-script, web-only, and de
   assert.equal(desktop.frontend_scope, 'desktop_only');
   assert.equal(desktop.run_rust, false);
   assert.equal(desktop.run_rust_lint_wasm, false);
-  assert.equal(desktop.run_plugin_host, false);
+  assert.equal(desktop.run_plugin_host, true);
 
   const mixedFrontend = planCiImpact({
     repoRoot: REPO_ROOT,
