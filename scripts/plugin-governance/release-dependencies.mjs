@@ -42,7 +42,7 @@ export function compatibleProviders(providers, dep, getVersion, consumerId) {
   return [...(providers.ids.get(dep.target) ?? [])].filter((id) => {
     const version = getVersion(id);
     const delivery = providers.plugins.get(id)?.manifest?.delivery;
-    return id !== consumerId && version
+    return version
       && (required === undefined || delivery?.provides?.[dep.target] === required)
       && (!dep.version_range || trySatisfiesRange(version, dep.version_range).matched);
   });
@@ -214,7 +214,12 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
         }
       }
       if (dep.optional && unavailable.get(id) !== dep.target) continue;
-      if (compatibleProviders(providers, dep, usable, plugin.id).length) continue;
+      if (compatibleProviders(providers, dep, usable, plugin.id).length) {
+        if (unavailable.get(id) !== dep.target) continue;
+        issues.push({ code: 'BLOCK_PROVIDER_CONFLICT', plugin_id: plugin.id,
+          message: `${plugin.id} cannot install ${dep.target} without a cycle or conflicting provider` });
+        continue;
+      }
       const candidates = [...(providers.ids.get(dep.target) ?? [])].filter(usable).map(id => `${id}@${version(id)}`);
       issues.push({
         code: candidates.length ? 'BLOCK_DEPENDENCY_RANGE_INCOMPATIBLE' : 'BLOCK_MISSING_DEPENDENCY',
@@ -224,10 +229,12 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
     }
   }
   if (view) {
+    const predecessors = new Map();
     for (const provider of view.published) {
       const pkg = source.packages[provider];
       const prior = previousVersion(pkg, provider, version(provider), view.policy);
       const previous = pkg?.dependency_metadata?.[prior];
+      if (previous) predecessors.set(provider, { id: provider, version: prior, manifest: previous, dependencies: previous.dependencies });
       for (const id of retained) {
         if (!version(id)) continue;
         const target = lostBinding(providers.plugins.get(id), provider, previous, prior, providers, version);
@@ -237,8 +244,39 @@ export function checkReleaseDependencies(inventory, versions, deferredIds, basel
         }
       }
     }
+    const blocked = blockedOrder(predecessors, providers, version);
+    if (blocked) issues.push({ code: 'BLOCK_PROVIDER_TRANSITION', plugin_id: blocked,
+      message: `${blocked} requires a simultaneous provider and consumer transition` });
   }
   return issues;
+}
+
+// A batch still installs one package at a time. Old callers may have to
+// change first. Conversely a new caller may need the new provider first.
+// These ordering constraints also permit rollback in the reverse order.
+function blockedOrder(previous, providers, version) {
+  if (previous.size < 2) return;
+  const prior = id => previous.get(id)?.version;
+  const old = indexProviders({ byId: previous }, prior, new Set());
+  const pending = new Map([...previous.keys()].map(id => [id, new Set()]));
+  for (const [provider, original] of previous) {
+    const next = providers.plugins.get(provider);
+    for (const [id, consumer] of previous) {
+      if (id === provider) continue;
+      if (lostBinding(consumer, provider, original.manifest, prior(provider), providers, version)) {
+        pending.get(provider).add(id);
+      }
+      if (lostBinding(providers.plugins.get(id), provider, next.manifest, version(provider), old, prior)) {
+        pending.get(id).add(provider);
+      }
+    }
+  }
+  while (pending.size) {
+    const ready = [...pending].find(([, dependencies]) => !dependencies.size);
+    if (!ready) return pending.keys().next().value;
+    pending.delete(ready[0]);
+    for (const dependencies of pending.values()) dependencies.delete(ready[0]);
+  }
 }
 
 // The host allows only one active provider. A catalog alternative cannot
@@ -287,6 +325,7 @@ export function checkCatalogReleases(index, added, state) {
   const { unavailable, providers, versions, opaque } = catalogGraph(index, added);
   const previous = [];
   for (const { id, version } of added) {
+    if (opaque.has(id)) throw new Error(`${id}@${version} requires unavailable provider metadata`);
     if (unavailable.has(id)) throw new Error(`${id}@${version} requires unavailable provider ${unavailable.get(id)}`);
     const known = state?.packages?.[id]?.exported_versions;
     if (!known?.length) continue;
@@ -299,6 +338,10 @@ export function checkCatalogReleases(index, added, state) {
   if (!previous.length) return;
   const old = catalogGraph(index, previous);
   const before = old.unavailable;
+  const predecessors = new Map(previous.filter(({ id }) => !before.has(id) && !old.opaque.has(id))
+    .map(({ id, version }) => [id, { ...old.providers.plugins.get(id), version }]));
+  const blocked = blockedOrder(predecessors, providers, id => versions.get(id));
+  if (blocked) throw new Error(`${blocked} requires a simultaneous provider and consumer transition`);
   for (const { id: provider, version: prior } of previous) {
     const previousManifest = old.providers.plugins.get(provider).manifest;
     for (const [id, consumer] of providers.plugins) {
@@ -318,8 +361,6 @@ export function checkCatalogReleases(index, added, state) {
   }
 }
 
-// Construct the least set with a valid installation order. Removing only
-// missing edges leaves mutual providers supporting one another indefinitely.
 // Absent or incompatible optional providers impose no constraints. When
 // present and installable, the host walks them exactly like mandatory edges
 // during cycle checks. Determine that set before resolving optional edges.
@@ -347,27 +388,44 @@ function unusableProviders(providers, versions, opaque = new Set()) {
   return solve(providers, versions, opaque, (_, dep) => cyclic.has(dep));
 }
 
+// A dependency tree must fit in one running host. Independent reachability
+// of each edge is insufficient when two paths select different providers for
+// the same capability. Try alternatives only when they can coexist with all
+// earlier choices. Backtrack on conflict and stop at the first valid closure.
 function solve(providers, versions, opaque, follows) {
-  const available = new Map();
   const missing = new Map();
-  const version = id => available.get(id);
-  let changed;
-  do {
-    changed = false;
-    for (const [id, selected] of versions) {
-      if (!selected || available.has(id)) continue;
-      const dependencies = providers.plugins.get(id)?.dependencies ?? [];
-      const blocker = dependencies.find(dep => (!dep.optional || follows(id, dep))
-        && !compatibleProviders(providers, dep, version, id).length);
-      if (blocker) {
-        missing.set(id, blocker.target);
-      } else {
-        missing.delete(id);
-        if (opaque.has(id)) continue;
-        available.set(id, selected);
-        changed = true;
+  const version = id => opaque.has(id) ? null : versions.get(id);
+  for (const [root, selected] of versions) {
+    if (!selected || opaque.has(root)) continue;
+    let blocker;
+    function* install(id, ancestors, installed) {
+      if (ancestors.has(id)) return;
+      if (installed.has(id)) {
+        yield installed;
+        return;
       }
+      const plugin = providers.plugins.get(id);
+      const keys = targets(id, plugin?.manifest);
+      if (keys.some(key => installed.has(key))) return;
+      const bound = new Map(installed);
+      for (const key of keys) bound.set(key, id);
+      const path = new Set(ancestors).add(id);
+      const dependencies = (plugin?.dependencies ?? []).filter(dep => !dep.optional || follows(id, dep));
+      function* extend(i, current) {
+        if (i === dependencies.length) {
+          yield current;
+          return;
+        }
+        const dep = dependencies[i];
+        if (id === root) blocker = dep.target;
+        for (const candidate of compatibleProviders(providers, dep, version, id)) {
+          if (current.has(dep.target) && current.get(dep.target) !== candidate) continue;
+          for (const next of install(candidate, path, current)) yield* extend(i + 1, next);
+        }
+      }
+      yield* extend(0, bound);
     }
-  } while (changed);
+    if (install(root, new Set(), new Map()).next().done) missing.set(root, blocker);
+  }
   return missing;
 }

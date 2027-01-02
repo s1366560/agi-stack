@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkReleaseDependencies, unavailableCatalogConsumers } from './release-dependencies.mjs';
+import { checkCatalogReleases, checkReleaseDependencies, unavailableCatalogConsumers } from './release-dependencies.mjs';
 import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
 
 function fixture() {
@@ -87,7 +87,9 @@ test('only dependency chains with an acyclic installation order can serve new co
   const other = { id: 'other', manifest: { provides: ['capability:tools'] }, dependencies: [] };
   inventory.byId.set('other', other);
   versions.set('other', '2.0.1');
-  assert.deepEqual(check(), []);
+  // The consumer can run with the alternative alone. The original provider
+  // cannot install that alternative alongside itself to break its own cycle.
+  assert.deepEqual(check(), ['event-client', 'provider']);
   versions.set('other', '1.0.0');
   assert.deepEqual(check(), ['consumer', 'event-client', 'provider']);
 });
@@ -113,4 +115,58 @@ test('an already exported prefix of a batch still binds its original pre-upgrade
   assert.deepEqual(check(), []);
   pkg.version_digests['1.0.0'] = 'f'.repeat(64);
   assert.ok(check().some(issue => issue.code === 'BLOCK_UNVERIFIED_DEPENDENCY'));
+});
+
+test('optional self bindings close cycles only when the version matches', () => {
+  const dep = { target: 'capability:loop', optional: true };
+  const index = { packages: [{ id: 'self', version: '1.0.0', versions: [
+    { version: '1.0.0', provides: [dep.target], dependencies: [dep] },
+  ] }] };
+  assert.equal(unavailableCatalogConsumers(index).get('self'), dep.target);
+  dep.version_range = '^2.0.0';
+  assert.equal(unavailableCatalogConsumers(index).size, 0);
+});
+
+test('one install cannot claim two incompatible providers and retries a viable alternative', () => {
+  const asset = (id, provides, targets = []) => ({ id, version: '1.0.0', versions: [
+    { version: '1.0.0', provides, dependencies: targets.map(target => ({ target })) },
+  ] });
+  const index = { packages: [
+    asset('a', ['capability:x', 'capability:y']), asset('b', ['capability:y']),
+    asset('pair', [], ['capability:x', 'b']),
+  ] };
+  assert.deepEqual([...unavailableCatalogConsumers(index).keys()], ['pair']);
+  index.packages.push(asset('c', ['capability:x']));
+  assert.equal(unavailableCatalogConsumers(index).size, 0);
+});
+
+test('a compatible end state still needs a sequential update and reverse rollback order', () => {
+  const previous = '1.0.0';
+  const version = '2.0.0';
+  const consumer = (v, range) => ({ version: v, provides: [], dependencies: [{ target: 'provider', version_range: range }] });
+  const index = { packages: [
+    { id: 'provider', version, versions: [version, previous].map(v => ({ version: v, provides: [], dependencies: [] })) },
+    { id: 'consumer', version, versions: [consumer(version, '^2.0.0'), consumer(previous, '^1.0.0')] },
+  ] };
+  const state = { packages: Object.fromEntries(index.packages.map(p => [p.id, {
+    latest_stable_version: previous, exported_versions: [previous], dependency_metadata: { [previous]: p.versions[1] },
+  }])) };
+  const published = index.packages.map(({ id }) => ({ id, version }));
+  const items = published.map(({ id }) => ({ plugin_id: id, action: 'publish' }));
+  const check = () => {
+    const plugins = index.packages.map(p => ({ id: p.id, manifest: p.versions[0], dependencies: p.versions[0].dependencies }));
+    const inventory = { officialPlugins: plugins, byId: new Map(plugins.map(p => [p.id, p])) };
+    const versions = new Map(plugins.map(p => [p.id, version]));
+    return checkReleaseDependencies(inventory, versions, null, state, items);
+  };
+  assert.equal(check()[0].code, 'BLOCK_PROVIDER_TRANSITION');
+  assert.throws(() => checkCatalogReleases(index, published, state), /simultaneous/);
+  for (const first of [0, 1]) {
+    const edge = index.packages[1].versions[first].dependencies[0];
+    const range = edge.version_range;
+    edge.version_range = '>=1.0.0';
+    assert.deepEqual(check(), []);
+    checkCatalogReleases(index, published, state);
+    edge.version_range = range;
+  }
 });
