@@ -14,6 +14,16 @@ use crate::cluster_backend::{
 use crate::manager::PluginManager;
 use crate::manifest::CompatibilityState;
 
+// Before Cloud supported release ownership, an installation could contain
+// a no-op parent alongside independently installed members. Preserve their
+// ownership even when the embedded versions happen to be byte-identical.
+// Remember the decision after the last standalone member is uninstalled.
+const LEGACY_DETACHED: &str = "detached:legacy:";
+
+fn detached(package: &ClusterDesiredPackageRecord) -> bool {
+    package.plugin_id == ID && package.source.starts_with(LEGACY_DETACHED)
+}
+
 pub(super) fn standalone(snap: &ClusterDesiredSnapshot, id: &str) -> Result<(), String> {
     if snap
         .packages
@@ -65,7 +75,7 @@ impl VerifiedUploadPayload {
                 next.previous_dir_sha256 = Some(old.current_dir_sha256.clone());
                 next.previous_version = Some(old.current_version.clone());
                 next.parallel_revision = increment(old)?;
-            } else if self.source_label == SOURCE && old.source != SOURCE {
+            } else if detached(old) || (self.source_label == SOURCE && old.source != SOURCE) {
                 next.parallel_revision = increment(old)?;
             }
             next
@@ -154,6 +164,14 @@ impl PluginManager {
         children: &[(String, Vec<u8>)],
         mutation: &mut ClusterDesiredMutation,
     ) -> Result<Vec<VerifiedUploadPayload>, String> {
+        if !children.is_empty()
+            && task.operation != ClusterTaskOperation::Install
+            && snap.packages.iter().any(detached)
+        {
+            return Err(format!(
+                "reinstall {ID} to adopt standalone components or uninstall the detached envelope"
+            ));
+        }
         let mut uploads = Vec::new();
         let rollback = task.operation == ClusterTaskOperation::Rollback;
         for (id, bytes) in children {
@@ -268,6 +286,12 @@ pub(super) fn verify_component_selection(
         }
         return Ok(());
     };
+    if parent.source.starts_with(LEGACY_DETACHED) {
+        if snap.packages.iter().any(|p| p.source == SOURCE) {
+            return Err("detached envelope cannot manage components".into());
+        }
+        return Ok(());
+    }
     for id in COMPONENTS {
         let child = snap
             .packages
@@ -286,9 +310,9 @@ pub(super) fn verify_component_selection(
 }
 
 impl PluginManager {
-    /// Older dynamic clusters committed only the envelope. Repair that exact
-    /// shape on boot, without adopting a standalone installation or enabling
-    /// a component. Existing namespace tombstones still require explicit consent.
+    /// Old writers committed the envelope independently of the children.
+    /// Materialize dormant children only for a parent-only installation.
+    /// A mixed installation remains detached until an explicit install.
     /// Return true to reread PG after our CAS or another replica's mutation.
     pub(super) async fn expand_legacy_envelope(
         &self,
@@ -300,17 +324,19 @@ impl PluginManager {
             return Ok(false);
         };
         if self.external_plugins_disabled()
-            || snap
-                .packages
-                .iter()
-                .any(|p| COMPONENTS.contains(&p.plugin_id.as_str()))
-            || snap.rows.iter().any(|r| {
-                COMPONENTS.contains(&r.plugin_id.as_str())
-                    || COMPONENTS.contains(&r.row_id.as_str())
-            })
+            || detached(parent)
+            || snap.packages.iter().any(|p| p.source == SOURCE)
         {
             return Ok(false);
         }
+        let has_independent_member = snap
+            .packages
+            .iter()
+            .any(|p| COMPONENTS.contains(&p.plugin_id.as_str()))
+            || snap.rows.iter().any(|r| {
+                COMPONENTS.contains(&r.plugin_id.as_str())
+                    || COMPONENTS.contains(&r.row_id.as_str())
+            });
         let staged = self.ensure_verified_desired_package(parent, rt).await?;
         let mut mutation = ClusterDesiredMutation {
             expected_desired_revision: snap.head.desired_revision,
@@ -318,37 +344,45 @@ impl PluginManager {
             prevent_retained_reclaim: true,
             ..Default::default()
         };
-        for id in COMPONENTS {
-            let bytes = crate::agipkg::read_archive(
-                &staged.state.dir.join(format!("backend/{id}.agipkg")),
-            )?;
-            let child = self
-                .verify_cluster_bytes(
-                    bytes,
-                    SOURCE.into(),
-                    Expected::Unpinned,
-                    snap.head.trust_generation,
-                )
-                .await?;
-            if child.manifest.id != id
-                || self.evaluate_manifest_compat(&child.manifest).state
-                    == CompatibilityState::Incompatible
-                || staged
-                    .ledger_rec
-                    .package_trust
-                    .as_ref()
-                    .and_then(|trust| trust.signer_key_id.as_ref())
-                    != Some(&child.signer_key_id)
-            {
-                return Err(format!("incompatible managed component: {id}"));
+        if has_independent_member {
+            let mut envelope = parent.clone();
+            envelope.source = format!("{LEGACY_DETACHED}{}", parent.source);
+            envelope.parallel_revision = increment(parent)?;
+            envelope.updated_at_ms = now_millis();
+            mutation.upsert_packages.push(envelope);
+        } else {
+            for id in COMPONENTS {
+                let bytes = crate::agipkg::read_archive(
+                    &staged.state.dir.join(format!("backend/{id}.agipkg")),
+                )?;
+                let child = self
+                    .verify_cluster_bytes(
+                        bytes,
+                        SOURCE.into(),
+                        Expected::Unpinned,
+                        snap.head.trust_generation,
+                    )
+                    .await?;
+                if child.manifest.id != id
+                    || self.evaluate_manifest_compat(&child.manifest).state
+                        == CompatibilityState::Incompatible
+                    || staged
+                        .ledger_rec
+                        .package_trust
+                        .as_ref()
+                        .and_then(|trust| trust.signer_key_id.as_ref())
+                        != Some(&child.signer_key_id)
+                {
+                    return Err(format!("incompatible managed component: {id}"));
+                }
+                // Dormant members may depend on a not-yet-installed provider.
+                // cluster_toggle_scope validates the full graph before activation.
+                mutation.upsert_rows.push(child.initial_row());
+                mutation.upsert_packages.push(child.desired(None)?);
+                mutation
+                    .activate_artifacts
+                    .extend(self.reserve_and_upload_artifact(&child, rt).await?);
             }
-            // Dormant members may depend on a not-yet-installed provider.
-            // cluster_toggle_scope validates the full graph before activation.
-            mutation.upsert_rows.push(child.initial_row());
-            mutation.upsert_packages.push(child.desired(None)?);
-            mutation
-                .activate_artifacts
-                .extend(self.reserve_and_upload_artifact(&child, rt).await?);
         }
         self.revalidate_mount(&staged.state)?;
         if let ClusterCommitOutcome::Committed(head) =

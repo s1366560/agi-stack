@@ -118,6 +118,15 @@ async fn lagging_peer_stages_new_provider_and_config_before_consumer_replacement
 
 #[tokio::test]
 async fn a_verified_legacy_envelope_is_expanded_once_even_with_concurrent_boot() {
+    Box::pin(legacy_envelope(false)).await;
+}
+
+#[tokio::test]
+async fn concurrent_boot_preserves_independent_members_of_a_legacy_envelope() {
+    Box::pin(legacy_envelope(true)).await;
+}
+
+async fn legacy_envelope(mixed: bool) {
     use crate::agipkg::automations::{self, COMPONENTS, SOURCE};
     use crate::cluster_sync::install_review::Expected;
     let replicas = Replicas::standalone();
@@ -166,20 +175,58 @@ async fn a_verified_legacy_envelope_is_expanded_once_even_with_concurrent_boot()
         .unwrap()
         .unwrap();
     let row = parent.desired(None).unwrap();
-    state
-        .commit_desired_mutation(&ClusterDesiredMutation {
-            expected_desired_revision: head.desired_revision,
-            activate_artifacts: vec![generation],
-            upsert_packages: vec![row.clone()],
-            upsert_rows: vec![parent.initial_row()],
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let mut seed = ClusterDesiredMutation {
+        expected_desired_revision: head.desired_revision,
+        activate_artifacts: vec![generation],
+        upsert_packages: vec![row.clone()],
+        upsert_rows: vec![parent.initial_row()],
+        ..Default::default()
+    };
+    if mixed {
+        // A standalone install of just one of the two members, even if its
+        // archive is byte-identical, must not be taken over by the envelope.
+        let independent = writer
+            .verify_cluster_bytes(
+                std::fs::read(&files[0]).unwrap(),
+                "local:standalone".into(),
+                Expected::Unpinned,
+                head.trust_generation,
+            )
+            .await
+            .unwrap();
+        seed.activate_artifacts.extend(
+            writer
+                .reserve_and_upload_artifact(&independent, &rt)
+                .await
+                .unwrap(),
+        );
+        seed.upsert_packages
+            .push(independent.desired(None).unwrap());
+        let mut standalone = independent.initial_row();
+        standalone.enabled = false;
+        standalone.config_revision = 73;
+        seed.upsert_rows.push(standalone);
+    }
+    state.commit_desired_mutation(&seed).await.unwrap();
     let (a, b) = tokio::join!(reconcile(writer), reconcile(peer));
     assert_eq!(a.unwrap().applied_revision, head.desired_revision + 2);
     assert_eq!(b.unwrap().applied_revision, head.desired_revision + 2);
     let snapshot = writer.cluster_load_snapshot().await.unwrap();
+    if mixed {
+        assert_eq!(snapshot.packages.len(), 2);
+        assert!(snapshot.packages.contains(&seed.upsert_packages[1]));
+        assert!(snapshot.rows.contains(&seed.upsert_rows[1]));
+        let outer = snapshot
+            .packages
+            .iter()
+            .find(|p| p.plugin_id == automations::ID)
+            .unwrap();
+        assert_eq!(outer.source, "detached:legacy:local");
+        assert_eq!(outer.installation_id, row.installation_id);
+        assert_eq!(outer.parallel_revision, row.parallel_revision + 1);
+        assert_eq!(outer.current_archive_sha256, row.current_archive_sha256);
+        return;
+    }
     assert_eq!(snapshot.packages.len(), 3);
     assert!(snapshot.packages.contains(&row));
     for (id, file) in COMPONENTS.into_iter().zip(files) {
