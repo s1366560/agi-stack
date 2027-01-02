@@ -90,6 +90,9 @@ pub fn dispatch(operation: &str, input: Value) -> Option<Value> {
                 serde_json::to_value(workflow::select(input["target"].as_str()?, &items)).ok()
             }
         }
+        "opensky.lesson_steps" => {
+            serde_json::to_value(workflow::lesson_steps(serde_json::from_value(input).ok()?)).ok()
+        }
         "opensky.lesson" => serde_json::to_value(workflow::lesson(input["name"].as_str()?)).ok(),
         "opensky.compile_workflow_step" => {
             let line = input.get("line")?.as_str()?;

@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 
+use agistack_opensky_contracts::resource::LessonAction;
 use agistack_opensky_contracts::{DesktopActionDto, OpenskyLessonDto, OpenskyWorkflowDto};
 use agistack_runtime::PrincipalContext;
 use serde_json::json;
@@ -23,8 +24,7 @@ const MAX_LEARNED_CONTROL_CHARS: usize = 96;
 pub struct WorkflowLesson {
     pub name: String,
     pub revision: String,
-    pub steps: Vec<String>,
-    pub input_counter: usize,
+    pub steps: Vec<LessonAction>,
     pub started_at: Instant,
     pub failed: bool,
 }
@@ -35,7 +35,6 @@ impl WorkflowLesson {
             name,
             revision: uuid::Uuid::new_v4().to_string(),
             steps: Vec::new(),
-            input_counter: 0,
             started_at: Instant::now(),
             failed: false,
         }
@@ -45,11 +44,11 @@ impl WorkflowLesson {
         self.started_at.elapsed() >= LESSON_TTL
     }
 
-    pub fn to_dto(&self) -> OpenskyLessonDto {
-        let draft_command = if self.steps.is_empty() {
+    pub fn to_dto(&self, lines: Vec<String>) -> OpenskyLessonDto {
+        let draft_command = if lines.is_empty() {
             None
         } else {
-            Some(self.steps.join("\n"))
+            Some(lines.join("\n"))
         };
         OpenskyLessonDto {
             active: true,
@@ -61,7 +60,7 @@ impl WorkflowLesson {
                     .div_ceil(1000) as u32,
             ),
             name: Some(self.name.clone()),
-            steps: self.steps.clone(),
+            steps: lines,
             max_steps: MAX_LESSON_STEPS,
             failed: self.failed,
             draft_command,
@@ -125,6 +124,26 @@ pub async fn cancel_lesson(
     Ok(inactive_lesson_dto())
 }
 
+async fn lesson_lines(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+    actions: &[LessonAction],
+) -> Result<Vec<String>, String> {
+    if actions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lines: Vec<String> =
+        crate::policies::session(state, principal, "opensky.lesson_steps", json!(actions)).await?;
+    if lines.len() != actions.len()
+        || lines
+            .iter()
+            .any(|s| s.chars().count() > crate::policy::workflows::MAX_LINE_CHARS)
+    {
+        return Err("invalid learned workflow projection".into());
+    }
+    Ok(lines)
+}
+
 pub async fn review_lesson(
     state: &OpenskyState,
     principal: &PrincipalContext,
@@ -132,7 +151,7 @@ pub async fn review_lesson(
     let Some(lesson) = state.active_lesson_snapshot(&principal.tenant_id) else {
         return Err("no active workflow learning lesson (or 5-minute TTL expired)".into());
     };
-    let mut dto = lesson.to_dto();
+    let mut dto = lesson.to_dto(lesson_lines(state, principal, &lesson.steps).await?);
     if !dto.steps.is_empty() {
         let decision: Result<agistack_opensky_contracts::resource::WorkflowDraft, String> =
             crate::policies::session(
@@ -173,7 +192,12 @@ pub async fn save_lesson(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&lesson.name);
     let (name, description) = lesson_details(state, principal, name).await?;
-    let lines = override_lines.unwrap_or(lesson.steps);
+    let lines = match override_lines {
+        Some(lines) => lines,
+        None => lesson_lines(state, principal, &lesson.steps)
+            .await
+            .map_err(WorkflowError::Execution)?,
+    };
     let saved = create_workflow(
         state,
         principal,
@@ -243,14 +267,46 @@ fn is_safe_learned_press(chord: &str) -> bool {
         .any(|m| matches!(*m, "primary" | "ctrl" | "alt" | "meta"))
 }
 
-/// Records one strictly sanitized step into the active in-memory lesson.
-///
-/// Guarantees:
-/// - `type` actions ALWAYS become parameterized `type {{input_N}}` (ZERO raw typed text).
-/// - `click` / `click_control` actions ONLY record PII-redacted `clean_name(target)` clamped to 96 chars.
-/// - Password targets are NEVER recorded.
-/// - `press` only records named keys or command-modifier chords (never bare or `shift+<char>`).
-/// - `screenshot` / `zoom` / `label` / `move` NEVER record screenshots or coordinates.
+/// Keep only typed observations allowed by the recording privacy rules.
+/// The signed guest renders the draft, including variable names and DSL.
+fn sanitized_action(
+    action: &DesktopActionDto,
+    target_control_name: Option<&str>,
+    is_password_target: bool,
+) -> Option<LessonAction> {
+    if is_password_target {
+        return None;
+    }
+    let kind = action.action.trim().to_ascii_lowercase();
+    match kind.as_str() {
+        "click" | "double_click" | "right_click" | "middle_click" | "click_control" => {
+            let target = clean_name(target_control_name?)
+                .chars()
+                .take(MAX_LEARNED_CONTROL_CHARS)
+                .collect::<String>()
+                .trim()
+                .to_owned();
+            (!target.is_empty() && !target.contains(['{', '}'])).then_some(LessonAction::Pointer {
+                action: kind,
+                target,
+            })
+        }
+        "type" => Some(LessonAction::Type),
+        "press" => {
+            let chord = normalize_shortcut(action.text.as_deref()?);
+            is_safe_learned_press(&chord).then_some(LessonAction::Press { chord })
+        }
+        "scroll" => action
+            .dy
+            .filter(|dy| *dy != 0)
+            .map(|dy| LessonAction::Scroll { dy }),
+        "wait" => Some(LessonAction::Wait {
+            duration_ms: action.duration_ms,
+        }),
+        _ => None,
+    }
+}
+
 pub fn record_sanitized_action(
     state: &OpenskyState,
     tenant_id: &str,
@@ -258,69 +314,22 @@ pub fn record_sanitized_action(
     target_control_name: Option<&str>,
     is_password_target: bool,
 ) {
-    if is_password_target {
-        return;
-    }
     state.record_lesson_step(tenant_id, |lesson| {
-        if lesson.steps.len() >= MAX_LESSON_STEPS {
-            return;
-        }
-        let kind = action.action.trim().to_ascii_lowercase();
-        let maybe_line = match kind.as_str() {
-            "click" | "double_click" | "right_click" | "middle_click" | "click_control" => {
-                target_control_name.and_then(|raw| {
-                    let sanitized = clean_name(raw);
-                    let clamped: String = sanitized
-                        .chars()
-                        .take(MAX_LEARNED_CONTROL_CHARS)
-                        .collect::<String>()
-                        .trim()
-                        .to_string();
-                    (!clamped.is_empty() && !clamped.contains('{') && !clamped.contains('}'))
-                        .then(|| format!("click {clamped}"))
-                })
+        if lesson.steps.len() < MAX_LESSON_STEPS {
+            if let Some(step) = sanitized_action(action, target_control_name, is_password_target) {
+                lesson.steps.push(step);
             }
-            "type" => {
-                // Parameterize unconditionally: never retain raw typed values or secrets.
-                lesson.input_counter += 1;
-                Some(format!("type {{{{input_{}}}}}", lesson.input_counter))
-            }
-            "press" => action.text.as_deref().and_then(|raw| {
-                let chord = normalize_shortcut(raw);
-                is_safe_learned_press(&chord).then(|| format!("press {chord}"))
-            }),
-            "scroll" => {
-                let dy = action.dy.unwrap_or(0);
-                if dy > 0 {
-                    Some(format!("scroll down {dy}"))
-                } else if dy < 0 {
-                    Some(format!("scroll up {}", dy.saturating_abs()))
-                } else {
-                    None
-                }
-            }
-            "wait" => {
-                let ms = action.duration_ms.unwrap_or(400).min(15_000);
-                Some(format!("wait {ms}"))
-            }
-            // Screenshots, zoom crops, raw pointer moves, and drags are never retained.
-            _ => None,
-        };
-
-        if let Some(line) = maybe_line {
-            // Preserve only the sanitized trace. The admitted policy compiles
-            // the complete draft on review and again on an authorized save.
-            lesson.steps.push(line);
         }
     });
 }
 
-/// Records an allowlisted `open <target>` action during learning.
+/// Only called after the driver has authorized the target.
 pub fn record_open_target(state: &OpenskyState, tenant_id: &str, target: &str) {
-    let line = format!("open {}", target.trim().to_ascii_lowercase());
     state.record_lesson_step(tenant_id, |lesson| {
         if lesson.steps.len() < MAX_LESSON_STEPS {
-            lesson.steps.push(line);
+            lesson.steps.push(LessonAction::Open {
+                target: target.into(),
+            });
         }
     });
 }
@@ -330,11 +339,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sanitized_recording_preserves_gestures_and_drops_raw_input() {
+        let action = |kind: &str| {
+            serde_json::from_value::<DesktopActionDto>(json!({
+                "action":kind,"effect":"none","x":32.0,"y":64.0,"text":"private-input"
+            }))
+            .unwrap()
+        };
+        for kind in [
+            "click",
+            "double_click",
+            "right_click",
+            "middle_click",
+            "click_control",
+        ] {
+            let fact = sanitized_action(&action(kind), Some("Save"), false).unwrap();
+            assert_eq!(
+                json!(fact),
+                json!({"kind":"pointer","action":kind,"target":"Save"})
+            );
+            assert!(sanitized_action(&action(kind), Some("Save"), true).is_none());
+        }
+        assert_eq!(
+            json!(sanitized_action(&action("type"), None, false)),
+            json!({"kind":"type"})
+        );
+        assert!(sanitized_action(&action("press"), None, false).is_none());
+        assert!(sanitized_action(&action("screenshot"), None, false).is_none());
+    }
+
+    #[test]
     fn a_draft_expires_at_the_reported_deadline() {
         let mut draft = WorkflowLesson::new("daily".into());
-        assert_eq!(draft.to_dto().remaining_seconds, Some(300));
+        assert_eq!(draft.to_dto(Vec::new()).remaining_seconds, Some(300));
         draft.started_at -= LESSON_TTL;
         assert!(draft.is_expired());
-        assert_eq!(draft.to_dto().remaining_seconds, Some(0));
+        assert_eq!(draft.to_dto(Vec::new()).remaining_seconds, Some(0));
     }
 }

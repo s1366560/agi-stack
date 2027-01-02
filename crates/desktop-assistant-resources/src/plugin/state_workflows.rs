@@ -78,7 +78,7 @@ impl OpenskyState {
                 return None;
             }
             let lesson = WorkflowLesson::new(slug);
-            let dto = lesson.to_dto();
+            let dto = lesson.to_dto(Vec::new());
             st.lessons.insert(tenant_id.to_string(), lesson);
             st.updated_at_ms = now_ms();
             dto

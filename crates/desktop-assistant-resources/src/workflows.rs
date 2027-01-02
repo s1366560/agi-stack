@@ -432,8 +432,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn workflow_lookup_prefers_exact_id_and_rejects_ambiguous_duplicate_names() {
+    async fn fixture() -> (HostKernel, Arc<OpenskyState>, PrincipalContext) {
         let kernel = HostKernel::new("desktop");
         kernel.attach_storage_port(Arc::new(InMemoryScopedStorage::new()));
         let port = Arc::new(DesktopControlPort::new(
@@ -464,11 +463,62 @@ mod tests {
             .await
             .unwrap();
         let host = slot.lock().unwrap().take().unwrap();
-        let mut state = OpenskyState::new(host.clone(), None);
+        let mut state = OpenskyState::new(host, None);
         state.legacy_policy = Some(agistack_opensky_plugin::policy::dispatch);
-        let state = Arc::new(state);
-        let principal = PrincipalContext::local_desktop();
+        (kernel, Arc::new(state), PrincipalContext::local_desktop())
+    }
 
+    #[tokio::test]
+    async fn gestures_cross_record_review_and_save_without_becoming_an_unintended_click() {
+        use crate::learning::{
+            cancel_lesson, record_sanitized_action, review_lesson, save_lesson, start_lesson,
+        };
+        let (_kernel, state, principal) = fixture().await;
+        for (index, kind) in [
+            "click",
+            "click_control",
+            "double_click",
+            "middle_click",
+            "right_click",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("gesture-{index}");
+            let started = start_lesson(&state, &principal, &name).await.unwrap();
+            let action = serde_json::from_value(json!({"action":kind,"effect":"none"})).unwrap();
+            record_sanitized_action(&state, &principal.tenant_id, &action, Some("Save"), false);
+            let draft = review_lesson(&state, &principal).await.unwrap();
+            assert_ne!(draft.revision, started.revision);
+            assert_eq!(draft.steps, [format!("{kind} Save")]);
+            let stored =
+                save_lesson(&state, &principal, None, None, draft.revision.as_deref()).await;
+            if matches!(kind, "click" | "click_control") {
+                assert!(!draft.failed);
+                let workflow = stored.unwrap();
+                let reread = get_workflow(state.host(), &principal.tenant_id, &workflow.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reread.steps[0].action, "click");
+                assert_eq!(reread.steps[0].raw_line, draft.steps[0]);
+            } else {
+                assert!(draft.failed);
+                assert!(matches!(stored, Err(WorkflowError::Invalid(_))));
+                assert!(get_workflow(state.host(), &principal.tenant_id, &name)
+                    .await
+                    .unwrap()
+                    .is_none());
+                cancel_lesson(&state, &principal.tenant_id, draft.revision.as_deref())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_lookup_prefers_exact_id_and_rejects_ambiguous_duplicate_names() {
+        let (_kernel, state, principal) = fixture().await;
         // 1. Exact ID must take precedence over another workflow whose name equals that ID.
         let first = create_workflow(&state, &principal, mk_wf("foo", "wait 1"))
             .await

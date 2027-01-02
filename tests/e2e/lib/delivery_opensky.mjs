@@ -8,7 +8,14 @@ import {setTimeout as delay} from 'node:timers/promises';
 const original = 'Prefer single-use `click_control` refs when available';
 const updated = 'Check the visible control name before using a single-use `click_control` ref';
 
+const lessonOriginal = 'Learned from sanitized desktop workflow session';
+const lessonUpdated = 'Review the recorded gesture before replay';
+
 export function patchOpensky(root) {
+  const workflow = join(root, 'policy', 'workflow.rs');
+  const lesson = readFileSync(workflow, 'utf8');
+  assert.equal(lesson.split(lessonOriginal).length, 2);
+  writeFileSync(workflow, lesson.replace(lessonOriginal, lessonUpdated));
   const path = join(root, 'policy', 'text.rs');
   const source = readFileSync(path, 'utf8');
   assert.equal(source.split(original).length, 2, 'one control preference in the signed guest');
@@ -23,6 +30,7 @@ export function patchOpensky(root) {
 
 export async function verifyOpensky(host, patched, auth) {
   await verifyWorkflows(host, patched, auth);
+  await verifyLearning(host, patched, auth);
   const path = '/api/v1/p/agistack.skills-rules/skills/opensky-desktop';
   const expected = patched ? updated : original;
   // Published callbacks may still be registering the new runtime skill.
@@ -79,4 +87,26 @@ async function verifyWorkflows(host, patched, auth) {
     }
     saved.set(host, stored);
   }
+}
+
+// Review and save a corrected lesson without injecting actual desktop input.
+// Unsupported gestures must leave the reviewed draft intact.
+async function verifyLearning(host, patched, auth) {
+  const root = '/api/v1/p/agistack.opensky/';
+  const post = (path,json) => host.json('POST',root+'learning/'+path,{auth,json});
+  const started = await post('start',{name:'learn-gesture'});
+  const reviewed = await post('review',{});
+  assert.ok(started.revision && started.revision === reviewed.revision);
+  const expected_revision = reviewed.revision;
+  for (const action of ['double_click','right_click','middle_click']) {
+    const result = await host.request('POST',root+'learning/save',{
+      auth,json:{expected_revision,lines:[action+' Save']},
+    });
+    assert.equal(result.status,400,action);
+    assert.equal((await post('review',{})).revision,expected_revision);
+  }
+  const saved = await post('save',{expected_revision,lines:['click Save','click_control Save']});
+  assert.equal(saved.description, patched ? lessonUpdated : lessonOriginal);
+  assert.deepEqual(saved.steps.map(step=>step.raw_line),['click Save','click_control Save']);
+  assert.deepEqual(await host.json('GET',root+'workflows/'+saved.id,{auth}),saved);
 }

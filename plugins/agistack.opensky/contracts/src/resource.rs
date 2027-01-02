@@ -100,3 +100,16 @@ pub enum WorkflowSelection {
     Missing,
     Ambiguous(String),
 }
+
+/// In-memory observations only. No coordinates, raw typed values or
+/// credential-bearing fields may be retained or sent to the guest.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LessonAction {
+    Pointer { action: String, target: String },
+    Type,
+    Press { chord: String },
+    Scroll { dy: i32 },
+    Wait { duration_ms: Option<u64> },
+    Open { target: String },
+}

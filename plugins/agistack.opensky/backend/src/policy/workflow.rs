@@ -177,3 +177,30 @@ fn extract_workflow_variables(steps: &[OpenskyWorkflowStepDto]) -> Vec<String> {
     }
     vars
 }
+
+/// Show the recorded gesture in the draft even when the current driver has
+/// no corresponding replay primitive. The same version's compiler then
+/// rejects that command at review and save instead of substituting a click.
+pub(super) fn lesson_steps(
+    actions: Vec<agistack_opensky_contracts::resource::LessonAction>,
+) -> Vec<String> {
+    use agistack_opensky_contracts::resource::LessonAction;
+    let mut input = 0;
+    actions
+        .into_iter()
+        .map(|step| match step {
+            LessonAction::Pointer { action, target } => format!("{action} {target}"),
+            LessonAction::Type => {
+                input += 1;
+                format!("type {{{{input_{input}}}}}")
+            }
+            LessonAction::Press { chord } => format!("press {chord}"),
+            LessonAction::Scroll { dy } if dy > 0 => format!("scroll down {dy}"),
+            LessonAction::Scroll { dy } => format!("scroll up {}", dy.unsigned_abs()),
+            LessonAction::Wait { duration_ms } => {
+                format!("wait {}", duration_ms.unwrap_or(400).min(15_000))
+            }
+            LessonAction::Open { target } => format!("open {}", target.trim().to_ascii_lowercase()),
+        })
+        .collect()
+}

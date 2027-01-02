@@ -71,3 +71,60 @@ fn listing_and_lessons_use_sanitized_metadata() {
     assert_eq!(lesson("  Daily Sync ").unwrap().0, "daily-sync");
     assert!(lesson("...").is_err());
 }
+
+#[test]
+fn learning_preserves_the_recorded_gesture_or_refuses_to_replay_it() {
+    for action in [
+        "click",
+        "click_control",
+        "double_click",
+        "right_click",
+        "middle_click",
+    ] {
+        let lines = dispatch(
+            "opensky.lesson_steps",
+            json!([
+                {"kind":"pointer","action":action,"target":"Save"}
+            ]),
+        )
+        .unwrap();
+        let expected = format!("{action} Save");
+        assert_eq!(lines, json!([expected]));
+        let saved = draft(json!({"lines":lines}));
+        if matches!(action, "click" | "click_control") {
+            let step = saved.unwrap().program.unwrap().steps.remove(0);
+            assert_eq!(step.action, "click");
+            assert_eq!(step.raw_line, expected);
+        } else {
+            assert!(
+                saved.is_err(),
+                "unsupported {action} must never become a single click"
+            );
+        }
+    }
+}
+
+#[test]
+fn learning_derives_placeholders_and_directions_from_facts_in_the_package() {
+    let lines = dispatch(
+        "opensky.lesson_steps",
+        json!([
+            {"kind":"type"},{"kind":"press","chord":"enter"},{"kind":"wait","duration_ms":null},
+            {"kind":"scroll","dy":-23},{"kind":"type"},{"kind":"scroll","dy":5},
+            {"kind":"open","target":"Calculator"}
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        lines,
+        json!([
+            "type {{input_1}}",
+            "press enter",
+            "wait 400",
+            "scroll up 23",
+            "type {{input_2}}",
+            "scroll down 5",
+            "open calculator"
+        ])
+    );
+}

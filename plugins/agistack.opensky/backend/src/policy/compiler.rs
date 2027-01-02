@@ -134,6 +134,7 @@ pub fn compile_workflow_step(
         ("wait for ", "wait_for"),
         ("expect ", "expect"),
         ("click ", "click"),
+        ("click_control ", "click"),
     ] {
         if let Some(rest) = strip_prefix_ci(trimmed, prefix) {
             let mut target = rest.trim();
