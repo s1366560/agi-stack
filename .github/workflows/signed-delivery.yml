@@ -66,12 +66,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clangd postgresql-client
+          test -x /opt/google/chrome/chrome || sudo apt-get install -y --no-install-recommends google-chrome-stable
           pnpm install --frozen-lockfile
       - name: Install the packaged Desktop smoke-test dependencies
         if: matrix.build == 'release'
         run: |
           packages=(xvfb xauth)
-          test -x /opt/google/chrome/chrome || packages+=(google-chrome-stable)
           sudo apt-get install -y --no-install-recommends "${packages[@]}"
           bash scripts/desktop-delivery-language-server.sh
       - uses: actions/download-artifact@v8

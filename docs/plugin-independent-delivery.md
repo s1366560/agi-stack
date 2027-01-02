@@ -222,11 +222,11 @@ Linux AppImage、其他桌面发行包和 Cloud 运行镜像默认关闭旧业�
 
 ### 固定宿主逐包验证
 
-在 Linux 桌面构建环境安装 clangd 后运行 `make test-plugin-roundtrip`。默认使用 `/usr/bin/clangd`，可通过 `AGISTACK_TEST_CLANGD` 指定工作区以外的可执行文件绝对路径。Browser 使用隔离的本机 Bridge。该[端到端测试](../tests/e2e/plugin_delivery_roundtrip.mjs)使用独立的 `agistack-plugin` 在临时目录生成发布者密钥，为每个模块构建两个版本，分别签名、验签、发布至本地市场并核对签名的 v3 索引。宿主仅作为安装和运行端。版本变化只在临时源码副本生效。全量试验需要编译所有插件的两套制品，耗时长于安装测试。
+在 Linux 桌面构建环境安装 clangd 和 Chrome 后运行 `make test-plugin-roundtrip`。默认使用 `/usr/bin/clangd`，可通过 `AGISTACK_TEST_CLANGD` 指定工作区以外的可执行文件绝对路径。Browser 使用隔离的本机 Bridge。该[端到端测试](../tests/e2e/plugin_delivery_roundtrip.mjs)使用独立的 `agistack-plugin` 在临时目录生成发布者密钥，为每个模块构建两个版本，分别签名、验签、发布至本地市场并核对签名的 v3 索引。宿主仅作为安装和运行端。版本变化只在临时源码副本生效。全量试验需要编译所有插件的两套制品，耗时长于安装测试。
 
-分阶段构建时，使用 [prepare_delivery](../tests/e2e/lib/prepare_delivery.mjs) 生成同一提交的 `base/<短名>/`、`patch/<短名>/` 及 `negative/workflows/`，每个目录只放一个未签名归档。设置 `AGISTACK_E2E_DELIVERY_INPUTS` 指向其父目录。各插件单独使用锁文件编译，测试核对 ID、版本，并在隔离目录独立签名。不要跨提交复用归档。
+分阶段构建时，使用 [prepare_delivery](../tests/e2e/lib/prepare_delivery.mjs) 生成同一提交的 `base/<短名>/`、`patch/<短名>/` 及 `negative/{workflows,cua,rightbar}/`，每个目录只放一个未签名归档。设置 `AGISTACK_E2E_DELIVERY_INPUTS` 指向其父目录。各插件单独使用锁文件编译，测试核对 ID、版本，并在隔离目录独立签名。不要跨提交复用归档。
 
-只读回环 HTTP 市场先仅展示基线。每轮只新增一个候选，重新签署索引，各副本分别刷新和验签。测试核对预检和安装时的实际下载、版本及摘要，在回退后撤下候选。另用本地包复现拒绝路径。密钥、模型服务、设备和远端文件服务均为隔离夹具，测试不会发布到生产市场。
+用本轮已签名归档执行[市场发布预览和写入前检查](../tests/e2e/lib/delivery_publication.mjs)，分别验证单件、批次和两种组合包更新。只读回环 HTTP 市场先仅展示基线。每轮只新增一个候选，重新签署索引，各副本分别刷新和验签。测试核对预检和安装时的实际下载、版本及摘要，在回退后撤下候选。另用本地包复现拒绝路径。密钥、模型服务、设备和远端文件服务均为隔离夹具，测试不会发布到生产市场。
 
 每个版本在固定进程上核对授权、当前和前代制品、修订及无关插件状态，并在原版、更新和回退后执行[业务用例](../tests/e2e/lib/delivery_business.mjs)。例如验证实际模型请求、项目推荐、工作流编辑、任务委派、工具结果和包内助手协议。MCP 检查程序摘要并发起实际调用。Automations 分别只更新 Workflows 和 Orchestration，另一个成员的槽位保持不变。解除管理后再独立更新并回退两个成员。
 
@@ -234,9 +234,15 @@ Linux AppImage、其他桌面发行包和 Cloud 运行镜像默认关闭旧业�
 
 Workflows 在单独安装、由 Automations 管理、解除管理后单独更新三种路径上验证新建与执行。额外签署一个创建接口故意返回 400 的测试补丁，要求业务探针准确检出指定错误，回退后重新创建并执行成功。
 
-运行 `AGISTACK_DELIVERY_BUILD=release make test-plugin-matrix` 构建 Linux x64 AppImage 和 Dockerfile 的 runtime 镜像。Desktop 从解包目录启动 Electron 做 Browser 和 LSP 首次安装测试，逐包矩阵直接运行其中的宿主及工作进程。Cloud 用固定镜像 ID 和发行入口启动副本。CI 分开构建并传递镜像、旧宿主和历史包。两个发行宿主都要求服务契约为空。另用 `AGISTACK_DELIVERY_BUILD=migration make test-plugin-matrix` 验证临时兼容宿主。准备环境见 [CI 维护指南](ci-performance.md)。
+每个阶段都用新的应用 ID 执行 CUA 决策。Desktop 检查已有拒绝记录，Cloud 校验禁止写入。Rightbar 用 Chrome 加载当前租约的组件、展开和关闭侧栏。两个额外签名故障包分别让决策返回 404 和组件抛出指定错误，测试必须准确识别。浏览器用例还验证 Agent 和 Bot 在原视图仍存在时切换绑定。OpenSky 使用模拟设备和两版已验签的 Wasm 验证录制、草稿、保存和回放。
 
-发行测试额外从 `c6711c96f` 编译旧 Cloud 宿主、CLI、Agent 和两个组合包成员，现场签名。用旧版本公开接口分别安装只有父包和已独立安装成员的项目，关闭旧进程后用两个空目录的新副本恢复，断言只推进一次期望修订、安装身份和摘要保留、启用状态及管理归属正确。此路径不直接写安装表。CI 用独立数据库运行历史项目，因为同一数据库内其他项目仍持有插件时，不会产生最后一个使用方的退役记录。本地可用 `TEST_HISTORY_DATABASE_URL` 指定额外的空测试库。只提供一个测试库时，历史项目在退役检查完成后创建。手动运行需在本地拥有该 Git 提交、Xvfb、Chrome 和 Pyright。
+每次回退后，Desktop 从文件副本和 SQLite 备份启动新进程，Cloud 从空本地目录加入共享存储。检查旧会话、设备 ID、任务板、计划及工作流结果，再发起新操作。Cloud 在副本暂停、追赶和回退期间按时发起编号调用。在两端确认修订和运行状态后再次读回每次调用的运行标识、输入和输出。该测试覆盖单副本故障，未模拟全站断电。
+
+运行 `AGISTACK_DELIVERY_BUILD=release make test-plugin-matrix` 构建 Linux x64 AppImage 和 Dockerfile 的 runtime 镜像。Desktop 从解包目录启动 Electron 做 Browser 和 LSP 首次安装测试，另用空白配置、默认种子和同批签名包在[固定 Electron 主窗口](../tests/e2e/lib/delivery_shell.mjs)经由真实 HTTP 市场逐包升级和回退。逐包业务和冷读矩阵直接运行解包目录中的宿主及工作进程。迁移宿主还会排空旧模型流，切换模型和 Agent 包，随后由 AppImage 中关闭旧服务的宿主读取同一会话和附件并继续对话。Cloud 用固定镜像 ID 和发行入口启动副本。CI 分开构建并传递镜像、旧宿主和历史包。两个发行宿主都要求服务契约为空。另用 `AGISTACK_DELIVERY_BUILD=migration make test-plugin-matrix` 验证临时兼容宿主。准备环境见 [CI 维护指南](ci-performance.md)。
+
+发行 CI 用两个空库分别执行至 0020 和 0021，写入历史业务数据、授权、停用状态及已有退役记录。随后用发行镜像连续迁移两次，验证数据保留、退役写入限制及重装修订号。手动运行时可同时设置 `TEST_HISTORY_DATABASE_URL` 与 `TEST_RETIREMENT_DATABASE_URL`，两者及主库须相互独立。
+
+发行测试额外从 `c6711c96f` 编译旧 Cloud 宿主、CLI、Agent 和两个组合包成员，现场签名。用旧版本公开接口分别安装只有父包、已有独立成员、含待审批任务及成员版本不同的项目，关闭旧进程后用两个空目录的新副本恢复，断言只推进一次期望修订、安装身份和摘要保留、启用状态及管理归属正确。此路径不直接写安装表。CI 用独立数据库运行历史项目，因为同一数据库内其他项目仍持有插件时，不会产生最后一个使用方的退役记录。本地可用 `TEST_HISTORY_DATABASE_URL` 指定额外的空测试库。只提供一个测试库时，历史项目在退役检查完成后创建。手动运行需在本地拥有该 Git 提交、Xvfb、Chrome 和 Pyright。
 
 ### 在本机验证切换
 

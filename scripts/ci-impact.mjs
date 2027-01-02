@@ -682,6 +682,7 @@ export function planCiImpact({
   const deliveryProduct = files.some(file => [
     'apps/web/package.json', 'apps/desktop/package.json', '.dockerignore',
     'crates/storage-pg/tests/delivery_migration.rs',
+    'tests/e2e/plugin_bound_views_ui.mjs', 'tests/e2e/lib/packaged_desktop.mjs',
     'Dockerfile', '.github/workflows/desktop-release.yml', '.github/workflows/plugin-market-index.yml',
     'scripts/desktop-linux-host.sh', 'scripts/package-delivery-products.sh',
     'scripts/build-delivery-history.sh',

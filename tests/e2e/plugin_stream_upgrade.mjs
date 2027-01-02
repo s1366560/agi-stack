@@ -1,6 +1,7 @@
 // Exercise both signed publishers against a single running host. Gate actual
 // network packets and tool calls so publication cannot race the assertion.
 import assert from 'node:assert/strict';
+import {spawn,execFileSync} from 'node:child_process';
 import {copyFileSync,existsSync,writeFileSync} from 'node:fs';
 import {basename,dirname,join} from 'node:path';
 import test from 'node:test';
@@ -8,7 +9,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
-import {releaseTimeout,signedPackages} from './lib/signed_packages.mjs';
+import {packTimeout,releaseTimeout,signedPackages} from './lib/signed_packages.mjs';
 import {assertResourceGrants,streamPackages} from './lib/stream_upgrade.mjs';
 import {connectRawWs} from './lib/ws_client.mjs';
 import {findEventsByType,findToolResults,installLocalPluginAndWait,waitForPendingApproval} from './lib/scenario_helpers.mjs';
@@ -25,7 +26,11 @@ const ended=(ws,reason='completed')=>ws.waitForJson(f=>f.wire==='projection' &&
   f.snapshot.last_turn_end_reason===reason,10000);
 
 test('stream upgrades keep turns pinned across tool execution, approval and rollback',{timeout:releaseTimeout(600000,7)},async t=>{
-  const kit=signedPackages();
+  const migration = process.env.AGISTACK_MIGRATION_HOST;
+  const publisher = process.env.AGISTACK_E2E_PUBLISHER_BIN;
+  const kit=signedPackages(publisher ? {
+    cli:(...args)=>execFileSync(publisher,args,{stdio:'pipe',timeout:packTimeout(args[0])}),
+  } : {});
   const mock=await startMockLlm();
   const sockets=[];
   const gates=[];
@@ -39,7 +44,10 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   });
   const {model1,model2,agent1,agent2,oldModel,oldAgent}=await streamPackages(kit,{legacy:true});
   copyFileSync(model1,join(dirname(agent1),basename(model1)));
-  host=await startHost({...kit.options,extraArgs:['--local-market-dir',dirname(agent1)]});
+  const spawnHost=migration ? (spec,{workspaceDir})=>spawn(migration,spec.args,{
+    cwd:workspaceDir,env:spec.env,stdio:['ignore','pipe','pipe'],
+  }) : undefined;
+  host=await startHost({...kit.options,spawnHost,extraArgs:['--local-market-dir',dirname(agent1)]});
   const pid=host.child.pid;
   const get=url=>host.json('GET',url);
   const post=(url,json)=>host.json('POST',url,{json});
@@ -133,6 +141,32 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
     assert.ok(response.buffer.equals(attachment),'attachment bytes changed across generation');
   }
   await checkAttachment();
+  if (migration) {
+    const contracts = file=>JSON.parse(execFileSync(file,['export-contracts','--require-plugin-host'])).service_contracts;
+    assert.ok(Object.keys(contracts(migration)).length>0);
+    assert.deepEqual(contracts(process.env.AGISTACK_HOST_BIN),{});
+    const recorded=await events('legacy');
+    assert.equal(findEventsByType(recorded,'turn_end').length,1);
+    const releases=await Promise.all([get(release(agent)),get(release(router))]);
+    for (const ws of sockets.splice(0)) await ws.close();
+    await host.stop({keepDirs:true});
+    host=await startHost(kit.options);
+    assert.notEqual(host.child.pid,pid);
+    await assertResourceGrants(host,ports);
+    await checkAttachment();
+    assert.deepEqual(await events('legacy'),recorded);
+    for (const [i,id] of [agent,router].entries()) {
+      const after=await get(release(id));
+      assert.equal(after.artifact,releases[i].artifact,id);
+      assert.equal(after.revision,releases[i].revision,id);
+    }
+    mock.enqueueTurn({text:'migrated'});
+    const resumed=await post(path('legacy')+'/messages',message('resumed'));
+    assert.equal(resumed.final_text,'migrated');
+    check('resumed');
+    console.log('Resumed the drained legacy stream on the adapter-free shipping host');
+    return;
+  }
   const initial=await get(release(agent));
   assert.deepEqual(initial.unavailable_optional,['capability:dev-workspace','capability:workspace-tools']);
   const noWorkspace=await host.request('POST',api+'/sessions',{json:{

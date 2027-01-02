@@ -26,3 +26,11 @@ fi
     target/debug/agistack-plugin pack "plugins/agistack.$id" --locked --out-dir "$out"
   done
 )
+
+# Preserve the old writer before compiling the current temporary adapters.
+# The migration test boots this pair and then opens its data in the AppImage.
+mkdir -p "$out/migration"
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR="$tree/target" \
+  cargo build --locked -p agistack-host -p agistack-plugin-host \
+    --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
+cp "$tree"/target/debug/{agistack-host,agistack-plugin-host} "$out/migration/"

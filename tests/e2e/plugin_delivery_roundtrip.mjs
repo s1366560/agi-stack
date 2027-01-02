@@ -2,6 +2,7 @@
 // real local market and installation queue, and keep one host running through
 // all switches. No checkout versions or persistent publisher keys are changed.
 import assert from 'node:assert/strict';
+import {clientArgs} from './lib/delivery_client.mjs';
 import {accessSync, constants, cpSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {basename, join} from 'node:path';
 import test from 'node:test';
@@ -36,7 +37,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
 }, async t => {
   const clangd = process.env.AGISTACK_TEST_CLANGD || '/usr/bin/clangd';
   accessSync(clangd, constants.X_OK);
-  const {kit,lifecycle,binary,frozen,order,current,next,old,patch,siblingPatch,broken,brokenEnvelope} = publishCatalog(t,'desktop');
+  const {kit,lifecycle,binary,frozen,order,current,next,old,patch,siblingPatch,broken,brokenEnvelope,regressions} = publishCatalog(t,'desktop');
   let host, bridge;
   lifecycle.after(async () => {
     await host?.stop();
@@ -68,7 +69,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
       [opensky.id]: {granted_permissions: openskyGrants},
     },
   }), {flag: 'wx'});
-  const options = {...kit.options, skipDefaultPlugins:true};
+  const options = {...kit.options, extraArgs:clientArgs(), skipDefaultPlugins:true};
   host = await startHost(options);
   let pid = host.child.pid;
   const get = path => host.json('GET', path);
@@ -151,7 +152,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     const originalStatus = await probe(subject, false);
     await run('original');
     const second = bundle && member === 'orchestration';
-    const packagePath = negative ? (bundle ? brokenEnvelope : broken) : bundle ? (second ? siblingPatch : patch) : next.get(prefix(id));
+    const packagePath = negative ? (bundle ? brokenEnvelope : regressions.get(id) ?? broken) : bundle ? (second ? siblingPatch : patch) : next.get(prefix(id));
     const update = await remote.update(packagePath,host);
     applied(await host.pollPluginTask(update.id,{timeoutMs:120000}), id);
     const live = await view(id);
@@ -159,7 +160,7 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     assert.notEqual(live.artifact, before.artifact, id);
     assert.ok(BigInt(live.revision) > BigInt(before.revision), id);
     const patchedStatus = await probe(subject, true, negative);
-    await exerciseUpdate(run,negative);
+    await exerciseUpdate(run,negative,subject);
     if (descriptor(id).runtime.kind === 'mcp') assert.notEqual(patchedStatus,originalStatus,id);
     assert.deepEqual(peerSnapshot(host, changing), fixed);
     assert.deepEqual(await otherLives(), beforeLives, 'other plugin active state changed: '+id);
@@ -178,9 +179,10 @@ test('every signed plugin upgrades and rolls back independently on one standalon
     if (bundle) assert.deepEqual(await view(other), sibling);
     await remote.withdraw(host);
     await recover(id,subject,run,originalStatus);
-    console.log(negative?'Desktop rejected broken creation and restored':'Desktop updated and restored',id);
+    console.log(negative?'Desktop rejected broken behavior and restored':'Desktop updated and restored',id);
   }
   for (const id of order) await roundTrip(id);
+  for (const id of regressions.keys()) await roundTrip(id,id,true);
   await roundTrip('workflows','workflows',true);
   await install(old);
   await roundTrip(envelope);
@@ -215,4 +217,9 @@ test('every signed plugin upgrades and rolls back independently on one standalon
   await roundTrip('workflows','workflows',true);
   assert.equal(digest(binary), frozen);
   t.diagnostic('detached and independently updated and restored both children');
+  if (process.env.AGISTACK_DELIVERY_BUILD==='release') {
+    const {verifyPackagedUpdates} = await import('./lib/delivery_shell.mjs');
+    await verifyPackagedUpdates({kit,lifecycle,order,current,next,old,patch,siblingPatch});
+    assert.equal(digest(binary),frozen);
+  }
 });

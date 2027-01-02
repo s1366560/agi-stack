@@ -253,7 +253,7 @@ test-plugin-standalone: check-plugin-host-deps cua-helper
 	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	AGISTACK_HOST_BIN="$${CARGO_TARGET_DIR:-target}/debug/agistack-host" node --test tests/e2e/plugin_standalone.mjs
 
-test-plugin-roundtrip: check-plugin-host-deps cua-helper
+test-plugin-roundtrip: check-plugin-host-deps cua-helper plugin-test-web
 	cargo build --locked $(HOST_PACKAGES) -p agistack-plugin-cli $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	AGISTACK_PLUGIN_WASM_TARGET_DIR="$(abspath $(or $(AGISTACK_PLUGIN_WASM_TARGET_DIR),target/plugin-wasm))" \
 	AGISTACK_HOST_BIN="$${CARGO_TARGET_DIR:-target}/debug/agistack-host" node --test tests/e2e/plugin_delivery_roundtrip.mjs
@@ -281,7 +281,7 @@ else
 ifeq ($(AGISTACK_DELIVERY_BUILD),migration)
 test-plugin-matrix: DELIVERY_FEATURES = --features agistack-host/legacy-services,agistack-host/legacy-bot-agent-bridge
 endif
-test-plugin-matrix: cua-helper
+test-plugin-matrix: cua-helper plugin-test-web
 	cargo build --locked $(HOST_PACKAGES) -p agistack-execd -p agistack-plugin-cli $(MCP_PACKAGES) $(COMPANION_PACKAGES) $(DELIVERY_FEATURES)
 endif
 	cargo fetch --locked --target wasm32-unknown-unknown

@@ -75,7 +75,19 @@ export function patchSource(stage, id, broken = false) {
   const {dir, backend, manifest, read} = fixtureSource(stage, id, (broken?'negative-':'release-') + id);
   const cargo = join(backend,'Cargo.toml');
   writeFileSync(cargo, update(readFileSync(cargo,'utf8')));
-  if (broken) {
+  if (broken && id==='rightbar') {
+    // The module still loads and the layout API still responds correctly.
+    writeFileSync(join(dir,'ui/src/index.ts'), [
+      "export { Bottom } from './Workspace';",
+      'export function Rightbar() { console.error("AUDIT_RENDER_FAILURE"); throw new Error("AUDIT_RENDER_FAILURE"); }',
+    ].join('\n'));
+  } else if (broken && id==='cua') {
+    const guest = join(backend,'src/guest.rs');
+    const source = readFileSync(guest,'utf8');
+    const bad = source.replace('"decide_consent",','return Ok(PluginHttpResponse::not_found()),');
+    assert.notEqual(source,bad);
+    writeFileSync(guest,bad);
+  } else if (broken) {
     assert.equal(id,'workflows');
     const routes = join(backend,'src/guest/routes.rs');
     const source = readFileSync(routes,'utf8');

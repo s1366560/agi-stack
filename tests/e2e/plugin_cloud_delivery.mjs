@@ -2,6 +2,7 @@
 // Neither replica is restarted between releases. Inspect both local runtimes
 // as well as the publication that the task worker committed.
 import assert from 'node:assert/strict';
+import {clientArgs} from './lib/delivery_client.mjs';
 import {execFileSync,spawn} from 'node:child_process';
 import {mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {basename, join} from 'node:path';
@@ -79,7 +80,7 @@ function repackedComponent(kit, current) {
 test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   timeout:releaseTimeout(7200000,53),
 }, async t => {
-  const {kit,lifecycle,binary,frozen,order,current,next,old,patch,siblingPatch,broken,brokenEnvelope} = publishCatalog(t,'cloud');
+  const {kit,lifecycle,binary,frozen,order,current,next,old,patch,siblingPatch,broken,brokenEnvelope,regressions} = publishCatalog(t,'cloud');
   const invalid = incompatibleConsumer(kit);
   Object.assign(kit.options.env,await evaluationService(lifecycle));
   const cube=await fixtureWorkspace(lifecycle);
@@ -89,16 +90,16 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   async function start(name,project=store,writer) {
     const dataDir=join(kit.stage,name);
     mkdirSync(dataDir);
-    const {host,adminAuth:auth} = await startCloudWithSuperadmin(lifecycle,{adminPassword,hostOpts:{
+    const {host,adminAuth:auth,adminEmail} = await startCloudWithSuperadmin(lifecycle,{adminPassword,hostOpts:{
       ...(writer ? {spawnHost:(spec,{workspaceDir})=>spawn(writer,spec.args,{
         cwd:workspaceDir,env:spec.env,stdio:['ignore','pipe','pipe'],
       })} : imageOptions(kit.stage)),
-      dataDir,workspaceDir:kit.options.workspaceDir,skipDefaultPlugins:true,secretKey,
+      extraArgs:clientArgs(),dataDir,workspaceDir:kit.options.workspaceDir,skipDefaultPlugins:true,secretKey,
       env:{...kit.options.env,...project,AGISTACK_STORAGE_BACKEND:'postgres',
         AGISTACK_PLUGIN_MANAGEMENT_MODE:'dynamic',AGISTACK_PLUGIN_SYNC_PERIODIC_SECS:'3',POD_NAME:name},
     }});
     const get = path => host.json('GET',path,{auth});
-    return {host,auth,cube,pid:host.child.pid,get,rows:async ()=>(await get(api)).plugins,
+    return {host,auth,adminEmail,adminPassword,cube,pid:host.child.pid,get,rows:async ()=>(await get(api)).plugins,
       view:id=>get(control(id)+'/release')};
   }
   // A retained namespace is created only after the last owner across
@@ -108,7 +109,7 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
   const historyDb=process.env.TEST_HISTORY_DATABASE_URL;
   if (historyDb) {
     assert.notEqual(historyDb,store.DATABASE_URL);
-    await upgradeHistoricalProjects({start,kit,store:{...store,DATABASE_URL:historyDb},desired});
+    await upgradeHistoricalProjects({start,kit,next,store:{...store,DATABASE_URL:historyDb},desired});
   }
   const primary = await start('delivery-first');
   const peer = await start('delivery-second');
@@ -276,7 +277,7 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
         assert.equal(revision,prior[key][1]+1,key);
         const second = name===envelope && patched && member==='orchestration';
         const target = negative && patched ? brokenVersion(name) : second ? patchVersion(version(name,true)) : version(name,patched);
-        const file = negative && patched && name!==envelope ? broken : name===envelope && patched ? bundlePatch : sourceFor(name,patched);
+        const file = negative && patched && name!==envelope ? (regressions.get(name) ?? broken) : name===envelope && patched ? bundlePatch : sourceFor(name,patched);
         assert.deepEqual([v,sha],[target,digest(file)],key);
         assert.deepEqual([pv,psha],prior[key].slice(2,4),key);
       }
@@ -299,18 +300,19 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
       }
       return state;
     }
-    const job = await remote.update(bundle ? bundlePatch : negative ? broken : sourceFor(id,true));
+    const job = await remote.update(bundle || negative ? bundlePatch : sourceFor(id,true));
     await applied(job,id);
     const live = await verify(true,before);
-    for (const run of runs) await exerciseUpdate(run,negative);
+    for (const run of runs) await exerciseUpdate(run,negative,subject);
     await applied(await post(control(id)+'/rollback/'+live[prefix(id)][1]),id);
     const restored = await verify(false,live);
     for (const run of runs) await run('rollback');
     await remote.withdraw();
     await recover(id,subject,runs,restored,original[0]);
-    console.log(negative?'Cloud rejected broken creation and restored':'Cloud updated and restored',id);
+    console.log(negative?'Cloud rejected broken behavior and restored':'Cloud updated and restored',id);
   }
   for (const id of order) await roundTrip(id);
+  for (const [id,file] of regressions) await roundTrip(id,id,file,true);
   await roundTrip('workflows','workflows',broken,true);
   await install(old);
   await ownership(managed,true);
@@ -340,6 +342,6 @@ test('signed catalog releases converge on two fixed dynamic Cloud replicas', {
     await fresh.get('/api/v1/p/agistack.agent-runtime/sessions/'+session_id+'/events');
   }
   await verifyRecovery({...scenario,checkCold});
-  if (!historyDb) await upgradeHistoricalProjects({start,kit,store,desired});
+  if (!historyDb) await upgradeHistoricalProjects({start,kit,next,store,desired});
   assert.equal(digest(binary),frozen);
 });

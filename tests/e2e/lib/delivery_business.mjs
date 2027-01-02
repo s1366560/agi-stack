@@ -11,15 +11,22 @@ import {startMockCubeSandboxServer} from './phase_mocks.mjs';
 import {startMockLlm} from './mock_llm.mjs';
 import {businessProbe} from './public_upgrade_probes.mjs';
 import {processProbe} from './public_upgrade_process.mjs';
-import {approveFixtureTools,findToolResults} from './scenario_helpers.mjs';
+import {renderRightbar} from './delivery_client.mjs';
+import {approveFixtureTools,findToolResults,findEventsByType} from './scenario_helpers.mjs';
 
 const base = '/api/v1/p/agistack.';
 
 // A deliberate regression must fail the very same business assertion as a
 // normal candidate. A generic HTTP failure or a missing probe cannot pass it.
-export async function exerciseUpdate(run, negative) {
+export async function exerciseUpdate(run, negative, subject) {
   if (!negative) return run('updated');
-  await assert.rejects(() => run('updated'), /create workflow updated HTTP 400 .*CREATE_REGRESSION/);
+  const expected = {
+    workflows: /create workflow updated HTTP 400 .*CREATE_REGRESSION/,
+    cua: /decision updated HTTP 404/,
+    rightbar: /AUDIT_RENDER_FAILURE/,
+  }[subject];
+  assert.ok(expected,subject);
+  await assert.rejects(() => run('updated'), expected);
 }
 
 // A real credential-free evaluation catalog round trip. Only the external
@@ -80,12 +87,14 @@ export async function exerciseBusiness(replica, mock, name, workspaceDir) {
   const run = await scenario(replica, mock, name, workspaceDir, check => checks.push(check));
   run.restore = async ({host,auth}) => {
     const get = path => host.json('GET',path,{auth});
-    for (const check of checks) await check(get);
+    const post = (path,json) => host.json('POST',path,{auth,json,timeoutMs:90000});
+    for (const check of checks) await check(get,post);
   };
   return run;
 }
 
-async function scenario({host,auth,cube}, mock, name, workspaceDir, onRestore) {
+async function scenario(replica, mock, name, workspaceDir, onRestore) {
+  const {host,auth,cube} = replica;
   const profile = auth ? 'cloud' : 'desktop';
   const get = path => host.json('GET',path,{auth});
   const post = (path,json) => host.json('POST',path,{auth,json,timeoutMs:90000});
@@ -158,6 +167,12 @@ async function scenario({host,auth,cube}, mock, name, workspaceDir, onRestore) {
         mock.enqueueTurn({text:reply});
         const turn = await post(session + '/messages',{message:'echo ' + reply});
         assert.equal(turn.final_text,reply);
+        onRestore(async read=>{
+          const events=await read(session + '/events');
+          for (const [kind,text] of [['user_message','echo '+reply],['assistant_message',reply]]) {
+            assert.equal(findEventsByType(events,kind).filter(row=>JSON.stringify(row).includes(text)).length,1,kind);
+          }
+        });
         assert.equal(turn.reason,'completed');
         if (name === 'llm-router') {
           const call = mock.requests.slice(from).find(r => r.body?.messages);
@@ -241,19 +256,26 @@ async function scenario({host,auth,cube}, mock, name, workspaceDir, onRestore) {
     }
     case 'cua': {
       const path = base + 'cua/access/';
-      const decision = {id:'com.demo.blocked',decision:'always_deny'};
-      return async stage => {
-        if (stage === 'original') {
-          const result = await host.request('POST',path + 'decision',{auth,json:decision});
-          assert.equal(result.status, auth ? 403 : 200);
+      const decisions = new Set();
+      async function verify(read) {
+        const applications = await read(path + 'applications');
+        for (const id of decisions) {
+          assert.equal(applications.refusals.filter(row=>row.id===id).length,auth ? 0 : 1,id);
         }
+      }
+      onRestore(verify);
+      return async stage => {
+        const id = 'com.demo.delivery'+randomUUID().replaceAll('-','');
+        const result = await host.request('POST',path+'decision',{auth,json:{id,decision:'always_deny'}});
+        assert.equal(result.status,auth ? 403 : 200,'decision '+stage+' HTTP '+result.status);
+        decisions.add(id);
         const system = await get(path + 'system');
         if (auth) assert.equal(system.helper_available,false);
         else {
           assert.equal(system.helper_available,true,system.helper_error);
           assert.match(await invoke('cua',{method:'getCapabilities',params:{}}),/AgiStackComputerUseIPC-4/);
-          assert.ok((await get(path + 'applications')).refusals.some(row => row.id === decision.id));
         }
+        await verify(get);
       };
     }
     case 'rightbar': {
@@ -261,6 +283,7 @@ async function scenario({host,auth,cube}, mock, name, workspaceDir, onRestore) {
       return async stage => {
         await checkSlots(stage);
         const {slots} = await get('/api/v1/ui/assembly');
+        const row = (await get('/api/v1/plugins')).plugins.find(p=>p.id===id);
         const {module_url:entry} = slots.find(s=>s.plugin_id===id && s.slot==='workspace.rightbar');
         const lease = await post('/api/v1/ui/leases',{plugin_id:id,entry,scope:sessionId});
         try {
@@ -268,6 +291,7 @@ async function scenario({host,auth,cube}, mock, name, workspaceDir, onRestore) {
           assert.equal(module.status,200);
           assert.ok(module.text.length);
           assert.equal(await get(base+'rightbar/layout?width=768'),stage==='updated'?2:3);
+          await renderRightbar(replica,row.version);
         } finally {
           await host.json('DELETE','/api/v1/ui/leases/'+lease.lease_id,{auth});
         }

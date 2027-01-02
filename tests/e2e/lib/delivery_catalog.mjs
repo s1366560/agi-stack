@@ -12,6 +12,7 @@ import {descriptor, packRelease, patchVersion, probeKey} from './delivery_patch.
 import {projectsInputs, probeInputs, publicGrant} from './delivery_inputs.mjs';
 import {publicProbeEnv} from './public_upgrade_probes.mjs';
 import {policyEnv,verifyPolicy} from './delivery_policy.mjs';
+import {verifyDeliveryPublication} from './delivery_publication.mjs';
 import {verifyRecordedOpensky} from './delivery_opensky.mjs';
 
 export const envelope = 'automations';
@@ -124,8 +125,10 @@ export function publishCatalog(t, profile) {
   brokenMembers.set(prefix('workflows'),broken);
   const brokenEnvelope = publish(buildAutomationRelease(kit,brokenMembers,kit.stage,
     patchVersion(patchVersion(patchVersion(descriptor(envelope).version)))));
-  verifyIndex([...current.values(), ...next.values(), old, patch, siblingPatch, broken, brokenEnvelope]);
-  return {kit, lifecycle, binary, frozen, ids, order, dir, current, next, old, patch, siblingPatch, broken, brokenEnvelope};
+  const regressions = new Map(['cua','rightbar'].map(id=>[id,publish(packRelease(kit,id,'negative'))]));
+  verifyIndex([...current.values(), ...next.values(), old, patch, siblingPatch, broken, brokenEnvelope, ...regressions.values()]);
+  verifyDeliveryPublication({kit,publisher,current,next,old,patch,siblingPatch});
+  return {kit, lifecycle, binary, frozen, ids, order, dir, current, next, old, patch, siblingPatch, broken, brokenEnvelope, regressions};
 }
 
 export function livePeers(rows, except) {

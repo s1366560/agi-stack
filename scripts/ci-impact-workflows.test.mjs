@@ -268,6 +268,11 @@ test('standalone delivery runs when only the matrix driver or a fixture changes'
   assert.ok(delivery.includes('AGISTACK_HISTORY_WRITER='));
   assert.ok(delivery.includes('CREATE DATABASE agistack_history'));
   assert.ok(delivery.includes('TEST_HISTORY_DATABASE_URL='));
+  assert.ok(delivery.includes('TEST_RETIREMENT_DATABASE_URL='));
+  const matrix = readFileSync(path.join(REPO_ROOT,'scripts/test-delivery-matrix.sh'),'utf8');
+  assert.ok(matrix.includes('agistack-storage-pg --test delivery_migration -- --ignored'));
+  assert.ok(matrix.includes('AGISTACK_MIGRATION_HOST='));
+  assert.ok(matrix.includes('xvfb-run -a node --test tests/e2e/plugin_delivery_roundtrip.mjs'));
   assert.ok(delivery.includes('matrix.build'));
   assert.ok(delivery.includes('steps: *delivery-steps'));
   for (const file of [
@@ -298,6 +303,10 @@ test('standalone delivery runs when only the matrix driver or a fixture changes'
     'tests/e2e/lib/delivery_publication.mjs',
     'tests/e2e/lib/delivery_transitions.mjs',
     'tests/e2e/lib/delivery_client.mjs',
+    'tests/e2e/lib/delivery_shell.mjs',
+    'tests/e2e/plugin_bound_views_ui.mjs',
+    'tests/e2e/lib/packaged_desktop.mjs',
+    'tests/e2e/plugin_stream_upgrade.mjs',
     'scripts/plugin-governance/release-transitions.mjs',
     'tests/e2e/lib/delivery_cycle.mjs',
     'tests/e2e/plugin_delivery_roundtrip.mjs',

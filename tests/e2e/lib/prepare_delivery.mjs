@@ -24,7 +24,7 @@ async function pack() {
     const stage = mkdtempSync(join(tmpdir(),'delivery-source-'));
     try {
       copyFileSync(join(REPO_ROOT,'rust-toolchain.toml'),join(stage,'rust-toolchain.toml'));
-      for (const variant of id==='workflows' ? ['base','patch','negative'] : ['base','patch']) {
+      for (const variant of ['workflows','rightbar','cua'].includes(id) ? ['base','patch','negative'] : ['base','patch']) {
         const dir = join(inputs,variant,id);
         const source = variant==='base' ? join(REPO_ROOT,'plugins','agistack.'+id) : patchSource(stage,id,variant==='negative');
         if (variant!=='base' && descriptor(id).runtime.kind==='wasm_module') {

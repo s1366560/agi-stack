@@ -44,14 +44,25 @@ if [[ "$profile" == release ]]; then
   fi
   root=$(cat "$dist/desktop-root")
   export AGISTACK_HOST_BIN="$root/resources/agistack-host"
+  export AGISTACK_WEB_DIST="$root/resources/web-dist"
+  test -f "$AGISTACK_WEB_DIST/plugin-frame.html"
+  migration_host="$(dirname "$AGISTACK_HISTORY_WRITER")/migration/agistack-host"
+  test -x "$migration_host"
+  AGISTACK_MIGRATION_HOST="$migration_host" AGISTACK_E2E_UNSIGNED_CACHE="$stage/unsigned/base" \
+    node --test tests/e2e/plugin_stream_upgrade.mjs
   AGISTACK_E2E_UNSIGNED_CACHE="$stage/unsigned/base" AGISTACK_PACKAGED_DESKTOP="$root/agi-stack" \
     xvfb-run -a node --test tests/e2e/desktop_mcp_first_run.mjs
 else
   cp "$build_dir"/{agistack-host,agistack-plugin-host} "$stage/consumer/"
   export AGISTACK_HOST_BIN="$stage/consumer/agistack-host"
 fi
+AGISTACK_E2E_UNSIGNED_CACHE="$stage/unsigned/base" node --test tests/e2e/plugin_bound_views_ui.mjs
 node --test tests/e2e/lib/delivery_cycle.mjs
-node --test tests/e2e/plugin_delivery_roundtrip.mjs
+if [[ "$profile" == release ]]; then
+  AGISTACK_PACKAGED_DESKTOP="$root/agi-stack" xvfb-run -a node --test tests/e2e/plugin_delivery_roundtrip.mjs
+else
+  node --test tests/e2e/plugin_delivery_roundtrip.mjs
+fi
 
 if [[ "$profile" == release ]]; then
   export AGISTACK_DELIVERY_IMAGE
