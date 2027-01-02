@@ -31,6 +31,47 @@ pub(super) struct Replacement<'a> {
     pub(super) binding: Option<&'a str>,
 }
 
+// Restrict the non-draining exception to reversing one reviewed literal
+// endpoint addition. No event, service, runtime or execution grant changes.
+// Callers have already checked the exact signed rollback slot.
+pub(super) fn removes_only_registration(
+    before: &PluginManifestV2,
+    next: &PluginManifestV2,
+    live: &[String],
+    grants: &[String],
+) -> bool {
+    use agistack_runtime::{security::literal_route_grant, RouteAuthMode, RouteResponseMode};
+    let Some([route]) = before.routes.strip_prefix(next.routes.as_slice()) else {
+        return false;
+    };
+    let registration = format!("route:register:{}", route.path);
+    if !literal_route_grant(&registration)
+        || !matches!(route.method.as_str(), "POST" | "GET")
+        || route.auth != RouteAuthMode::Required
+        || route.response_mode != RouteResponseMode::Unary
+        || route
+            .permission
+            .as_ref()
+            .is_none_or(|p| p.is_empty() || p.contains('*'))
+        || !before.permissions.required.contains(&registration)
+        || !live.contains(&registration)
+        || grants
+            .iter()
+            .any(|g| !live.contains(g) || permission_matches(g, &registration))
+        || live
+            .iter()
+            .any(|g| *g != registration && !grants.contains(g))
+        || next.routes.iter().any(|r| r.path == route.path)
+    {
+        return false;
+    }
+    let mut reduced = before.clone();
+    reduced.routes.pop();
+    reduced.permissions.required.retain(|g| *g != registration);
+    reduced.version.clone_from(&next.version);
+    reduced == *next
+}
+
 // Only the exact rollback slot may remove a previously published surface.
 // Some paired route changes classify as normal in the restoring direction
 // alone. They still need to close admission before dropping the old grant.
@@ -42,6 +83,9 @@ fn rollback_needs_drain(
 ) -> Result<bool, String> {
     let approved: Vec<_> = grants.iter().map(String::as_str).collect();
     let mode = classify_replacement(before, next, &approved, true)?;
+    if removes_only_registration(before, next, live, grants) {
+        return Ok(false);
+    }
     Ok(mode != ReplacementMode::Normal
         || live.iter().any(|g| !grants.contains(g))
         || classify_replacement(before, next, &approved, false) != Ok(ReplacementMode::Normal))
@@ -200,7 +244,7 @@ impl PluginManager {
 
     /// Restore only the retained artifact of this exact installation. A lower
     /// version number or an arbitrary removal of permissions is not a rollback.
-    fn restores_cluster_slot(
+    pub(super) fn restores_cluster_slot(
         &self,
         id: &str,
         from: &str,

@@ -124,17 +124,27 @@ impl PluginManager {
             let grants = canonical_grants(next_patch, id, &pkg.manifest);
             let approved: Vec<_> = grants.iter().map(String::as_str).collect();
             let next = &pkg.manifest;
+            let live = self.kernel.permissions().plugin_grants(id);
+            let forward = live.iter().all(|g| grants.contains(g))
+                && classify_replacement(&before, next, &approved, false)
+                    == Ok(ReplacementMode::Normal);
+            let restoring = !forward
+                && release
+                    .previous
+                    .as_ref()
+                    .is_some_and(|p| p.sha256 == *mounted)
+                && self.restores_cluster_slot(
+                    id,
+                    mounted,
+                    &current.sha256,
+                    &release.installation,
+                    release.revision,
+                )
+                && super::delivery::removes_only_registration(&before, next, &live, &grants);
             if before.runtime.kind != next.runtime.kind
                 || before.settings != next.settings
                 || before.projections != next.projections
-                || !self
-                    .kernel
-                    .permissions()
-                    .plugin_grants(id)
-                    .iter()
-                    .all(|g| grants.contains(g))
-                || classify_replacement(&before, next, &approved, false)
-                    != Ok(ReplacementMode::Normal)
+                || !(forward || restoring)
             {
                 continue;
             }

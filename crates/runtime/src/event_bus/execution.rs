@@ -98,6 +98,17 @@ pub struct ExecutionBinding(Arc<Task>);
 pub struct ExecutionIdentity(Weak<Task>);
 
 impl ExecutionIdentity {
+    // The ticket must have entered on this exact retained activation.
+    // Revocation, unmount, and unrelated edits cannot synthesize a lease.
+    pub(crate) fn retains_grants(&self, plugin: &str, grants: &[String]) -> bool {
+        self.0.upgrade().is_some_and(|task| {
+            task.previous.lock().is_ok_and(|rows| {
+                rows.get(&(ScopePath::Global, plugin.to_owned()))
+                    .is_some_and(|old| !old.revoked.load(Ordering::Acquire) && old.grants == grants)
+            })
+        })
+    }
+
     pub fn is_live(&self) -> bool {
         self.0.strong_count() != 0
     }

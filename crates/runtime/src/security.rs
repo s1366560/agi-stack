@@ -180,6 +180,18 @@ impl std::fmt::Debug for PermissionGrantTable {
     }
 }
 
+/// Registration only, never a wildcard or a parameterized endpoint.
+pub fn literal_route_grant(grant: &str) -> bool {
+    grant.strip_prefix("route:register:/").is_some_and(|path| {
+        path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
+    })
+}
+
 mod staged_grants;
 
 impl PermissionGrantTable {
@@ -276,18 +288,32 @@ impl PermissionGrantTable {
             .unwrap_or_default()
     }
 
-    /// The browser's ordinary notification policy cannot authorize a service
-    /// call. Every other execution grant must still match the admission snapshot.
-    pub(crate) fn same_execution_grants(&self, plugin_id: &str, expected: &[String]) -> bool {
-        self.inner.read().is_ok_and(|state| {
-            let Some(grants) = state.plugin_grants.get(plugin_id) else {
-                return expected.is_empty();
-            };
-            grants
-                .iter()
-                .filter(|cap| *cap != PERM_UI_NOTIFY)
-                .eq(expected.iter().filter(|cap| *cap != PERM_UI_NOTIFY))
-        })
+    /// A separately admitted command does not register routes. A verified
+    /// replacement may change literal registrations while it retains this
+    /// exact generation. Actual route and capability checks stay live.
+    pub(crate) fn same_execution_grants(
+        &self,
+        plugin_id: &str,
+        expected: &[String],
+        admission: Option<&crate::event_bus::ExecutionIdentity>,
+    ) -> bool {
+        let Ok(state) = self.inner.read() else {
+            return false;
+        };
+        let Some(grants) = state.plugin_grants.get(plugin_id) else {
+            return expected.is_empty();
+        };
+        let live = grants.iter().filter(|cap| *cap != PERM_UI_NOTIFY);
+        let original = expected.iter().filter(|cap| *cap != PERM_UI_NOTIFY);
+        if live.clone().eq(original.clone()) {
+            return true;
+        }
+        let executable = |cap: &&String| !literal_route_grant(cap);
+        if !live.filter(executable).eq(original.filter(executable)) {
+            return false;
+        }
+        drop(state);
+        admission.is_some_and(|owner| owner.retains_grants(plugin_id, expected))
     }
 
     /// Fail-Closed capability check enforced on every `ScopedHostApi` call.
@@ -474,6 +500,24 @@ impl PermissionGrantTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_registration_excludes_wildcards_templates_and_other_authority() {
+        assert!(literal_route_grant("route:register:/reports/daily-export"));
+        for grant in [
+            "route:register:/",
+            "route:register:/x/*",
+            "route:register:/x/{id}",
+            "route:register:/x/:id",
+            "route:register:/x/../y",
+            "route:register:/x//y",
+            "event:request:/reports",
+            "llm:use",
+            "route:register:*",
+        ] {
+            assert!(!literal_route_grant(grant), "{grant}");
+        }
+    }
 
     #[test]
     fn fail_closed_plugin_capability_and_wildcard_matching() {

@@ -519,6 +519,26 @@ async fn republishing_the_same_signed_route_after_rollback_keeps_consumers_activ
         .required
         .push("route:register:/notes/export".into());
     let id = &next.id;
+    let kernel = replicas.peer.kernel();
+    let open = || {
+        kernel
+            .events()
+            .bind_execution(
+                kernel.scope(),
+                &agistack_runtime::PrincipalContext::local_desktop(),
+            )
+            .unwrap()
+    };
+    let enter = || async { kernel.events().enter_execution(id).unwrap() };
+    let exported = || {
+        kernel
+            .routes()
+            .match_route(id, "POST", "/notes/export")
+            .is_some()
+    };
+    let before = open();
+    let old = before.run(enter()).await;
+    assert!(!exported());
     let spec = package(replicas.dir.path(), &next, &replicas.key).spec;
     Box::pin(replicas.update_from_spec(id, spec.clone())).await;
     reconcile(&replicas.peer).await.unwrap();
@@ -526,8 +546,23 @@ async fn republishing_the_same_signed_route_after_rollback_keeps_consumers_activ
     assert_eq!(replicas.peer.release_view(id).unwrap(), published);
     assert_eq!(consumers(), active);
 
+    assert!(old.authorized());
+    assert!(exported());
+    assert!(!before.run(async { exported() }).await);
+    drop((old, before));
+
+    let published_lease = open();
+    let upgraded = published_lease.run(enter()).await;
     Box::pin(replicas.rollback()).await;
     reconcile(&replicas.peer).await.unwrap();
+    assert!(upgraded.authorized());
+    assert!(!exported());
+    assert!(!published_lease.run(async { exported() }).await);
+    assert!(kernel
+        .permissions()
+        .check_plugin_capability(id, "default", "route:register:/notes/export")
+        .is_err());
+    drop((upgraded, published_lease));
     for pm in members {
         let restored = pm.release_view(id).unwrap();
         assert_eq!(

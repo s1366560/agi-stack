@@ -329,6 +329,9 @@ impl PluginManager {
         {
             return Ok(false);
         }
+        // Retired members still own their retained namespaces. The storage
+        // transaction also checks this at commit so a concurrent retirement
+        // cannot be reclaimed between this lookup and our CAS.
         let has_independent_member = snap
             .packages
             .iter()
@@ -336,7 +339,15 @@ impl PluginManager {
             || snap.rows.iter().any(|r| {
                 COMPONENTS.contains(&r.plugin_id.as_str())
                     || COMPONENTS.contains(&r.row_id.as_str())
-            });
+            })
+            || (rt.backend.state.atomic_retirement()
+                && rt
+                    .backend
+                    .state
+                    .list_retired_data()
+                    .await?
+                    .iter()
+                    .any(|r| COMPONENTS.contains(&r.plugin_id.as_str())));
         let staged = self.ensure_verified_desired_package(parent, rt).await?;
         let mut mutation = ClusterDesiredMutation {
             expected_desired_revision: snap.head.desired_revision,

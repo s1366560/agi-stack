@@ -476,6 +476,21 @@ impl HostRouteRegistry {
                 continue;
             }
             if let Some(params) = match_segments(&entry.segments, &req_parts) {
+                // A turn may still use the old handler for an unchanged route.
+                // A removed registration cannot be rediscovered through that turn.
+                if previous.is_some()
+                    && !guard.iter().any(|active| {
+                        let live = &active.info;
+                        live.plugin_id == plugin_id
+                            && live.method == method_upper
+                            && live.relative_path == entry.info.relative_path
+                            && live.auth == entry.info.auth
+                            && live.permission == entry.info.permission
+                            && live.response_mode == entry.info.response_mode
+                    })
+                {
+                    return None;
+                }
                 return Some(MatchedRoute {
                     info: entry.info.clone(),
                     path_params: params,

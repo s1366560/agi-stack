@@ -225,6 +225,21 @@ async fn legacy_envelope(mixed: bool) {
         assert_eq!(outer.installation_id, row.installation_id);
         assert_eq!(outer.parallel_revision, row.parallel_revision + 1);
         assert_eq!(outer.current_archive_sha256, row.current_archive_sha256);
+        // Removing only the detached envelope must leave even a dormant
+        // independent member untouched on both replicas.
+        let task = writer
+            .enqueue_uninstall_cluster(automations::ID, None)
+            .await
+            .unwrap();
+        assert!(Box::pin(writer.run_cluster_task_once()).await.unwrap());
+        let result = writer.get_task_cluster(&task.id).await.unwrap().unwrap();
+        assert_eq!(result.status, PluginTaskStatus::Done, "{result:?}");
+        for replica in [writer, peer] {
+            reconcile(replica).await.unwrap();
+            let remaining = replica.cluster_load_snapshot().await.unwrap();
+            assert_eq!(remaining.packages, seed.upsert_packages[1..]);
+            assert!(remaining.rows.contains(&seed.upsert_rows[1]));
+        }
         return;
     }
     assert_eq!(snapshot.packages.len(), 3);
@@ -379,5 +394,54 @@ async fn reject_changed_session_pair_before_commit_and_quarantine_an_unused_lega
         assert!(replica
             .parallel_package(&old.id, slot.previous_dir_sha256.as_ref().unwrap())
             .is_none());
+    }
+}
+
+#[test]
+fn rollback_must_only_remove_an_authenticated_literal_registration_to_skip_draining() {
+    use crate::cluster_sync::delivery::removes_only_registration;
+    let prior = paired_manifest("event:request:host.task");
+    let mut extended = prior.clone();
+    extended.version = "1.0.1".into();
+    extended.routes.push(
+        serde_json::from_value(json!({
+            "method":"POST", "path":"/notes/export", "auth":"required",
+            "permission":"demo.notes:write"
+        }))
+        .unwrap(),
+    );
+    extended
+        .permissions
+        .required
+        .push("route:register:/notes/export".into());
+    let unchanged = |candidate: &PluginManifestV2| {
+        removes_only_registration(
+            candidate,
+            &prior,
+            &candidate.permissions.required,
+            &prior.permissions.required,
+        )
+    };
+    assert!(unchanged(&extended));
+    let mut public = extended.clone();
+    public.routes.last_mut().unwrap().auth = agistack_runtime::RouteAuthMode::Public;
+    assert!(!unchanged(&public));
+    let mut wildcard = extended.clone();
+    wildcard.routes.last_mut().unwrap().path = "/notes/*".into();
+    *wildcard.permissions.required.last_mut().unwrap() = "route:register:/notes/*".into();
+    assert!(!unchanged(&wildcard));
+    for grant in [
+        "event:request:notes",
+        "llm:use",
+        "event:request:host.service.notes",
+    ] {
+        let mut live = extended.permissions.required.clone();
+        live.push(grant.into());
+        assert!(!removes_only_registration(
+            &extended,
+            &prior,
+            &live,
+            &prior.permissions.required
+        ));
     }
 }
